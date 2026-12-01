@@ -1,10 +1,10 @@
 ---
 id: TASK-2909
 title: 'ops init --rust --release: scaffolded forge wrappers fail lint-actions without a [lint_actions] allow entry'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-01 19:38'
-updated_date: '2026-12-01 19:42'
+updated_date: '2026-12-01 19:48'
 labels:
   - foundation
   - release
@@ -32,5 +32,12 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A repo scaffolded with ops init --rust --release passes ops lint-actions without hand edits, or the scaffold reports the step it needs
+- [x] #1 A repo scaffolded with ops init --rust --release passes ops lint-actions without hand edits, or the scaffold reports the step it needs
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+ops init --rust --release now merges "rsvalerio/forge/" into .ops.toml [lint_actions] allow (creates .ops.toml when absent; append-only, never clobbers, skipped when an existing entry already exempts forge; planned before any write so a malformed .ops.toml fails with nothing written). Matcher shared via LintActionsSection::prefix_allows. Tests: release/tests.rs + init_rust_cmd a_release_scaffold_passes_lint_actions_with_its_own_ops_toml.
+<!-- SECTION:NOTES:END -->
