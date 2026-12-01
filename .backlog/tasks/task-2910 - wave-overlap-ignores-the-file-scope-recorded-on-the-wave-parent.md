@@ -1,10 +1,10 @@
 ---
 id: TASK-2910
 title: 'wave overlap ignores the file scope recorded on the wave parent'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-01 19:39'
-updated_date: '2026-12-01 19:42'
+updated_date: '2026-12-01 19:47'
 labels:
   - backlog
   - bug
@@ -29,6 +29,7 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 wave overlap includes the parent modified_files in each wave scope (union with members)
-- [ ] #2 A test covers a wave whose scope is recorded only on the parent
+- [x] #1 wave overlap includes the parent modified_files in each wave scope (union with members)
+- [x] #2 A test covers a wave whose scope is recorded only on the parent
+
 <!-- AC:END -->
