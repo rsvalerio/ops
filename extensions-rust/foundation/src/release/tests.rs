@@ -81,11 +81,67 @@ fn scaffold_then_check_is_clean() {
             (".github/workflows/bump.yml", &Outcome::Created),
             (".github/workflows/publish-deb.yml", &Outcome::Created),
             ("Cargo.toml:profile.dist", &Outcome::Added),
+            (".ops.toml:lint_actions.allow", &Outcome::Created),
         ]
     );
     let drift = collect(dir.path(), true).expect("check");
     assert!(drift.is_empty(), "{drift:?}");
     assert!(read(&dir, MANIFEST).starts_with(PACKAGE), "existing content kept");
+    assert_eq!(read(&dir, OPS_TOML), "[lint_actions]\nallow = [\"rsvalerio/forge/\"]\n");
+}
+
+#[test]
+fn the_forge_allow_entry_exempts_every_wrapper_call() {
+    for workflow in &WORKFLOWS {
+        assert!(
+            ops_core::config::LintActionsSection::prefix_allows(
+                FORGE_LINT_ALLOW,
+                &format!("{}@v1", workflow.calls)
+            ),
+            "{}",
+            workflow.calls
+        );
+    }
+}
+
+#[test]
+fn the_forge_allow_entry_is_merged_into_an_existing_ops_toml() {
+    let dir = project(PACKAGE);
+    let existing =
+        "# keep me\n[output]\ntheme = \"compact\"\n\n[lint_actions]\nallow = [\"my-org/\"]\n";
+    put(&dir, OPS_TOML, existing);
+    let written = scaffold_release(dir.path(), true).expect("scaffold --force");
+    let last = written.last().expect("written");
+    assert_eq!((last.target.as_str(), &last.outcome), (LINT_ALLOW_LOCATION, &Outcome::Added));
+    let text = read(&dir, OPS_TOML);
+    assert!(text.starts_with("# keep me\n[output]\ntheme = \"compact\"\n"), "{text}");
+    assert!(text.contains("allow = [\"my-org/\", \"rsvalerio/forge/\"]"), "{text}");
+
+    let again = scaffold_release(dir.path(), true).expect("scaffold --force again");
+    assert!(again.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{again:?}");
+    assert_eq!(read(&dir, OPS_TOML), text, "no duplicate entry");
+}
+
+#[test]
+fn an_entry_that_already_exempts_forge_is_left_alone() {
+    let dir = project(PACKAGE);
+    put(&dir, OPS_TOML, "[lint_actions]\nallow = [\"rsvalerio\"]\n");
+    let written = scaffold_release(dir.path(), false).expect("scaffold");
+    assert!(written.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{written:?}");
+    assert_eq!(read(&dir, OPS_TOML), "[lint_actions]\nallow = [\"rsvalerio\"]\n");
+}
+
+#[test]
+fn an_ops_toml_the_merge_cannot_handle_fails_before_any_write() {
+    for bad in ["[lint_actions]\nallow = \"rsvalerio/forge/\"\n", "lint_actions = 1\n", "[broken\n"]
+    {
+        let dir = project(PACKAGE);
+        put(&dir, OPS_TOML, bad);
+        let err = scaffold_release(dir.path(), false).expect_err(bad);
+        assert!(!dir.path().join(COG).exists(), "{bad}: {err:#}");
+        assert_eq!(read(&dir, OPS_TOML), bad);
+        assert_eq!(read(&dir, MANIFEST), PACKAGE);
+    }
 }
 
 #[test]

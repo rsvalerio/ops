@@ -1,6 +1,7 @@
 //! The release config a forge-released Rust repo carries: `cog.toml`,
 //! `dist-workspace.toml`, the dist profile and metadata in `Cargo.toml`, and the
-//! wrapper workflows that call forge's bump and `.deb` publish jobs.
+//! wrapper workflows that call forge's bump and `.deb` publish jobs, plus the
+//! `.ops.toml` `[lint_actions] allow` entry those wrappers need.
 //!
 //! [`scaffold_release`] writes them (`ops init --rust --release`). One rule set
 //! checks them two ways. The static rules catch what a release would
@@ -26,6 +27,13 @@ const CARGO_CONFIG: &str = ".cargo/config.toml";
 const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_LOCATION: &str = "Cargo.toml:package.metadata.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
+const OPS_TOML: &str = ".ops.toml";
+const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
+
+/// The `[lint_actions] allow` entry the scaffold adds: forge's reusable
+/// workflows are version-pinned by decision, not SHA-pinned, so
+/// `ops lint-actions` rejects the wrapper workflows without it.
+const FORGE_LINT_ALLOW: &str = "rsvalerio/forge/";
 
 /// The TOML release templates, written whole and compared as baselines.
 pub const RELEASE_FILES: [ConfigFile; 2] = [
@@ -426,15 +434,20 @@ fn check_workflow(root: &Path, workflow: &Workflow, out: &mut Vec<Drift>) -> any
 /// Write the release config into the Rust project at `root`.
 ///
 /// Existing files and an existing `[profile.dist]` are kept unless `force` is
-/// set. `[package.metadata.dist] dist = true` is added only when the root
+/// set. `.ops.toml` is only ever added to: `"rsvalerio/forge/"` is appended
+/// to `[lint_actions] allow` unless an entry already exempts forge. `[package.metadata.dist] dist = true` is added only when the root
 /// package sets `publish = false`, the one case dist needs it.
 ///
 /// # Errors
 ///
-/// If `root` has no parseable `Cargo.toml`, a directory on the way to a file is a
-/// symlink, or any write fails.
+/// If `root` has no parseable `Cargo.toml`, `.ops.toml` does not parse or its
+/// `[lint_actions] allow` is not an array (both checked before anything is
+/// written), a directory on the way to a file is a symlink, or any write fails.
 pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     let (text, manifest) = read_manifest(root)?;
+    // Planned before any write, so a `.ops.toml` the merge cannot handle
+    // fails the scaffold with nothing written.
+    let lint_allow = plan_lint_allow(root)?;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
         let outcome = write_file(root, file.path, file.template, force)?;
@@ -446,7 +459,38 @@ pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>
         written.push(Written { target: workflow.path.to_owned(), outcome });
     }
     written.extend(scaffold_manifest(root, &text, &manifest, force)?);
+    if let Some((doc, outcome)) = lint_allow {
+        ops_core::config::write_ops_toml(&root.join(OPS_TOML), &doc)?;
+        written.push(Written { target: LINT_ALLOW_LOCATION.to_owned(), outcome });
+    }
     Ok(written)
+}
+
+/// `.ops.toml` with [`FORGE_LINT_ALLOW`] appended to `[lint_actions] allow`,
+/// or `None` when an existing entry already exempts every wrapper's call.
+/// The rest of the file is kept as it is, even under `--force`: the
+/// allow-list is the repo's own, and the scaffold only adds to it.
+fn plan_lint_allow(root: &Path) -> anyhow::Result<Option<(toml_edit::DocumentMut, Outcome)>> {
+    let path = root.join(OPS_TOML);
+    let existed = path.symlink_metadata().is_ok();
+    let mut doc = ops_core::config::read_ops_toml(&path)?;
+    let table = ops_core::config::ensure_table(&mut doc, "lint_actions")?;
+    let allow = table
+        .entry("allow")
+        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .context("[lint_actions] allow is not an array in .ops.toml")?;
+    let covered = WORKFLOWS.iter().all(|w| {
+        allow
+            .iter()
+            .filter_map(toml_edit::Value::as_str)
+            .any(|prefix| ops_core::config::LintActionsSection::prefix_allows(prefix, w.calls))
+    });
+    if covered {
+        return Ok(None);
+    }
+    allow.push(FORGE_LINT_ALLOW);
+    Ok(Some((doc, if existed { Outcome::Added } else { Outcome::Created })))
 }
 
 fn scaffold_manifest(

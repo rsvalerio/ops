@@ -257,6 +257,30 @@ mod tests {
         assert!(String::from_utf8(buf).expect("utf8").contains("passes the ops"));
     }
 
+    /// The scaffolded wrappers call forge by tag, so the repo passes
+    /// `ops lint-actions` only through the allow entry the scaffold adds.
+    #[test]
+    fn a_release_scaffold_passes_lint_actions_with_its_own_ops_toml() {
+        let dir = rust_project();
+        let text = output(|w| run_scaffold_to(dir.path(), false, true, w));
+        assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
+
+        let ops_toml = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
+        let table: toml::Table = toml::from_str(&ops_toml).expect("parse .ops.toml");
+        let section: ops_core::config::LintActionsSection =
+            table["lint_actions"].clone().try_into().expect("[lint_actions]");
+        assert_eq!(
+            crate::lint_actions_cmd::run_lint_actions(dir.path(), &section.allow)
+                .expect("lint-actions"),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            crate::lint_actions_cmd::run_lint_actions(dir.path(), &[]).expect("lint-actions"),
+            ExitCode::FAILURE,
+            "the wrappers need the allow entry"
+        );
+    }
+
     #[test]
     fn the_release_check_skips_a_repo_without_release_config() {
         let dir = rust_project();

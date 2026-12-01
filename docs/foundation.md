@@ -129,6 +129,7 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 | `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
 | `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
 | `.github/workflows/publish-deb.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge |
 
 ```bash
 ops init --rust --release           # write whatever is missing, foundation included
@@ -139,7 +140,10 @@ ops init --rust --release --check   # the foundation check plus the release conf
 `release.yml` is not a template: generate it with `dist generate`, then harden it as
 [releasing.md](releasing.md) describes. The forge workflows are version-pinned, not
 SHA-pinned, so `ops lint-actions` needs `allow = ["rsvalerio/forge/"]` under
-`[lint_actions]` in `.ops.toml`.
+`[lint_actions]` in `.ops.toml`. The scaffold adds that entry, creating `.ops.toml`
+when there is none, and otherwise only appends to the list: the rest of the file is kept,
+`--force` included. Run `ops init` first if you want its starter `.ops.toml`, since it
+will not overwrite one that exists.
 
 The comparison differs from the foundation's in two ways. Arrays need only hold the
 template's items, so more targets, installers or publish jobs are the repo's own. And
