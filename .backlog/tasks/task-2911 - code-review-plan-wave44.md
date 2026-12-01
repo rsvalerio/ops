@@ -1,10 +1,10 @@
 ---
 id: TASK-2911
 title: 'code-review-plan-wave44'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-01 19:42'
-updated_date: '2026-12-01 19:42'
+updated_date: '2026-12-01 19:47'
 labels:
   - code-review-wave
 dependencies:
@@ -37,4 +37,8 @@ ops repo foundation drift: restore the ops pin in mise.toml and the deny.toml li
 
 <!-- SECTION:NOTES:BEGIN -->
 Overlaps: none
+
+Branch: code-review/TASK-2911
+Worktree: /Users/rsvaleri/projects/.wave-TASK-2911
+
 <!-- SECTION:NOTES:END -->
