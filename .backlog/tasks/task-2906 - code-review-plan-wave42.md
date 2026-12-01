@@ -1,10 +1,10 @@
 ---
 id: TASK-2906
 title: 'code-review-plan-wave42'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-01 19:24'
-updated_date: '2026-12-01 19:24'
+updated_date: '2026-12-01 19:38'
 labels:
   - code-review-wave
 dependencies:
@@ -46,4 +46,8 @@ Release config: scaffold (ops init --rust --release, drift check) and a static r
 
 <!-- SECTION:NOTES:BEGIN -->
 Overlaps: TASK-2907 (extensions-rust/foundation/src/lib.rs, extensions-rust/foundation/src/compare.rs, extensions-rust/foundation/src/tests.rs, docs/foundation.md)
+
+Branch: code-review/TASK-2906
+Worktree: /Users/rsvaleri/projects/.wave-TASK-2906
+
 <!-- SECTION:NOTES:END -->

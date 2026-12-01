@@ -1,10 +1,10 @@
 ---
 id: TASK-2904
 title: 'Catch broken release config before the tag: a static release check in qa'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-01T18:58:42Z'
-updated_date: '2026-12-01 19:24'
+updated_date: '2026-12-01 19:38'
 labels:
   - foundation
   - release
@@ -37,7 +37,14 @@ Related: rsvalerio/forge TASK-0058 (bump hides hook failures) and TASK-0059 (bum
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 The check fails on each case above, with a message that names the fix
-- [ ] #2 It is in the Rust stack's qa when dist-workspace.toml or cog.toml is present, and skipped otherwise
-- [ ] #3 Unit tests cover each rule
+- [x] #1 The check fails on each case above, with a message that names the fix
+- [x] #2 It is in the Rust stack's qa when dist-workspace.toml or cog.toml is present, and skipped otherwise
+- [x] #3 Unit tests cover each rule
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+ops release-check (read-only builtin) runs the five static rules with messages naming the fix; first step of the Rust default qa and qa-next; passes with nothing to check without cog.toml/dist-workspace.toml. Rules shared with ops init --rust --release --check. Unit tests in extensions-rust/foundation/src/release/tests.rs per rule. The optional dist build --artifacts=local leg was not added (opt-in, ~3 min).
+<!-- SECTION:NOTES:END -->
