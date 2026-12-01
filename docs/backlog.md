@@ -222,8 +222,9 @@ ops backlog wave migrate [--marker <name>] [--dry-run]
   resolves is reported as `Missing dependencies: <ids>` rather than dropped.
   This replaces parsing member ids out of `task view` output:
   `ops backlog task view --plain` renders no dependency block.
-- `overlap` reports each wave's file scope — the union of its members'
-  `modified_files` — and, for every other **open** wave (any status but the
+- `overlap` reports each wave's file scope — the union of the wave
+  parent's own `modified_files` (as `wave create --modified-file` records
+  it) and its members' — and, for every other **open** wave (any status but the
   terminal one), the paths the two share. With ids it reports just those
   waves, still compared against every open wave. It ends with a suggested
   merge order: fewest shared paths (summed over all other waves) first,
