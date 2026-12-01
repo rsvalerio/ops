@@ -1,13 +1,16 @@
 ---
 id: TASK-2903
 title: 'Scaffold and drift-check the release config: ops init --rust --release'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-01T18:58:38Z'
+updated_date: '2026-12-01 19:24'
 labels:
   - foundation
   - release
 dependencies: []
+parent_task_id: 'TASK-2906'
+modified_files: []
 priority: medium
 ordinal: 165000
 ---

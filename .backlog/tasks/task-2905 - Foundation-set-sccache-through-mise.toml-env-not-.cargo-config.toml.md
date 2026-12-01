@@ -1,13 +1,16 @@
 ---
 id: TASK-2905
 title: 'Foundation: set sccache through mise.toml [env], not .cargo/config.toml'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-01T18:58:45Z'
+updated_date: '2026-12-01 19:24'
 labels:
   - foundation
   - build
 dependencies: []
+parent_task_id: 'TASK-2907'
+modified_files: []
 priority: low
 ordinal: 167000
 ---

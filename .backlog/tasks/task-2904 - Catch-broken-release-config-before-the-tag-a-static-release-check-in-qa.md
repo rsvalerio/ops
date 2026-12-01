@@ -1,14 +1,17 @@
 ---
 id: TASK-2904
 title: 'Catch broken release config before the tag: a static release check in qa'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-01T18:58:42Z'
+updated_date: '2026-12-01 19:24'
 labels:
   - foundation
   - release
   - qa
 dependencies: []
+parent_task_id: 'TASK-2906'
+modified_files: []
 priority: medium
 ordinal: 166000
 ---
