@@ -66,6 +66,7 @@ pub const fn unpreviewable_builtin(sub: &CoreSubcommand) -> Option<&'static str>
         | CoreSubcommand::ClippyFindings(_)
         | CoreSubcommand::Msrv { .. }
         | CoreSubcommand::Foundation
+        | CoreSubcommand::ReleaseCheck
         | CoreSubcommand::Semver
         | CoreSubcommand::FeatureMatrix
         | CoreSubcommand::DocIds
@@ -136,6 +137,7 @@ mod tests {
             (&["clippy-findings"], false),
             (&["msrv"], false),
             (&["foundation"], false),
+            (&["release-check"], false),
             (&["semver"], false),
             (&["feature-matrix"], false),
             (&["doc-ids"], false),

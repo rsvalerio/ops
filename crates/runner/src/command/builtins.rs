@@ -25,13 +25,13 @@ use ops_core::config::{CommandId, CommandSpec, ExecCommandSpec};
 /// (`end-of-file-fixer-check`, `trailing-whitespace-check`, which every
 /// stack's `verify` names), the config checkers (`check-json`,
 /// `check-yaml`), `sec`, `lint-actions`, `msrv` and the Rust checks
-/// (`foundation`, `semver`, `feature-matrix`, `doc-ids`,
+/// (`foundation`, `release-check`, `semver`, `feature-matrix`, `doc-ids`,
 /// `check-workspaces`). Add new entries here whenever a clap-level
 /// subcommand should also be referenceable from composite `commands = [...]`.
 ///
 /// The fixers rewrite files, so they keep `ops_subcommand`'s exclusive
-/// default; their twins and the checkers (`lint-actions`, `foundation` and
-/// `doc-ids` included) only read and are marked [`read_only`]. `msrv`,
+/// default; their twins and the checkers (`lint-actions`, `foundation`,
+/// `release-check` and `doc-ids` included) only read and are marked [`read_only`]. `msrv`,
 /// `semver` and `feature-matrix` compile into `target/`, so they keep the
 /// exclusive default like any build step. `sec` also
 /// never writes the worktree, but it stays exclusive: Trivy
@@ -68,7 +68,7 @@ pub(super) fn builtin_commands() -> IndexMap<CommandId, CommandSpec> {
         CommandSpec::Exec(read_only(builtin_exec("lint-actions", &[]))),
     );
     map.insert(CommandId::from("msrv"), CommandSpec::Exec(builtin_exec("msrv", &[])));
-    for reader in ["foundation", "doc-ids", "check-workspaces"] {
+    for reader in ["foundation", "release-check", "doc-ids", "check-workspaces"] {
         map.insert(
             CommandId::from(reader),
             CommandSpec::Exec(read_only(builtin_exec(reader, &[]))),
@@ -181,6 +181,7 @@ mod tests {
             ("lint-actions", false),
             ("msrv", true),
             ("foundation", false),
+            ("release-check", false),
             ("doc-ids", false),
             ("check-workspaces", false),
             ("semver", true),
