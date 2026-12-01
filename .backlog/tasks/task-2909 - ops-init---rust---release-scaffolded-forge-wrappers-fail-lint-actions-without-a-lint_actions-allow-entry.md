@@ -1,14 +1,16 @@
 ---
 id: TASK-2909
 title: 'ops init --rust --release: scaffolded forge wrappers fail lint-actions without a [lint_actions] allow entry'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-01 19:38'
+updated_date: '2026-12-01 19:42'
 labels:
   - foundation
   - release
   - code-review-rust
 dependencies: []
+parent_task_id: 'TASK-2912'
 modified_files:
   - extensions-rust/foundation/src/release.rs
   - crates/cli/src/lint_actions_cmd.rs

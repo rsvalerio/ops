@@ -1,13 +1,15 @@
 ---
 id: TASK-2910
 title: 'wave overlap ignores the file scope recorded on the wave parent'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-01 19:39'
+updated_date: '2026-12-01 19:42'
 labels:
   - backlog
   - bug
 dependencies: []
+parent_task_id: 'TASK-2913'
 modified_files: []
 priority: medium
 ordinal: 1000

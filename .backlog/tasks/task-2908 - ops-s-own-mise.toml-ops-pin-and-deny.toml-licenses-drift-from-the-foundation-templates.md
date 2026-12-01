@@ -1,14 +1,16 @@
 ---
 id: TASK-2908
 title: 'ops''s own mise.toml ops pin and deny.toml licenses drift from the foundation templates'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-01 19:38'
+updated_date: '2026-12-01 19:42'
 labels:
   - foundation
   - code-review-rust
   - test
 dependencies: []
+parent_task_id: 'TASK-2911'
 modified_files:
   - mise.toml
   - deny.toml
