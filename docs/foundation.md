@@ -71,6 +71,32 @@ The comparison is semantic, not textual. Each template is a baseline:
 - In a workspace, every member must have `[lints] workspace = true`, or the policy
   silently does not apply to it.
 
+## Compiler cache: sccache
+
+The templates do not pin sccache, and `ops init --rust` does not set a rustc wrapper. A
+repo that wants one adds it to its own `mise.toml`:
+
+```toml
+[tools]
+sccache = "0.20.1"
+
+[env]
+RUSTC_WRAPPER = "sccache"
+```
+
+Set the wrapper there, not as `build.rustc-wrapper` in `.cargo/config.toml`. Cargo reads
+`.cargo/config.toml` on every machine that builds the repo, including the ones that never
+install sccache: release jobs, packaging runners and Docker builds. Each of them then
+fails with the wrapper missing and needs its own `RUSTC_WRAPPER=""` override. mise's
+`[env]` applies only where mise is active: a laptop after `mise install`, and CI that
+installs the same file through mise-action, where the `[tools]` pin puts sccache on PATH
+too. Everywhere else, cargo builds without the wrapper and cannot fail on its absence.
+
+Both entries are keys the repo adds, so `ops init --rust --check` ignores them, and a
+repo without sccache is not drift. They are not in the template for the same reason:
+every key the template sets is required, so a template entry would force sccache on
+every repo.
+
 ## Cargo workspaces
 
 The check also compares `[cargo] workspaces` in `.ops.toml` (see
