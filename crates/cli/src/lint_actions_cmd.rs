@@ -25,6 +25,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 
+use ops_core::config::LintActionsSection;
 use ops_core::ui::sanitise_to_string;
 
 const WORKFLOWS_DIR: &str = ".github/workflows";
@@ -206,7 +207,8 @@ fn uses_problem(value: &str, rest: &str, allow: &[String]) -> Option<String> {
     if value.is_empty() {
         return Some("`uses:` has no reference on the same line".to_owned());
     }
-    if value.starts_with("./") || allow.iter().any(|p| is_allowed_by(value, p)) {
+    if value.starts_with("./") || allow.iter().any(|p| LintActionsSection::prefix_allows(p, value))
+    {
         return None;
     }
     if let Some(image) = value.strip_prefix("docker://") {
@@ -229,22 +231,6 @@ fn uses_problem(value: &str, rest: &str, allow: &[String]) -> Option<String> {
         ));
     }
     None
-}
-
-/// Whether the allow-list entry `prefix` exempts the reference `value`. The
-/// match holds only at a path boundary: `prefix` ends with `/`, or the
-/// character of `value` right after it is `/` or `@` (or there is none). So
-/// `my-org` exempts `my-org/x@main` but not the look-alike owner
-/// `my-org-other/x@main`, and `my-org/act` does not exempt
-/// `my-org/action-typosquat@main`. An empty entry exempts nothing.
-fn is_allowed_by(value: &str, prefix: &str) -> bool {
-    if prefix.is_empty() {
-        return false;
-    }
-    let Some(after) = value.strip_prefix(prefix) else {
-        return false;
-    };
-    prefix.ends_with('/') || after.is_empty() || after.starts_with(['/', '@'])
 }
 
 /// `secrets: inherit`, ignoring quotes and a trailing comment.
