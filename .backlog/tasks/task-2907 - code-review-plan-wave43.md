@@ -1,10 +1,10 @@
 ---
 id: TASK-2907
 title: 'code-review-plan-wave43'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-01 19:24'
-updated_date: '2026-12-01 19:24'
+updated_date: '2026-12-01 19:26'
 labels:
   - code-review-wave
 dependencies:
@@ -40,4 +40,8 @@ Foundation: offer sccache via mise.toml [env] instead of .cargo/config.toml rust
 
 <!-- SECTION:NOTES:BEGIN -->
 Overlaps: TASK-2906 (extensions-rust/foundation/src/lib.rs, extensions-rust/foundation/src/compare.rs, extensions-rust/foundation/src/tests.rs, docs/foundation.md)
+
+Branch: code-review/TASK-2907
+Worktree: /Users/rsvaleri/projects/.wave-TASK-2907
+
 <!-- SECTION:NOTES:END -->
