@@ -161,7 +161,7 @@ The project gates itself with its own commands:
 
 ```bash
 ops verify   # check-only: fmt, whitespace, clippy, build, doc (ops verify-fix repairs)
-ops qa       # deps, test, test-doc, sec (qa needs the Trivy CLI on PATH)
+ops qa       # release-check, deps, test, test-doc, sec (qa needs the Trivy CLI on PATH)
 ```
 
 `ops deps` checks upgrades, advisories, licenses, duplicate crates, sources and

@@ -66,6 +66,7 @@ to let a push or commit through without running the configured hook commands.
 | `ops deps` (`--check`: CI-safe, cargo-deny + machete only, no cargo-edit) | Rust |
 | `ops msrv` | Rust — fails unless `clippy.toml`'s `msrv` equals `Cargo.toml`'s `rust-version` (`[workspace.package]`, else `[package]`), then runs `rustup run <rust-version> cargo check --workspace --all-features --all-targets`; `--install` installs that toolchain first (minimal profile), and `--dry-run` checks the agreement and prints the commands |
 | `ops foundation` | Rust — the drift check `ops init --rust --check`, as a built-in composites can list with no `[commands.foundation]` entry; always the ops of the outer process, never whatever `ops` is on `PATH` — see [foundation.md](foundation.md). Tool: none. Needs an ops built with `stack-rust` |
+| `ops release-check` | Rust — static checks of the release config that would otherwise fail only after the bump has tagged: `[profile.dist]` when `dist-workspace.toml` exists, a cargo pre-bump hook under a `.cargo/config.toml` rustc wrapper, `cargo-dist-version` against mise.toml's cargo-dist pin, push post-bump hooks, and `[package.metadata.dist] dist = true` on an unpublished root package. Passes with nothing to check without `cog.toml` or `dist-workspace.toml`; first step of the default `qa` and `qa-next`; waivers from `[foundation.waivers]` — see [foundation.md](foundation.md#release-config). Tool: none |
 | `ops semver` | Rust — `cargo semver-checks --workspace`, against each crate's latest crates.io release. Tool: `cargo-semver-checks` (`cargo install cargo-semver-checks`); when missing, fails with that hint. `--dry-run` prints the command |
 | `ops feature-matrix` | Rust — `cargo hack check --workspace --each-feature`: each feature alone, no default features, and the default build. Tool: `cargo-hack` (`cargo install cargo-hack`); when missing, fails with that hint. `--dry-run` prints the command |
 | `ops doc-ids` | Rust — fails on `TASK-nnnn` or code-review rule ids (`SEC-13`) in `///` and `//!` lines of every non-ignored `*.rs` file under the current directory, nested workspaces included. Tool: none |
@@ -116,7 +117,7 @@ and is detected before Node via `vite.config.*` so Vite/TypeScript projects get 
 The Rust stack default goes beyond the contract: it also ships `next` / `next-ignored`
 (cargo-nextest; nextest does not run doctests), `test-doc` for those doctests, and a
 `qa-next` composite (alias `qax`) that runs the test legs through nextest. The Rust `qa`
-runs `deps`, `test`, `test-doc`, and `sec` — `sec` requires the
+runs `release-check`, `deps`, `test`, `test-doc`, and `sec` — `sec` requires the
 [Trivy](https://trivy.dev) CLI on `PATH`. Its `verify` also answers to
 `verify-check`, `[cargo] locked = true` / `OPS__CARGO__LOCKED=true` runs its
 cargo commands with `--locked`, and `[cargo] workspaces = [".", "fuzz"]` runs its

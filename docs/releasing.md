@@ -228,6 +228,20 @@ The custom publish job ([`publish-homebrew.yml`](../.github/workflows/publish-ho
 
 ## Configuration Files
 
+These files are ops's own copy of the release config every forge-released Rust repo
+carries. `ops init --rust --release` writes the shared part of it into another repo
+from templates built into ops, and `ops init --rust --release --check` reports where a
+repo has drifted from them; see [Release config](foundation.md#release-config). ops
+passes that check itself.
+
+`ops release-check`, the first step of `ops qa`, runs the static rules from that check
+on every push: a missing `[profile.dist]`, a cargo pre-bump hook under a
+`.cargo/config.toml` rustc wrapper, a `cargo-dist-version` that differs from
+mise.toml's cargo-dist pin, a pushing post-bump hook, and an unpublished root package
+without `[package.metadata.dist] dist = true`. Release PRs only run `dist plan`, which
+catches none of these, so without it each one surfaces after the bump has already
+tagged.
+
 ### cog.toml
 
 Controls version bumping, changelog generation, and tagging. The repo file also sets `ignore_merge_commits`, `skip_untracked`, `skip_ci`, a `[changelog]` block (remote GitHub template, authors), and `[commit_types]` for section titles—see [`cog.toml`](../cog.toml) for the full source of truth.
@@ -235,6 +249,7 @@ Controls version bumping, changelog generation, and tagging. The repo file also 
 ```toml
 from_latest_tag = true
 tag_prefix = "v"                   # Tag format: v0.2.0
+branch_whitelist = ["main"]        # cog bump refuses any other branch
 
 # Runs cargo-edit to set version in Cargo.toml before bump commit
 pre_bump_hooks = [
