@@ -16,6 +16,9 @@ pub enum Rule {
     /// Lint tables: a leaf is a lint spec (`"warn"` or `{ level = "warn", .. }`)
     /// and passes when the repo sets it at least as strictly.
     LintLevel,
+    /// Scalars must be equal and arrays must hold at least the template's
+    /// items: the release targets and installers a repo adds are its own.
+    Includes,
 }
 
 /// One place where the repo diverges from the baseline.
@@ -59,7 +62,9 @@ pub fn compare(
                 compare(value, have.get(key), &join(location, key), rule, out);
             }
         }
-        (Value::Array(want), Value::Array(have)) => compare_sets(want, have, location, out),
+        (Value::Array(want), Value::Array(have)) => {
+            compare_sets(want, have, location, rule != Rule::Includes, out);
+        }
         (want, have) if want == have => {}
         (want, have) => out.push(Drift::new(
             location,
@@ -68,13 +73,19 @@ pub fn compare(
     }
 }
 
-fn compare_sets(want: &[Value], have: &[Value], location: &str, out: &mut Vec<Drift>) {
+fn compare_sets(
+    want: &[Value],
+    have: &[Value],
+    location: &str,
+    extras_drift: bool,
+    out: &mut Vec<Drift>,
+) {
     let missing: Vec<String> = want.iter().filter(|v| !have.contains(v)).map(render).collect();
     let extra: Vec<String> = have.iter().filter(|v| !want.contains(v)).map(render).collect();
     if !missing.is_empty() {
         out.push(Drift::new(location, format!("missing items {}", missing.join(", "))));
     }
-    if !extra.is_empty() {
+    if extras_drift && !extra.is_empty() {
         out.push(Drift::new(location, format!("unexpected items {}", extra.join(", "))));
     }
 }
@@ -250,6 +261,21 @@ mod tests {
             vec![
                 Drift::new("f.toml:l", "missing items \"b\""),
                 Drift::new("f.toml:l", "unexpected items \"GPL-3.0\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn includes_accepts_added_items_but_not_removed_ones() {
+        let base = "l = [\"a\"]\nk = 1\n";
+        let out = drift(base, "l = [\"b\", \"a\"]\nk = 1\n", Rule::Includes);
+        assert!(out.is_empty(), "{out:?}");
+        let out = drift(base, "l = [\"b\"]\nk = 2\n", Rule::Includes);
+        assert_eq!(
+            out,
+            vec![
+                Drift::new("f.toml:k", "expected 1, found 2"),
+                Drift::new("f.toml:l", "missing items \"a\""),
             ]
         );
     }

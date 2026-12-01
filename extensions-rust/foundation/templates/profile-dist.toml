@@ -1,0 +1,5 @@
+# The profile `dist build` compiles release artifacts with. Only `dist init`
+# writes it, and dist fails without it once the tag exists.
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -1,0 +1,28 @@
+# Written by `ops init --rust --release`. A custom publish job, called by
+# dist's release.yml (`publish-jobs = ["./publish-deb"]` in
+# dist-workspace.toml). The body lives in forge: it repackages the linux-gnu
+# tarballs dist built into .debs. See
+# https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md
+name: Publish .deb
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+    secrets:
+      GH_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    uses: rsvalerio/forge/.github/workflows/publish-deb-dist.yml@v1
+    with:
+      plan: ${{ inputs.plan }}
+      # ops:package-metadata
+    secrets:
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}

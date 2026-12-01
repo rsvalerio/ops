@@ -1,0 +1,28 @@
+name: Bump
+
+# Written by `ops init --rust --release`. A thin wrapper: the job lives in
+# rsvalerio/forge, which runs `cog bump --auto`, publishes the bump commit and
+# tag through the GitHub API so they land Verified, and dispatches release.yml.
+# See https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#bump
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    # Forks inherit the workflow but not the App credentials; add
+    # `github.repository_owner == '<owner>' &&` to skip them.
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    uses: rsvalerio/forge/.github/workflows/bump.yml@v1
+    with:
+      branch: ${{ github.event.workflow_run.head_branch }}
+      release-workflow: release.yml
+      app-client-id: ${{ vars.GH_APP_CLIENT_ID }}
+    secrets:
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}

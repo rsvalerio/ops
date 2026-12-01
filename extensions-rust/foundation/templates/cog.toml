@@ -1,0 +1,27 @@
+# Release config, written by `ops init --rust --release`.
+#
+# `ops init --rust --release --check` compares this file with the copy built
+# into the running ops: every key below must keep its value. Keys you add, such
+# as a [changelog] or [commit_types] block, are yours. Record a deliberate
+# divergence under `[foundation.waivers]` in `.ops.toml`.
+
+from_latest_tag = true
+ignore_merge_commits = true
+tag_prefix = "v"
+branch_whitelist = ["main"]
+
+# Bump commits carry this marker, so the bump does not re-trigger CI and Bump.
+skip_ci = "[skip ci]"
+
+# cargo-edit's set-version, pinned in mise.toml. The check requires a hook that
+# runs `cargo set-version`, and fails on one that runs cargo while
+# .cargo/config.toml sets a rustc wrapper the bump runner may not have: prefix
+# it with `env RUSTC_WRAPPER=` there.
+pre_bump_hooks = [
+  "cargo set-version {{version}}",
+]
+
+# Empty on purpose: cog only commits and tags locally. forge's Bump workflow
+# replays that commit through the GitHub API so the commit and tag land
+# Verified, and it rejects a cog.toml with push hooks.
+post_bump_hooks = []
