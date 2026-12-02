@@ -85,6 +85,13 @@ pub struct InitArgs {
     #[cfg(feature = "stack-rust")]
     #[arg(long, conflicts_with_all = ["output", "themes", "commands"])]
     pub rust: bool,
+    /// With `--rust`: also write the release config: cog.toml,
+    /// dist-workspace.toml, `[profile.dist]` (and `[package.metadata.dist]`
+    /// for an unpublished root package) in Cargo.toml, and forge's bump and
+    /// publish-deb wrapper workflows. With `--check`, check them too.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, requires = "rust")]
+    pub release: bool,
     /// With `--rust`: write nothing, report drift from this ops version's
     /// templates, and exit 1 on drift not waived under
     /// `[foundation.waivers]` in `.ops.toml`.
@@ -335,6 +342,18 @@ pub enum CoreSubcommand {
     /// non-zero on drift. Composites can list it with no `[commands.foundation]`
     /// entry, and it always runs the ops of the outer process.
     Foundation,
+    /// Catch broken release config before the bump tags it.
+    ///
+    /// Static checks of cog.toml, dist-workspace.toml and Cargo.toml for what
+    /// a release otherwise fails on only after the tag: a missing
+    /// `[profile.dist]`, a cargo pre-bump hook under a `.cargo/config.toml`
+    /// rustc wrapper, a `cargo-dist-version` that differs from mise.toml's
+    /// pin, a pushing post-bump hook, and an unpublished root package without
+    /// `[package.metadata.dist] dist = true`. Waivers come from
+    /// `[foundation.waivers]`. Passes with nothing to check when the repo has
+    /// neither cog.toml nor dist-workspace.toml.
+    #[command(name = "release-check")]
+    ReleaseCheck,
     /// Check public API compatibility with cargo-semver-checks.
     ///
     /// Runs `cargo semver-checks --workspace` against each crate's latest
@@ -1034,6 +1053,7 @@ const fn stack_specific_commands() -> &'static [(&'static str, Stack)] {
         ("clippy-findings", Stack::Rust),
         ("msrv", Stack::Rust),
         ("foundation", Stack::Rust),
+        ("release-check", Stack::Rust),
         ("semver", Stack::Rust),
         ("feature-matrix", Stack::Rust),
         ("doc-ids", Stack::Rust),

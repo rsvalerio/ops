@@ -341,6 +341,7 @@ fn dispatch(
             | CoreSubcommand::ClippyFindings(_)
             | CoreSubcommand::Msrv { .. }
             | CoreSubcommand::Foundation
+            | CoreSubcommand::ReleaseCheck
             | CoreSubcommand::Semver
             | CoreSubcommand::FeatureMatrix
             | CoreSubcommand::DocIds
@@ -380,7 +381,10 @@ fn dispatch(
 fn run_init(args: &args::InitArgs, config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
     #[cfg(feature = "stack-rust")]
     if args.rust {
-        return init_rust_cmd::run_init_rust(args.force, args.check, config);
+        return init_rust_cmd::run_init_rust(
+            init_rust_cmd::InitRust { force: args.force, check: args.check, release: args.release },
+            config,
+        );
     }
     #[cfg(not(feature = "stack-rust"))]
     let _ = config;
@@ -410,6 +414,7 @@ fn run_check(
         CoreSubcommand::ClippyFindings(args) => run_clippy_findings(args, dry_run),
         CoreSubcommand::Msrv { install } => msrv_cmd::run_msrv(&cwd()?, install, dry_run),
         CoreSubcommand::Foundation => run_foundation(config),
+        CoreSubcommand::ReleaseCheck => run_release_check(config),
         CoreSubcommand::Semver => {
             cargo_check_cmd::run_cargo_check(&cargo_check_cmd::SEMVER, &cwd()?, dry_run)
         }
@@ -433,7 +438,16 @@ fn run_check(
 /// `ops foundation`: `ops init --rust --check` under a name composites can list.
 #[cfg(feature = "stack-rust")]
 fn run_foundation(config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
-    init_rust_cmd::run_init_rust(false, true, config)
+    init_rust_cmd::run_init_rust(
+        init_rust_cmd::InitRust { force: false, check: true, release: false },
+        config,
+    )
+}
+
+/// `ops release-check`: the static release rules, under `[foundation.waivers]`.
+#[cfg(feature = "stack-rust")]
+fn run_release_check(config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
+    init_rust_cmd::run_release_check(config)
 }
 
 /// The templates are compiled in with `stack-rust`. The subcommand stays so a
@@ -442,6 +456,11 @@ fn run_foundation(config: &ops_core::config::Config) -> anyhow::Result<ExitCode>
 #[cfg(not(feature = "stack-rust"))]
 fn run_foundation(_config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
     anyhow::bail!("`ops foundation` needs an ops built with the stack-rust feature")
+}
+
+#[cfg(not(feature = "stack-rust"))]
+fn run_release_check(_config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
+    anyhow::bail!("`ops release-check` needs an ops built with the stack-rust feature")
 }
 
 fn run_clippy_findings(args: args::ClippyFindingsArgs, dry_run: bool) -> anyhow::Result<ExitCode> {

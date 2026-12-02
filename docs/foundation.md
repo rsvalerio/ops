@@ -30,7 +30,8 @@ ever added: a member that already has one is left for the check to report.
 `clippy.toml` gets `msrv` set to the root's `rust-version` when one is declared. `msrv`
 is the repo's own value and not part of the baseline.
 
-`--rust` writes only the foundation. Run `ops init` separately for `.ops.toml`.
+`--rust` writes only the foundation, and `--rust --release` adds the release config
+(see [Release config](#release-config)). Run `ops init` separately for `.ops.toml`.
 
 ## Check: `ops init --rust --check`
 
@@ -71,6 +72,32 @@ The comparison is semantic, not textual. Each template is a baseline:
 - In a workspace, every member must have `[lints] workspace = true`, or the policy
   silently does not apply to it.
 
+## Compiler cache: sccache
+
+The templates do not pin sccache, and `ops init --rust` does not set a rustc wrapper. A
+repo that wants one adds it to its own `mise.toml`:
+
+```toml
+[tools]
+sccache = "0.20.1"
+
+[env]
+RUSTC_WRAPPER = "sccache"
+```
+
+Set the wrapper there, not as `build.rustc-wrapper` in `.cargo/config.toml`. Cargo reads
+`.cargo/config.toml` on every machine that builds the repo, including the ones that never
+install sccache: release jobs, packaging runners and Docker builds. Each of them then
+fails with the wrapper missing and needs its own `RUSTC_WRAPPER=""` override. mise's
+`[env]` applies only where mise is active: a laptop after `mise install`, and CI that
+installs the same file through mise-action, where the `[tools]` pin puts sccache on PATH
+too. Everywhere else, cargo builds without the wrapper and cannot fail on its absence.
+
+Both entries are keys the repo adds, so `ops init --rust --check` ignores them, and a
+repo without sccache is not drift. They are not in the template for the same reason:
+every key the template sets is required, so a template entry would force sccache on
+every repo.
+
 ## Cargo workspaces
 
 The check also compares `[cargo] workspaces` in `.ops.toml` (see
@@ -88,6 +115,60 @@ cargo workspaces nested in the tree, such as cargo-fuzz's `fuzz/`:
 `ops init` writes the list it finds, so a fresh `.ops.toml` starts with no drift
 here.
 
+## Release config
+
+A repo released through forge's bump and cargo-dist also carries release config. Copied
+by hand, it breaks only after the bump has tagged: a missing `[profile.dist]`, which
+only `dist init` writes, surfaces in the release build, not in any PR check.
+`ops init --rust --release` writes it from templates, and the check holds it to them:
+
+| File | What it carries |
+|------|-----------------|
+| `cog.toml` | `from_latest_tag`, `ignore_merge_commits`, `tag_prefix = "v"`, `branch_whitelist = ["main"]`, `skip_ci`, the `cargo set-version {{version}}` pre-bump hook and empty `post_bump_hooks` |
+| `dist-workspace.toml` | `ci = "github"`, the shell installer, both linux-gnu targets, `.tar.gz` archives, `publish-jobs = ["./publish-deb"]`, `allow-dirty = ["ci"]` and `dispatch-releases = true` |
+| `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
+| `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
+| `.github/workflows/publish-deb.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge |
+
+```bash
+ops init --rust --release           # write whatever is missing, foundation included
+ops init --rust --release --force   # replace them with the templates
+ops init --rust --release --check   # the foundation check plus the release config
+```
+
+`release.yml` is not a template: generate it with `dist generate`, then harden it as
+[releasing.md](releasing.md) describes. The forge workflows are version-pinned, not
+SHA-pinned, so `ops lint-actions` needs `allow = ["rsvalerio/forge/"]` under
+`[lint_actions]` in `.ops.toml`. The scaffold adds that entry, creating `.ops.toml`
+when there is none, and otherwise only appends to the list: the rest of the file is kept,
+`--force` included. Run `ops init` first if you want its starter `.ops.toml`, since it
+will not overwrite one that exists.
+
+The comparison differs from the foundation's in two ways. Arrays need only hold the
+template's items, so more targets, installers or publish jobs are the repo's own. And
+some keys are checked by the rules below rather than by value: the cog hooks by what
+they run, `cargo-dist-version` against mise's pin, and only `inherits` of
+`[profile.dist]`. A workflow passes when it calls the forge workflow its template
+calls.
+
+### Static rules: `ops release-check`
+
+`ops release-check` runs the rules alone, without the template comparison. Each catches
+a release that would fail only after the tag, and each message names the fix:
+
+| Location | Fails when |
+|----------|------------|
+| `Cargo.toml:profile.dist` | `dist-workspace.toml` exists and `[profile.dist]` is missing or does not inherit `release` |
+| `cog.toml:pre_bump_hooks` | A hook runs cargo while `.cargo/config.toml` sets `build.rustc-wrapper`, and the hook does not clear it with `env RUSTC_WRAPPER=` |
+| `dist-workspace.toml:dist.cargo-dist-version` | It differs from mise.toml's cargo-dist pin (a tool whose name or `[tool_alias]` target ends in `cargo-dist`) |
+| `cog.toml:post_bump_hooks` | A hook pushes; forge's bump publishes the commit and tag itself, and rejects such a `cog.toml` |
+| `Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the root package sets `publish = false`, and `dist = true` is missing, so dist finds nothing to release |
+
+It is the first step of the Rust stack's default `qa` and `qa-next`, and passes with
+nothing to check in a repo with neither `cog.toml` nor `dist-workspace.toml`.
+`ops init --rust --release --check` runs the same rules on top of the comparison.
+
 ## Waivers
 
 A deliberate divergence is recorded in `.ops.toml` with its reason:
@@ -104,3 +185,8 @@ contains it. The file part must match in full, so `Cargo` or `deny` covers nothi
 and a table covers only whole keys beneath it: `clippy.toml:allow` does not cover
 `clippy.toml:allow-unwrap-in-tests`. Waived drift is still listed, with its reason. A waiver that matches no
 drift is reported as `unused` so it can be removed before it hides something.
+
+Release locations take waivers the same way. `ops foundation` reports only the
+foundation's unused waivers and `ops release-check` only the release config's, so
+neither calls the other's waivers stale; `ops init --rust --release --check` reports
+both.

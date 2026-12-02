@@ -147,6 +147,23 @@ impl LintActionsSection {
     pub(crate) const fn is_default(&self) -> bool {
         self.allow.is_empty()
     }
+
+    /// Whether the allow-list entry `prefix` exempts the reference `value`.
+    /// The match holds only at a path boundary: `prefix` ends with `/`, or
+    /// the character of `value` right after it is `/` or `@` (or there is
+    /// none). So `my-org` exempts `my-org/x@main` but not the look-alike
+    /// owner `my-org-other/x@main`, and `my-org/act` does not exempt
+    /// `my-org/action-typosquat@main`. An empty entry exempts nothing.
+    #[must_use]
+    pub fn prefix_allows(prefix: &str, value: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let Some(after) = value.strip_prefix(prefix) else {
+            return false;
+        };
+        prefix.ends_with('/') || after.is_empty() || after.starts_with(['/', '@'])
+    }
 }
 
 /// Backlog settings (`[backlog]` in `.ops.toml`) — the five keys the ops

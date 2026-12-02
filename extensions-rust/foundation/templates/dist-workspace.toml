@@ -1,0 +1,29 @@
+# Release config, written by `ops init --rust --release`.
+#
+# `ops init --rust --release --check` compares this file with the copy built
+# into the running ops: every key below must keep its value, and every list
+# must keep its items. Keys and list items you add, such as more targets or
+# installers, are yours. `cargo-dist-version` is yours too; the check holds it
+# to mise.toml's cargo-dist pin when there is one.
+
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.31.0"
+ci = "github"
+installers = ["shell"]
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+install-path = "CARGO_HOME"
+hosting = "github"
+unix-archive = ".tar.gz"
+install-updater = false
+# .github/workflows/publish-deb.yml, a wrapper around forge's publish-deb-dist.
+publish-jobs = ["./publish-deb"]
+# release.yml is hand-hardened (SHA pins, an explicit secrets: block), which
+# dist's byte-for-byte check of its own output would reject. Generate it once
+# with this key removed (`dist generate`), harden it, then restore the key.
+allow-dirty = ["ci"]
+# Releases are dispatched by forge's bump once the tag exists: the bump commit's
+# [skip ci] also suppresses the tag push, so a tag trigger would never fire.
+dispatch-releases = true

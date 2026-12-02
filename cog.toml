@@ -6,6 +6,7 @@ ignore_merge_commits = true
 skip_untracked = true
 
 tag_prefix = "v"
+branch_whitelist = ["main"]
 
 # To avoid infinite loops
 skip_ci = "[skip ci]"

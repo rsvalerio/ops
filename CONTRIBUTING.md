@@ -93,7 +93,7 @@ Run both gates before you push; CI runs the same checks:
 
 ```bash
 ops verify   # check-only: fmt, whitespace, clippy, build, doc (ops verify-fix repairs)
-ops qa       # deps, test, test-doc, sec
+ops qa       # release-check, deps, test, test-doc, sec
 ```
 
 Without `ops`, these cargo commands cover the format, lint and test legs only:

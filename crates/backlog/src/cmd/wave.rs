@@ -190,8 +190,8 @@ pub struct WaveOverlapOptions {
     pub json: bool,
 }
 
-/// Report each wave's file scope (the union of its members'
-/// `modified_files`), the paths it shares with every other open wave, and a
+/// Report each wave's file scope (the union of the wave parent's own
+/// `modified_files` and its members'), the paths it shares with every other open wave, and a
 /// suggested merge order.
 ///
 /// "Open" is any status but the terminal one (the last configured column).
@@ -267,10 +267,10 @@ fn select_waves<'a>(
 /// other compared wave (ordered by task id), and the total shared-path count
 /// as the row's merge-order weight — least-overlapping first, ties on the
 /// numeric task id, so the order is deterministic.
-fn overlap_rows(
-    entries: &[TaskEntry],
-    selected: &[&TaskEntry],
-    compared: &[&TaskEntry],
+fn overlap_rows<'a>(
+    entries: &'a [TaskEntry],
+    selected: &[&'a TaskEntry],
+    compared: &[&'a TaskEntry],
 ) -> Vec<render::WaveOverlapRow> {
     let scopes: Vec<(&TaskEntry, std::collections::BTreeSet<&str>)> =
         compared.iter().map(|wave| (*wave, file_scope(entries, &wave.doc))).collect();
@@ -315,13 +315,19 @@ fn is_open(entry: &TaskEntry, terminal: Option<&str>) -> bool {
     terminal.is_none_or(|t| !entry.doc.frontmatter.status.eq_ignore_ascii_case(t))
 }
 
-/// The union of the wave's members' `modified_files`, trimmed, blanks
-/// dropped.
-fn file_scope<'a>(entries: &'a [TaskEntry], wave: &TaskDoc) -> std::collections::BTreeSet<&'a str> {
+/// The union of the wave parent's own `modified_files` (the scope triage
+/// records with `wave create --modified-file`) and its members'
+/// `modified_files`, trimmed, blanks dropped. The parent's list counts so a
+/// wave whose members carry no file list still has a scope to compare.
+fn file_scope<'a>(
+    entries: &'a [TaskEntry],
+    wave: &'a TaskDoc,
+) -> std::collections::BTreeSet<&'a str> {
     entries
         .iter()
         .filter(|entry| is_member(entry, wave))
         .flat_map(|entry| entry.doc.frontmatter.modified_files.iter())
+        .chain(wave.frontmatter.modified_files.iter())
         .map(|path| path.trim())
         .filter(|path| !path.is_empty())
         .collect()
@@ -1203,6 +1209,25 @@ mod tests {
             value["waves"][1]["overlaps"][0],
             serde_json::json!({"id": "TASK-11", "files": ["c.rs"]})
         );
+    }
+
+    /// A wave whose scope is recorded only on the parent (members carry no
+    /// `modified_files`) still has that scope, unioned with any member files,
+    /// and overlaps on it.
+    #[test]
+    fn overlap_unions_the_parent_scope_with_the_members() {
+        let mut parent_only = wave("TASK-20", "To Do", &["TASK-2"]);
+        parent_only.truncate(parent_only.len().saturating_sub("---\n".len()));
+        parent_only.push_str("modified_files:\n  - c.rs\n  - p.rs\n---\n");
+        let (_dir, store) = scratch(&[
+            ("task-10 - w.md", wave("TASK-10", "To Do", &["TASK-1"])),
+            ("task-20 - w.md", parent_only),
+            ("task-1 - m.md", member("TASK-1", &["a.rs", "c.rs"])),
+            ("task-2 - m.md", task("TASK-2", &[], &[], &[])),
+        ]);
+        let text = overlap(&store, &["task-20"], false);
+        assert!(text.contains("  files: c.rs, p.rs\n"), "got: {text}");
+        assert!(text.contains("  overlaps TASK-10: c.rs\n"), "got: {text}");
     }
 
     #[test]

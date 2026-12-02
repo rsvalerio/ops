@@ -115,17 +115,21 @@ fail_fast = true
 help = "Run fmt, trailing-whitespace, end-of-file-fixer, then clippy, build, check-json, check-yaml, doc in parallel; rewrites files in place"
 category = "Code Quality"
 
+# `release-check` is the static check of cog.toml, dist-workspace.toml and the
+# dist profile: it passes with nothing to check in a repo that has neither
+# file, and runs in milliseconds, so it goes first and a broken release config
+# fails before the test legs.
 [commands.qa]
-commands = ["deps", "test", "test-doc", "sec"]
+commands = ["release-check", "deps", "test", "test-doc", "sec"]
 parallel = false
 fail_fast = true
-help = "Run deps, test, test-doc, sec"
+help = "Run release-check, deps, test, test-doc, sec"
 category = "Code Quality"
 
 [commands.qa-next]
 aliases = ["qax"]
-commands = ["deps", "next", "test-doc",  "sec"]
+commands = ["release-check", "deps", "next", "test-doc", "sec"]
 parallel = false
 fail_fast = true
-help = "Run deps, next, test-doc, sec"
+help = "Run release-check, deps, next, test-doc, sec"
 category = "Code Quality"

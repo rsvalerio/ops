@@ -113,6 +113,7 @@ pub fn builtin_category(name: &str) -> &'static str {
         | "clippy-findings"
         | "msrv"
         | "foundation"
+        | "release-check"
         | "semver"
         | "feature-matrix"
         | "doc-ids"

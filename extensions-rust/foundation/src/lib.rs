@@ -12,10 +12,17 @@
 //! additions such as `advisories.ignore` entries are the repo's own, while a
 //! changed or missing baseline key is drift unless a waiver in `.ops.toml`
 //! records why.
+//!
+//! The release config (`cog.toml`, `dist-workspace.toml`, the dist profile
+//! and forge's wrapper workflows) is opt-in: [`scaffold_release`] writes it
+//! (`ops init --rust --release`), [`check_with_release`] adds it to the
+//! check, and [`check_release`] runs only its static rules (`ops
+//! release-check`).
 
 #![forbid(unsafe_code)]
 
 mod compare;
+mod release;
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
@@ -27,6 +34,9 @@ use ops_core::config::{atomic_write, fields_used, mise_ops_pin, OpsVersion};
 use toml::Value;
 
 pub use compare::{Drift, Rule};
+pub use release::{
+    has_release_config, scaffold_release, Workflow, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
+};
 
 /// A foundation config file written verbatim at a fixed repo-relative path.
 #[derive(Debug, Clone, Copy)]
@@ -247,8 +257,12 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
 
 fn write_file(root: &Path, rel: &str, content: &str, force: bool) -> anyhow::Result<Outcome> {
     let path = root.join(rel);
-    if let Some(parent) = Path::new(rel).parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_real_dir(&root.join(parent))?;
+    if let Some(parent) = Path::new(rel).parent() {
+        let mut dir = root.to_path_buf();
+        for component in parent.components() {
+            dir.push(component);
+            ensure_real_dir(&dir)?;
+        }
     }
     if force {
         let existed = path.symlink_metadata().is_ok();
@@ -390,6 +404,43 @@ pub fn check(
     waivers: &IndexMap<String, String>,
     workspaces: &[String],
 ) -> anyhow::Result<Report> {
+    let drift = gate_drift(root, workspaces)?;
+    Ok(apply_waivers(drift, waivers, |key| !release::is_release_location(key)))
+}
+
+/// [`check`] plus the release config: the comparison with the release
+/// templates and the static rules of [`check_release`]. Every waiver is in
+/// scope, so an unused one is reported whichever half it names.
+///
+/// # Errors
+///
+/// As [`check`], and if a release file exists but cannot be read.
+pub fn check_with_release(
+    root: &Path,
+    waivers: &IndexMap<String, String>,
+    workspaces: &[String],
+) -> anyhow::Result<Report> {
+    let mut drift = gate_drift(root, workspaces)?;
+    drift.extend(release::collect(root, true)?);
+    Ok(apply_waivers(drift, waivers, |_| true))
+}
+
+/// The static release rules alone, for `ops release-check`.
+///
+/// Each rule is a failure a release would otherwise hit only after the bump
+/// has tagged. Waivers apply, and only those naming a release location are
+/// reported as unused.
+///
+/// # Errors
+///
+/// If `root` has no parseable `Cargo.toml`, or a release file exists but
+/// cannot be read. A release file that does not parse is drift.
+pub fn check_release(root: &Path, waivers: &IndexMap<String, String>) -> anyhow::Result<Report> {
+    let drift = release::collect(root, false)?;
+    Ok(apply_waivers(drift, waivers, release::is_release_location))
+}
+
+fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> {
     let manifest = Root::load(root)?;
     let mut drift = Vec::new();
     for file in &FILES {
@@ -401,7 +452,7 @@ pub fn check(
     }
     check_workspaces(root, workspaces, &mut drift);
     check_config_against_pin(root, &mut drift);
-    Ok(apply_waivers(drift, waivers))
+    Ok(drift)
 }
 
 /// Report each field of the project's config that its own `ops` pin would
@@ -617,7 +668,13 @@ fn split_location(location: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn apply_waivers(drift: Vec<Drift>, waivers: &IndexMap<String, String>) -> Report {
+/// `in_scope` picks the waivers this check reports as unused, so a waiver for
+/// the half a check does not look at is not called stale.
+fn apply_waivers(
+    drift: Vec<Drift>,
+    waivers: &IndexMap<String, String>,
+    in_scope: impl Fn(&str) -> bool,
+) -> Report {
     let mut report = Report::default();
     let mut used = vec![false; waivers.len()];
     for d in drift {
@@ -632,8 +689,12 @@ fn apply_waivers(drift: Vec<Drift>, waivers: &IndexMap<String, String>) -> Repor
             None => report.drift.push(d),
         }
     }
-    report.unused_waivers =
-        waivers.keys().zip(used).filter(|(_, used)| !used).map(|(key, _)| key.clone()).collect();
+    report.unused_waivers = waivers
+        .keys()
+        .zip(used)
+        .filter(|(key, used)| !used && in_scope(key))
+        .map(|(key, _)| key.clone())
+        .collect();
     report
 }
 

@@ -28,8 +28,8 @@ Below, **exec** lines are `program` plus `args` from config. **Composite** comma
 | `clean` | `cargo clean` |
 | `verify` (`verify-check`) | composite: `fmt-check`, `trailing-whitespace-check`, `end-of-file-fixer-check`, `clippy`, `build`, `check-json`, `check-yaml`, `doc` (parallel, fail-fast); fixes nothing in place |
 | `verify-fix` | composite: `fmt`, `trailing-whitespace`, `end-of-file-fixer`, `clippy`, `build`, `check-json`, `check-yaml`, `doc` (staged parallel, fail-fast); rewrites files in place |
-| `qa` | composite: `deps`, `test`, `test-doc`, `sec` (sequential, fail-fast) |
-| `qa-next` (`qax`) | composite: `deps`, `next`, `test-doc`, `sec` (sequential, fail-fast) |
+| `qa` | composite: `release-check`, `deps`, `test`, `test-doc`, `sec` (sequential, fail-fast) |
+| `qa-next` (`qax`) | composite: `release-check`, `deps`, `next`, `test-doc`, `sec` (sequential, fail-fast) |
 
 **`verify` only checks, in every stack:** each rewriter in `verify-fix` is
 swapped for its non-mutating twin — `fmt-check` in the stack TOML (Rust, Go,

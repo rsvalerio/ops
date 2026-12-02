@@ -651,7 +651,7 @@ pub struct WaveOverlapRow {
     pub id: String,
     pub title: String,
     pub status: String,
-    /// The union of the members' `modified_files`, sorted.
+    /// The union of the wave parent's and its members' `modified_files`, sorted.
     pub files: Vec<String>,
     /// `(other wave id, shared paths)`, sorted by the other wave's id.
     pub overlaps: Vec<(String, Vec<String>)>,
