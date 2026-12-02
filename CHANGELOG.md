@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.98.1](https://github.com/rsvalerio/ops/compare/e9fb85dbdb0ce65a3f0d607559e82b1e64d67d55..v0.98.1) - 2026-12-02
+#### 🐛 Bug Fixes
+- (**foundation**) keep release waivers that only the template check uses - ([aa76077](https://github.com/rsvalerio/ops/commit/aa76077c7aaaa5f23cacfa0a7aec174ca987196a)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**foundation**) note release waivers under release-check - ([0b4bc8d](https://github.com/rsvalerio/ops/commit/0b4bc8db425295395c54c37c5c6a3de2f70bb5fe)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) close TASK-2915 - ([2cf039d](https://github.com/rsvalerio/ops/commit/2cf039deb6732529a7d881cb17bc7439c670c2a0)) - [@rsvalerio](https://github.com/rsvalerio)
+- update backlog tasks - ([e9fb85d](https://github.com/rsvalerio/ops/commit/e9fb85dbdb0ce65a3f0d607559e82b1e64d67d55)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.98.0](https://github.com/rsvalerio/ops/compare/6cf980f8b527c38eab070c76ac0cdbd293c00799..v0.98.0) - 2026-12-02
 #### ⚙️ Miscellaneous
 - (**deny**) drop advisory ignores tokei 15 no longer pulls in - ([dabd01c](https://github.com/rsvalerio/ops/commit/dabd01c136f3b954e08bfd0b1205fce3e0a2909a)) - [@rsvalerio](https://github.com/rsvalerio)
