@@ -390,13 +390,13 @@ fn the_release_check_applies_waivers_and_reports_only_its_own_unused_ones() {
     put(&dir, COG, "post_bump_hooks = [\"git push\"]\n");
     let waivers = IndexMap::from([
         ("cog.toml:post_bump_hooks".to_owned(), "pushes by hand".to_owned()),
-        ("dist-workspace.toml:dist.targets".to_owned(), "stale".to_owned()),
+        ("cog.toml:changelog".to_owned(), "stale".to_owned()),
         ("clippy.toml".to_owned(), "the gate check's own".to_owned()),
     ]);
     let report = crate::check_release(dir.path(), &waivers).expect("check");
     assert!(report.drift.is_empty(), "{:?}", report.drift);
     assert_eq!(report.waived.len(), 1);
-    assert_eq!(report.unused_waivers, vec!["dist-workspace.toml:dist.targets".to_owned()]);
+    assert_eq!(report.unused_waivers, vec!["cog.toml:changelog".to_owned()]);
 
     let gates = crate::check(dir.path(), &waivers, &[]).expect("gate check");
     assert!(
@@ -404,6 +404,28 @@ fn the_release_check_applies_waivers_and_reports_only_its_own_unused_ones() {
         "{:?}",
         gates.unused_waivers
     );
+}
+
+#[test]
+fn the_release_check_keeps_waivers_only_the_template_check_uses() {
+    let dir = released();
+    let deb = WORKFLOWS[1].path;
+    put(&dir, deb, "jobs:\n  deb:\n    uses: ./.github/workflows/own-deb.yml\n");
+    let waivers = IndexMap::from([
+        (deb.to_owned(), "a service .deb forge cannot build yet".to_owned()),
+        ("cog.toml:from_latest_tag".to_owned(), "changelog spans every tag".to_owned()),
+        ("cog.toml:changelog".to_owned(), "stale".to_owned()),
+    ]);
+
+    let report = crate::check_release(dir.path(), &waivers).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+    assert!(report.waived.is_empty(), "{:?}", report.waived);
+    assert_eq!(report.unused_waivers, vec!["cog.toml:changelog".to_owned()]);
+
+    let full = crate::check_with_release(dir.path(), &waivers, &[]).expect("template check");
+    for key in [deb, "cog.toml:from_latest_tag"] {
+        assert!(full.waived.iter().any(|(d, _)| d.location == key), "{key}: {:?}", full.waived);
+    }
 }
 
 #[test]

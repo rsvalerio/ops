@@ -189,4 +189,5 @@ drift is reported as `unused` so it can be removed before it hides something.
 Release locations take waivers the same way. `ops foundation` reports only the
 foundation's unused waivers and `ops release-check` only the release config's, so
 neither calls the other's waivers stale; `ops init --rust --release --check` reports
-both.
+both. A release waiver that only the template comparison uses, such as one for a
+workflow that does not call forge's, is not unused to `ops release-check` either.

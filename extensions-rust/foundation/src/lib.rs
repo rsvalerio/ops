@@ -429,7 +429,9 @@ pub fn check_with_release(
 ///
 /// Each rule is a failure a release would otherwise hit only after the bump
 /// has tagged. Waivers apply, and only those naming a release location are
-/// reported as unused.
+/// reported as unused. One the template comparison of
+/// [`check_with_release`] needs is not unused: removing it would fail
+/// `ops init --rust --release --check`.
 ///
 /// # Errors
 ///
@@ -437,7 +439,13 @@ pub fn check_with_release(
 /// cannot be read. A release file that does not parse is drift.
 pub fn check_release(root: &Path, waivers: &IndexMap<String, String>) -> anyhow::Result<Report> {
     let drift = release::collect(root, false)?;
-    Ok(apply_waivers(drift, waivers, release::is_release_location))
+    let mut report = apply_waivers(drift, waivers, release::is_release_location);
+    if !report.unused_waivers.is_empty() {
+        let with_templates =
+            apply_waivers(release::collect(root, true)?, waivers, release::is_release_location);
+        report.unused_waivers.retain(|key| with_templates.unused_waivers.contains(key));
+    }
+    Ok(report)
 }
 
 fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> {
