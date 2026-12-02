@@ -2,6 +2,36 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.97.0](https://github.com/rsvalerio/ops/compare/73a75e9a5eae05c62821274df2317be454f2c886..v0.97.0) - 2026-12-02
+#### 🚀 Features
+- (**cli**) add ops init --rust --release and ops release-check in the Rust qa - ([391c9e8](https://github.com/rsvalerio/ops/commit/391c9e8118da859d95abf8680b28cb2305cb4833)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) add the forge lint-actions allow entry in the release scaffold - ([dc5a411](https://github.com/rsvalerio/ops/commit/dc5a4114876e10c83848a2ea3a640631f0fc28ed)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) scaffold and check the release config - ([af090ea](https://github.com/rsvalerio/ops/commit/af090eadcded3468a08092772b352956dcf307c2)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**backlog**) union the wave parent's modified_files into wave overlap scope - ([89bc471](https://github.com/rsvalerio/ops/commit/89bc471ef6be8a9c4d8ca7f9813187849d118567)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**foundation**) recommend sccache through mise [env], not .cargo/config.toml - ([f2b768b](https://github.com/rsvalerio/ops/commit/f2b768b8e1c714dd0f05fdf51ed05b553fcb2adf)) - [@rsvalerio](https://github.com/rsvalerio)
+- describe the release config scaffold and release-check - ([fdc482b](https://github.com/rsvalerio/ops/commit/fdc482b15f3274fa66c1571470e3fd9e8002125a)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🚜 Refactoring
+- (**lint-actions**) share the allow-prefix matcher via LintActionsSection - ([88ea03f](https://github.com/rsvalerio/ops/commit/88ea03f0805d5a05d30cff147b6fa34805d1ead6)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) close code-review wave 45 - ([1885885](https://github.com/rsvalerio/ops/commit/18858856e084e672c44cb8bc40b1b23352779598)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file v0.96.0 release follow-up from wave 44 - ([597284b](https://github.com/rsvalerio/ops/commit/597284b67f0b1d8d1ee0aeb9fe32db3cb0c60f8c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 46 - ([e843cf2](https://github.com/rsvalerio/ops/commit/e843cf26df465fe7bca44456c25b24d920b3ff8c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 44 - ([2fa5b37](https://github.com/rsvalerio/ops/commit/2fa5b37f714ad231d8a522511aa8525ea12a4524)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) triage waves 44, 45 and 46 - ([bd6a2c3](https://github.com/rsvalerio/ops/commit/bd6a2c31b43285947a00528308c8d18aee082183)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file wave overlap scope bug - ([2f896f5](https://github.com/rsvalerio/ops/commit/2f896f58fc083e9873eb2e9a040eeb3389ee2537)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 42 - ([42b01ba](https://github.com/rsvalerio/ops/commit/42b01ba1d28dbf503eb2b9981e5f0da6026031af)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 43 - ([de4db85](https://github.com/rsvalerio/ops/commit/de4db858a548afb02ff410aa68b6488081834b79)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) triage waves 42 and 43 - ([c60515d](https://github.com/rsvalerio/ops/commit/c60515dd30f061c06bc0401b5669fdebf50ad6ab)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cog**) restrict bumps to main with branch_whitelist - ([cba0037](https://github.com/rsvalerio/ops/commit/cba0037af2b207f09c9c1ddd8e694042d9f7b125)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cog**) clarify pre_bump_hooks comment - ([f8171e0](https://github.com/rsvalerio/ops/commit/f8171e0653c5f2ae899f36bc0a7dd1c66587182d)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) restore ops pin and template licenses - ([2571a38](https://github.com/rsvalerio/ops/commit/2571a38ba771ba2035c833caeb77d4a61195e640)) - [@rsvalerio](https://github.com/rsvalerio)
+- update backlog tasks - ([155ef8d](https://github.com/rsvalerio/ops/commit/155ef8dc2fdc0a603b3b51e2fd6a5e52fd91b1a8)) - [@rsvalerio](https://github.com/rsvalerio)
+- remove redundant section banners and restated comments - ([73a75e9](https://github.com/rsvalerio/ops/commit/73a75e9a5eae05c62821274df2317be454f2c886)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.96.0](https://github.com/rsvalerio/ops/compare/91ed2197f0a0d44f2efb5c4034405665691b1e84..v0.96.0) - 2026-11-25
 #### 🚀 Features
 - (**backlog**) add --remove-label and --set-label to task edit - ([8f4bb93](https://github.com/rsvalerio/ops/commit/8f4bb934ea7bcad44773f3f8f4fb05fbb1d84188)) - [@rsvalerio](https://github.com/rsvalerio)
