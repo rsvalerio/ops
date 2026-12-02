@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.98.0](https://github.com/rsvalerio/ops/compare/6cf980f8b527c38eab070c76ac0cdbd293c00799..v0.98.0) - 2026-12-02
+#### ⚙️ Miscellaneous
+- (**deny**) drop advisory ignores tokei 15 no longer pulls in - ([dabd01c](https://github.com/rsvalerio/ops/commit/dabd01c136f3b954e08bfd0b1205fce3e0a2909a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bump tokei from 14.0.0 to 15.0.0 - ([ae56ce9](https://github.com/rsvalerio/ops/commit/ae56ce99400bf43ede7837e801df4dcd826aa122)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bump saphyr-parser from 0.0.6 to 0.4.1 - ([7b7ef0b](https://github.com/rsvalerio/ops/commit/7b7ef0bfd6743a04ae81d4e706f7a8e76bf75aa7)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bump ignore from 0.4.34 to 0.4.35 - ([04834ac](https://github.com/rsvalerio/ops/commit/04834ac3ac38efe6b49f7477d8ac5ff8ff1b66e1)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bump clap from 4.6.9 to 4.6.10 - ([6cf980f](https://github.com/rsvalerio/ops/commit/6cf980f8b527c38eab070c76ac0cdbd293c00799)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.97.1](https://github.com/rsvalerio/ops/compare/835642063d42b1917e4b0790ee26a93a214c7622..v0.97.1) - 2026-12-02
 #### 🐛 Bug Fixes
 - (**deps**) move off yanked pin-project-lite 0.2.17 - ([75d00a4](https://github.com/rsvalerio/ops/commit/75d00a41502fad04bfaf9632d9b097d95e6a77ed)) - [@rsvalerio](https://github.com/rsvalerio)
