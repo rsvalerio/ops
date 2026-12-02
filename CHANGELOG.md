@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.97.1](https://github.com/rsvalerio/ops/compare/835642063d42b1917e4b0790ee26a93a214c7622..v0.97.1) - 2026-12-02
+#### 🐛 Bug Fixes
+- (**deps**) move off yanked pin-project-lite 0.2.17 - ([75d00a4](https://github.com/rsvalerio/ops/commit/75d00a41502fad04bfaf9632d9b097d95e6a77ed)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**deps**) bump anyhow from 1.0.104 to 1.0.105 - ([e797756](https://github.com/rsvalerio/ops/commit/e7977561a89e54863bd27812748f16433314230d)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bump jdx/mise-action from 5.3.0 to 5.4.0 - ([8356420](https://github.com/rsvalerio/ops/commit/835642063d42b1917e4b0790ee26a93a214c7622)) - dependabot[bot]
+
+- - -
+
 ## [v0.97.0](https://github.com/rsvalerio/ops/compare/73a75e9a5eae05c62821274df2317be454f2c886..v0.97.0) - 2026-12-02
 #### 🚀 Features
 - (**cli**) add ops init --rust --release and ops release-check in the Rust qa - ([391c9e8](https://github.com/rsvalerio/ops/commit/391c9e8118da859d95abf8680b28cb2305cb4833)) - [@rsvalerio](https://github.com/rsvalerio)
