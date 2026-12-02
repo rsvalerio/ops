@@ -234,7 +234,7 @@ pub(crate) fn scan_tokei(
 
     // Count the candidates directly with `LanguageType::parse` rather than
     // through `Languages::get_statistics`, which does not treat its slice as
-    // a file list: `utils::fs::get_all_files` (tokei 14.0.0) builds a second
+    // a file list: `utils::fs::get_all_files` (tokei 15.0.0) builds a second
     // `WalkBuilder` with one root per path and re-runs the whole `ignore`
     // pipeline on each (gitignore resolution, hidden rules, a fresh `stat`)
     // plus a fresh `LanguageType::from_path` — the walk and classification
