@@ -1,9 +1,10 @@
 ---
 id: TASK-2915
 title: 'release-check reports waivers that only the release template check uses as unused'
-status: Triage
+status: Done
 assignee: []
 created_date: '2026-12-02 21:13'
+updated_date: '2026-12-02 21:18'
 labels:
   - foundation
   - release
@@ -39,6 +40,13 @@ The existing test `the_release_check_applies_waivers_and_reports_only_its_own_un
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops release-check does not report as unused a waiver that matches drift from the template comparison (collect with templates = true), e.g. a release workflow or cog.toml baseline waiver
-- [ ] #2 A test covers a waiver used only by ops init --rust --release --check, asserting release-check does not list it as unused while a genuinely stale release waiver still is
+- [x] #1 ops release-check does not report as unused a waiver that matches drift from the template comparison (collect with templates = true), e.g. a release workflow or cog.toml baseline waiver
+- [x] #2 A test covers a waiver used only by ops init --rust --release --check, asserting release-check does not list it as unused while a genuinely stale release waiver still is
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+check_release now re-applies the waivers to collect(root, true) when the static pass leaves release waivers unused, and keeps only those the template pass leaves unused too. New test the_release_check_keeps_waivers_only_the_template_check_uses (fails without the fix). The older test's stale key moved from dist-workspace.toml:dist.targets to cog.toml:changelog, because the fixture really does drift from the template at dist.targets. docs/foundation.md notes the behaviour. ops verify and ops qa pass.
+<!-- SECTION:NOTES:END -->
