@@ -61,6 +61,9 @@ pub struct Workflow {
     pub template: &'static str,
     /// The reusable workflow it must call, without its `@ref`.
     pub calls: &'static str,
+    /// The path an earlier ops wrote it to, so the check can tell a repo
+    /// that still has it there to rename it.
+    pub formerly: Option<&'static str>,
 }
 
 /// The wrapper workflows, in the order they are written and checked.
@@ -69,11 +72,16 @@ pub const WORKFLOWS: [Workflow; 2] = [
         path: ".github/workflows/bump.yml",
         template: include_str!("../templates/bump.yml"),
         calls: "rsvalerio/forge/.github/workflows/bump.yml",
+        formerly: None,
     },
+    // Named as forge's canonical release.yml calls it, from its
+    // `custom-publish-deb-dist` job. `publish-deb.yml` is left to a repo's
+    // own package build.
     Workflow {
-        path: ".github/workflows/publish-deb.yml",
-        template: include_str!("../templates/publish-deb.yml"),
+        path: ".github/workflows/publish-deb-dist.yml",
+        template: include_str!("../templates/publish-deb-dist.yml"),
         calls: "rsvalerio/forge/.github/workflows/publish-deb-dist.yml",
+        formerly: Some(".github/workflows/publish-deb.yml"),
     },
 ];
 
@@ -405,21 +413,45 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
     }
 }
 
+/// Whether a workflow's text has a `uses:` line, not commented out, that
+/// calls `calls` at some ref.
+fn calls_workflow(text: &str, calls: &str) -> bool {
+    let call = format!("{calls}@");
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        !line.starts_with('#') && line.contains("uses:") && line.contains(&call)
+    })
+}
+
+/// The message for a wrapper that is not at its path: a rename when the
+/// wrapper an earlier ops wrote is still at its old path, the scaffold
+/// otherwise. An old path that holds something else is the repo's own file.
+fn missing_workflow(root: &Path, workflow: &Workflow) -> String {
+    let old = workflow.formerly.filter(|old| {
+        std::fs::read_to_string(root.join(old))
+            .is_ok_and(|text| calls_workflow(&text, workflow.calls))
+    });
+    old.map_or_else(
+        || format!("missing; {SCAFFOLD_HINT}"),
+        |old| {
+            format!(
+                "missing: forge's release.yml calls the wrapper at this path, and it is still \
+                 at {old}; rename it, and its name in {DIST} publish-jobs and release.yml"
+            )
+        },
+    )
+}
+
 fn check_workflow(root: &Path, workflow: &Workflow, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let text = match std::fs::read_to_string(root.join(workflow.path)) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            out.push(Drift::new(workflow.path, format!("missing; {SCAFFOLD_HINT}")));
+            out.push(Drift::new(workflow.path, missing_workflow(root, workflow)));
             return Ok(());
         }
         Err(e) => return Err(e).with_context(|| format!("reading {}", workflow.path)),
     };
-    let call = format!("{}@", workflow.calls);
-    let calls = text.lines().any(|line| {
-        let line = line.trim_start();
-        !line.starts_with('#') && line.contains("uses:") && line.contains(&call)
-    });
-    if !calls {
+    if !calls_workflow(&text, workflow.calls) {
         out.push(Drift::new(
             workflow.path,
             format!(

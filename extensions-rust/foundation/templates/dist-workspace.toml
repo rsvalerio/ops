@@ -18,8 +18,10 @@ install-path = "CARGO_HOME"
 hosting = "github"
 unix-archive = ".tar.gz"
 install-updater = false
-# .github/workflows/publish-deb.yml, a wrapper around forge's publish-deb-dist.
-publish-jobs = ["./publish-deb"]
+# .github/workflows/publish-deb-dist.yml, a wrapper around forge's
+# publish-deb-dist. The name is the one forge's canonical release.yml calls,
+# from its custom-publish-deb-dist job.
+publish-jobs = ["./publish-deb-dist"]
 # release.yml is hand-hardened (SHA pins, an explicit secrets: block), which
 # dist's byte-for-byte check of its own output would reject. Generate it once
 # with this key removed (`dist generate`), harden it, then restore the key.

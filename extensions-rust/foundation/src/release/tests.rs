@@ -79,7 +79,7 @@ fn scaffold_then_check_is_clean() {
             ("cog.toml", &Outcome::Created),
             ("dist-workspace.toml", &Outcome::Created),
             (".github/workflows/bump.yml", &Outcome::Created),
-            (".github/workflows/publish-deb.yml", &Outcome::Created),
+            (".github/workflows/publish-deb-dist.yml", &Outcome::Created),
             ("Cargo.toml:profile.dist", &Outcome::Added),
             (".ops.toml:lint_actions.allow", &Outcome::Created),
         ]
@@ -187,13 +187,57 @@ fn check_reports_baseline_drift_and_missing_files() {
             "cog.toml:tag_prefix",
             "dist-workspace.toml:dist.targets",
             ".github/workflows/bump.yml",
-            ".github/workflows/publish-deb.yml",
+            ".github/workflows/publish-deb-dist.yml",
         ],
         "added installers and the repo's own dist version are not drift: {drift:?}"
     );
     assert!(drift[1].message.contains("aarch64-unknown-linux-gnu"), "{drift:?}");
     assert!(drift[2].message.contains("ops init --rust --release"), "{drift:?}");
     assert!(drift[3].message.contains("publish-deb-dist.yml"), "{drift:?}");
+}
+
+/// forge's canonical release.yml has a `custom-publish-deb-dist` job that
+/// calls `./.github/workflows/publish-deb-dist.yml`, and dist derives both
+/// from the `publish-jobs` entry.
+#[test]
+fn the_deb_wrapper_and_its_publish_job_carry_forges_name() {
+    let dir = project(PACKAGE);
+    scaffold_release(dir.path(), false).expect("scaffold");
+    assert!(dir.path().join(".github/workflows/publish-deb-dist.yml").is_file());
+    assert!(!dir.path().join(".github/workflows/publish-deb.yml").exists());
+    let dist = template_value(&read(&dir, DIST)).expect("dist-workspace.toml");
+    let jobs: Vec<&str> = get_value(&dist, &["dist", "publish-jobs"])
+        .and_then(Value::as_array)
+        .expect("publish-jobs")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(jobs, vec!["./publish-deb-dist"]);
+}
+
+#[test]
+fn a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it() {
+    let dir = project(PACKAGE);
+    scaffold_release(dir.path(), false).expect("scaffold");
+    let (new, old) = (WORKFLOWS[1].path, ".github/workflows/publish-deb.yml");
+    std::fs::rename(dir.path().join(new), dir.path().join(old)).expect("rename");
+    put(&dir, DIST, &read(&dir, DIST).replace("\"./publish-deb-dist\"", "\"./publish-deb\""));
+
+    let drift = collect(dir.path(), true).expect("check");
+    assert_eq!(
+        at(&drift, "dist-workspace.toml:dist.publish-jobs"),
+        vec!["missing items \"./publish-deb-dist\""]
+    );
+    let messages = at(&drift, new);
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains(old) && messages[0].contains("rename it"), "{messages:?}");
+    assert_eq!(drift.len(), 2, "{drift:?}");
+
+    // A publish-deb.yml that does not call forge is the repo's own package
+    // build, which is why forge asks for the other name.
+    put(&dir, old, "jobs:\n  deb:\n    runs-on: ubuntu-24.04\n");
+    let drift = collect(dir.path(), true).expect("check");
+    assert_eq!(at(&drift, new), vec![format!("missing; {SCAFFOLD_HINT}")]);
 }
 
 #[test]

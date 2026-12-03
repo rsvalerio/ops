@@ -88,7 +88,7 @@ pub struct InitArgs {
     /// With `--rust`: also write the release config: cog.toml,
     /// dist-workspace.toml, `[profile.dist]` (and `[package.metadata.dist]`
     /// for an unpublished root package) in Cargo.toml, and forge's bump and
-    /// publish-deb wrapper workflows. With `--check`, check them too.
+    /// publish-deb-dist wrapper workflows. With `--check`, check them too.
     #[cfg(feature = "stack-rust")]
     #[arg(long, requires = "rust")]
     pub release: bool,
