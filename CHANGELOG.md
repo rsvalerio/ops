@@ -2,6 +2,15 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.98.2](https://github.com/rsvalerio/ops/compare/10fcdb4ac21e673b788bc1538a68e215a3e877cb..v0.98.2) - 2026-12-03
+#### 🐛 Bug Fixes
+- (**foundation**) name the .deb wrapper publish-deb-dist, as forge's release.yml calls it - ([3da2c09](https://github.com/rsvalerio/ops/commit/3da2c09deb194b7962c0d81436434987a8044905)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) close TASK-2916 - ([b26703d](https://github.com/rsvalerio/ops/commit/b26703d3f5a069be84e84912981e458b2f5e45f8)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file the publish-deb-dist wrapper name conflict with forge - ([10fcdb4](https://github.com/rsvalerio/ops/commit/10fcdb4ac21e673b788bc1538a68e215a3e877cb)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.98.1](https://github.com/rsvalerio/ops/compare/e9fb85dbdb0ce65a3f0d607559e82b1e64d67d55..v0.98.1) - 2026-12-02
 #### 🐛 Bug Fixes
 - (**foundation**) keep release waivers that only the template check uses - ([aa76077](https://github.com/rsvalerio/ops/commit/aa76077c7aaaa5f23cacfa0a7aec174ca987196a)) - [@rsvalerio](https://github.com/rsvalerio)
