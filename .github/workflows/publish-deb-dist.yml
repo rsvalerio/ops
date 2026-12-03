@@ -1,5 +1,5 @@
 # User-owned custom publish job, invoked by the cargo-dist-generated
-# release.yml (`publish-jobs = [..., "./publish-deb"]` in dist-workspace.toml).
+# release.yml (`publish-jobs = [..., "./publish-deb-dist"]` in dist-workspace.toml).
 # The body lives in forge: it repackages the linux-gnu tarballs dist already
 # built into amd64/arm64 .debs and commits both to the rsvalerio/apt pool in
 # one commit. See

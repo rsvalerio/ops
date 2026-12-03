@@ -125,10 +125,10 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 | File | What it carries |
 |------|-----------------|
 | `cog.toml` | `from_latest_tag`, `ignore_merge_commits`, `tag_prefix = "v"`, `branch_whitelist = ["main"]`, `skip_ci`, the `cargo set-version {{version}}` pre-bump hook and empty `post_bump_hooks` |
-| `dist-workspace.toml` | `ci = "github"`, the shell installer, both linux-gnu targets, `.tar.gz` archives, `publish-jobs = ["./publish-deb"]`, `allow-dirty = ["ci"]` and `dispatch-releases = true` |
+| `dist-workspace.toml` | `ci = "github"`, the shell installer, both linux-gnu targets, `.tar.gz` archives, `publish-jobs = ["./publish-deb-dist"]`, `allow-dirty = ["ci"]` and `dispatch-releases = true` |
 | `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
 | `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
-| `.github/workflows/publish-deb.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
+| `.github/workflows/publish-deb-dist.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
 | `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge |
 
 ```bash
@@ -136,6 +136,15 @@ ops init --rust --release           # write whatever is missing, foundation incl
 ops init --rust --release --force   # replace them with the templates
 ops init --rust --release --check   # the foundation check plus the release config
 ```
+
+The `.deb` wrapper has the name forge's canonical `release.yml` calls it by: its
+`custom-publish-deb-dist` job runs `./.github/workflows/publish-deb-dist.yml`, which is
+what dist generates for `publish-jobs = ["./publish-deb-dist"]`. `publish-deb.yml` is
+left for a repo's own package build. ops up to 0.98.1 wrote the wrapper as
+`publish-deb.yml` with `"./publish-deb"`, and the check does not accept that name: a
+repo that still has it gets two drifts, one of which says to rename. Rename the file,
+the `publish-jobs` entry, and the `custom-publish-deb` job in `release.yml` (its name,
+its `uses:` path, and its two mentions in `announce`).
 
 `release.yml` is not a template: generate it with `dist generate`, then harden it as
 [releasing.md](releasing.md) describes. The forge workflows are version-pinned, not

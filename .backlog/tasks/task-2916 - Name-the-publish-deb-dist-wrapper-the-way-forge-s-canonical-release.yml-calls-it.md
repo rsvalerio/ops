@@ -1,9 +1,10 @@
 ---
 id: TASK-2916
 title: 'Name the publish-deb-dist wrapper the way forge''s canonical release.yml calls it'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-02 23:18'
+updated_date: '2026-12-03 09:50'
 labels:
   - foundation
   - release
@@ -29,7 +30,21 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops init --rust --release writes .github/workflows/publish-deb-dist.yml and publish-jobs = ["./publish-deb-dist"], matching the custom-publish-deb-dist job in forge's canonical release.yml
-- [ ] #2 ops init --rust --release --check passes, with no waiver, on a repo that uses forge's name (valycheck can drop its two publish-deb waivers)
-- [ ] #3 A test covers the wrapper name and the publish-jobs entry
+- [x] #1 ops init --rust --release writes .github/workflows/publish-deb-dist.yml and publish-jobs = ["./publish-deb-dist"], matching the custom-publish-deb-dist job in forge's canonical release.yml
+- [x] #2 ops init --rust --release --check passes, with no waiver, on a repo that uses forge's name (valycheck can drop its two publish-deb waivers)
+- [x] #3 A test covers the wrapper name and the publish-jobs entry
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Renamed the template and its WORKFLOWS path to .github/workflows/publish-deb-dist.yml and the template's publish-jobs entry to "./publish-deb-dist", the name forge's canonical release.yml calls from custom-publish-deb-dist.
+
+No transition alias: the check accepts only the new name. A repo still on publish-deb.yml gets the two drifts, and the missing-workflow one says to rename when the old path holds a wrapper that calls forge's publish-deb-dist (Workflow.formerly). Accepting both names would keep passing repos whose release.yml differs from forge's on lines not marked per-repo, which is the contradiction this task removes; a publish-deb.yml that does not call forge is left alone as the repo's own build (oxydraw).
+
+ops's own release config moved in the same change (publish-deb-dist.yml, publish-jobs, and the custom-publish-deb-dist job in release.yml with its two mentions in announce), since ops_own_release_config_passes would otherwise fail.
+
+Tests: the_deb_wrapper_and_its_publish_job_carry_forges_name, a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it. Gates: ops verify and ops qa pass.
+
+<!-- SECTION:NOTES:END -->

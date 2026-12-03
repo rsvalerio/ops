@@ -1,5 +1,5 @@
 # Written by `ops init --rust --release`. A custom publish job, called by
-# dist's release.yml (`publish-jobs = ["./publish-deb"]` in
+# dist's release.yml (`publish-jobs = ["./publish-deb-dist"]` in
 # dist-workspace.toml). The body lives in forge: it repackages the linux-gnu
 # tarballs dist built into .debs. See
 # https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md
