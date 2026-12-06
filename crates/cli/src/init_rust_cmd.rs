@@ -257,6 +257,26 @@ mod tests {
         assert!(String::from_utf8(buf).expect("utf8").contains("passes the ops"));
     }
 
+    /// The scaffolded ci.yml calls forge by tag, so `--rust` alone adds the
+    /// allow entry `ops lint-actions` needs.
+    #[test]
+    fn a_foundation_scaffold_writes_ci_yml_and_passes_lint_actions() {
+        let dir = rust_project();
+        let text = output(|w| run_scaffold_to(dir.path(), false, false, w));
+        assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
+        assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
+
+        let ops_toml = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
+        let table: toml::Table = toml::from_str(&ops_toml).expect("parse .ops.toml");
+        let section: ops_core::config::LintActionsSection =
+            table["lint_actions"].clone().try_into().expect("[lint_actions]");
+        assert_eq!(
+            crate::lint_actions_cmd::run_lint_actions(dir.path(), &section.allow)
+                .expect("lint-actions"),
+            ExitCode::SUCCESS
+        );
+    }
+
     /// The scaffolded wrappers call forge by tag, so the repo passes
     /// `ops lint-actions` only through the allow entry the scaffold adds.
     #[test]

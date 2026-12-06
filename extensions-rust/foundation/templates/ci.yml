@@ -1,0 +1,33 @@
+name: CI
+
+# Written by `ops init --rust`. A thin wrapper: forge's rust-ci runs
+# `ops verify` and `ops qa` as .ops.toml defines them, with the tools
+# mise.toml pins, so a check is added there, never here. Jobs this repo adds
+# below are its own; `ops init --rust --check` only requires the call to
+# rust-ci. See https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#rust-ci
+#
+# A change that touches only the backlog builds and ships nothing, so it runs
+# no job.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [".backlog/**"]
+  pull_request:
+    branches: [main]
+    paths-ignore: [".backlog/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1
+    # A called workflow can only narrow what its caller grants; forge's
+    # declares the same read-only scope.
+    permissions:
+      contents: read

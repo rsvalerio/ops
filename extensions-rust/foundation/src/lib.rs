@@ -1,8 +1,9 @@
 //! The Rust foundation: the shared config every Rust repo starts from.
 //!
 //! ops is the single source for `clippy.toml`, `deny.toml`, `rustfmt.toml`,
-//! `.config/nextest.toml`, the `mise.toml` tool pins and the
-//! `[workspace.lints]` policy. The
+//! `.config/nextest.toml`, the `mise.toml` tool pins, the
+//! `[workspace.lints]` policy and the `ci.yml` wrapper around forge's
+//! rust-ci. The
 //! templates are embedded in the binary, [`scaffold`] writes them into a repo
 //! (`ops init --rust`), and [`check`] reports where the repo has drifted from
 //! the running ops version's copy (`ops init --rust --check`). Updates ship
@@ -21,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ci;
 mod compare;
 mod release;
 
@@ -33,6 +35,7 @@ use indexmap::IndexMap;
 use ops_core::config::{atomic_write, fields_used, mise_ops_pin, OpsVersion};
 use toml::Value;
 
+pub use ci::CI_WORKFLOW;
 pub use compare::{Drift, Rule};
 pub use release::{
     has_release_config, scaffold_release, Workflow, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
@@ -225,14 +228,18 @@ fn render_lints(shape: Shape) -> String {
 /// Existing files, an existing lint table and existing member `[lints]`
 /// tables are kept unless `force` is set; with `force` the files and the
 /// lint table are replaced by the templates (member opt-ins are only ever
-/// added, never rewritten).
+/// added, never rewritten). `.ops.toml` is only ever added to:
+/// `"rsvalerio/forge/"` is appended to `[lint_actions] allow` unless an entry
+/// already exempts forge's rust-ci, which `ci.yml` calls by tag.
 ///
 /// # Errors
 ///
 /// If `root` has no parseable `Cargo.toml`, its workspace members cannot be
-/// resolved, `.config` is a symlink, a member manifest resolves outside
-/// `root` (through a symlinked member directory, say), or any write fails.
-/// Members are checked before anything is written.
+/// resolved, `.config` or `.github/workflows` is a symlink, a member manifest
+/// resolves outside `root` (through a symlinked member directory, say),
+/// `.ops.toml` does not parse or its `[lint_actions] allow` is not an array,
+/// or any write fails. Members and `.ops.toml` are checked before anything
+/// is written.
 pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     let manifest = Root::load(root)?;
     let canonical_root =
@@ -240,6 +247,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     for member in &manifest.members {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
+    let lint_allow = ci::plan_lint_allow(root)?;
     let mut written = Vec::new();
     for file in &FILES {
         let outcome =
@@ -252,6 +260,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
             written.push(w);
         }
     }
+    written.extend(ci::scaffold(root, force, lint_allow)?);
     Ok(written)
 }
 
@@ -454,6 +463,7 @@ fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> 
     for file in &FILES {
         check_file(root, file, &mut drift)?;
     }
+    ci::check(root, &mut drift)?;
     check_lints(&manifest, &mut drift)?;
     for member in &manifest.members {
         check_member_opt_in(root, member, &mut drift)?;

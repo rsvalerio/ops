@@ -28,7 +28,7 @@ const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_LOCATION: &str = "Cargo.toml:package.metadata.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
 const OPS_TOML: &str = ".ops.toml";
-const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
+pub const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
 
 /// The `[lint_actions] allow` entry the scaffold adds: forge's reusable
 /// workflows are version-pinned by decision, not SHA-pinned, so
@@ -415,7 +415,7 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
 
 /// Whether a workflow's text has a `uses:` line, not commented out, that
 /// calls `calls` at some ref.
-fn calls_workflow(text: &str, calls: &str) -> bool {
+pub fn calls_workflow(text: &str, calls: &str) -> bool {
     let call = format!("{calls}@");
     text.lines().any(|line| {
         let line = line.trim_start();
@@ -479,7 +479,7 @@ pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>
     let (text, manifest) = read_manifest(root)?;
     // Planned before any write, so a `.ops.toml` the merge cannot handle
     // fails the scaffold with nothing written.
-    let lint_allow = plan_lint_allow(root)?;
+    let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
         let outcome = write_file(root, file.path, file.template, force)?;
@@ -499,10 +499,13 @@ pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>
 }
 
 /// `.ops.toml` with [`FORGE_LINT_ALLOW`] appended to `[lint_actions] allow`,
-/// or `None` when an existing entry already exempts every wrapper's call.
-/// The rest of the file is kept as it is, even under `--force`: the
+/// or `None` when an existing entry already exempts every workflow in
+/// `calls`. The rest of the file is kept as it is, even under `--force`: the
 /// allow-list is the repo's own, and the scaffold only adds to it.
-fn plan_lint_allow(root: &Path) -> anyhow::Result<Option<(toml_edit::DocumentMut, Outcome)>> {
+pub fn plan_lint_allow(
+    root: &Path,
+    calls: &[&str],
+) -> anyhow::Result<Option<(toml_edit::DocumentMut, Outcome)>> {
     let path = root.join(OPS_TOML);
     let existed = path.symlink_metadata().is_ok();
     let mut doc = ops_core::config::read_ops_toml(&path)?;
@@ -512,11 +515,11 @@ fn plan_lint_allow(root: &Path) -> anyhow::Result<Option<(toml_edit::DocumentMut
         .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
         .as_array_mut()
         .context("[lint_actions] allow is not an array in .ops.toml")?;
-    let covered = WORKFLOWS.iter().all(|w| {
+    let covered = calls.iter().all(|call| {
         allow
             .iter()
             .filter_map(toml_edit::Value::as_str)
-            .any(|prefix| ops_core::config::LintActionsSection::prefix_allows(prefix, w.calls))
+            .any(|prefix| ops_core::config::LintActionsSection::prefix_allows(prefix, call))
     });
     if covered {
         return Ok(None);
