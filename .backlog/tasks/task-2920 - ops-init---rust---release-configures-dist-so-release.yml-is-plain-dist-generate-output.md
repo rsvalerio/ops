@@ -4,7 +4,7 @@ title: 'ops init --rust --release configures dist so release.yml is plain dist g
 status: In Progress
 assignee: []
 created_date: '2026-12-06 09:42'
-updated_date: '2026-12-06 11:15'
+updated_date: '2026-12-06 11:29'
 labels:
   - foundation
   - scaffold
@@ -89,5 +89,7 @@ Rework (2026-12-06, user-approved via t44): release.yml is now plain `dist gener
 Upstream (2026-12-06):
 - cargo-dist PR https://github.com/axodotdev/cargo-dist/pull/2604. The build-local "Install dist" step gets shell: bash (-eo pipefail) on sh matrix entries; pwsh stays on Windows. It also updates 49 snapshots. Their integration tests pass locally with shellcheck off PATH; the remaining failure is the same one-off "dist build -aglobal" failure seen on main. Once it is released, drop the SHELLOPTS=pipefail step from dist-build-setup.yml.
 - #2282 comment proposing github-custom-job-secrets: https://github.com/axodotdev/cargo-dist/issues/2282#issuecomment-7456466516
+
+Rebased onto #194 (--service), 2026-12-06. Ran ops init --rust --service end to end with real dist 0.34.0 in a clean env. dist generate emits custom-publish-deb-dist and custom-publish-ghcr (publish-ghcr: contents read, packages write; both use $/ with secrets: inherit). dist plan exits 0, and --service --check, lint-actions and release-check all pass. The dist program is now carried by Scope::Release/Service, and check_with_service runs dist plan as well.
 
 <!-- SECTION:NOTES:END -->
