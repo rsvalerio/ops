@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn a_foundation_scaffold_writes_ci_yml_and_passes_lint_actions() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, false, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
         assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
         assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
 
@@ -337,8 +337,8 @@ mod tests {
         );
     }
 
-    /// The test puts ci.yml in the shape `ops init --rust` writes it, `jobs:`
-    /// last, so the deb job has somewhere to go.
+    /// The foundation writes ci.yml first, so the service scaffold has a
+    /// `jobs:` table to append the deb job to.
     #[test]
     fn a_service_scaffold_passes_its_check_and_lint_actions() {
         let dir = rust_project();
@@ -347,16 +347,9 @@ mod tests {
             "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nauthors = [\"Ann <ann@example.com>\"]\n",
         )
         .expect("manifest");
-        let workflows = dir.path().join(".github/workflows");
-        std::fs::create_dir_all(&workflows).expect("workflows dir");
-        std::fs::write(
-            workflows.join("ci.yml"),
-            "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  rust:\n    \
-             uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1\n",
-        )
-        .expect("ci.yml");
         let scope = Scope::Service(ServiceOptions::default());
         let text = output(|w| run_scaffold_to(dir.path(), false, scope, w));
+        assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
         assert!(text.contains("created  Dockerfile\n"), "{text}");
         assert!(text.contains("created  packaging/deb/svc.service\n"), "{text}");
         assert!(text.contains("added    .github/workflows/ci.yml:jobs.deb\n"), "{text}");
