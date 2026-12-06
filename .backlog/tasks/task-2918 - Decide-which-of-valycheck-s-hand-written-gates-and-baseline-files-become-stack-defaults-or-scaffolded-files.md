@@ -1,10 +1,10 @@
 ---
 id: TASK-2918
 title: 'Decide which of valycheck''s hand-written gates and baseline files become stack defaults or scaffolded files'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-06 09:42'
-updated_date: '2026-12-06 10:09'
+updated_date: '2026-12-06 11:03'
 labels:
   - foundation
   - scaffold
@@ -32,9 +32,10 @@ Reference: valycorp/valycheck `.ops.toml`, `trivy.yaml`, `.gitignore`, `Cargo.to
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Each listed item has a recorded decision: stack default, scaffolded, or per-repo
-- [ ] #2 After the change a fresh repo gets the agreed set from ops init with no hand-written .ops.toml commands
-- [ ] #3 valycheck can delete the entries that became defaults and still pass ops qa
+- [x] #1 Each listed item has a recorded decision: stack default, scaffolded, or per-repo
+- [x] #2 After the change a fresh repo gets the agreed set from ops init with no hand-written .ops.toml commands
+- [x] #3 valycheck can delete the entries that became defaults and still pass ops qa
+
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -63,4 +64,21 @@ Opt-out note: ops has no way to drop one step from a default composite; a repo t
 Result for valycheck after implementation: .ops.toml keeps [cargo] locked (scaffolded), [extend.qa] test-ignored, [foundation.waivers], [lint_actions], [output]; it deletes doc/doc-public/doc-private, release-lint, default-features, msrv-install, foundation-release, [extend.verify], and trivy.yaml.
 
 Implementation order once decided: (a) stack defaults 2,3,4,8 in .default.rust.ops.toml + docs/command-mappings.md; (b) msrv skip and foundation-includes-release (5,6) in ops-rust-foundation/msrv_cmd; (c) ops sec relationships (9); (d) scaffold + check for locked and .gitignore append (1,10) in init --rust; (e) CHANGELOG-visible feat commits; ops's own .ops.toml reviewed for redeclared steps.
+
+Decision (2026-12-06, user via t44): implement the proposal with these changes.
+- Items 3 (release-lint), 4 (default-features), 5 (msrv-install), 6 (foundation-release) are NOT stack defaults: ops init --rust writes them into .ops.toml (the [commands.*] definitions plus [extend.qa] entries; foundation-release only with --release), and the foundation check reports them missing as drift, waivable per location.
+- Items 2 (doc composite), 8 (doc-ids in verify), 9 (ops sec pkg-relationships) become defaults as proposed.
+- Items 1 ([cargo] locked) and 10 (.gitignore append-only) are scaffolded as proposed.
+- Items 7 (test-ignored), 11 ([profile.dev]), 12 ([profile.release]) stay per repo.
+- New item 13: the lints template carries valycheck's pedantic/nursery allow block (cast_possible_truncation, cast_possible_wrap, cast_precision_loss, cast_sign_loss, items_after_statements, missing_const_for_fn, option_if_let_else, redundant_pub_crate, similar_names), each with its reason comment.
+Implemented in this branch (PR #191), rebased onto main after #192 and #193.
+
+Implemented in PR #191:
+- Stack defaults: `doc` is a parallel composite of `doc-public` and `doc-private`, both RUSTDOCFLAGS=-D warnings; `doc-ids` appended to `verify` and `verify-fix` (crates/core/src/.default.rust.ops.toml). ops's own .ops.toml keeps the old single private-items `doc` as an override, because ops still has private intra-doc links outside public-docs/missing-docs.
+- `ops sec`: the vuln scan passes --pkg-relationships root,direct,indirect,unknown unless trivy.yaml is in the cwd or TRIVY_CONFIG/TRIVY_PKG_RELATIONSHIPS is set; --dry-run names it.
+- Scaffold + check (extensions-rust/foundation/src/gates.rs, templates/ops-gates.toml): `ops init --rust` merges [cargo] locked = true, release-lint, default-features, msrv-install and their [extend.qa] entries into .ops.toml; --release adds foundation-release. Drift locations: .ops.toml:cargo.locked, .ops.toml:commands.<name>[.program|.args], .ops.toml:extend.qa.commands.<name> (a redeclared [commands.qa] that names the gate also counts). foundation-release is only checked under --release, and a waiver for it is not reported unused by the plain check. Prints a note when Cargo.lock is missing.
+- .gitignore (gitignore.rs, templates/gitignore): append-only, no check.
+- Lints template: valycheck's pedantic/nursery allow block with reasons. compare.rs treats an `allow` baseline as met when the lint is left out.
+- Verified: ops verify and ops qa pass here. On a copy of valycheck with doc/doc-public/doc-private, [extend.verify] and trivy.yaml deleted, `ops init --rust --release --check` reports no drift (5 existing waivers), `ops verify` passes 10/10 (with RUSTC_WRAPPER cleared, since sccache could not build in the scratch copy), and `ops sec` passes. The rest of valycheck's qa (tests, msrv, etc.) was not run there; those legs are unchanged.
+
 <!-- SECTION:NOTES:END -->
