@@ -26,6 +26,12 @@ fn no_waivers() -> IndexMap<String, String> {
     IndexMap::new()
 }
 
+/// The drift outside the `.ops.toml` house gates, for tests that replace
+/// the scaffolded `.ops.toml` to look at something else.
+fn without_gates(drift: Vec<Drift>) -> Vec<Drift> {
+    drift.into_iter().filter(|d| !gates::is_gate_location(&d.location)).collect()
+}
+
 #[test]
 fn every_template_parses() {
     for file in &FILES {
@@ -65,6 +71,12 @@ fn scaffold_then_check_is_clean() {
             ("crates/b/Cargo.toml:lints", &Outcome::Added),
             (".github/workflows/ci.yml", &Outcome::Created),
             (".ops.toml:lint_actions.allow", &Outcome::Created),
+            (".ops.toml:cargo.locked", &Outcome::Added),
+            (".ops.toml:commands.release-lint", &Outcome::Added),
+            (".ops.toml:commands.default-features", &Outcome::Added),
+            (".ops.toml:commands.msrv-install", &Outcome::Added),
+            (".ops.toml:extend.qa.commands", &Outcome::Added),
+            (".gitignore", &Outcome::Created),
         ]
     );
     let report = check(dir.path(), &no_waivers(), &[]).expect("check");
@@ -452,7 +464,7 @@ fn check_with_ops_pin(pin: &str) -> Vec<Drift> {
     std::fs::write(dir.path().join("mise.toml"), edited).expect("edit");
     // The scaffolded `[lint_actions]` needs ops 0.75.0; only the floor is under test.
     std::fs::remove_file(dir.path().join(".ops.toml")).expect("rm .ops.toml");
-    check(dir.path(), &no_waivers(), &[]).expect("check").drift
+    without_gates(check(dir.path(), &no_waivers(), &[]).expect("check").drift)
 }
 
 #[test]
@@ -481,13 +493,14 @@ fn a_config_field_newer_than_the_ops_pin_is_drift_and_waivable() {
     let location = ".ops.toml:commands.a.raw";
     let report = check(dir.path(), &no_waivers(), &[]).expect("check");
     assert_eq!(
-        report.drift,
+        without_gates(report.drift),
         vec![Drift::new(location, "needs ops 0.85.0, but mise.toml pins 0.77.0")]
     );
 
     let waivers = IndexMap::from([(location.to_owned(), "held back".to_owned())]);
     let report = check(dir.path(), &waivers, &[]).expect("check");
-    assert!(report.drift.is_empty(), "{:?}", report.drift);
+    let drift = without_gates(report.drift);
+    assert!(drift.is_empty(), "{drift:?}");
 }
 
 /// A mise location only the pin lookup reads is not a foundation file, so
@@ -500,10 +513,10 @@ fn a_broken_mise_location_is_drift_not_a_silent_pass() {
     std::fs::write(dir.path().join(".ops.toml"), "[commands.a]\nprogram = \"x\"\nraw = true\n")
         .expect("write");
     std::fs::write(dir.path().join(".mise.toml"), "not = = toml").expect("write");
-    let report = check(dir.path(), &no_waivers(), &[]).expect("check");
-    assert_eq!(report.drift.len(), 1, "{:?}", report.drift);
-    assert_eq!(report.drift[0].location, "mise.toml");
-    assert!(report.drift[0].message.contains(".mise.toml"), "{:?}", report.drift);
+    let drift = without_gates(check(dir.path(), &no_waivers(), &[]).expect("check").drift);
+    assert_eq!(drift.len(), 1, "{drift:?}");
+    assert_eq!(drift[0].location, "mise.toml");
+    assert!(drift[0].message.contains(".mise.toml"), "{drift:?}");
 }
 
 #[test]
@@ -729,4 +742,34 @@ fn quotes_and_backslashes_are_escaped_and_split_as_one_segment() {
     assert_eq!(compare::key_segments(&path), ["x", "\"tools.x\\\".extra\"", "y"]);
     let path = format!("x.{}.y", compare::key_segment("end\\"));
     assert_eq!(compare::key_segments(&path), ["x", "\"end\\\\\"", "y"]);
+}
+
+#[test]
+fn the_release_gate_is_out_of_the_plain_check_and_its_waiver_out_of_scope() {
+    let dir = workspace();
+    scaffold(dir.path(), false).expect("scaffold");
+    let text = read(&dir, ".ops.toml");
+    assert!(!text.contains("foundation-release"), "{text}");
+    let waivers = IndexMap::from([(
+        ".ops.toml:commands.foundation-release".to_owned(),
+        "no release config".to_owned(),
+    )]);
+    let report = check(dir.path(), &waivers, &[]).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+    assert!(report.unused_waivers.is_empty(), "{:?}", report.unused_waivers);
+
+    let report = check_with_release(dir.path(), &no_waivers(), &[]).expect("check");
+    let gates: Vec<&str> = report
+        .drift
+        .iter()
+        .map(|d| d.location.as_str())
+        .filter(|l| gates::is_gate_location(l))
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            ".ops.toml:commands.foundation-release",
+            ".ops.toml:extend.qa.commands.foundation-release"
+        ]
+    );
 }

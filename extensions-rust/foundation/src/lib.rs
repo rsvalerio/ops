@@ -28,6 +28,8 @@
 
 mod ci;
 mod compare;
+mod gates;
+mod gitignore;
 mod release;
 mod service;
 
@@ -42,6 +44,8 @@ use toml::Value;
 
 pub use ci::CI_WORKFLOW;
 pub use compare::{Drift, Rule};
+pub use gates::GATES_TEMPLATE;
+pub use gitignore::GITIGNORE_TEMPLATE;
 pub use release::{
     has_release_config, scaffold_release, Workflow, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
 };
@@ -254,6 +258,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
     let lint_allow = ci::plan_lint_allow(root)?;
+    gates::plan(root, false)?;
     let mut written = Vec::new();
     for file in &FILES {
         let outcome =
@@ -267,6 +272,8 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         }
     }
     written.extend(ci::scaffold(root, force, lint_allow)?);
+    written.extend(gates::scaffold(root, force, false)?);
+    written.push(gitignore::scaffold(root)?);
     Ok(written)
 }
 
@@ -421,7 +428,9 @@ pub fn check(
 ) -> anyhow::Result<Report> {
     let drift = gate_drift(root, workspaces)?;
     Ok(apply_waivers(drift, waivers, |key| {
-        !release::is_release_location(key) && !service::is_service_location(key)
+        !release::is_release_location(key)
+            && !service::is_service_location(key)
+            && !gates::is_release_location(key)
     }))
 }
 
@@ -439,6 +448,7 @@ pub fn check_with_release(
 ) -> anyhow::Result<Report> {
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
+    gates::check(root, true, &mut drift)?;
     Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
 }
 
@@ -458,6 +468,7 @@ pub fn check_with_service(
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
     drift.extend(service::collect(root)?);
+    gates::check(root, true, &mut drift)?;
     Ok(apply_waivers(drift, waivers, |_| true))
 }
 
@@ -491,6 +502,7 @@ fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> 
         check_file(root, file, &mut drift)?;
     }
     ci::check(root, &mut drift)?;
+    gates::check(root, false, &mut drift)?;
     check_lints(&manifest, &mut drift)?;
     for member in &manifest.members {
         check_member_opt_in(root, member, &mut drift)?;

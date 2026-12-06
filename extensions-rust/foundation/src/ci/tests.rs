@@ -49,14 +49,17 @@ fn the_template_calls_rust_ci_and_matches_the_wrapper_shape() {
 fn scaffold_writes_ci_and_the_allow_entry_then_keeps_them() {
     let dir = project();
     let written = scaffold(dir.path(), false).expect("scaffold");
-    let tail: Vec<(&str, &Outcome)> =
-        written.iter().rev().take(2).rev().map(|w| (w.target.as_str(), &w.outcome)).collect();
+    let tail: Vec<(&str, &Outcome)> = written
+        .iter()
+        .filter(|w| w.target == CI_WORKFLOW.path || w.target == LINT_ALLOW_LOCATION)
+        .map(|w| (w.target.as_str(), &w.outcome))
+        .collect();
     assert_eq!(
         tail,
         vec![(CI_WORKFLOW.path, &Outcome::Created), (LINT_ALLOW_LOCATION, &Outcome::Created)]
     );
     assert_eq!(read(&dir, CI_WORKFLOW.path), CI_WORKFLOW.template);
-    assert_eq!(read(&dir, ".ops.toml"), "[lint_actions]\nallow = [\"rsvalerio/forge/\"]\n");
+    assert!(read(&dir, ".ops.toml").starts_with("[lint_actions]\nallow = [\"rsvalerio/forge/\"]\n"));
     assert_eq!(drift_at(&dir), Vec::<String>::new());
 
     let again = scaffold(dir.path(), false).expect("second scaffold");
@@ -140,16 +143,14 @@ fn the_allow_entry_is_merged_and_an_existing_one_is_left_alone() {
     let dir = project();
     put(&dir, ".ops.toml", "# keep me\n[lint_actions]\nallow = [\"my-org/\"]\n");
     scaffold(dir.path(), false).expect("scaffold");
-    assert_eq!(
-        read(&dir, ".ops.toml"),
-        "# keep me\n[lint_actions]\nallow = [\"my-org/\", \"rsvalerio/forge/\"]\n"
-    );
+    assert!(read(&dir, ".ops.toml")
+        .starts_with("# keep me\n[lint_actions]\nallow = [\"my-org/\", \"rsvalerio/forge/\"]\n"));
 
     let dir = project();
     put(&dir, ".ops.toml", "[lint_actions]\nallow = [\"rsvalerio\"]\n");
     let written = scaffold(dir.path(), false).expect("scaffold");
     assert!(written.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{written:?}");
-    assert_eq!(read(&dir, ".ops.toml"), "[lint_actions]\nallow = [\"rsvalerio\"]\n");
+    assert!(read(&dir, ".ops.toml").starts_with("[lint_actions]\nallow = [\"rsvalerio\"]\n"));
 }
 
 #[test]

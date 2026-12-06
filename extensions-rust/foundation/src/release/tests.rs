@@ -82,12 +82,15 @@ fn scaffold_then_check_is_clean() {
             (".github/workflows/publish-deb-dist.yml", &Outcome::Created),
             ("Cargo.toml:profile.dist", &Outcome::Added),
             (".ops.toml:lint_actions.allow", &Outcome::Created),
+            (".ops.toml:commands.foundation-release", &Outcome::Added),
+            (".ops.toml:extend.qa.commands", &Outcome::Added),
         ]
     );
-    let drift = collect(dir.path(), true).expect("check");
+    let mut drift = collect(dir.path(), true).expect("check");
+    crate::gates::check(dir.path(), true, &mut drift).expect("gates");
     assert!(drift.is_empty(), "{drift:?}");
     assert!(read(&dir, MANIFEST).starts_with(PACKAGE), "existing content kept");
-    assert_eq!(read(&dir, OPS_TOML), "[lint_actions]\nallow = [\"rsvalerio/forge/\"]\n");
+    assert!(read(&dir, OPS_TOML).starts_with("[lint_actions]\nallow = [\"rsvalerio/forge/\"]\n"));
 }
 
 #[test]
@@ -111,8 +114,8 @@ fn the_forge_allow_entry_is_merged_into_an_existing_ops_toml() {
         "# keep me\n[output]\ntheme = \"compact\"\n\n[lint_actions]\nallow = [\"my-org/\"]\n";
     put(&dir, OPS_TOML, existing);
     let written = scaffold_release(dir.path(), true).expect("scaffold --force");
-    let last = written.last().expect("written");
-    assert_eq!((last.target.as_str(), &last.outcome), (LINT_ALLOW_LOCATION, &Outcome::Added));
+    let allow = written.iter().find(|w| w.target == LINT_ALLOW_LOCATION).expect("allow entry");
+    assert_eq!(allow.outcome, Outcome::Added);
     let text = read(&dir, OPS_TOML);
     assert!(text.starts_with("# keep me\n[output]\ntheme = \"compact\"\n"), "{text}");
     assert!(text.contains("allow = [\"my-org/\", \"rsvalerio/forge/\"]"), "{text}");
@@ -128,7 +131,7 @@ fn an_entry_that_already_exempts_forge_is_left_alone() {
     put(&dir, OPS_TOML, "[lint_actions]\nallow = [\"rsvalerio\"]\n");
     let written = scaffold_release(dir.path(), false).expect("scaffold");
     assert!(written.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{written:?}");
-    assert_eq!(read(&dir, OPS_TOML), "[lint_actions]\nallow = [\"rsvalerio\"]\n");
+    assert!(read(&dir, OPS_TOML).starts_with("[lint_actions]\nallow = [\"rsvalerio\"]\n"));
 }
 
 #[test]
