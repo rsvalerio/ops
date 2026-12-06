@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.101.0](https://github.com/rsvalerio/ops/compare/a21bd53f987d20847ca137798b5ddee87ca1546d..v0.101.0) - 2026-12-06
+#### 🚀 Features
+- (**foundation**) scaffold and check the house gates in .ops.toml and the .gitignore baseline - ([96b4652](https://github.com/rsvalerio/ops/commit/96b46529aace05aa6809431f5b97476ba82c2c7b)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) allow the pedantic and nursery lints the house does not hold code to - ([e93c458](https://github.com/rsvalerio/ops/commit/e93c45812a718c984cfee44d1ebf012ceac74bb3)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**rust**) build public and private docs under -D warnings and run doc-ids in verify - ([531ad3c](https://github.com/rsvalerio/ops/commit/531ad3c51212cbd24217f191a576ead920538c45)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**sec**) leave workspace members out of the vulnerability scan - ([cf8a3f3](https://github.com/rsvalerio/ops/commit/cf8a3f3b8d4f40c390691d226a5b4f1ffa9db2a1)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**backlog**) propose defaults vs scaffold for valycheck's house gates (TASK-2918) - ([a21bd53](https://github.com/rsvalerio/ops/commit/a21bd53f987d20847ca137798b5ddee87ca1546d)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) close TASK-2918 - ([70e7607](https://github.com/rsvalerio/ops/commit/70e7607177449951e72e3120451284d989f2150d)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.100.0](https://github.com/rsvalerio/ops/compare/1a078425567ccaddaf5a67ffadfd7666e68074bb..v0.100.0) - 2026-12-06
 #### 🚀 Features
 - (**foundation**) ops init --rust --service writes the container image and the service .deb - ([1a07842](https://github.com/rsvalerio/ops/commit/1a078425567ccaddaf5a67ffadfd7666e68074bb)) - [@rsvalerio](https://github.com/rsvalerio)
