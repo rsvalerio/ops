@@ -43,6 +43,14 @@
 //!   (`--include-dev-deps`; Trivy supports it for npm, yarn and gradle), so
 //!   the gate covers build tooling and test runners too. `--no-dev-deps`
 //!   opts out.
+//! - **Workspace members** are left out of the vulnerability scan
+//!   (`--pkg-relationships root,direct,indirect,unknown`): they are the
+//!   project's own unpublished packages, but Trivy matches them by name, so a
+//!   member sharing a name with an unrelated published crate or package would
+//!   be reported with that package's advisories. Dependencies stay fully
+//!   scanned. A `trivy.yaml` in the working directory, or `TRIVY_CONFIG` or
+//!   `TRIVY_PKG_RELATIONSHIPS` in the environment, is the repo's own choice,
+//!   and ops then passes nothing.
 //!
 //! # Exit code
 //!
@@ -621,6 +629,10 @@ fn trivy_argv(scan: Scan, root: &Path, opts: &TrivyOpts) -> Vec<String> {
     if scan == Scan::Vuln && opts.include_dev_deps {
         args.push("--include-dev-deps".to_string());
     }
+    if scan == Scan::Vuln && opts.skip_workspace_members {
+        args.push("--pkg-relationships".to_string());
+        args.push(PKG_RELATIONSHIPS.to_string());
+    }
     if let Some(ignore) = &opts.ignore_file {
         args.push("--ignorefile".to_string());
         args.push(ignore.to_string_lossy().into_owned());
@@ -643,6 +655,23 @@ struct TrivyOpts {
     ignore_file: Option<PathBuf>,
     /// Pass `--include-dev-deps` to the vulnerability scan.
     include_dev_deps: bool,
+    /// Pass [`PKG_RELATIONSHIPS`] to the vulnerability scan, from
+    /// [`repo_sets_relationships`].
+    skip_workspace_members: bool,
+}
+
+/// Every package relationship Trivy knows except `workspace`: the
+/// project's own members, matched by name against published packages they
+/// are not.
+const PKG_RELATIONSHIPS: &str = "root,direct,indirect,unknown";
+
+/// Whether the repo configures Trivy's relationships itself: a `trivy.yaml`
+/// in `cwd`, where Trivy looks for one, or either environment variable that
+/// would set them. A flag from ops would override that choice.
+fn repo_sets_relationships(cwd: &Path) -> bool {
+    cwd.join("trivy.yaml").exists()
+        || std::env::var_os("TRIVY_CONFIG").is_some()
+        || std::env::var_os("TRIVY_PKG_RELATIONSHIPS").is_some()
 }
 
 /// The `--skip-dirs` patterns for every scan: `**/<name>` for each
@@ -844,6 +873,10 @@ impl<'a> SecRun<'a> {
             },
             ignore_file: find_ignore_file(scan_root, toplevel),
             include_dev_deps: !overrides.no_dev_deps,
+            // Trivy reads `trivy.yaml` from its working directory, which is
+            // ours: the command sets none.
+            skip_workspace_members: !std::env::current_dir()
+                .is_ok_and(|cwd| repo_sets_relationships(&cwd)),
         };
         Self { plan, selected, scan_root, toplevel, outside, opts }
     }
@@ -865,6 +898,8 @@ fn write_dry_run(
         .context("failed to write skip-dir plan")?;
     write_ignore_file(w, opts, scan_root, *toplevel).context("failed to write ignore-file plan")?;
     write_dev_deps(w, opts.include_dev_deps).context("failed to write dev-deps plan")?;
+    write_workspace_members(w, opts.skip_workspace_members)
+        .context("failed to write workspace-members plan")?;
     if let Some(top) = toplevel {
         write_outside(w, top, outside).context("failed to write out-of-scope files")?;
     }
@@ -966,6 +1001,18 @@ fn write_dev_deps(w: &mut dyn std::io::Write, include: bool) -> std::io::Result<
         )
     } else {
         writeln!(w, "  dev dependencies: excluded (--no-dev-deps)")
+    }
+}
+
+fn write_workspace_members(w: &mut dyn std::io::Write, skip: bool) -> std::io::Result<()> {
+    if skip {
+        writeln!(
+            w,
+            "  workspace members: left out of the vulnerability scan \
+             (--pkg-relationships {PKG_RELATIONSHIPS})"
+        )
+    } else {
+        writeln!(w, "  workspace members: as trivy.yaml or the TRIVY_* environment sets them")
     }
 }
 
@@ -1788,8 +1835,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dry_run_output(dir.path(), &SecOverrides::default());
         assert!(out.contains("dev dependencies: included"), "{out}");
+        assert!(out.contains("workspace members: "), "{out}");
         let out =
             dry_run_output(dir.path(), &SecOverrides { no_dev_deps: true, ..Default::default() });
         assert!(out.contains("dev dependencies: excluded (--no-dev-deps)"), "{out}");
+    }
+
+    /// Workspace members are left out of the vulnerability scan only, and
+    /// only when the repo does not configure Trivy itself.
+    #[test]
+    fn workspace_members_are_left_out_of_the_vuln_scan_unless_configured() {
+        let on = TrivyOpts { skip_workspace_members: true, ..Default::default() };
+        for scan in Scan::ALL {
+            let argv = trivy_argv(*scan, Path::new("/proj"), &on);
+            let at = argv.iter().position(|a| a == "--pkg-relationships");
+            assert_eq!(at.is_some(), *scan == Scan::Vuln, "{scan:?}: {argv:?}");
+            if let Some(at) = at {
+                assert_eq!(argv[at + 1], "root,direct,indirect,unknown");
+                assert!(!argv[at + 1].contains("workspace"));
+            }
+        }
+        let argv = trivy_argv(Scan::Vuln, Path::new("/proj"), &TrivyOpts::default());
+        assert!(!argv.iter().any(|a| a == "--pkg-relationships"), "{argv:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let configured = repo_sets_relationships(dir.path());
+        std::fs::write(dir.path().join("trivy.yaml"), "pkg: {}\n").unwrap();
+        assert!(repo_sets_relationships(dir.path()));
+        // Unless the environment configures Trivy, an empty dir does not.
+        if std::env::var_os("TRIVY_CONFIG").is_none()
+            && std::env::var_os("TRIVY_PKG_RELATIONSHIPS").is_none()
+        {
+            assert!(!configured);
+        }
     }
 }

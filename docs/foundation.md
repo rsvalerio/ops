@@ -11,7 +11,8 @@ ops is the single source for the config every Rust repo starts from:
 | `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (0.77.0 or later, the first check-only `verify`), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
 | `Cargo.toml` | The lint policy: `[workspace.lints]` (or `[lints]` for a single package), plus `[lints] workspace = true` in every member |
 | `.github/workflows/ci.yml` | A wrapper around forge's `rust-ci.yml`: push and pull_request on `main` (ignoring `.backlog/**`), read-only permissions, a concurrency group that cancels superseded PR runs, and one `rust` job that runs `ops verify` and `ops qa` |
-| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge, and the [house gates](#house-gates-in-opstoml): `[cargo] locked = true`, the `release-lint`, `default-features` and `msrv-install` commands, and `[extend.qa]` entries running them |
+| `.gitignore` | Build output at any depth (`target/`), `.env` files, editor and OS debris, `*.profraw` and `/reports/`; only missing entries are appended, and nothing checks it |
 
 The templates are embedded in the ops binary (`extensions-rust/foundation/templates/`), so
 they update with ops releases. There is nothing to vendor or sync.
@@ -25,7 +26,10 @@ ops init --rust           # write whatever is missing
 ops init --rust --force   # replace the files and the lint table with the templates
 ```
 
-Without `--force`, an existing file or lint table is kept and reported as `kept`. With it,
+Without `--force`, an existing file or lint table is kept and reported as `kept`.
+`.gitignore` is the exception either way: the scaffold appends the template's entries it
+lacks under one comment and never removes a line (`cargo new` writes `/target`, which
+stays beside `target/`). With it,
 the six files and the root lint table are replaced. Member `[lints]` tables are only
 ever added: a member that already has one is left for the check to report.
 
@@ -77,7 +81,11 @@ The comparison is semantic, not textual. Each template is a baseline:
   `.ops.toml:commands.build.raw`, because CI runs the pin and fails on it. This is the
   same check as [`ops config check`](configuration.md#checking-a-config-against-an-ops-version).
 - Lint levels only need to be at least as strict: `deny` or `forbid` satisfies the
-  template's `warn`.
+  template's `warn`. The template also allows a few pedantic and nursery lints
+  (the four pedantic cast lints, `items_after_statements`, `missing_const_for_fn`,
+  `option_if_let_else`, `redundant_pub_crate`, `similar_names`), each with its
+  reason. `allow` is the floor, so leaving one out, or setting it to `warn`, is
+  never drift.
 - `unsafe_code` is policed. The template sets it to `warn`, so a repo with no
   mechanical unsafe policy is drift, while `deny` and `forbid` pass as stricter.
   Scope FFI exceptions with a local `#[allow(unsafe_code, reason = "..")]`, or
@@ -91,6 +99,39 @@ The comparison is semantic, not textual. Each template is a baseline:
   them, and is drift. Triggers, inputs and jobs the repo adds are its own. A repo
   that runs its gates some other way, or holds forge back, waives
   `.github/workflows/ci.yml` with its reason.
+
+## House gates in `.ops.toml`
+
+Three gates and one setting every repo of the house runs, but which are not Rust stack
+defaults: each costs something a Rust repo outside the foundation may not want.
+`ops init --rust` writes them into `.ops.toml`, from
+`extensions-rust/foundation/templates/ops-gates.toml`, with the reason for each as a
+comment:
+
+| Entry | What it does | Why it is not a stack default |
+|-------|--------------|-------------------------------|
+| `[cargo] locked = true` | Every cargo command runs with `--locked`, so a gate never re-resolves `Cargo.lock` | `--locked` fails without a `Cargo.lock`, which `cargo new` does not write: run `cargo generate-lockfile` and commit it |
+| `release-lint` | `cargo clippy --release`: the one gate that compiles `#[cfg(not(debug_assertions))]` arms | One more clippy pass |
+| `default-features` | Clippy of every member's lib and bins with default features and no dev targets, where every other leg uses `--all-features` and dev targets | One more clippy pass |
+| `msrv-install` | `ops msrv --install`: build on the `rust-version` toolchain, installing it first | Needs a `rust-version` in `Cargo.toml`, and downloads a toolchain |
+| `foundation-release` (`--release` only) | `ops init --rust --release --check` | Only a repo with the release config has it to check |
+
+Each command is added to `[extend.qa] commands`, so `ops qa` runs it. Existing
+entries are kept (`--force` rewrites a gate command's keys and a `locked = false`),
+and `[extend.qa] commands` is only ever added to: `test-ignored` and anything else
+the repo lists stay.
+
+The check reports each gate at its own location, so a repo that does not want one
+waives just that one:
+
+- `.ops.toml:cargo.locked` when it is missing or not `true`;
+- `.ops.toml:commands.<name>` when the command is missing, and
+  `.ops.toml:commands.<name>.program` or `.args` when it runs something else (its
+  `help` and `category` are the repo's own);
+- `.ops.toml:extend.qa.commands.<name>` when neither `[extend.qa] commands` nor a
+  redeclared `[commands.qa] commands` names it.
+
+`foundation-release` is checked only by `ops init --rust --release --check`.
 
 ## Compiler cache: sccache
 
@@ -149,7 +190,7 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 | `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
 | `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
 | `.github/workflows/publish-deb-dist.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
-| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`) |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`), and the `foundation-release` gate with its `[extend.qa]` entry (see [House gates](#house-gates-in-opstoml)) |
 
 ```bash
 ops init --rust --release           # write whatever is missing, foundation included

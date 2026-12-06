@@ -501,6 +501,7 @@ pub fn scaffold_release_for(
     // Planned before any write, so a `.ops.toml` the merge cannot handle
     // fails the scaffold with nothing written.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
+    crate::gates::plan(root, true)?;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
         let outcome = write_file(root, file.path, file.template, force)?;
@@ -519,6 +520,7 @@ pub fn scaffold_release_for(
         ops_core::config::write_ops_toml(&root.join(OPS_TOML), &doc)?;
         written.push(Written { target: LINT_ALLOW_LOCATION.to_owned(), outcome });
     }
+    written.extend(crate::gates::scaffold(root, force, true)?);
     Ok(written)
 }
 

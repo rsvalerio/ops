@@ -37,6 +37,32 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
 
+# Pedantic and nursery lints the policy does not hold code to, each with why.
+# Anything not listed here is on. `allow` is the floor, so the check never
+# reports one of these: leave it out, or set it to `warn`, to be held to it.
+#
+# `as_conversions`, set to warn below, is stricter than the pedantic cast
+# lints: every `as` is gone or allowed with a reason where it stands, and these
+# four would only flag those allowed sites a second time.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# A helper type or const is declared beside the statements that use it, mostly
+# in tests; hoisting it to the top of the function parts it from its one use.
+items_after_statements = "allow"
+# Nursery. `const` on a public fn is a promise to keep it const-evaluable; it
+# is made per function, not wherever the body happens to allow it today.
+missing_const_for_fn = "allow"
+# Nursery. Its `map_or_else` form of a `match` or `if let` reads worse and
+# cannot hold a `?` or an early return.
+option_if_let_else = "allow"
+# Nursery. Contradicts rustc's `unreachable_pub`: it would make every
+# crate-private item `pub`, so widening a module later would publish them.
+redundant_pub_crate = "allow"
+# Fires on the paired names tests use on purpose (`tx`/`rx`).
+similar_names = "allow"
+
 # Panics and silent wrap-around in production code. Test code opts out through
 # the `allow-*-in-tests` keys in clippy.toml. An exception belongs at the call
 # site, as `#[allow(clippy::x, reason = "...")]`, never as a blanket allow here.

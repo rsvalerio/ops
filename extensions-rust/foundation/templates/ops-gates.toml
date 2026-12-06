@@ -1,0 +1,54 @@
+# Pin every cargo gate to the committed Cargo.lock. Without `--locked` a
+# manifest edit or registry update silently re-resolves the lockfile mid-gate
+# and the build passes against versions nobody reviewed; with it the gate fails
+# instead. ops adds `--locked` to every cargo command that resolves the lockfile,
+# the rust stack defaults and the commands below alike.
+[cargo]
+locked = true
+
+# The stack's `verify` and `qa` both run cargo in the dev profile, so neither
+# ever compiles a `#[cfg(not(debug_assertions))]` arm. This leg is the one gate
+# that sees them, so it belongs in `qa`.
+[commands.release-lint]
+program = "cargo"
+args = ["clippy", "--release", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
+help = "Clippy the workspace in the release profile (-D warnings)"
+category = "Code Quality"
+
+# Every other cargo leg runs `--all-features` or builds dev targets. This leg
+# lints every member's lib and bins with default features and no dev targets,
+# so dev-dependency features stay out of resolution and a non-test call to a
+# test-only helper fails here.
+[commands.default-features]
+program = "cargo"
+args = ["clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"]
+help = "Clippy every member's lib and bins with default features and no dev targets"
+category = "Code Quality"
+
+# `ops msrv` on its own fails on a machine that lacks the MSRV toolchain, and
+# mise.toml's rust pin is the gate toolchain, not the MSRV. `--install` has
+# rustup install the toolchain `rust-version` names (minimal profile) before
+# building, so the qa leg needs no manual setup and the version stays declared
+# only in Cargo.toml (and clippy.toml's `msrv`, which `ops msrv` checks
+# against it).
+[commands.msrv-install]
+program = "ops"
+args = ["msrv", "--install"]
+help = "Install the rust-version toolchain if missing, then build the workspace on it"
+category = "Code Quality"
+
+# The foundation check plus the release config (cog.toml, dist-workspace.toml,
+# [profile.dist] and the forge wrapper workflows) against this ops version's
+# templates. A superset of the builtin `ops foundation`, so qa runs this one
+# in its place. The release config's static rules also run on their own as
+# `release-check`, the first step of the stack's `qa`.
+[commands.foundation-release]
+program = "ops"
+args = ["init", "--rust", "--release", "--check"]
+help = "Check the Rust foundation and the release config for drift (`ops init --rust --release --check`)"
+category = "Code Quality"
+
+# `qa` is the stack's full gate, extended rather than redeclared so it keeps
+# meaning what it means in every Rust repo.
+[extend.qa]
+commands = ["release-lint", "default-features", "msrv-install", "foundation-release"]

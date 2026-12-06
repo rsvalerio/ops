@@ -128,6 +128,13 @@ fn run_scaffold_to(
             }
         }
     }
+    if !root.join("Cargo.lock").exists() {
+        writeln!(
+            w,
+            "note     [cargo] locked = true runs cargo with --locked, which needs a Cargo.lock: \
+             run `cargo generate-lockfile` and commit it"
+        )?;
+    }
     let flags = scope.flags();
     writeln!(
         w,

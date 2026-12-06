@@ -28,10 +28,31 @@ aliases = ["lint"]
 help = "Lint with clippy"
 category = "Code Quality"
 
+# Two doc legs, both with rustdoc warnings denied. The public leg is what a
+# dependant's `cargo doc` renders: a public item linking a private one, or a
+# link that only resolves with private items present, warns there and nowhere
+# else. The private leg also checks the docs on private items. `parallel`
+# because `verify` runs `doc` in its parallel group, whose flag a composite
+# must match; cargo's build-directory lock still runs the legs one at a time.
 [commands.doc]
+commands = ["doc-public", "doc-private"]
+parallel = true
+fail_fast = true
+help = "Build public and private-items docs; any rustdoc warning fails"
+category = "Code Quality"
+
+[commands.doc-public]
+program = "cargo"
+args = ["doc", "--workspace", "--no-deps", "--all-features"]
+env = { RUSTDOCFLAGS = "-D warnings" }
+help = "Build public docs; any rustdoc warning fails"
+category = "Code Quality"
+
+[commands.doc-private]
 program = "cargo"
 args = ["doc", "--workspace", "--no-deps", "--document-private-items", "--all-features"]
-help = "Build docs; denied workspace lint fails on broken intra-doc links"
+env = { RUSTDOCFLAGS = "-D warnings" }
+help = "Build docs including private items; any rustdoc warning fails"
 category = "Code Quality"
 
 [commands.build]
@@ -90,29 +111,33 @@ category = "Build"
 #
 # `test-doc` is deliberately absent — it runs tests, which is `qa`'s job, so a
 # doctest that does not compile passes `verify` and fails in `qa`/CI.
+#
+# `doc-ids` (an ops builtin) fails on a task or review-rule id in a `///` or
+# `//!` comment, where it rots once the task closes. It needs no build and
+# runs in milliseconds.
 [commands.verify]
-commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc"]
+commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids"]
 aliases = ["verify-check"]
 parallel = true
 fail_fast = true
-help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc in parallel; fixes nothing in place"
+help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids in parallel; fixes nothing in place"
 category = "Code Quality"
 
 # `verify` with the rewriters. Staged: the steps that rewrite files run alone
 # and in order, then the readers run together:
 #
 #   fmt → trailing-whitespace → end-of-file-fixer
-#       → (clippy | build | check-json | check-yaml | doc)
+#       → (clippy | build | check-json | check-yaml | doc | doc-ids)
 #
 # `fmt` is exclusive above; the two text fixers are exclusive in their own
 # definitions (`ExecCommandSpec::ops_subcommand`). trailing-whitespace must
 # precede end-of-file-fixer: the EOF fixer strips only newlines, so running it
 # first leaves a double newline where a whitespace-only last line was.
 [commands.verify-fix]
-commands = ["fmt", "trailing-whitespace", "end-of-file-fixer", "clippy", "build", "check-json", "check-yaml", "doc"]
+commands = ["fmt", "trailing-whitespace", "end-of-file-fixer", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids"]
 parallel = true
 fail_fast = true
-help = "Run fmt, trailing-whitespace, end-of-file-fixer, then clippy, build, check-json, check-yaml, doc in parallel; rewrites files in place"
+help = "Run fmt, trailing-whitespace, end-of-file-fixer, then clippy, build, check-json, check-yaml, doc, doc-ids in parallel; rewrites files in place"
 category = "Code Quality"
 
 # `release-check` is the static check of cog.toml, dist-workspace.toml and the

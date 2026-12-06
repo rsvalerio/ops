@@ -1,0 +1,24 @@
+# Build artifacts
+# Any crate's too: running cargo or ops from inside crates/<crate> puts one there.
+target/
+
+# Environment
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Coverage
+*.profraw
+
+# Reports
+/reports/
