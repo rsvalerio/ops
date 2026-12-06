@@ -15,7 +15,7 @@
 //! records why.
 //!
 //! The release config (`cog.toml`, `dist-workspace.toml`, the dist profile
-//! and forge's wrapper workflows) is opt-in: [`scaffold_release`] writes it
+//! forge's wrapper workflows and the dist build setup) is opt-in: [`scaffold_release`] writes it
 //! (`ops init --rust --release`), [`check_with_release`] adds it to the
 //! check, and [`check_release`] runs only its static rules (`ops
 //! release-check`).
@@ -46,8 +46,10 @@ pub use ci::CI_WORKFLOW;
 pub use compare::{Drift, Rule};
 pub use gates::GATES_TEMPLATE;
 pub use gitignore::GITIGNORE_TEMPLATE;
+pub use release::dist_cli::{self, Generated, RELEASE_YML};
 pub use release::{
-    has_release_config, scaffold_release, Workflow, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
+    has_release_config, scaffold_release, Workflow, BUILD_SETUP, PROFILE_TEMPLATE, RELEASE_FILES,
+    WORKFLOWS,
 };
 pub use service::{scaffold_service, ServiceOptions, DEFAULT_PORT, GHCR_WORKFLOW};
 
@@ -438,6 +440,9 @@ pub fn check(
 /// templates and the static rules of [`check_release`]. Every waiver is in
 /// scope, so an unused one is reported whichever half it names.
 ///
+/// With `dist` set, release.yml is checked by running `<dist> plan`, which
+/// fails when the file is not what dist would generate ([`dist_cli`]).
+///
 /// # Errors
 ///
 /// As [`check`], and if a release file exists but cannot be read.
@@ -445,10 +450,12 @@ pub fn check_with_release(
     root: &Path,
     waivers: &IndexMap<String, String>,
     workspaces: &[String],
+    dist: Option<&str>,
 ) -> anyhow::Result<Report> {
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
     gates::check(root, true, &mut drift)?;
+    drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
 }
 
@@ -464,9 +471,11 @@ pub fn check_with_service(
     root: &Path,
     waivers: &IndexMap<String, String>,
     workspaces: &[String],
+    dist: Option<&str>,
 ) -> anyhow::Result<Report> {
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
+    drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     drift.extend(service::collect(root)?);
     gates::check(root, true, &mut drift)?;
     Ok(apply_waivers(drift, waivers, |_| true))

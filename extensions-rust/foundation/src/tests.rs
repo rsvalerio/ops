@@ -758,7 +758,7 @@ fn the_release_gate_is_out_of_the_plain_check_and_its_waiver_out_of_scope() {
     assert!(report.drift.is_empty(), "{:?}", report.drift);
     assert!(report.unused_waivers.is_empty(), "{:?}", report.unused_waivers);
 
-    let report = check_with_release(dir.path(), &no_waivers(), &[]).expect("check");
+    let report = check_with_release(dir.path(), &no_waivers(), &[], None).expect("check");
     let gates: Vec<&str> = report
         .drift
         .iter()

@@ -186,10 +186,12 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 | File | What it carries |
 |------|-----------------|
 | `cog.toml` | `from_latest_tag`, `ignore_merge_commits`, `tag_prefix = "v"`, `branch_whitelist = ["main"]`, `skip_ci`, the `cargo set-version {{version}}` pre-bump hook and empty `post_bump_hooks` |
-| `dist-workspace.toml` | `ci = "github"`, the shell installer, both linux-gnu targets, `.tar.gz` archives, `publish-jobs = ["./publish-deb-dist"]`, `allow-dirty = ["ci"]` and `dispatch-releases = true` |
+| `dist-workspace.toml` | `ci = "github"`, the shell installer, both linux-gnu targets, `.tar.gz` archives, `publish-jobs = ["./publish-deb-dist"]`, `dispatch-releases = true`, and the settings that make dist's `release.yml` need no hand edits: `github-build-setup`, `[dist.github-action-commits]` and `[dist.github-custom-job-permissions]` |
 | `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
 | `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
 | `.github/workflows/publish-deb-dist.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
+| `.github/dist-build-setup.yml` | The steps dist's `release.yml` runs before `dist build`: the workspace-pinned toolchain, and pipefail for dist's install step |
+| `.github/workflows/release.yml` | Not written by ops: the scaffold runs `dist generate --mode=ci` once the files above exist |
 | `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`), and the `foundation-release` gate with its `[extend.qa]` entry (see [House gates](#house-gates-in-opstoml)) |
 
 ```bash
@@ -198,8 +200,8 @@ ops init --rust --release --force   # replace them with the templates
 ops init --rust --release --check   # the foundation check plus the release config
 ```
 
-The `.deb` wrapper has the name forge's canonical `release.yml` calls it by: its
-`custom-publish-deb-dist` job runs `./.github/workflows/publish-deb-dist.yml`, which is
+The `.deb` wrapper has the name dist's `release.yml` calls it by: its
+`custom-publish-deb-dist` job runs `$/.github/workflows/publish-deb-dist.yml`, which is
 what dist generates for `publish-jobs = ["./publish-deb-dist"]`. `publish-deb.yml` is
 left for a repo's own package build. ops up to 0.98.1 wrote the wrapper as
 `publish-deb.yml` with `"./publish-deb"`, and the check does not accept that name: a
@@ -207,8 +209,51 @@ repo that still has it gets two drifts, one of which says to rename. Rename the 
 the `publish-jobs` entry, and the `custom-publish-deb` job in `release.yml` (its name,
 its `uses:` path, and its two mentions in `announce`).
 
-`release.yml` is not a template: generate it with `dist generate`, then harden it as
-[releasing.md](releasing.md) describes. The forge workflows are version-pinned, not
+### release.yml is plain dist output
+
+`release.yml` is exactly what `dist generate --mode=ci` writes, with no
+`allow-dirty = ["ci"]`, so `dist plan` fails whenever the file is not dist's output:
+a hand edit, or a `dist-workspace.toml` change without a regeneration. Everything a
+forge release needs from it is dist configuration (dist 0.34.0):
+
+| Need | Where it is configured |
+|------|------------------------|
+| Every action pinned to a commit SHA with a `# vX.Y.Z` comment | `[dist.github-action-commits]`: dist writes the value after `@`, comment included |
+| Each custom publish job grants its wrapper exactly what forge's workflow declares | `[dist.github-custom-job-permissions]` (`publish-deb-dist`: `contents: read`; `publish-ghcr`: `contents: read`, `packages: write`). dist's default, `id-token` and `packages` write, leaves `contents` at none and the call fails |
+| Builds use the workspace's `rust-version`, not the runner image's Rust | A step in `.github/dist-build-setup.yml` (`github-build-setup`) |
+| A failed dist download fails the build's "Install dist" step | A step in `.github/dist-build-setup.yml` that sets `SHELLOPTS=pipefail` for the job's later bash steps. Not yet proven on a GitHub runner; it goes once dist's step sets pipefail itself |
+
+Two things dist writes are accepted rather than configured. Its custom jobs call the
+wrapper as `uses: $/.github/workflows/<name>.yml`, GitHub's self-repository syntax,
+which `ops lint-actions` accepts like `./`. They also pass `secrets: inherit`, which
+dist offers no way to narrow; `ops lint-actions` accepts it only on such a `$/` call,
+where the secrets reach this repository's own wrapper, which forwards to forge only the
+secrets it names. No RUSTC_WRAPPER override is needed either: dist's runners do not load
+mise, so a wrapper set in `mise.toml` `[env]` never reaches them, and `ops
+release-check` fails on one set in `.cargo/config.toml`, which would.
+
+The scaffold runs `dist generate --mode=ci` when `release.yml` is missing, and under
+`--force`; when `dist` is not installed it says so and leaves the step to you. Change
+the workflow through `dist-workspace.toml` or `.github/dist-build-setup.yml`, then run
+`dist generate --mode=ci`. `ops init --rust --release --check` runs `dist plan`, and
+reports `release.yml` as drift when it fails or when `dist` is not installed.
+
+**Dependabot.** It cannot move the action pins, since they live in
+`dist-workspace.toml`, and a pull request that edits `release.yml` fails `dist
+plan`. Exclude the file from its `github-actions` updates:
+
+```yaml
+# .github/dependabot.yml
+  - package-ecosystem: github-actions
+    directory: /
+    exclude-paths:
+      - .github/workflows/release.yml
+```
+
+To move a pin, change its SHA and version comment in `[dist.github-action-commits]` and
+regenerate.
+
+The forge workflows are version-pinned, not
 SHA-pinned, so `ops lint-actions` needs `allow = ["rsvalerio/forge/"]` under
 `[lint_actions]` in `.ops.toml`. The scaffold adds that entry, creating `.ops.toml`
 when there is none, and otherwise only appends to the list: the rest of the file is kept,
@@ -219,8 +264,11 @@ The comparison differs from the foundation's in two ways. Arrays need only hold 
 template's items, so more targets, installers or publish jobs are the repo's own. And
 some keys are checked by the rules below rather than by value: the cog hooks by what
 they run, `cargo-dist-version` against mise's pin, and only `inherits` of
-`[profile.dist]`. A workflow passes when it calls the forge workflow its template
-calls.
+`[profile.dist]`. The action pins in `[dist.github-action-commits]` are the repo's own too.
+A wrapper workflow passes when it calls the forge workflow its template calls, and
+`.github/dist-build-setup.yml` when it exists, since its steps are the repo's to extend.
+`allow-dirty` holding `"ci"` is drift, because it stops `dist plan` checking
+`release.yml`.
 
 ### Static rules: `ops release-check`
 
@@ -234,6 +282,7 @@ a release that would fail only after the tag, and each message names the fix:
 | `dist-workspace.toml:dist.cargo-dist-version` | It differs from mise.toml's cargo-dist pin (a tool whose name or `[tool_alias]` target ends in `cargo-dist`) |
 | `cog.toml:post_bump_hooks` | A hook pushes; forge's bump publishes the commit and tag itself, and rejects such a `cog.toml` |
 | `Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the root package sets `publish = false`, and `dist = true` is missing, so dist finds nothing to release |
+| `.cargo/config.toml:build.rustc-wrapper` | `dist-workspace.toml` exists and `.cargo/config.toml` sets a rustc wrapper, which dist's release runners do not install; set it in `mise.toml` `[env]` instead |
 
 It is the first step of the Rust stack's default `qa` and `qa-next`, and passes with
 nothing to check in a repo with neither `cog.toml` nor `dist-workspace.toml`.
@@ -277,8 +326,9 @@ job or the `publish-jobs` entry.
 
 After the first release, make the ghcr.io package public once: GHCR creates it private
 (forge [docs/consuming.md, "publish-ghcr"](https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#publish-ghcr)).
-The release.yml job that calls the wrapper, `custom-publish-ghcr`, is in forge's
-canonical release.yml.
+dist generates the release.yml job that calls the wrapper, `custom-publish-ghcr`, from
+the `"./publish-ghcr"` entry the scaffold adds to `publish-jobs`; its permissions
+(`contents: read`, `packages: write`) come from `[dist.github-custom-job-permissions]`.
 
 ### Check: rules, not values
 

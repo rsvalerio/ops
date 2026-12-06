@@ -85,7 +85,10 @@ fn scaffold_writes_every_file_then_the_check_is_clean() {
     }
     assert!(drift(&dir).is_empty(), "{:?}", drift(&dir));
     crate::scaffold(dir.path(), false).expect("foundation");
-    let report = check_with_service(dir.path(), &IndexMap::new(), &[]).expect("check_with_service");
+    // What `dist generate --mode=ci` leaves behind.
+    std::fs::write(dir.path().join(crate::RELEASE_YML), "name: Release\n").expect("release.yml");
+    let report =
+        check_with_service(dir.path(), &IndexMap::new(), &[], None).expect("check_with_service");
     assert!(report.drift.is_empty(), "{:?}", report.drift);
 }
 
@@ -262,7 +265,7 @@ fn service_waivers_are_only_unused_to_the_service_check() {
     assert!(gate.unused_waivers.is_empty(), "{:?}", gate.unused_waivers);
     let release = check_release(dir.path(), &waivers).expect("release");
     assert!(release.unused_waivers.is_empty(), "{:?}", release.unused_waivers);
-    let service = check_with_service(dir.path(), &waivers, &[]).expect("service");
+    let service = check_with_service(dir.path(), &waivers, &[], None).expect("service");
     assert_eq!(service.unused_waivers.len(), 3, "{:?}", service.unused_waivers);
 }
 

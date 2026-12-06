@@ -1,0 +1,25 @@
+# Steps dist's release.yml runs in build-local-artifacts before `dist build`
+# (github-build-setup in dist-workspace.toml). Written by
+# `ops init --rust --release`; the steps are yours to extend. Regenerate
+# release.yml with `dist generate --mode=ci` after changing them.
+
+# Build with the toolchain the workspace pins (`rust-version` in Cargo.toml),
+# not the Rust the runner image ships, which drifts on the image's schedule.
+- name: Install the workspace-pinned Rust toolchain
+  shell: bash
+  run: |
+    set -euo pipefail
+    MSRV=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+    [[ -n $MSRV ]] || { echo "::error::could not read rust-version from Cargo.toml"; exit 1; }
+    rustup toolchain install "$MSRV" --profile minimal
+    rustup default "$MSRV"
+
+# dist's "Install dist" step runs `curl ... | sh` under the default bash,
+# which has no pipefail, so a failed download passes and the build fails later
+# with `dist: command not found`. bash enables the options SHELLOPTS names
+# when it starts, so later bash steps in this job run with pipefail.
+# UNPROVEN on a GitHub runner: checked with bash locally only. Remove this step
+# once dist gives that step pipefail itself.
+- name: Make later bash steps fail on a failed pipe
+  shell: bash
+  run: echo "SHELLOPTS=pipefail" >> "$GITHUB_ENV"
