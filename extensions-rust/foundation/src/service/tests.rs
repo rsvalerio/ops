@@ -1,0 +1,278 @@
+use super::*;
+use crate::{check, check_release, check_with_service, Outcome, FILES};
+use indexmap::IndexMap;
+
+const PACKAGE: &str = "[package]\nname = \"web-app\"\nversion = \"0.1.0\"\n\
+description = \"A web app\"\nauthors = [\"Ann <ann@example.com>\"]\n\
+license = \"Apache-2.0\"\nrepository = \"https://github.com/Acme/Web-App\"\n";
+
+/// What `ops init --rust` writes as ci.yml once it has the template: the
+/// `jobs:` table is last.
+const CI: &str =
+    "name: CI\non:\n  push:\n    branches: [main]\n\npermissions:\n  contents: read\n\n\
+jobs:\n  rust:\n    uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1\n";
+
+fn project(manifest: &str) -> tempfile::TempDir {
+    let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(crate::MANIFEST), manifest).expect("manifest");
+    put(&dir, CI_WORKFLOW, CI);
+    let mise = FILES.iter().find(|f| f.path == MISE).expect("mise template");
+    put(&dir, MISE, mise.template);
+    dir
+}
+
+fn put(dir: &tempfile::TempDir, rel: &str, text: &str) {
+    let path = dir.path().join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir");
+    }
+    std::fs::write(path, text).expect("write");
+}
+
+fn read(dir: &tempfile::TempDir, rel: &str) -> String {
+    std::fs::read_to_string(dir.path().join(rel)).expect("read")
+}
+
+fn scaffolded() -> tempfile::TempDir {
+    let dir = project(PACKAGE);
+    scaffold_service(dir.path(), false, ServiceOptions { port: 3001 }).expect("scaffold");
+    dir
+}
+
+fn drift(dir: &tempfile::TempDir) -> Vec<Drift> {
+    collect(dir.path()).expect("collect")
+}
+
+fn at<'a>(drift: &'a [Drift], location: &str) -> Vec<&'a str> {
+    drift.iter().filter(|d| d.location == location).map(|d| d.message.as_str()).collect()
+}
+
+#[test]
+fn the_dockerfile_template_builds_with_the_mise_rust_pin_from_digests() {
+    let dir = project(PACKAGE);
+    let mut out = Vec::new();
+    check_dockerfile(dir.path(), DOCKERFILE_TEMPLATE, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    assert!(GHCR_WORKFLOW.template.contains(&format!("uses: {}@v1", GHCR_WORKFLOW.calls)));
+}
+
+#[test]
+fn scaffold_writes_every_file_then_the_check_is_clean() {
+    let dir = project(PACKAGE);
+    let written =
+        scaffold_service(dir.path(), false, ServiceOptions { port: 3001 }).expect("scaffold");
+    let outcome =
+        |target: &str| written.iter().find(|w| w.target == target).map(|w| w.outcome.clone());
+    for target in [
+        DOCKERFILE,
+        DOCKERIGNORE,
+        DOCKER_WORKFLOW,
+        GHCR_WORKFLOW.path,
+        SPEC,
+        "packaging/deb/web-app.service",
+        "packaging/deb/web-app.env",
+        PUBLISH_DEB,
+    ] {
+        assert_eq!(outcome(target), Some(Outcome::Created), "{target}: {written:?}");
+    }
+    assert_eq!(outcome("dist-workspace.toml:dist.publish-jobs"), Some(Outcome::Added));
+    assert_eq!(outcome(DEB_JOB_LOCATION), Some(Outcome::Added));
+    for rel in [DOCKERFILE, DOCKER_WORKFLOW, GHCR_WORKFLOW.path, SPEC, CI_WORKFLOW, PUBLISH_DEB] {
+        let text = read(&dir, rel);
+        for leftover in ["__APP__", "__ENV__", "__PORT__", "# ops:"] {
+            assert!(!text.contains(leftover), "{rel} left {leftover}: {text}");
+        }
+    }
+    assert!(drift(&dir).is_empty(), "{:?}", drift(&dir));
+    crate::scaffold(dir.path(), false).expect("foundation");
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[]).expect("check_with_service");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+}
+
+#[test]
+fn a_second_scaffold_keeps_everything() {
+    let dir = scaffolded();
+    let ci = read(&dir, CI_WORKFLOW);
+    let written = scaffold_service(dir.path(), false, ServiceOptions::default()).expect("again");
+    let changed: Vec<_> = written.iter().filter(|w| w.outcome != Outcome::Kept).collect();
+    assert!(changed.is_empty(), "{changed:?}");
+    assert_eq!(read(&dir, CI_WORKFLOW), ci);
+}
+
+#[test]
+fn the_files_carry_the_name_port_and_settings_prefix() {
+    let dir = scaffolded();
+    let dockerfile = read(&dir, DOCKERFILE);
+    assert!(dockerfile.contains("cargo build --release --locked --bin web-app"), "{dockerfile}");
+    assert!(dockerfile.contains("WEB_APP_LISTEN=0.0.0.0:3001"), "{dockerfile}");
+    assert!(dockerfile.contains("/dev/tcp/127.0.0.1/3001"), "{dockerfile}");
+    let env = read(&dir, "packaging/deb/web-app.env");
+    assert!(env.contains("WEB_APP_LISTEN=127.0.0.1:3001\n"), "{env}");
+    assert!(env.contains("WEB_APP_DATA_DIR=/var/lib/web-app\n"), "{env}");
+    let unit = read(&dir, "packaging/deb/web-app.service");
+    assert!(unit.contains("Type=exec\nUser=web-app\n"), "{unit}");
+    assert!(unit.contains("EnvironmentFile=/etc/web-app/web-app.env\n"), "{unit}");
+    assert!(unit.contains("\nCapabilityBoundingSet=\n"), "{unit}");
+    let ghcr = read(&dir, GHCR_WORKFLOW.path);
+    assert!(ghcr.contains("      image: ghcr.io/acme/web-app\n"), "{ghcr}");
+    assert!(ghcr.contains("org.opencontainers.image.licenses=Apache-2.0\n"), "{ghcr}");
+    let spec = read(&dir, SPEC);
+    assert!(spec.contains("app: web-app\n"), "{spec}");
+    assert!(spec.contains("description: \"A web app\"\n"), "{spec}");
+    assert!(spec.contains("maintainer: \"Ann <ann@example.com>\"\n"), "{spec}");
+    assert!(spec.contains("homepage: \"https://github.com/Acme/Web-App\"\n"), "{spec}");
+    let ci = read(&dir, CI_WORKFLOW);
+    assert!(ci.starts_with(CI), "the existing jobs are kept: {ci}");
+    assert!(ci.contains("health-url: http://127.0.0.1:3001/healthz\n"), "{ci}");
+    assert!(ci.contains("--bin web-app\n"), "{ci}");
+    let deb = read(&dir, PUBLISH_DEB);
+    assert!(deb.contains("      spec: packaging/deb/package.yml\n"), "{deb}");
+    assert!(!deb.contains("description:"), "the spec holds the fields: {deb}");
+    let dist = read(&dir, DIST);
+    assert!(dist.contains(r#"publish-jobs = ["./publish-deb-dist", "./publish-ghcr"]"#), "{dist}");
+}
+
+#[test]
+fn a_single_bin_target_names_the_service() {
+    let dir = project(
+        "[package]\nname = \"web\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"webd\"\npath = \"src/main.rs\"\n",
+    );
+    scaffold_service(dir.path(), false, ServiceOptions::default()).expect("scaffold");
+    assert!(dir.path().join("packaging/deb/webd.service").is_file());
+    assert!(read(&dir, DOCKERFILE).contains("WEBD_LISTEN=0.0.0.0:8080"));
+    let spec = read(&dir, SPEC);
+    assert!(spec.contains("description: \"webd service\"\n"), "{spec}");
+    assert!(spec.contains("# maintainer: "), "{spec}");
+    assert_eq!(at(&drift(&dir), &format!("{SPEC}:maintainer")).len(), 1);
+    assert!(!read(&dir, GHCR_WORKFLOW.path).contains("      image: "), "forge's default image");
+}
+
+#[test]
+fn a_name_no_deb_can_carry_is_refused_before_anything_is_written() {
+    let dir = project("[package]\nname = \"Web_App\"\nversion = \"0.1.0\"\n");
+    let err = scaffold_service(dir.path(), false, ServiceOptions::default()).expect_err("name");
+    assert!(format!("{err:#}").contains("lowercase letters, digits and hyphens"), "{err:#}");
+    assert!(!dir.path().join(DOCKERFILE).exists());
+    assert!(!dir.path().join(DIST).exists());
+}
+
+#[test]
+fn a_ci_yml_the_job_cannot_be_appended_to_is_refused_before_anything_is_written() {
+    let dir = project(PACKAGE);
+    put(&dir, CI_WORKFLOW, &format!("{CI}\nenv:\n  X: y\n"));
+    let err = scaffold_service(dir.path(), false, ServiceOptions::default()).expect_err("ci");
+    assert!(format!("{err:#}").contains("add the job by hand"), "{err:#}");
+    assert!(!dir.path().join(DOCKERFILE).exists());
+}
+
+#[test]
+fn the_check_reports_a_rust_tag_other_than_the_mise_pin() {
+    let dir = scaffolded();
+    let text = read(&dir, DOCKERFILE).replace("FROM rust:1.100.0-", "FROM rust:1.99.0-");
+    put(&dir, DOCKERFILE, &text);
+    let drift = drift(&dir);
+    let messages = at(&drift, DOCKERFILE_RUST_LOCATION);
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains("rust:1.99.0-slim-trixie"), "{}", messages[0]);
+    assert!(messages[0].contains("pins rust 1.100.0"), "{}", messages[0]);
+}
+
+#[test]
+fn the_check_reports_a_base_image_without_a_digest_but_not_a_stage() {
+    let dir = scaffolded();
+    let text = read(&dir, DOCKERFILE);
+    let unpinned: String = text
+        .lines()
+        .map(|l| if l.starts_with("FROM debian") { "FROM debian:trixie-slim" } else { l })
+        .collect::<Vec<_>>()
+        .join("\n");
+    put(&dir, DOCKERFILE, &format!("{unpinned}\nFROM builder AS again\nFROM scratch\n"));
+    let drift = drift(&dir);
+    let messages = at(&drift, DOCKERFILE_DIGEST_LOCATION);
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains("`FROM debian:trixie-slim`"), "{}", messages[0]);
+}
+
+#[test]
+fn the_check_reports_missing_files_and_a_ghcr_wrapper_that_does_not_call_forge() {
+    let dir = scaffolded();
+    put(&dir, GHCR_WORKFLOW.path, "jobs:\n  image:\n    runs-on: ubuntu-latest\n");
+    std::fs::remove_file(dir.path().join(DOCKERIGNORE)).expect("rm");
+    let drift = drift(&dir);
+    let ghcr = at(&drift, GHCR_WORKFLOW.path);
+    assert_eq!(ghcr.len(), 1, "{drift:?}");
+    assert!(ghcr[0].contains("does not call forge's"), "{}", ghcr[0]);
+    assert!(ghcr[0].contains("--rust --service --force"), "{}", ghcr[0]);
+    assert_eq!(at(&drift, DOCKERIGNORE).len(), 1, "{drift:?}");
+}
+
+#[test]
+fn the_check_reports_a_release_that_does_not_publish_the_image() {
+    let dir = scaffolded();
+    let text = read(&dir, DIST).replace(r#", "./publish-ghcr""#, "");
+    put(&dir, DIST, &text);
+    assert_eq!(at(&drift(&dir), PUBLISH_JOB_LOCATION).len(), 1);
+}
+
+#[test]
+fn the_check_reports_a_wrapper_and_a_ci_job_that_do_not_use_the_spec() {
+    let dir = scaffolded();
+    let wrapper = read(&dir, PUBLISH_DEB)
+        .replace("spec: packaging/deb/package.yml", "description: \"A web app\"");
+    put(&dir, PUBLISH_DEB, &wrapper);
+    let ci = read(&dir, CI_WORKFLOW).replace("spec: packaging/deb/package.yml", "app: web-app");
+    put(&dir, CI_WORKFLOW, &ci);
+    let drift = drift(&dir);
+    assert_eq!(at(&drift, SPEC_LOCATION).len(), 1, "{drift:?}");
+    let job = at(&drift, DEB_JOB_LOCATION);
+    assert_eq!(job.len(), 1, "{drift:?}");
+    assert!(job[0].contains("`spec: packaging/deb/package.yml`"), "{}", job[0]);
+    assert!(!job[0].contains("deb-from-dist"), "{}", job[0]);
+}
+
+#[test]
+fn the_check_reports_a_ci_yml_without_the_smoke_test() {
+    let dir = scaffolded();
+    put(&dir, CI_WORKFLOW, CI);
+    let job = at(&drift(&dir), DEB_JOB_LOCATION).join("\n");
+    assert!(job.contains("deb-from-dist to build the package"), "{job}");
+    assert!(job.contains("deb-service-smoke to install and start it"), "{job}");
+}
+
+#[test]
+fn a_capability_the_service_adds_is_not_drift() {
+    let dir = scaffolded();
+    let unit = read(&dir, "packaging/deb/web-app.service").replace(
+        "CapabilityBoundingSet=\n",
+        "AmbientCapabilities=CAP_NET_RAW\nCapabilityBoundingSet=CAP_NET_RAW\n",
+    );
+    put(&dir, "packaging/deb/web-app.service", &unit);
+    assert!(drift(&dir).is_empty(), "{:?}", drift(&dir));
+}
+
+#[test]
+fn service_waivers_are_only_unused_to_the_service_check() {
+    let dir = scaffolded();
+    let waivers = IndexMap::from([
+        (DOCKERFILE_RUST_LOCATION.to_owned(), "r".to_owned()),
+        (SPEC_LOCATION.to_owned(), "s".to_owned()),
+        (DEB_JOB_LOCATION.to_owned(), "d".to_owned()),
+    ]);
+    let gate = check(dir.path(), &waivers, &[]).expect("check");
+    assert!(gate.unused_waivers.is_empty(), "{:?}", gate.unused_waivers);
+    let release = check_release(dir.path(), &waivers).expect("release");
+    assert!(release.unused_waivers.is_empty(), "{:?}", release.unused_waivers);
+    let service = check_with_service(dir.path(), &waivers, &[]).expect("service");
+    assert_eq!(service.unused_waivers.len(), 3, "{:?}", service.unused_waivers);
+}
+
+#[test]
+fn image_references_split_into_tag_and_name() {
+    assert_eq!(image_tag("rust:1.100.0-slim@sha256:ab"), Some("1.100.0-slim"));
+    assert_eq!(image_tag("localhost:5000/rust:1.9"), Some("1.9"));
+    assert_eq!(image_tag("localhost:5000/rust"), None);
+    assert!(is_rust_image("docker.io/library/rust:1.100.0"));
+    assert!(!is_rust_image("rustlang/other:1"));
+    assert_eq!(ghcr_image("https://github.com/Acme/App.git"), Some("ghcr.io/acme/app".into()));
+    assert_eq!(ghcr_image("https://gitlab.com/acme/app"), None);
+}
