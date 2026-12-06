@@ -9,10 +9,15 @@
 //!   `# vX.Y.Z` comment naming the version. A tag is repointable by its
 //!   maintainer, or by anyone who compromises the upstream repo, with no
 //!   visible change here; the comment keeps the pin reviewable. Local
-//!   references (`./…`) and prefixes allow-listed under `[lint_actions]
+//!   references (`./…`, and GitHub's self-repository `$/…`) and prefixes allow-listed under `[lint_actions]
 //!   allow` in `.ops.toml` or with `--allow` are exempt; `docker://` images must carry a
 //!   `@sha256:` digest.
-//! - no job forwards every repository secret with `secrets: inherit`.
+//! - no job forwards every repository secret with `secrets: inherit`, except
+//!   a job that calls a workflow of this repository at the caller's own
+//!   commit with `uses: $/…`. dist's generated release.yml writes its custom
+//!   publish jobs that way and cannot be told otherwise; the secrets stay in
+//!   this repository's own code, which forwards to anything else only what
+//!   it names.
 //!
 //! The scan is line-based, like the grep guard it replaces: a `uses:` key
 //! written inside a `run: |` block would be read as a reference too.
@@ -82,7 +87,7 @@ pub fn run_lint_actions(root: &Path, allow: &[String]) -> anyhow::Result<ExitCod
     if count == 0 {
         writeln!(
             out,
-            "{} workflow/action file(s): every action is SHA-pinned and no job uses `secrets: inherit`",
+            "{} workflow/action file(s): every action is SHA-pinned and no job uses `secrets: inherit` outside a same-repo `$/` call",
             files.len()
         )?;
         Ok(ExitCode::SUCCESS)
@@ -167,13 +172,14 @@ fn is_real(path: &Path, kind: fn(&std::fs::FileType) -> bool) -> anyhow::Result<
 /// Every violation in one workflow's or action manifest's text.
 fn lint(text: &str, allow: &[String]) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().copied().enumerate() {
         let problem = uses_value(line)
             .and_then(|(value, rest)| uses_problem(value, rest, allow))
             .or_else(|| {
-                is_secrets_inherit(line).then(|| {
+                (is_secrets_inherit(line) && !calls_own_workflow(&lines, index)).then(|| {
                     "`secrets: inherit` forwards every repository secret; pass only the secrets \
-                 the called workflow declares"
+                 the called workflow declares (inherit is accepted only on a `uses: $/…` call)"
                         .to_owned()
                 })
             });
@@ -207,7 +213,9 @@ fn uses_problem(value: &str, rest: &str, allow: &[String]) -> Option<String> {
     if value.is_empty() {
         return Some("`uses:` has no reference on the same line".to_owned());
     }
-    if value.starts_with("./") || allow.iter().any(|p| LintActionsSection::prefix_allows(p, value))
+    if value.starts_with("./")
+        || value.starts_with("$/")
+        || allow.iter().any(|p| LintActionsSection::prefix_allows(p, value))
     {
         return None;
     }
@@ -231,6 +239,28 @@ fn uses_problem(value: &str, rest: &str, allow: &[String]) -> Option<String> {
         ));
     }
     None
+}
+
+/// Whether the job whose `secrets:` key is on line `at` calls a workflow of
+/// this repository with GitHub's self-repository syntax: a `uses: $/…` key at
+/// the same indentation in the same block. `./…` is not enough, because it
+/// names whatever is at that path on the runner.
+fn calls_own_workflow(lines: &[&str], at: usize) -> bool {
+    let indent = |l: &str| l.len().saturating_sub(l.trim_start().len());
+    let Some(own) = lines.get(at).map(|l| indent(l)) else {
+        return false;
+    };
+    let in_block = |l: &&&str| {
+        let body = l.trim_start();
+        body.is_empty() || body.starts_with('#') || indent(l) >= own
+    };
+    let before = lines.get(..at).unwrap_or_default().iter().rev().take_while(in_block);
+    let after = lines.get(at.saturating_add(1)..).unwrap_or_default().iter().take_while(in_block);
+    before
+        .chain(after)
+        .filter(|l| indent(l) == own && l.trim_start().starts_with("uses:"))
+        .filter_map(|l| uses_value(l))
+        .any(|(value, _)| value.starts_with("$/"))
 }
 
 /// `secrets: inherit`, ignoring quotes and a trailing comment.
@@ -299,6 +329,36 @@ mod tests {
             lines(text, &["me/forge/"])
         );
         assert_eq!(lines(text, &[]), [2]);
+    }
+
+    #[test]
+    fn self_repository_refs_are_exempt() {
+        let text =
+            "    uses: $/.github/workflows/publish-deb-dist.yml\n  - uses: $/.github/actions/x\n";
+        assert!(lines(text, &[]).is_empty(), "{:?}", lines(text, &[]));
+    }
+
+    /// dist's generated release.yml, which cannot be told to name its secrets.
+    #[test]
+    fn secrets_inherit_is_accepted_only_on_a_self_repository_call() {
+        let job = |uses: &str| {
+            format!(
+                "jobs:\n  custom-publish-deb-dist:\n    needs:\n      - host\n    uses: {uses}\n    \
+                 with:\n      plan: x\n    secrets: inherit\n    # note\n    permissions:\n      \
+                 \"contents\": \"read\"\n  announce:\n    runs-on: ubuntu\n"
+            )
+        };
+        let none: [usize; 0] = [];
+        assert_eq!(lines(&job("$/.github/workflows/publish-deb-dist.yml"), &[]), none);
+        assert_eq!(lines(&job("./.github/workflows/publish-deb-dist.yml"), &[]), [8]);
+        assert_eq!(lines(&job("me/forge/.github/workflows/x.yml@v1"), &["me/forge/"]), [8]);
+        // A $/ call in another job does not cover this one.
+        let text = "jobs:\n  a:\n    uses: $/.github/workflows/a.yml\n  b:\n    runs-on: x\n    secrets: inherit\n";
+        assert_eq!(lines(text, &[]), [6]);
+        // Nor does a $/ step inside the job.
+        let text =
+            "jobs:\n  a:\n    steps:\n      - uses: $/.github/actions/x\n    secrets: inherit\n";
+        assert_eq!(lines(text, &[]), [5]);
     }
 
     #[test]
