@@ -4,7 +4,7 @@ title: 'ops init --rust --release configures dist so release.yml is plain dist g
 status: In Progress
 assignee: []
 created_date: '2026-12-06 09:42'
-updated_date: '2026-12-06 11:04'
+updated_date: '2026-12-06 11:15'
 labels:
   - foundation
   - scaffold
@@ -38,7 +38,7 @@ Reference: valycorp/valycheck `.github/workflows/release.yml`; forge docs/consum
 - [x] #3 ops release-check flags build.rustc-wrapper in .cargo/config.toml when dist-workspace.toml exists
 - [x] #4 ops lint-actions accepts uses: $/... and accepts secrets: inherit only on a same-repo $/ call
 - [x] #5 docs/foundation.md documents the generated release.yml and the Dependabot guidance (exclude release.yml; pins move in dist-workspace.toml)
-- [ ] #6 Upstream: a cargo-dist PR for pipefail on the build-local Install dist step, and a #2282 comment proposing github-custom-job-secrets, both linked here
+- [x] #6 Upstream: a cargo-dist PR for pipefail on the build-local Install dist step, and a #2282 comment proposing github-custom-job-secrets, both linked here
 
 <!-- AC:END -->
 
@@ -85,5 +85,9 @@ Rework (2026-12-06, user-approved via t44): release.yml is now plain `dist gener
 - **ops's own config.** Its release.yml and dist-workspace.toml are unchanged. .ops.toml [foundation.waivers] covers allow-dirty, github-build-setup, github-custom-job-permissions and the build-setup file until ops moves to plain dist output (separate task). ops_own_release_config_passes applies those waivers.
 - **Verified end to end.** Started from cargo new, with repository and rust-version set. `ops init --rust --release` with dist 0.34.0 on PATH (clean env, no mise) generated release.yml. --check, lint-actions and release-check all passed. A hand edit to release.yml became drift through dist plan.
 - **Docs.** foundation.md has a "release.yml is plain dist output" section with Dependabot guidance: exclude-paths for release.yml, and pins move in dist-workspace.toml.
+
+Upstream (2026-12-06):
+- cargo-dist PR https://github.com/axodotdev/cargo-dist/pull/2604. The build-local "Install dist" step gets shell: bash (-eo pipefail) on sh matrix entries; pwsh stays on Windows. It also updates 49 snapshots. Their integration tests pass locally with shellcheck off PATH; the remaining failure is the same one-off "dist build -aglobal" failure seen on main. Once it is released, drop the SHELLOPTS=pipefail step from dist-build-setup.yml.
+- #2282 comment proposing github-custom-job-secrets: https://github.com/axodotdev/cargo-dist/issues/2282#issuecomment-7456466516
 
 <!-- SECTION:NOTES:END -->
