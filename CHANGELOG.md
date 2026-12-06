@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.102.0](https://github.com/rsvalerio/ops/compare/d7d91daaed69ac695cc6f22c2bdb65ae574a9b35..v0.102.0) - 2026-12-06
+#### 🚀 Features
+- (**foundation**) scaffold dist config so release.yml is plain dist output - ([b50b57f](https://github.com/rsvalerio/ops/commit/b50b57ffaf5a59dd551d14bab5711bdee4657ab1)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**lint-actions**) accept $/ self-repository refs and secrets: inherit on them - ([d7d91da](https://github.com/rsvalerio/ops/commit/d7d91daaed69ac695cc6f22c2bdb65ae574a9b35)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**foundation**) the service release jobs come from dist generate - ([36f2de7](https://github.com/rsvalerio/ops/commit/36f2de77ec32e9fcde2cfe9f22cb2538fa904099)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) record TASK-2920 --service check after the #194 rebase - ([4181304](https://github.com/rsvalerio/ops/commit/4181304649f5002774def98fee5266ccd81ba9cf)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) link TASK-2920 upstream cargo-dist PR and #2282 comment - ([20f45ae](https://github.com/rsvalerio/ops/commit/20f45ae254aa6c76b762c296832d31ea84fa70e5)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.101.0](https://github.com/rsvalerio/ops/compare/a21bd53f987d20847ca137798b5ddee87ca1546d..v0.101.0) - 2026-12-06
 #### 🚀 Features
 - (**foundation**) scaffold and check the house gates in .ops.toml and the .gitignore baseline - ([96b4652](https://github.com/rsvalerio/ops/commit/96b46529aace05aa6809431f5b97476ba82c2c7b)) - [@rsvalerio](https://github.com/rsvalerio)
