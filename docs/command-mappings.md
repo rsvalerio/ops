@@ -20,14 +20,17 @@ Below, **exec** lines are `program` plus `args` from config. **Composite** comma
 | `clippy` | `cargo clippy --workspace --all-features --all-targets -- -D warnings` |
 | `lint` | alias → `clippy` |
 | `build` | `cargo build --workspace --all-features --all-targets` |
+| `doc` | composite: `doc-public`, `doc-private` (parallel, fail-fast) |
+| `doc-public` | `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D warnings` |
+| `doc-private` | `cargo doc --workspace --no-deps --document-private-items --all-features` with `RUSTDOCFLAGS=-D warnings` |
 | `test` | `cargo test --workspace --all-features` |
 | `test-doc` | `cargo test --workspace --all-features --doc` |
 | `test-ignored` | `cargo test --workspace --all-features -- --ignored` |
 | `next` | `cargo nextest run --workspace --all-features` |
 | `next-ignored` | `cargo nextest run --workspace --all-features --run-ignored ignored-only` |
 | `clean` | `cargo clean` |
-| `verify` (`verify-check`) | composite: `fmt-check`, `trailing-whitespace-check`, `end-of-file-fixer-check`, `clippy`, `build`, `check-json`, `check-yaml`, `doc` (parallel, fail-fast); fixes nothing in place |
-| `verify-fix` | composite: `fmt`, `trailing-whitespace`, `end-of-file-fixer`, `clippy`, `build`, `check-json`, `check-yaml`, `doc` (staged parallel, fail-fast); rewrites files in place |
+| `verify` (`verify-check`) | composite: `fmt-check`, `trailing-whitespace-check`, `end-of-file-fixer-check`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids` (parallel, fail-fast); fixes nothing in place |
+| `verify-fix` | composite: `fmt`, `trailing-whitespace`, `end-of-file-fixer`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids` (staged parallel, fail-fast); rewrites files in place |
 | `qa` | composite: `release-check`, `deps`, `test`, `test-doc`, `sec` (sequential, fail-fast) |
 | `qa-next` (`qax`) | composite: `release-check`, `deps`, `next`, `test-doc`, `sec` (sequential, fail-fast) |
 
@@ -66,6 +69,16 @@ See [Exclusive steps in a parallel group](configuration.md#exclusive-steps-in-a-
 **`check` is not in `verify`:** `build --all-targets` subsumes it and `clippy`
 type-checks independently, so including it compiled the workspace a third time
 under a third fingerprint. It remains available standalone.
+
+**`doc` has two legs, both under `-D warnings`:** `doc-public` renders what a
+dependant's `cargo doc` sees, so a public item linking a private one
+(`rustdoc::private_intra_doc_links`) fails there and nowhere else; `doc-private`
+also checks the docs on private items. Any rustdoc warning fails either leg. A
+repo with warnings it cannot clear yet redefines `[commands.doc]`.
+
+**`doc-ids` is in `verify`:** the builtin `ops doc-ids` fails on a task or
+code-review rule id (`TASK-12`, `SEC-13`) in a `///` or `//!` comment, where it
+rots once the task closes. It builds nothing and runs in milliseconds.
 
 **`test-doc` is not in `verify`:** doctests run in `qa` and `qa-next`, so nothing
 in `verify` compiles doc-comment code — `build --all-targets` and `clippy` skip

@@ -8,6 +8,16 @@ theme = "compact"
 [lint_actions]
 allow = ["rsvalerio/forge/"]
 
+# The rust stack's `doc` builds public and private-items docs under
+# `RUSTDOCFLAGS=-D warnings`. This workspace still has private intra-doc
+# links outside the crates `public-docs` and `missing-docs` hold to that, so
+# it keeps the single private-items build until they are cleared.
+[commands.doc]
+program = "cargo"
+args = ["doc", "--workspace", "--no-deps", "--document-private-items", "--all-features"]
+help = "Build docs including private items"
+category = "Code Quality"
+
 [commands.install]
 program = "cargo"
 args = ["install", "--path", "crates/cli", "--force", "--all-features"]
