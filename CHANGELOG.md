@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.100.0](https://github.com/rsvalerio/ops/compare/1a078425567ccaddaf5a67ffadfd7666e68074bb..v0.100.0) - 2026-12-06
+#### 🚀 Features
+- (**foundation**) ops init --rust --service writes the container image and the service .deb - ([1a07842](https://github.com/rsvalerio/ops/commit/1a078425567ccaddaf5a67ffadfd7666e68074bb)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🧪 Testing
+- (**foundation**) scaffold the service on top of the ci.yml ops init --rust writes - ([22c15ac](https://github.com/rsvalerio/ops/commit/22c15ac37c3db3604d4a5ff228fc45e6c17efb3d)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) TASK-2921 done, TASK-2922 in progress - ([421f25a](https://github.com/rsvalerio/ops/commit/421f25a752cc484490b191024682e7dc6af42cae)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.99.0](https://github.com/rsvalerio/ops/compare/5748401696e5c618c8d0622930e81ba6c90710ed..v0.99.0) - 2026-12-06
 #### 🚀 Features
 - (**foundation**) require ci.yml to call forge rust-ci at @v1 - ([ad277c5](https://github.com/rsvalerio/ops/commit/ad277c5347cce116a12649adf5a5bda4c6952d39)) - [@rsvalerio](https://github.com/rsvalerio)
