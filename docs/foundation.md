@@ -200,8 +200,8 @@ ops init --rust --release --force   # replace them with the templates
 ops init --rust --release --check   # the foundation check plus the release config
 ```
 
-The `.deb` wrapper has the name forge's canonical `release.yml` calls it by: its
-`custom-publish-deb-dist` job runs `./.github/workflows/publish-deb-dist.yml`, which is
+The `.deb` wrapper has the name dist's `release.yml` calls it by: its
+`custom-publish-deb-dist` job runs `$/.github/workflows/publish-deb-dist.yml`, which is
 what dist generates for `publish-jobs = ["./publish-deb-dist"]`. `publish-deb.yml` is
 left for a repo's own package build. ops up to 0.98.1 wrote the wrapper as
 `publish-deb.yml` with `"./publish-deb"`, and the check does not accept that name: a
@@ -326,8 +326,9 @@ job or the `publish-jobs` entry.
 
 After the first release, make the ghcr.io package public once: GHCR creates it private
 (forge [docs/consuming.md, "publish-ghcr"](https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#publish-ghcr)).
-The release.yml job that calls the wrapper, `custom-publish-ghcr`, is in forge's
-canonical release.yml.
+dist generates the release.yml job that calls the wrapper, `custom-publish-ghcr`, from
+the `"./publish-ghcr"` entry the scaffold adds to `publish-jobs`; its permissions
+(`contents: read`, `packages: write`) come from `[dist.github-custom-job-permissions]`.
 
 ### Check: rules, not values
 
