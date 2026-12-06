@@ -1,0 +1,53 @@
+# Written by `ops init --rust --service` and installed by the .deb
+# (packaging/deb/package.yml). The unit is yours: add what the service needs,
+# such as a capability, and the check does not call it drift.
+[Unit]
+Description=__APP__
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=__APP__
+Group=__APP__
+EnvironmentFile=/etc/__APP__/__APP__.env
+ExecStart=/usr/bin/__APP__
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=__APP__
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/__APP__
+UMask=0027
+
+# No capabilities. A service that needs one names it in both lines, e.g.
+#   AmbientCapabilities=CAP_NET_RAW
+#   CapabilityBoundingSet=CAP_NET_RAW
+CapabilityBoundingSet=
+
+# Sandboxing: the service listens on a socket, makes outbound connections and
+# writes only its state directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

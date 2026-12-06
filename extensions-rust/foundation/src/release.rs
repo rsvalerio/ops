@@ -27,6 +27,7 @@ const CARGO_CONFIG: &str = ".cargo/config.toml";
 const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_LOCATION: &str = "Cargo.toml:package.metadata.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
+const SCAFFOLD_FLAGS: &str = "--rust --release";
 const OPS_TOML: &str = ".ops.toml";
 pub const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
 
@@ -97,6 +98,9 @@ pub fn has_release_config(root: &Path) -> bool {
 /// Whether a waiver key names a release location, so the gate check and the
 /// release check each report only their own waivers as unused.
 pub fn is_release_location(key: &str) -> bool {
+    if crate::service::is_service_location(key) {
+        return false;
+    }
     let (file, rest) = split_location(key);
     if file == COG
         || file == DIST
@@ -114,7 +118,7 @@ pub fn is_release_location(key: &str) -> bool {
 }
 
 /// A release file as read from the repo.
-enum Loaded {
+pub enum Loaded {
     Missing,
     /// Present but not TOML; the parse failure is already drift.
     Broken,
@@ -122,7 +126,7 @@ enum Loaded {
 }
 
 impl Loaded {
-    const fn value(&self) -> Option<&Value> {
+    pub const fn value(&self) -> Option<&Value> {
         match self {
             Self::Parsed(v) => Some(v),
             Self::Missing | Self::Broken => None,
@@ -134,7 +138,7 @@ impl Loaded {
     }
 }
 
-fn load(root: &Path, rel: &str, out: &mut Vec<Drift>) -> anyhow::Result<Loaded> {
+pub fn load(root: &Path, rel: &str, out: &mut Vec<Drift>) -> anyhow::Result<Loaded> {
     let text = match std::fs::read_to_string(root.join(rel)) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Loaded::Missing),
@@ -149,7 +153,7 @@ fn load(root: &Path, rel: &str, out: &mut Vec<Drift>) -> anyhow::Result<Loaded> 
     }
 }
 
-fn read_manifest(root: &Path) -> anyhow::Result<(String, Value)> {
+pub fn read_manifest(root: &Path) -> anyhow::Result<(String, Value)> {
     let path = root.join(MANIFEST);
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!("reading {} (run from the root of a Rust project)", path.display())
@@ -179,7 +183,7 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
             check_set_version_hook(cog, &mut out);
         }
         for workflow in &WORKFLOWS {
-            check_workflow(root, workflow, &mut out)?;
+            check_workflow(root, workflow, SCAFFOLD_FLAGS, &mut out)?;
         }
     }
     if let Some(cog) = cog.value() {
@@ -330,7 +334,7 @@ fn check_dist_profile(manifest: &Value, out: &mut Vec<Drift>) -> anyhow::Result<
 
 /// A field of the root `[package]`, following `field.workspace = true` to
 /// `[workspace.package]`.
-fn package_field<'a>(manifest: &'a Value, key: &str) -> Option<&'a Value> {
+pub fn package_field<'a>(manifest: &'a Value, key: &str) -> Option<&'a Value> {
     let value = manifest.get("package")?.get(key)?;
     if value.get("workspace").and_then(Value::as_bool) == Some(true) {
         return manifest.get("workspace")?.get("package")?.get(key);
@@ -352,7 +356,7 @@ fn dist_opted_in(manifest: &Value) -> bool {
         == Some(true)
 }
 
-fn get_value<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+pub fn get_value<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(value, |v, key| v.get(key))
 }
 
@@ -426,13 +430,13 @@ pub fn calls_workflow(text: &str, calls: &str) -> bool {
 /// The message for a wrapper that is not at its path: a rename when the
 /// wrapper an earlier ops wrote is still at its old path, the scaffold
 /// otherwise. An old path that holds something else is the repo's own file.
-fn missing_workflow(root: &Path, workflow: &Workflow) -> String {
+fn missing_workflow(root: &Path, workflow: &Workflow, flags: &str) -> String {
     let old = workflow.formerly.filter(|old| {
         std::fs::read_to_string(root.join(old))
             .is_ok_and(|text| calls_workflow(&text, workflow.calls))
     });
     old.map_or_else(
-        || format!("missing; {SCAFFOLD_HINT}"),
+        || format!("missing; `ops init {flags}` writes it"),
         |old| {
             format!(
                 "missing: forge's release.yml calls the wrapper at this path, and it is still \
@@ -442,11 +446,17 @@ fn missing_workflow(root: &Path, workflow: &Workflow) -> String {
     )
 }
 
-fn check_workflow(root: &Path, workflow: &Workflow, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+/// `flags` are the `ops init` flags that write `workflow`, for the hint.
+pub fn check_workflow(
+    root: &Path,
+    workflow: &Workflow,
+    flags: &str,
+    out: &mut Vec<Drift>,
+) -> anyhow::Result<()> {
     let text = match std::fs::read_to_string(root.join(workflow.path)) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            out.push(Drift::new(workflow.path, missing_workflow(root, workflow)));
+            out.push(Drift::new(workflow.path, missing_workflow(root, workflow, flags)));
             return Ok(());
         }
         Err(e) => return Err(e).with_context(|| format!("reading {}", workflow.path)),
@@ -455,7 +465,7 @@ fn check_workflow(root: &Path, workflow: &Workflow, out: &mut Vec<Drift>) -> any
         out.push(Drift::new(
             workflow.path,
             format!(
-                "does not call forge's {}; `ops init --rust --release --force` rewrites it",
+                "does not call forge's {}; `ops init {flags} --force` rewrites it",
                 workflow.calls
             ),
         ));
@@ -476,6 +486,17 @@ fn check_workflow(root: &Path, workflow: &Workflow, out: &mut Vec<Drift>) -> any
 /// `[lint_actions] allow` is not an array (both checked before anything is
 /// written), a directory on the way to a file is a symlink, or any write fails.
 pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
+    scaffold_release_for(root, force, false)
+}
+
+/// [`scaffold_release`], shaped for a service when `service` is set: the
+/// publish-deb wrapper reads `packaging/deb/package.yml` instead of
+/// carrying the package's fields, and `publish-jobs` gets the ghcr job.
+pub fn scaffold_release_for(
+    root: &Path,
+    force: bool,
+    service: bool,
+) -> anyhow::Result<Vec<Written>> {
     let (text, manifest) = read_manifest(root)?;
     // Planned before any write, so a `.ops.toml` the merge cannot handle
     // fails the scaffold with nothing written.
@@ -485,9 +506,12 @@ pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>
         let outcome = write_file(root, file.path, file.template, force)?;
         written.push(Written { target: file.path.to_owned(), outcome });
     }
+    if service {
+        written.push(crate::service::scaffold_publish_job(root)?);
+    }
     for workflow in &WORKFLOWS {
         let outcome =
-            write_file(root, workflow.path, &render_workflow(workflow, &manifest), force)?;
+            write_file(root, workflow.path, &render_workflow(workflow, &manifest, service), force)?;
         written.push(Written { target: workflow.path.to_owned(), outcome });
     }
     written.extend(scaffold_manifest(root, &text, &manifest, force)?);
@@ -607,10 +631,13 @@ fn scaffold_manifest(
 
 /// The workflow's bytes: the publish-deb wrapper gets the package's
 /// description, maintainer and homepage from `Cargo.toml`, each only when
-/// it is declared there.
-fn render_workflow(workflow: &Workflow, manifest: &Value) -> String {
+/// it is declared there, or for a service the spec that holds them.
+fn render_workflow(workflow: &Workflow, manifest: &Value, service: bool) -> String {
     if !workflow.template.contains(DEB_METADATA_MARKER) {
         return workflow.template.to_owned();
+    }
+    if service {
+        return workflow.template.replacen(DEB_METADATA_MARKER, crate::service::SPEC_INPUT, 1);
     }
     let field = |key: &str| package_field(manifest, key).and_then(Value::as_str);
     let maintainer = package_field(manifest, "authors")
@@ -635,7 +662,7 @@ fn render_workflow(workflow: &Workflow, manifest: &Value) -> String {
 
 /// A YAML double-quoted scalar. Control characters are dropped so a value
 /// read from Cargo.toml cannot start a new line in the workflow.
-fn yaml_quoted(value: &str) -> String {
+pub fn yaml_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len().saturating_add(2));
     out.push('"');
     for c in value.chars().filter(|c| !c.is_control()) {

@@ -19,12 +19,17 @@
 //! (`ops init --rust --release`), [`check_with_release`] adds it to the
 //! check, and [`check_release`] runs only its static rules (`ops
 //! release-check`).
+//!
+//! The service config (the container image and the service `.deb`) builds
+//! on the release config: [`scaffold_service`] writes both (`ops init --rust
+//! --service`) and [`check_with_service`] checks all three.
 
 #![forbid(unsafe_code)]
 
 mod ci;
 mod compare;
 mod release;
+mod service;
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
@@ -40,6 +45,7 @@ pub use compare::{Drift, Rule};
 pub use release::{
     has_release_config, scaffold_release, Workflow, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
 };
+pub use service::{scaffold_service, ServiceOptions, DEFAULT_PORT, GHCR_WORKFLOW};
 
 /// A foundation config file written verbatim at a fixed repo-relative path.
 #[derive(Debug, Clone, Copy)]
@@ -414,7 +420,9 @@ pub fn check(
     workspaces: &[String],
 ) -> anyhow::Result<Report> {
     let drift = gate_drift(root, workspaces)?;
-    Ok(apply_waivers(drift, waivers, |key| !release::is_release_location(key)))
+    Ok(apply_waivers(drift, waivers, |key| {
+        !release::is_release_location(key) && !service::is_service_location(key)
+    }))
 }
 
 /// [`check`] plus the release config: the comparison with the release
@@ -431,6 +439,25 @@ pub fn check_with_release(
 ) -> anyhow::Result<Report> {
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
+    Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
+}
+
+/// [`check_with_release`] plus the service config: the container files and
+/// the service `.deb`, checked by the rules in `service`. Every waiver is in
+/// scope.
+///
+/// # Errors
+///
+/// As [`check_with_release`], and if a service file exists but cannot be
+/// read.
+pub fn check_with_service(
+    root: &Path,
+    waivers: &IndexMap<String, String>,
+    workspaces: &[String],
+) -> anyhow::Result<Report> {
+    let mut drift = gate_drift(root, workspaces)?;
+    drift.extend(release::collect(root, true)?);
+    drift.extend(service::collect(root)?);
     Ok(apply_waivers(drift, waivers, |_| true))
 }
 

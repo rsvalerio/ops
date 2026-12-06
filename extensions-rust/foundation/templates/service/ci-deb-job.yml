@@ -1,0 +1,50 @@
+
+  # Written by `ops init --rust --service`. The service package, built the way
+  # release.yml's publish-deb-dist builds it (forge's deb-from-dist, from
+  # packaging/deb/package.yml) and taken through what apt does to it on a
+  # runner that runs systemd (forge's deb-service-smoke): the user, the
+  # conffiles' modes, the unit under its sandbox answering /healthz, upgrade
+  # and purge.
+  deb:
+    name: deb package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          version: 2026.11.10
+          # Only cargo runs here, so only the toolchain is installed, and
+          # mise.toml's [env] (a rustc wrapper, say) stays out of the build.
+          env: false
+          add_shims_to_path: false
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: deb
+      # The profile release.yml (dist) builds with.
+      - name: Build the release binary
+        run: cargo build --profile dist --locked --bin __APP__
+      - name: Build the .deb
+        id: deb
+        uses: rsvalerio/forge/actions/deb-from-dist@v1
+        with:
+          binary: target/dist/__APP__
+          arch: amd64
+          version: 0.0.0~ci
+          spec: packaging/deb/package.yml
+      - uses: rsvalerio/forge/actions/deb-service-smoke@v1
+        with:
+          deb: ${{ steps.deb.outputs.debs }}
+          user: __APP__
+          paths: |
+            /etc/__APP__/__APP__.env root:root 640
+            /var/lib/__APP__ __APP__:__APP__ 750
+          health-url: http://127.0.0.1:__PORT__/healthz
+          # The unit has no ExecReload=.
+          reload: false
+          purged-paths: /var/lib/__APP__

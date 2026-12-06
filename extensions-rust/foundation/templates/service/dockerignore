@@ -1,0 +1,13 @@
+# Written by `ops init --rust --service`. The build context is the workspace
+# sources; everything else stays out.
+.git
+.github
+.backlog
+.claude
+.env
+.env.*
+target
+**/target
+Dockerfile
+.dockerignore
+*.profraw

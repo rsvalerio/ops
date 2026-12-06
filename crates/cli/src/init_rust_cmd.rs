@@ -1,5 +1,5 @@
-//! Handler for `ops init --rust [--release]`, `ops init --rust [--release]
-//! --check` and `ops release-check`.
+//! Handler for `ops init --rust [--release|--service]`, `ops init --rust
+//! [--release|--service] --check` and `ops release-check`.
 //!
 //! The templates, the scaffold and the semantic drift check live in
 //! `ops-rust-foundation`; this module resolves the project root, feeds in the
@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use indexmap::IndexMap;
 use ops_core::config::Config;
 use ops_core::ui::sanitise_to_string;
-use ops_rust_foundation::{Outcome, Report};
+use ops_rust_foundation::{Outcome, Report, ServiceOptions};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,6 +25,34 @@ pub struct InitRust {
     pub check: bool,
     /// Include the release config.
     pub release: bool,
+    /// Include the service config, and with it the release config.
+    pub service: Option<ServiceOptions>,
+}
+
+/// Which config beyond the foundation a run covers.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    Foundation,
+    Release,
+    Service(ServiceOptions),
+}
+
+impl Scope {
+    const fn of(opts: InitRust) -> Self {
+        match (opts.service, opts.release) {
+            (Some(service), _) => Self::Service(service),
+            (None, true) => Self::Release,
+            (None, false) => Self::Foundation,
+        }
+    }
+
+    const fn flags(self) -> &'static str {
+        match self {
+            Self::Foundation => "--rust",
+            Self::Release => "--rust --release",
+            Self::Service(_) => "--rust --service",
+        }
+    }
 }
 
 /// Run `ops init --rust` / `ops init --rust --check`: scaffold or
@@ -38,11 +66,11 @@ pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode
             &cwd,
             &config.foundation.waivers,
             config.cargo.workspaces(),
-            opts.release,
+            Scope::of(opts),
             &mut out,
         )
     } else {
-        run_scaffold_to(&cwd, opts.force, opts.release, &mut out)?;
+        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)?;
         Ok(ExitCode::SUCCESS)
     }
 }
@@ -78,12 +106,16 @@ fn run_release_check_to(
 fn run_scaffold_to(
     root: &Path,
     force: bool,
-    release: bool,
+    scope: Scope,
     w: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let mut written = ops_rust_foundation::scaffold(root, force)?;
-    if release {
-        written.extend(ops_rust_foundation::scaffold_release(root, force)?);
+    match scope {
+        Scope::Foundation => {}
+        Scope::Release => written.extend(ops_rust_foundation::scaffold_release(root, force)?),
+        Scope::Service(options) => {
+            written.extend(ops_rust_foundation::scaffold_service(root, force, options)?);
+        }
     }
     for written in written {
         let target = sanitise_to_string(&written.target);
@@ -96,7 +128,7 @@ fn run_scaffold_to(
             }
         }
     }
-    let flags = if release { "--rust --release" } else { "--rust" };
+    let flags = scope.flags();
     writeln!(
         w,
         "Rust foundation from ops {VERSION}. Check it any time with `ops init {flags} --check`."
@@ -108,13 +140,13 @@ fn run_check_to(
     root: &Path,
     waivers: &IndexMap<String, String>,
     workspaces: &[String],
-    release: bool,
+    scope: Scope,
     w: &mut dyn Write,
 ) -> anyhow::Result<ExitCode> {
-    let report = if release {
-        ops_rust_foundation::check_with_release(root, waivers, workspaces)?
-    } else {
-        ops_rust_foundation::check(root, waivers, workspaces)?
+    let report = match scope {
+        Scope::Foundation => ops_rust_foundation::check(root, waivers, workspaces)?,
+        Scope::Release => ops_rust_foundation::check_with_release(root, waivers, workspaces)?,
+        Scope::Service(_) => ops_rust_foundation::check_with_service(root, waivers, workspaces)?,
     };
     render_report(&report, w)?;
     Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -187,12 +219,13 @@ mod tests {
     #[test]
     fn scaffold_reports_each_target_then_check_passes() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, false, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
         assert!(text.contains("created  clippy.toml\n"), "{text}");
         assert!(text.contains("added    Cargo.toml:lints\n"), "{text}");
 
         let mut buf = Vec::new();
-        let code = run_check_to(dir.path(), &IndexMap::new(), &[], false, &mut buf).expect("check");
+        let code = run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Foundation, &mut buf)
+            .expect("check");
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(String::from_utf8(buf).expect("utf8").contains("matches the ops"));
     }
@@ -200,8 +233,8 @@ mod tests {
     #[test]
     fn a_second_scaffold_keeps_everything() {
         let dir = rust_project();
-        output(|w| run_scaffold_to(dir.path(), false, false, w));
-        let text = output(|w| run_scaffold_to(dir.path(), false, false, w));
+        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
         assert!(
             text.contains("kept     deny.toml (already present; --force replaces it)"),
             "{text}"
@@ -213,7 +246,8 @@ mod tests {
     fn check_fails_on_drift_and_names_the_escape_hatches() {
         let dir = rust_project();
         let mut buf = Vec::new();
-        let code = run_check_to(dir.path(), &IndexMap::new(), &[], false, &mut buf).expect("check");
+        let code = run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Foundation, &mut buf)
+            .expect("check");
         let text = String::from_utf8(buf).expect("utf8");
         assert_eq!(code, ExitCode::FAILURE);
         assert!(text.contains("drift   clippy.toml: missing\n"), "{text}");
@@ -223,14 +257,15 @@ mod tests {
     #[test]
     fn waived_and_unused_waivers_are_listed() {
         let dir = rust_project();
-        output(|w| run_scaffold_to(dir.path(), false, false, w));
+        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
         std::fs::remove_file(dir.path().join("rustfmt.toml")).expect("rm");
         let waivers = IndexMap::from([
             ("rustfmt.toml".to_owned(), "keeps rustfmt defaults".to_owned()),
             ("deny.toml:nope".to_owned(), "stale".to_owned()),
         ]);
         let mut buf = Vec::new();
-        let code = run_check_to(dir.path(), &waivers, &[], false, &mut buf).expect("check");
+        let code =
+            run_check_to(dir.path(), &waivers, &[], Scope::Foundation, &mut buf).expect("check");
         let text = String::from_utf8(buf).expect("utf8");
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(text.contains("waived  rustfmt.toml: missing (keeps rustfmt defaults)"), "{text}");
@@ -241,14 +276,15 @@ mod tests {
     #[test]
     fn release_scaffold_reports_its_targets_then_the_release_check_passes() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, true, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Release, w));
         assert!(text.contains("created  cog.toml\n"), "{text}");
         assert!(text.contains("created  .github/workflows/bump.yml\n"), "{text}");
         assert!(text.contains("added    Cargo.toml:profile.dist\n"), "{text}");
         assert!(text.contains("`ops init --rust --release --check`"), "{text}");
 
         let mut buf = Vec::new();
-        let code = run_check_to(dir.path(), &IndexMap::new(), &[], true, &mut buf).expect("check");
+        let code = run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Release, &mut buf)
+            .expect("check");
         assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&buf));
 
         let mut buf = Vec::new();
@@ -262,7 +298,7 @@ mod tests {
     #[test]
     fn a_foundation_scaffold_writes_ci_yml_and_passes_lint_actions() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, false, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
         assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
         assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
 
@@ -282,7 +318,7 @@ mod tests {
     #[test]
     fn a_release_scaffold_passes_lint_actions_with_its_own_ops_toml() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, true, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Release, w));
         assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
 
         let ops_toml = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
@@ -298,6 +334,39 @@ mod tests {
             crate::lint_actions_cmd::run_lint_actions(dir.path(), &[]).expect("lint-actions"),
             ExitCode::FAILURE,
             "the wrappers need the allow entry"
+        );
+    }
+
+    /// The foundation writes ci.yml first, so the service scaffold has a
+    /// `jobs:` table to append the deb job to.
+    #[test]
+    fn a_service_scaffold_passes_its_check_and_lint_actions() {
+        let dir = rust_project();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nauthors = [\"Ann <ann@example.com>\"]\n",
+        )
+        .expect("manifest");
+        let scope = Scope::Service(ServiceOptions::default());
+        let text = output(|w| run_scaffold_to(dir.path(), false, scope, w));
+        assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
+        assert!(text.contains("created  Dockerfile\n"), "{text}");
+        assert!(text.contains("created  packaging/deb/svc.service\n"), "{text}");
+        assert!(text.contains("added    .github/workflows/ci.yml:jobs.deb\n"), "{text}");
+        assert!(text.contains("`ops init --rust --service --check`"), "{text}");
+
+        let mut buf = Vec::new();
+        let code = run_check_to(dir.path(), &IndexMap::new(), &[], scope, &mut buf).expect("check");
+        assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&buf));
+
+        let ops_toml = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
+        let table: toml::Table = toml::from_str(&ops_toml).expect("parse .ops.toml");
+        let section: ops_core::config::LintActionsSection =
+            table["lint_actions"].clone().try_into().expect("[lint_actions]");
+        assert_eq!(
+            crate::lint_actions_cmd::run_lint_actions(dir.path(), &section.allow)
+                .expect("lint-actions"),
+            ExitCode::SUCCESS
         );
     }
 

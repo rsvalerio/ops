@@ -94,6 +94,19 @@ pub struct InitArgs {
     #[cfg(feature = "stack-rust")]
     #[arg(long, requires = "rust")]
     pub release: bool,
+    /// With `--rust`, for a repo that ships a long-running binary: the
+    /// release config plus the container files (Dockerfile, .dockerignore,
+    /// docker.yml and forge's publish-ghcr wrapper) and the service .deb
+    /// (packaging/deb, the spec-based publish-deb-dist wrapper and a `deb`
+    /// job in ci.yml). Implies `--release`. With `--check`, check them too.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, requires = "rust")]
+    pub service: bool,
+    /// With `--service`: the port the service listens on, in the image and
+    /// the .deb's settings. Defaults to 8080.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, value_name = "PORT", requires = "service", conflicts_with = "check")]
+    pub port: Option<u16>,
     /// With `--rust`: write nothing, report drift from this ops version's
     /// templates, and exit 1 on drift not waived under
     /// `[foundation.waivers]` in `.ops.toml`.

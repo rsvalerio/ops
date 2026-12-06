@@ -1,0 +1,560 @@
+//! The service config a Rust repo that ships a long-running binary carries
+//! on top of the release config: the container image (`Dockerfile`,
+//! `.dockerignore`, the `docker.yml` PR check and the `publish-ghcr.yml`
+//! wrapper around forge's publish job) and the service `.deb` (the
+//! `packaging/deb` spec, unit and settings, the publish-deb wrapper reading
+//! that spec, and the CI `deb` job that installs it on a systemd runner).
+//!
+//! [`scaffold_service`] writes them (`ops init --rust --service`), and
+//! [`collect`] checks them by rule rather than by value: the files are the
+//! repo's own once written, so only what a release or a PR would otherwise
+//! fail on, or what would let CI test a package the release does not ship,
+//! is drift.
+
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::Context;
+use toml::Value;
+
+use crate::compare::Drift;
+use crate::release::{self, Workflow};
+use crate::{split_location, waiver_covers, write_file, Outcome, Written, MISE};
+
+const FLAGS: &str = "--rust --service";
+const SCAFFOLD_HINT: &str = "`ops init --rust --service` writes it";
+
+const DOCKERFILE: &str = "Dockerfile";
+const DOCKERIGNORE: &str = ".dockerignore";
+const DOCKER_WORKFLOW: &str = ".github/workflows/docker.yml";
+const CI_WORKFLOW: &str = ".github/workflows/ci.yml";
+const PUBLISH_DEB: &str = ".github/workflows/publish-deb-dist.yml";
+const DIST: &str = "dist-workspace.toml";
+const DEB_DIR: &str = "packaging/deb/";
+/// The one package spec the release and the CI deb job both build from.
+const SPEC: &str = "packaging/deb/package.yml";
+
+const DOCKERFILE_RUST_LOCATION: &str = "Dockerfile:rust";
+const DOCKERFILE_DIGEST_LOCATION: &str = "Dockerfile:digest";
+const PUBLISH_JOB_LOCATION: &str = "dist-workspace.toml:dist.publish-jobs.publish-ghcr";
+const SPEC_LOCATION: &str = ".github/workflows/publish-deb-dist.yml:spec";
+const DEB_JOB_LOCATION: &str = ".github/workflows/ci.yml:jobs.deb";
+
+/// The `publish-jobs` entry dist turns into release.yml's
+/// `custom-publish-ghcr` job, which calls [`GHCR_WORKFLOW`].
+const GHCR_PUBLISH_JOB: &str = "./publish-ghcr";
+
+/// What the service's publish-deb wrapper passes in place of the package's
+/// fields.
+pub const SPEC_INPUT: &str = "      # The package's fields, shared with the CI deb job (ci.yml).\n      spec: packaging/deb/package.yml\n";
+
+/// The port the service listens on when `--port` is not given.
+pub const DEFAULT_PORT: u16 = 8080;
+
+/// The wrapper around forge's publish-ghcr.
+pub const GHCR_WORKFLOW: Workflow = Workflow {
+    path: ".github/workflows/publish-ghcr.yml",
+    template: include_str!("../templates/service/publish-ghcr.yml"),
+    calls: "rsvalerio/forge/.github/workflows/publish-ghcr.yml",
+    formerly: None,
+};
+
+const DOCKERFILE_TEMPLATE: &str = include_str!("../templates/service/Dockerfile");
+const DOCKERIGNORE_TEMPLATE: &str = include_str!("../templates/service/dockerignore");
+const DOCKER_WORKFLOW_TEMPLATE: &str = include_str!("../templates/service/docker.yml");
+const SPEC_TEMPLATE: &str = include_str!("../templates/service/package.yml");
+const UNIT_TEMPLATE: &str = include_str!("../templates/service/app.service");
+const ENV_TEMPLATE: &str = include_str!("../templates/service/app.env");
+const DEB_JOB_TEMPLATE: &str = include_str!("../templates/service/ci-deb-job.yml");
+
+const IMAGE_MARKER: &str = "      # ops:image-metadata\n";
+const PACKAGE_MARKER: &str = "# ops:package-metadata\n";
+
+/// The forge pieces the CI deb job must use, with what each is for.
+const DEB_JOB_PARTS: [(&str, &str); 2] = [
+    ("rsvalerio/forge/actions/deb-from-dist", "build the package"),
+    ("rsvalerio/forge/actions/deb-service-smoke", "install and start it"),
+];
+
+/// `ops init --rust --service` settings that do not come from `Cargo.toml`.
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceOptions {
+    /// The port the service listens on, in the image and the `.deb`.
+    pub port: u16,
+}
+
+impl Default for ServiceOptions {
+    fn default() -> Self {
+        Self { port: DEFAULT_PORT }
+    }
+}
+
+/// Whether a waiver key names a service location, so the gate and release
+/// checks do not report a service waiver as unused.
+pub fn is_service_location(key: &str) -> bool {
+    let (file, _) = split_location(key);
+    [DOCKERFILE, DOCKERIGNORE, DOCKER_WORKFLOW, GHCR_WORKFLOW.path].contains(&file)
+        || file.starts_with(DEB_DIR)
+        || [PUBLISH_JOB_LOCATION, SPEC_LOCATION, DEB_JOB_LOCATION]
+            .iter()
+            .any(|location| waiver_covers(location, key))
+}
+
+/// Who the service is, read from the root manifest.
+struct Identity {
+    /// The binary, the `.deb` package, the system user and the unit.
+    app: String,
+    /// The settings' prefix: `app` upper-cased, `-` as `_`.
+    env: String,
+    port: u16,
+    /// `ghcr.io/<owner>/<repo>` when `repository` is a GitHub URL.
+    image: Option<String>,
+    license: Option<String>,
+    description: Option<String>,
+    maintainer: Option<String>,
+    homepage: Option<String>,
+}
+
+impl Identity {
+    fn read(manifest: &Value, options: ServiceOptions) -> anyhow::Result<Self> {
+        let app = binary_name(manifest)?;
+        let field = |key: &str| {
+            release::package_field(manifest, key).and_then(Value::as_str).map(str::to_owned)
+        };
+        let maintainer = release::package_field(manifest, "authors")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let repository = field("repository");
+        Ok(Self {
+            env: app.to_ascii_uppercase().replace('-', "_"),
+            app,
+            port: options.port,
+            image: repository.as_deref().and_then(ghcr_image),
+            license: field("license").filter(|l| is_spdx_expression(l)),
+            description: field("description"),
+            maintainer,
+            homepage: field("homepage").or(repository),
+        })
+    }
+
+    fn render(&self, template: &str) -> String {
+        template
+            .replace("__APP__", &self.app)
+            .replace("__ENV__", &self.env)
+            .replace("__PORT__", &self.port.to_string())
+    }
+
+    fn render_ghcr_wrapper(&self) -> String {
+        let image = self.image.as_ref().map(|image| format!("      image: {image}\n"));
+        let labels = self.license.as_ref().map(|license| {
+            format!("      labels: |\n        org.opencontainers.image.licenses={license}\n")
+        });
+        let lines: String = image.into_iter().chain(labels).collect();
+        GHCR_WORKFLOW.template.replacen(IMAGE_MARKER, &lines, 1)
+    }
+
+    fn render_spec(&self) -> String {
+        let description =
+            self.description.clone().unwrap_or_else(|| format!("{} service", self.app));
+        let maintainer = self.maintainer.as_ref().map_or_else(
+            || {
+                "# Required by deb-from-dist; Cargo.toml names no authors.\n\
+                 # maintainer: Your Name <you@example.com>\n"
+                    .to_owned()
+            },
+            |m| format!("maintainer: {}\n", release::yaml_quoted(m)),
+        );
+        let homepage =
+            self.homepage.as_ref().map(|h| format!("homepage: {}\n", release::yaml_quoted(h)));
+        let lines: String =
+            [format!("description: {}\n", release::yaml_quoted(&description)), maintainer]
+                .into_iter()
+                .chain(homepage)
+                .collect();
+        self.render(SPEC_TEMPLATE).replacen(PACKAGE_MARKER, &lines, 1)
+    }
+}
+
+/// The root package's binary: its one `[[bin]]` when it declares one, its
+/// package name otherwise. It names the `.deb`, the system user and the
+/// unit, so it must be a valid name for all three.
+fn binary_name(manifest: &Value) -> anyhow::Result<String> {
+    let package = manifest
+        .get("package")
+        .context("--service needs a root [package] whose binary is the service")?;
+    let bins: Vec<&str> = manifest
+        .get("bin")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("name")?.as_str())
+        .collect();
+    let name = match bins.as_slice() {
+        [one] => *one,
+        _ => package.get("name").and_then(Value::as_str).context("[package] has no name")?,
+    };
+    let valid = name.len() >= 2
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    anyhow::ensure!(
+        valid,
+        "--service names the .deb, its system user and its unit after the binary, so \
+         `{name}` must be two or more lowercase letters, digits and hyphens"
+    );
+    Ok(name.to_owned())
+}
+
+/// `ghcr.io/<owner>/<repo>`, lower-cased, for a GitHub repository URL.
+fn ghcr_image(repository: &str) -> Option<String> {
+    let rest = repository
+        .strip_prefix("https://github.com/")?
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    let (owner, repo) = rest.split_once('/')?;
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (plain(owner) && plain(repo)).then(|| format!("ghcr.io/{owner}/{repo}").to_ascii_lowercase())
+}
+
+/// Only what an SPDX expression holds reaches the image label.
+fn is_spdx_expression(license: &str) -> bool {
+    !license.is_empty()
+        && license
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+' | ' ' | '(' | ')'))
+}
+
+/// Write the service config, and the release config it builds on, into
+/// the Rust project at `root`.
+///
+/// Existing files are kept unless `force` is set. The CI `deb` job is
+/// appended to an existing `.github/workflows/ci.yml` that has none, and
+/// `"./publish-ghcr"` to `publish-jobs`; neither is ever rewritten.
+///
+/// # Errors
+///
+/// As [`crate::scaffold_release`], and if the root package's binary name
+/// cannot name a `.deb`, or `ci.yml` has no deb job and does not end with
+/// its `jobs:` table, so the job cannot be appended (both checked before
+/// anything is written).
+pub fn scaffold_service(
+    root: &Path,
+    force: bool,
+    options: ServiceOptions,
+) -> anyhow::Result<Vec<Written>> {
+    let (_, manifest) = release::read_manifest(root)?;
+    let id = Identity::read(&manifest, options)?;
+    let deb_job = plan_deb_job(root, &id)?;
+    let mut written = release::scaffold_release_for(root, force, true)?;
+    let files = [
+        (DOCKERFILE.to_owned(), id.render(DOCKERFILE_TEMPLATE)),
+        (DOCKERIGNORE.to_owned(), DOCKERIGNORE_TEMPLATE.to_owned()),
+        (DOCKER_WORKFLOW.to_owned(), id.render(DOCKER_WORKFLOW_TEMPLATE)),
+        (GHCR_WORKFLOW.path.to_owned(), id.render_ghcr_wrapper()),
+        (SPEC.to_owned(), id.render_spec()),
+        (format!("{DEB_DIR}{}.service", id.app), id.render(UNIT_TEMPLATE)),
+        (format!("{DEB_DIR}{}.env", id.app), id.render(ENV_TEMPLATE)),
+    ];
+    for (path, content) in files {
+        let outcome = write_file(root, &path, &content, force)?;
+        written.push(Written { target: path, outcome });
+    }
+    if let Some((text, outcome)) = deb_job {
+        if outcome != Outcome::Kept {
+            ops_core::config::atomic_write(&root.join(CI_WORKFLOW), text.as_bytes())
+                .with_context(|| format!("writing {CI_WORKFLOW}"))?;
+        }
+        written.push(Written { target: DEB_JOB_LOCATION.to_owned(), outcome });
+    }
+    Ok(written)
+}
+
+/// `ci.yml` with the deb job appended, or kept when it already builds the
+/// package; `None` when there is no `ci.yml` to add it to.
+fn plan_deb_job(root: &Path, id: &Identity) -> anyhow::Result<Option<(String, Outcome)>> {
+    let mut text = match std::fs::read_to_string(root.join(CI_WORKFLOW)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {CI_WORKFLOW}")),
+    };
+    if release::calls_workflow(&text, DEB_JOB_PARTS[0].0) {
+        return Ok(Some((text, Outcome::Kept)));
+    }
+    anyhow::ensure!(
+        last_top_level_key(&text) == Some("jobs") && !has_job(&text, "deb"),
+        "cannot add the deb job to {CI_WORKFLOW}: `jobs:` is not its last top-level key, or a \
+         job named `deb` exists; add the job by hand (docs/foundation.md, \"Service\")"
+    );
+    let trimmed = text.trim_end_matches('\n').len();
+    text.truncate(trimmed);
+    text.push('\n');
+    text.push_str(&id.render(DEB_JOB_TEMPLATE));
+    Ok(Some((text, Outcome::Added)))
+}
+
+/// The last unindented `key:` of a YAML file, comments skipped.
+fn last_top_level_key(text: &str) -> Option<&str> {
+    text.lines()
+        .rfind(|l| !l.is_empty() && !l.starts_with([' ', '\t', '#', '-']))
+        .and_then(|l| l.split_once(':'))
+        .map(|(key, _)| key.trim())
+}
+
+fn has_job(text: &str, name: &str) -> bool {
+    let line = format!("  {name}:");
+    text.lines().any(|l| l.trim_end() == line || l.starts_with(&format!("{line} ")))
+}
+
+/// Ensure `"./publish-ghcr"` is in `dist-workspace.toml`'s `publish-jobs`,
+/// adding to the list and keeping the rest of the file.
+///
+/// # Errors
+///
+/// If `dist-workspace.toml` cannot be read or parsed, or its
+/// `dist.publish-jobs` is not an array.
+pub fn scaffold_publish_job(root: &Path) -> anyhow::Result<Written> {
+    let path = root.join(DIST);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {DIST}"))?;
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().with_context(|| format!("parsing {DIST}"))?;
+    let dist = doc
+        .entry("dist")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .with_context(|| format!("[dist] is not a table in {DIST}"))?;
+    let jobs = dist
+        .entry("publish-jobs")
+        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .with_context(|| format!("dist.publish-jobs is not an array in {DIST}"))?;
+    let target = format!("{DIST}:dist.publish-jobs");
+    if jobs.iter().any(|j| j.as_str() == Some(GHCR_PUBLISH_JOB)) {
+        return Ok(Written { target, outcome: Outcome::Kept });
+    }
+    jobs.push(GHCR_PUBLISH_JOB);
+    ops_core::config::atomic_write(&path, doc.to_string().as_bytes())
+        .with_context(|| format!("writing {DIST}"))?;
+    Ok(Written { target, outcome: Outcome::Added })
+}
+
+/// Collect the service drift at `root`.
+///
+/// # Errors
+///
+/// If a service file exists but cannot be read.
+pub fn collect(root: &Path) -> anyhow::Result<Vec<Drift>> {
+    let mut out = Vec::new();
+    match read_optional(root, DOCKERFILE)? {
+        Some(text) => check_dockerfile(root, &text, &mut out),
+        None => out.push(Drift::new(DOCKERFILE, format!("missing; {SCAFFOLD_HINT}"))),
+    }
+    for path in [DOCKERIGNORE, DOCKER_WORKFLOW] {
+        if root.join(path).symlink_metadata().is_err() {
+            out.push(Drift::new(path, format!("missing; {SCAFFOLD_HINT}")));
+        }
+    }
+    release::check_workflow(root, &GHCR_WORKFLOW, FLAGS, &mut out)?;
+    check_publish_job(root, &mut out)?;
+    match read_optional(root, SPEC)? {
+        Some(text) => check_spec(&text, &mut out),
+        None => out.push(Drift::new(SPEC, format!("missing; {SCAFFOLD_HINT}"))),
+    }
+    if let Some(text) = read_optional(root, PUBLISH_DEB)? {
+        if !names_spec(&text) {
+            out.push(Drift::new(
+                SPEC_LOCATION,
+                format!(
+                    "does not pass `spec: {SPEC}`, so the release builds the package from \
+                     other fields than the CI deb job tests; replace the package's fields with \
+                     it (`ops init {FLAGS} --force` rewrites the wrapper)"
+                ),
+            ));
+        }
+    }
+    check_deb_job(root, &mut out)?;
+    Ok(out)
+}
+
+fn read_optional(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(root.join(rel)) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {rel}")),
+    }
+}
+
+/// A `FROM` line's image and stage name, `--platform` and the like skipped.
+fn from_lines(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    text.lines().filter_map(|line| {
+        let mut tokens = line.split_whitespace();
+        if !tokens.next()?.eq_ignore_ascii_case("FROM") {
+            return None;
+        }
+        let mut tokens = tokens.skip_while(|t| t.starts_with("--"));
+        let image = tokens.next()?;
+        let stage = match (tokens.next(), tokens.next()) {
+            (Some(kw), Some(name)) if kw.eq_ignore_ascii_case("AS") => Some(name),
+            _ => None,
+        };
+        Some((image, stage))
+    })
+}
+
+/// The tag of an image reference, without its digest.
+fn image_tag(image: &str) -> Option<&str> {
+    let name = image.split('@').next()?;
+    // The last path segment, so a registry's `host:port/` is not a tag.
+    let last = name.rsplit('/').next()?;
+    last.split_once(':').map(|(_, tag)| tag)
+}
+
+fn is_rust_image(image: &str) -> bool {
+    let name = image.split(['@', ':']).next().unwrap_or(image);
+    name == "rust" || name.ends_with("/rust")
+}
+
+/// Every base image is pinned by digest, and the Rust builder's tag names
+/// mise.toml's toolchain, so the image builds what the gates tested.
+fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
+    let mut stages: Vec<&str> = Vec::new();
+    let mut rust_tags: Vec<&str> = Vec::new();
+    for (image, stage) in from_lines(text) {
+        let is_stage = stages.iter().any(|s| s.eq_ignore_ascii_case(image));
+        if !is_stage && image != "scratch" && !image.contains("@sha256:") {
+            out.push(Drift::new(
+                DOCKERFILE_DIGEST_LOCATION,
+                format!(
+                    "`FROM {image}` is not pinned by digest, so a rebuild can pull another \
+                     image; append @sha256:<digest>"
+                ),
+            ));
+        }
+        if is_rust_image(image) {
+            rust_tags.extend(image_tag(image));
+        }
+        stages.extend(stage);
+    }
+    let Some(pin) = mise_rust_pin(root) else {
+        return;
+    };
+    let pin = pin.trim_start_matches('v');
+    if rust_tags.is_empty() {
+        out.push(Drift::new(
+            DOCKERFILE_RUST_LOCATION,
+            format!("no stage builds FROM rust:{pin}, the toolchain {MISE} pins"),
+        ));
+    }
+    for tag in rust_tags {
+        let version = tag.split('-').next().unwrap_or(tag);
+        if version != pin {
+            out.push(Drift::new(
+                DOCKERFILE_RUST_LOCATION,
+                format!(
+                    "builds with rust:{tag}, but {MISE} pins rust {pin}; the image would build \
+                     with another toolchain than the gates ran, so move the tag and its digest \
+                     to {pin}"
+                ),
+            ));
+        }
+    }
+}
+
+/// mise.toml's rust version; a missing or broken file is the gate check's.
+fn mise_rust_pin(root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(MISE)).ok()?;
+    let mise: toml::Table = toml::from_str(&text).ok()?;
+    let spec = mise.get("tools")?.get("rust")?;
+    spec.as_str().or_else(|| spec.get("version")?.as_str()).map(str::to_owned)
+}
+
+fn check_publish_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    // A missing or broken dist-workspace.toml is the release check's drift.
+    let mut ignored = Vec::new();
+    let dist = release::load(root, DIST, &mut ignored)?;
+    let Some(dist) = dist.value() else {
+        return Ok(());
+    };
+    let listed = release::get_value(dist, &["dist", "publish-jobs"])
+        .and_then(Value::as_array)
+        .is_some_and(|jobs| jobs.iter().any(|j| j.as_str() == Some(GHCR_PUBLISH_JOB)));
+    if !listed {
+        out.push(Drift::new(
+            PUBLISH_JOB_LOCATION,
+            format!(
+                "publish-jobs lacks \"{GHCR_PUBLISH_JOB}\", so the release never publishes the \
+                 image; add it, and the custom-publish-ghcr job in release.yml"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Top-level keys of the spec, read by line: deb-from-dist takes only
+/// scalars and `|` blocks, so a key is an unindented `key:`.
+fn spec_keys(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter(|l| !l.starts_with([' ', '\t', '#']))
+        .filter_map(|l| l.split_once(':').map(|(key, _)| key.trim()))
+}
+
+/// deb-from-dist fails the CI job and the release without these.
+fn check_spec(text: &str, out: &mut Vec<Drift>) {
+    for key in ["description", "maintainer"] {
+        if !spec_keys(text).any(|k| k == key) {
+            out.push(Drift::new(
+                format!("{SPEC}:{key}"),
+                "missing, and deb-from-dist requires it: the CI deb job and the release fail \
+                 without it",
+            ));
+        }
+    }
+}
+
+/// Whether a workflow passes `spec: packaging/deb/package.yml` on a line
+/// that is not commented out.
+fn names_spec(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.split(" #").next().unwrap_or(line).trim();
+        line.strip_prefix("spec:")
+            .map(|v| v.trim().trim_matches(['"', '\'']))
+            .is_some_and(|v| v == SPEC)
+    })
+}
+
+/// The CI deb job: built from the spec by deb-from-dist, then installed,
+/// started, upgraded and purged by deb-service-smoke.
+fn check_deb_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    let Some(text) = read_optional(root, CI_WORKFLOW)? else {
+        out.push(Drift::new(
+            DEB_JOB_LOCATION,
+            format!("missing with {CI_WORKFLOW}; `ops init {FLAGS}` adds it"),
+        ));
+        return Ok(());
+    };
+    let mut lacking: Vec<String> = DEB_JOB_PARTS
+        .iter()
+        .filter(|(uses, _)| !release::calls_workflow(&text, uses))
+        .map(|(uses, what)| format!("{uses} to {what}"))
+        .collect();
+    if !names_spec(&text) {
+        lacking.push(format!("`spec: {SPEC}`, the spec the release builds from"));
+    }
+    if !lacking.is_empty() {
+        out.push(Drift::new(
+            DEB_JOB_LOCATION,
+            format!(
+                "no job tests the package the release ships: it needs {}; `ops init {FLAGS}` \
+                 adds the job to a ci.yml that has none",
+                lacking.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

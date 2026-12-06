@@ -42,8 +42,9 @@ not overwrite one that exists. An `.ops.toml` that does not parse, or whose
 `clippy.toml` gets `msrv` set to the root's `rust-version` when one is declared. `msrv`
 is the repo's own value and not part of the baseline.
 
-`--rust` writes only the foundation, and `--rust --release` adds the release config
-(see [Release config](#release-config)). Run `ops init` separately for `.ops.toml`.
+`--rust` writes only the foundation, `--rust --release` adds the release config
+(see [Release config](#release-config)), and `--rust --service` adds the service config
+on top of that (see [Service](#service)). Run `ops init` separately for `.ops.toml`.
 
 ## Check: `ops init --rust --check`
 
@@ -197,6 +198,70 @@ It is the first step of the Rust stack's default `qa` and `qa-next`, and passes 
 nothing to check in a repo with neither `cog.toml` nor `dist-workspace.toml`.
 `ops init --rust --release --check` runs the same rules on top of the comparison.
 
+## Service
+
+A repo that ships a long-running binary, such as a web app, also ships it as a container
+image and as a service `.deb`. `ops init --rust --service` writes both on top of the
+release config, which it implies:
+
+```bash
+ops init --rust --service                # release config plus the files below
+ops init --rust --service --port 3001    # the port the service listens on (default 8080)
+ops init --rust --service --check        # the foundation, release and service checks
+```
+
+The service is the root package's binary: its one `[[bin]]`, or the package name. That
+name also names the `.deb`, its system user and its unit, so it must be two or more
+lowercase letters, digits and hyphens. The settings' prefix is the name upper-cased with
+`-` as `_` (`web-app` reads `WEB_APP_LISTEN` and `WEB_APP_DATA_DIR`), so the app reads
+its listen address and data directory from those two variables and answers
+`GET /healthz` with 200.
+
+| File | What it carries |
+|------|-----------------|
+| `Dockerfile` | A `rust:<mise pin>-slim-trixie` builder with BuildKit cache mounts, a `debian:trixie-slim` runtime, both pinned by digest, a non-root system user (uid 10001), a `/data` volume and a HEALTHCHECK on `/healthz` |
+| `.dockerignore` | The build context is the workspace sources |
+| `.github/workflows/docker.yml` | Builds the image on every PR, waits for the HEALTHCHECK, then asks `/healthz` from outside the container; pushes nothing |
+| `.github/workflows/publish-ghcr.yml` | A wrapper around forge's `publish-ghcr.yml`, with `image` from a GitHub `repository` URL and a license label from `license`; `"./publish-ghcr"` is added to dist's `publish-jobs` |
+| `packaging/deb/package.yml` | The package spec forge's deb-from-dist reads, shared by the release and CI: `app`, `description`, `maintainer` and `homepage` from `Cargo.toml`, `system-user`, `state-dir`, `systemd-units` and `conffiles` |
+| `packaging/deb/<app>.service` | `Type=exec`, the static user, `EnvironmentFile=`, `StateDirectory=`, a sandboxing block and no capabilities |
+| `packaging/deb/<app>.env` | The listen address (localhost) and the data directory, a dpkg conffile in `/etc/<app>/` |
+| `.github/workflows/publish-deb-dist.yml` | The release wrapper, passing `spec: packaging/deb/package.yml` in place of the package's fields |
+| `.github/workflows/ci.yml` | A `deb` job, appended to the jobs `ops init --rust` writes: builds with the dist profile, packages the binary with `deb-from-dist` and the spec, and runs forge's `deb-service-smoke` against `/healthz` (install, start, upgrade, purge) |
+
+The `deb` job is only appended: to a `ci.yml` whose last top-level key is `jobs:` and
+that has no job building the package yet. The scaffold refuses anything else before it
+writes a file, and the job is then added by hand. `--force` rewrites the files, not the
+job or the `publish-jobs` entry.
+
+After the first release, make the ghcr.io package public once: GHCR creates it private
+(forge [docs/consuming.md, "publish-ghcr"](https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#publish-ghcr)).
+The release.yml job that calls the wrapper, `custom-publish-ghcr`, is in forge's
+canonical release.yml.
+
+### Check: rules, not values
+
+Once written, the service files are the repo's own: a unit that needs a capability
+(`AmbientCapabilities=CAP_NET_RAW` plus its `CapabilityBoundingSet=`), more settings in
+the env file, more conffiles in the spec or another healthcheck are not drift. The check
+holds them to what would otherwise fail a PR or a release, or let CI test a package the
+release does not ship:
+
+| Location | Fails when |
+|----------|------------|
+| `Dockerfile`, `.dockerignore`, `.github/workflows/docker.yml`, `packaging/deb/package.yml` | Missing |
+| `Dockerfile:rust` | No stage builds `FROM rust:<tag>` whose version is mise.toml's rust pin, so the image would build with another toolchain than the gates ran |
+| `Dockerfile:digest` | A `FROM` image (not a build stage or `scratch`) has no `@sha256:` digest |
+| `.github/workflows/publish-ghcr.yml` | Missing, or does not call forge's `publish-ghcr.yml` |
+| `dist-workspace.toml:dist.publish-jobs.publish-ghcr` | `publish-jobs` lacks `"./publish-ghcr"`, so the release never publishes the image |
+| `packaging/deb/package.yml:description`, `:maintainer` | The spec lacks the key; deb-from-dist fails without it. A `Cargo.toml` with no `authors` scaffolds the maintainer commented out |
+| `.github/workflows/publish-deb-dist.yml:spec` | The wrapper does not pass `spec: packaging/deb/package.yml` |
+| `.github/workflows/ci.yml:jobs.deb` | `ci.yml` does not use `deb-from-dist` and `deb-service-smoke` with `spec: packaging/deb/package.yml` |
+
+Service locations take [waivers](#waivers) like the others. Only
+`ops init --rust --service --check` reports an unused one: `ops foundation`,
+`ops release-check` and `ops init --rust --release --check` leave them alone.
+
 ## Waivers
 
 A deliberate divergence is recorded in `.ops.toml` with its reason:
@@ -217,5 +282,5 @@ drift is reported as `unused` so it can be removed before it hides something.
 Release locations take waivers the same way. `ops foundation` reports only the
 foundation's unused waivers and `ops release-check` only the release config's, so
 neither calls the other's waivers stale; `ops init --rust --release --check` reports
-both. A release waiver that only the template comparison uses, such as one for a
+both, and `ops init --rust --service --check` all three. A release waiver that only the template comparison uses, such as one for a
 workflow that does not call forge's, is not unused to `ops release-check` either.

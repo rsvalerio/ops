@@ -1,0 +1,21 @@
+# The service .deb, written by `ops init --rust --service` and read by forge's
+# deb-from-dist: the release builds it through
+# .github/workflows/publish-deb-dist.yml, and the CI deb job (ci.yml) builds
+# it from a cargo build binary, so the package CI tests is the one the release
+# ships. Keys are deb-from-dist's input names; where the binary comes from,
+# its architecture and version stay with each caller. See
+# https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#one-spec-for-ci-and-the-release
+app: __APP__
+# ops:package-metadata
+section: net
+systemd-units: packaging/deb/__APP__.service
+# The settings may hold secrets: readable by root (systemd reads
+# EnvironmentFile= before it drops to the service user), not by everyone.
+conffiles: |
+  packaging/deb/__APP__.env /etc/__APP__/ 0640
+# A static system user rather than systemd's DynamicUser, so a CLI can run as
+# the same user on the same files: `sudo -u __APP__ __APP__ ...`.
+system-user: __APP__
+# The unit's StateDirectory= makes it too, but only at the first start.
+state-dir: /var/lib/__APP__
+state-dir-mode: "0750"
