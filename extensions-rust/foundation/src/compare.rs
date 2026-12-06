@@ -47,6 +47,12 @@ pub fn compare(
     out: &mut Vec<Drift>,
 ) {
     let Some(actual) = actual else {
+        // An `allow` baseline is the weakest level there is: a repo that
+        // leaves the lint out (so its group's level applies) is at least as
+        // strict.
+        if rule == Rule::LintLevel && lint_level(expected) == Some(Level::Allow) {
+            return;
+        }
         out.push(Drift::new(location, "missing"));
         return;
     };
@@ -310,6 +316,19 @@ mod tests {
                 Drift::new("f.toml:clippy.todo", "missing"),
             ]
         );
+    }
+
+    #[test]
+    fn an_allow_baseline_is_met_by_any_level_or_by_leaving_the_lint_out() {
+        let base = "[clippy]\nsimilar_names = \"allow\"\n";
+        for repo in [
+            "[clippy]\n",
+            "[clippy]\nsimilar_names = \"allow\"\n",
+            "[clippy]\nsimilar_names = \"warn\"\n",
+        ] {
+            let out = drift(base, repo, Rule::LintLevel);
+            assert!(out.is_empty(), "{repo}: {out:?}");
+        }
     }
 
     #[test]
