@@ -16,6 +16,8 @@ use anyhow::Context;
 use toml::Value;
 
 use crate::compare::{self, Drift, Rule};
+
+pub mod dist_cli;
 use crate::{
     append_block, get_path, parse_failure, split_location, template_value, write_file, ConfigFile,
     Outcome, Written, MANIFEST, MISE,
@@ -44,11 +46,22 @@ pub const RELEASE_FILES: [ConfigFile; 2] = [
 
 /// Keys the baseline comparison skips, because a rule checks them instead:
 /// the cog hooks by what they run, and the dist pin against mise's.
-const RULE_KEYS: [(&str, &[&str]); 3] = [
+const RULE_KEYS: [(&str, &[&str]); 4] = [
     (COG, &["pre_bump_hooks"]),
     (COG, &["post_bump_hooks"]),
     (DIST, &["dist", "cargo-dist-version"]),
+    // The pins move with each action release; `ops lint-actions` checks them
+    // in the generated release.yml.
+    (DIST, &["dist", "github-action-commits"]),
 ];
+
+/// The steps dist's release.yml runs before `dist build`, which
+/// `github-build-setup` in the dist template points at. The repo may extend
+/// them, so only their presence is checked.
+pub const BUILD_SETUP: ConfigFile = ConfigFile {
+    path: ".github/dist-build-setup.yml",
+    template: include_str!("../templates/dist-build-setup.yml"),
+};
 
 /// `[profile.dist]` as `dist init` writes it, appended to the root manifest.
 pub const PROFILE_TEMPLATE: &str = include_str!("../templates/profile-dist.toml");
@@ -105,6 +118,8 @@ pub fn is_release_location(key: &str) -> bool {
     if file == COG
         || file == DIST
         || file == CARGO_CONFIG
+        || file == BUILD_SETUP.path
+        || file == dist_cli::RELEASE_YML
         || WORKFLOWS.iter().any(|w| w.path == file)
     {
         return true;
@@ -185,6 +200,17 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
         for workflow in &WORKFLOWS {
             check_workflow(root, workflow, SCAFFOLD_FLAGS, &mut out)?;
         }
+        for (path, hint) in [
+            (BUILD_SETUP.path, SCAFFOLD_HINT),
+            (dist_cli::RELEASE_YML, "`dist generate --mode=ci` writes it"),
+        ] {
+            if root.join(path).symlink_metadata().is_err() {
+                out.push(Drift::new(path, format!("missing; {hint}")));
+            }
+        }
+        if let Some(dist) = dist.value() {
+            check_allow_dirty(dist, &mut out);
+        }
     }
     if let Some(cog) = cog.value() {
         check_hook_wrapper(root, cog, &mut out)?;
@@ -196,6 +222,7 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
     }
     if let Some(dist) = dist.value() {
         check_dist_pin(root, dist, &mut out);
+        check_cargo_wrapper(root, &mut out)?;
     }
     Ok(out)
 }
@@ -289,6 +316,45 @@ fn check_hook_wrapper(root: &Path, cog: &Value, out: &mut Vec<Drift>) -> anyhow:
         ));
     }
     Ok(())
+}
+
+/// dist's release runners install no rustc wrapper and its release.yml
+/// cannot override one, so a wrapper in `.cargo/config.toml` fails
+/// `dist plan` and `dist build` there. mise.toml's `[env]` does not reach
+/// them: runners do not load mise.
+fn check_cargo_wrapper(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    let config = load(root, CARGO_CONFIG, out)?;
+    let wrapper = config
+        .value()
+        .and_then(|c| c.get("build")?.get("rustc-wrapper")?.as_str())
+        .filter(|w| !w.is_empty());
+    if let Some(wrapper) = wrapper {
+        out.push(Drift::new(
+            format!("{CARGO_CONFIG}:build.rustc-wrapper"),
+            format!(
+                "\"{wrapper}\" wraps rustc on dist's release runners too, which do not \
+                 install it, so the release fails in `dist plan`; set RUSTC_WRAPPER in \
+                 mise.toml [env] instead, which the runners do not load"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `allow-dirty = ["ci"]` stops `dist plan` comparing release.yml with what
+/// dist would generate, the comparison the release check relies on.
+fn check_allow_dirty(dist: &Value, out: &mut Vec<Drift>) {
+    let dirty = get_value(dist, &["dist", "allow-dirty"])
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("ci")));
+    if dirty {
+        out.push(Drift::new(
+            format!("{DIST}:dist.allow-dirty"),
+            "\"ci\" stops `dist plan` checking release.yml against dist's own output; \
+             configure the changes in dist-workspace.toml, remove it, and regenerate with \
+             `dist generate --mode=ci`",
+        ));
+    }
 }
 
 /// forge's bump publishes cog's local commit and tag itself, through the
@@ -515,6 +581,8 @@ pub fn scaffold_release_for(
             write_file(root, workflow.path, &render_workflow(workflow, &manifest, service), force)?;
         written.push(Written { target: workflow.path.to_owned(), outcome });
     }
+    let outcome = write_file(root, BUILD_SETUP.path, BUILD_SETUP.template, force)?;
+    written.push(Written { target: BUILD_SETUP.path.to_owned(), outcome });
     written.extend(scaffold_manifest(root, &text, &manifest, force)?);
     if let Some((doc, outcome)) = lint_allow {
         ops_core::config::write_ops_toml(&root.join(OPS_TOML), &doc)?;

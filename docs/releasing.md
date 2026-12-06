@@ -133,9 +133,11 @@ The [CI workflow](../.github/workflows/ci.yml) runs on every PR. Its gates come 
 | **rust-ci / msrv** | `ops msrv --install` | Build on the declared `rust-version` |
 | **Windows (ops-backlog)** | `cargo check`/`cargo test -p ops-backlog` | Compile and exercise the non-Unix allocation lock |
 | **Miri** | `cargo +nightly miri test` | Miri over the workspace's pure-memory `unsafe` |
-| **Workflow Guard** | `ops lint-actions` | Fail if any action is not SHA-pinned, or any workflow uses `secrets: inherit` |
+| **Workflow Guard** | `ops lint-actions` | Fail if any action is not SHA-pinned, or any workflow uses `secrets: inherit` outside a same-repo `$/` call |
 
 All third-party actions are pinned to full commit SHAs with a trailing `# vX.Y.Z` comment. The **Workflow Guard** check enforces this, and also rejects `secrets: inherit`.
+
+ops's own `release.yml` is still hand-hardened as below. New repos get plain dist output instead: `ops init --rust --release` configures dist so its output needs no hand edits ([foundation.md](foundation.md#release-config)).
 
 Both matter most for `release.yml`, which dist would otherwise emit with bare tags and blanket secret forwarding. Note that `dist plan` does not merely regenerate that file — it asserts the on-disk contents byte-match its own output and hard-fails the release otherwise. Since the hardening makes them differ permanently, `dist-workspace.toml` sets `allow-dirty = ["ci"]`, which takes `release.yml` out of dist's hands entirely.
 

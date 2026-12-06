@@ -116,3 +116,12 @@ category = "Testing"
 commands = ["qa"]
 fail_fast = true
 help = "Run run-before-push checks before pushing"
+
+# ops's own release.yml is still the hand-hardened dist 0.31 output kept with
+# allow-dirty = ["ci"]; moving it to plain dist output through dist-workspace.toml
+# (as `ops init --rust --release` now scaffolds) is its own task.
+[foundation.waivers]
+"dist-workspace.toml:dist.allow-dirty" = "release.yml is hand-hardened until ops moves to plain dist output"
+"dist-workspace.toml:dist.github-build-setup" = "release.yml carries the toolchain step itself until ops moves to plain dist output"
+"dist-workspace.toml:dist.github-custom-job-permissions" = "release.yml sets job permissions by hand until ops moves to plain dist output"
+".github/dist-build-setup.yml" = "release.yml carries its build steps itself until ops moves to plain dist output"

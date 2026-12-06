@@ -21,6 +21,11 @@ fn read(dir: &tempfile::TempDir, rel: &str) -> String {
     std::fs::read_to_string(dir.path().join(rel)).expect("read")
 }
 
+/// What `dist generate --mode=ci` would leave behind, for the check to find.
+fn generated(dir: &tempfile::TempDir) {
+    put(dir, dist_cli::RELEASE_YML, "name: Release\n");
+}
+
 /// The static rules alone, as `ops release-check` runs them.
 fn rules(dir: &tempfile::TempDir) -> Vec<Drift> {
     collect(dir.path(), false).expect("rules")
@@ -71,6 +76,7 @@ fn the_cog_template_satisfies_its_own_hook_rules() {
 fn scaffold_then_check_is_clean() {
     let dir = project(PACKAGE);
     let written = scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     let targets: Vec<(&str, &Outcome)> =
         written.iter().map(|w| (w.target.as_str(), &w.outcome)).collect();
     assert_eq!(
@@ -80,6 +86,7 @@ fn scaffold_then_check_is_clean() {
             ("dist-workspace.toml", &Outcome::Created),
             (".github/workflows/bump.yml", &Outcome::Created),
             (".github/workflows/publish-deb-dist.yml", &Outcome::Created),
+            (".github/dist-build-setup.yml", &Outcome::Created),
             ("Cargo.toml:profile.dist", &Outcome::Added),
             (".ops.toml:lint_actions.allow", &Outcome::Created),
             (".ops.toml:commands.foundation-release", &Outcome::Added),
@@ -130,6 +137,7 @@ fn an_entry_that_already_exempts_forge_is_left_alone() {
     let dir = project(PACKAGE);
     put(&dir, OPS_TOML, "[lint_actions]\nallow = [\"rsvalerio\"]\n");
     let written = scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     assert!(written.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{written:?}");
     assert!(read(&dir, OPS_TOML).starts_with("[lint_actions]\nallow = [\"rsvalerio\"]\n"));
 }
@@ -151,11 +159,14 @@ fn an_ops_toml_the_merge_cannot_handle_fails_before_any_write() {
 fn a_second_scaffold_keeps_everything_and_force_replaces_it() {
     let dir = project(PACKAGE);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     put(&dir, COG, "tag_prefix = \"release-\"\n");
     let manifest = read(&dir, MANIFEST).replace("lto = \"thin\"", "lto = \"fat\"");
     put(&dir, MANIFEST, &manifest);
 
     let kept = scaffold_release(dir.path(), false).expect("scaffold");
+
+    generated(&dir);
     assert!(kept.iter().all(|w| w.outcome == Outcome::Kept), "{kept:?}");
     assert_eq!(read(&dir, COG), "tag_prefix = \"release-\"\n");
 
@@ -173,6 +184,7 @@ fn a_second_scaffold_keeps_everything_and_force_replaces_it() {
 fn check_reports_baseline_drift_and_missing_files() {
     let dir = project(PACKAGE);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     put(&dir, COG, &read(&dir, COG).replace("tag_prefix = \"v\"", "tag_prefix = \"rel-\""));
     let dist = read(&dir, DIST)
         .replace("\"aarch64-unknown-linux-gnu\", ", "")
@@ -206,6 +218,7 @@ fn check_reports_baseline_drift_and_missing_files() {
 fn the_deb_wrapper_and_its_publish_job_carry_forges_name() {
     let dir = project(PACKAGE);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     assert!(dir.path().join(".github/workflows/publish-deb-dist.yml").is_file());
     assert!(!dir.path().join(".github/workflows/publish-deb.yml").exists());
     let dist = template_value(&read(&dir, DIST)).expect("dist-workspace.toml");
@@ -222,6 +235,7 @@ fn the_deb_wrapper_and_its_publish_job_carry_forges_name() {
 fn a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it() {
     let dir = project(PACKAGE);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     let (new, old) = (WORKFLOWS[1].path, ".github/workflows/publish-deb.yml");
     std::fs::rename(dir.path().join(new), dir.path().join(old)).expect("rename");
     put(&dir, DIST, &read(&dir, DIST).replace("\"./publish-deb-dist\"", "\"./publish-deb\""));
@@ -247,6 +261,7 @@ fn a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it() {
 fn a_commented_out_forge_call_does_not_count() {
     let dir = project(PACKAGE);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     let bump = read(&dir, WORKFLOWS[0].path)
         .replace("    uses: rsvalerio/forge", "    # uses: rsvalerio/forge");
     put(&dir, WORKFLOWS[0].path, &bump);
@@ -258,6 +273,7 @@ fn a_commented_out_forge_call_does_not_count() {
 fn template_mode_requires_a_set_version_hook() {
     let dir = project(PACKAGE);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     put(&dir, COG, &read(&dir, COG).replace("\"cargo set-version {{version}}\",", ""));
     let drift = collect(dir.path(), true).expect("check");
     let messages = at(&drift, "cog.toml:pre_bump_hooks");
@@ -307,13 +323,20 @@ fn a_cargo_hook_under_a_config_rustc_wrapper_fails_unless_it_clears_it() {
         "RUSTC_WRAPPER='' cargo set-version {{version}}",
     ] {
         put(&dir, COG, &format!("pre_bump_hooks = [\"{cleared}\"]\n"));
-        assert!(rules(&dir).is_empty(), "{cleared}: {:?}", rules(&dir));
+        assert!(
+            at(&rules(&dir), "cog.toml:pre_bump_hooks").is_empty(),
+            "{cleared}: {:?}",
+            rules(&dir)
+        );
     }
     put(&dir, COG, "pre_bump_hooks = [\"env -u RUSTC_WRAPPER cargo set-version {{version}}\"]\n");
     assert_eq!(at(&rules(&dir), "cog.toml:pre_bump_hooks").len(), 1, "unsetting is not clearing");
 
     put(&dir, COG, "pre_bump_hooks = [\"./scripts/prepare.sh\"]\n");
-    assert!(rules(&dir).is_empty(), "a hook that runs no cargo is fine");
+    assert!(
+        at(&rules(&dir), "cog.toml:pre_bump_hooks").is_empty(),
+        "a hook that runs no cargo is fine"
+    );
 }
 
 #[test]
@@ -364,6 +387,8 @@ fn an_unpublished_root_package_needs_dist_metadata() {
         assert!(messages[0].contains("dist = true"), "{messages:?}");
 
         let written = scaffold_release(dir.path(), false).expect("scaffold");
+
+        generated(&dir);
         assert!(written
             .iter()
             .any(|w| w.target == "Cargo.toml:package.metadata.dist.dist"
@@ -382,6 +407,7 @@ fn an_inherited_publish_false_counts_and_an_existing_metadata_table_is_extended(
     put(&dir, MANIFEST, manifest);
     assert_eq!(at(&rules(&dir), "Cargo.toml:package.metadata.dist.dist").len(), 1);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     let text = read(&dir, MANIFEST);
     assert_eq!(text.matches("[package.metadata.dist]").count(), 1, "{text}");
     assert!(rules(&dir).is_empty(), "{:?}", rules(&dir));
@@ -469,7 +495,7 @@ fn the_release_check_keeps_waivers_only_the_template_check_uses() {
     assert!(report.waived.is_empty(), "{:?}", report.waived);
     assert_eq!(report.unused_waivers, vec!["cog.toml:changelog".to_owned()]);
 
-    let full = crate::check_with_release(dir.path(), &waivers, &[]).expect("template check");
+    let full = crate::check_with_release(dir.path(), &waivers, &[], None).expect("template check");
     for key in [deb, "cog.toml:from_latest_tag"] {
         assert!(full.waived.iter().any(|(d, _)| d.location == key), "{key}: {:?}", full.waived);
     }
@@ -482,6 +508,7 @@ fn publish_deb_gets_the_package_metadata_quoted() {
                     repository = \"https://github.com/o/app\"\n";
     let dir = project(manifest);
     scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
     let deb = read(&dir, WORKFLOWS[1].path);
     assert!(deb.contains("      description: \"Says \\\"hi\\\"and: more\"\n"), "{deb}");
     assert!(deb.contains("      maintainer: \"Ann <ann@x.io>\"\n"), "{deb}");
@@ -505,9 +532,93 @@ fn a_symlinked_workflows_dir_is_refused() {
     assert!(format!("{err:#}").contains("symlink"), "{err:#}");
 }
 
+/// ops's own release.yml still predates the dist-config scaffold, so its
+/// .ops.toml waives what moving it to plain dist output will fix.
 #[test]
 fn ops_own_release_config_passes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let drift = collect(&root, true).expect("ops's release config");
+    let ops_toml = std::fs::read_to_string(root.join(OPS_TOML)).expect(".ops.toml");
+    let table: toml::Table = toml::from_str(&ops_toml).expect("parse .ops.toml");
+    let waivers: Vec<&str> = table
+        .get("foundation")
+        .and_then(|f| f.get("waivers"))
+        .and_then(Value::as_table)
+        .map_or_else(Vec::new, |w| w.keys().map(String::as_str).collect());
+    let drift: Vec<Drift> = collect(&root, true)
+        .expect("ops's release config")
+        .into_iter()
+        .filter(|d| !waivers.iter().any(|w| crate::waiver_covers(w, &d.location)))
+        .collect();
     assert!(drift.is_empty(), "{drift:?}");
+}
+
+#[test]
+fn a_rustc_wrapper_in_cargo_config_fails_the_release_rules() {
+    let dir = released();
+    put(&dir, CARGO_CONFIG, "[build]\nrustc-wrapper = \"sccache\"\n");
+    let drift = rules(&dir);
+    let messages = at(&drift, ".cargo/config.toml:build.rustc-wrapper");
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains("mise.toml [env]"), "{messages:?}");
+    put(&dir, CARGO_CONFIG, "[build]\nrustc-wrapper = \"\"\n");
+    assert!(rules(&dir).is_empty(), "{:?}", rules(&dir));
+    // Without dist-workspace.toml there is no dist release to break.
+    std::fs::remove_file(dir.path().join(DIST)).expect("rm dist");
+    put(&dir, CARGO_CONFIG, "[build]\nrustc-wrapper = \"sccache\"\n");
+    let none: [&str; 0] = [];
+    assert_eq!(at(&rules(&dir), ".cargo/config.toml:build.rustc-wrapper"), none);
+}
+
+#[test]
+fn allow_dirty_ci_and_missing_generated_files_are_drift() {
+    let dir = project(PACKAGE);
+    scaffold_release(dir.path(), false).expect("scaffold");
+    let drift = collect(dir.path(), true).expect("check");
+    assert_eq!(
+        at(&drift, dist_cli::RELEASE_YML),
+        vec!["missing; `dist generate --mode=ci` writes it"]
+    );
+    generated(&dir);
+    std::fs::remove_file(dir.path().join(BUILD_SETUP.path)).expect("rm setup");
+    put(
+        &dir,
+        DIST,
+        &format!(
+            "{}\n",
+            read(&dir, DIST).replace(
+                "dispatch-releases = true",
+                "dispatch-releases = true\nallow-dirty = [\"ci\"]"
+            )
+        ),
+    );
+    let drift = collect(dir.path(), true).expect("check");
+    let locations: Vec<&str> = drift.iter().map(|d| d.location.as_str()).collect();
+    assert_eq!(
+        locations,
+        vec![BUILD_SETUP.path, "dist-workspace.toml:dist.allow-dirty"],
+        "{drift:?}"
+    );
+    // The action pins are the repo's to move.
+    put(
+        &dir,
+        DIST,
+        &read(&dir, DIST).replace(
+            "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "0000000000000000000000000000000000000000 # v7.1.0",
+        ),
+    );
+    assert_eq!(collect(dir.path(), true).expect("check").len(), 2);
+}
+
+#[test]
+fn the_dist_template_points_at_the_build_setup_file() {
+    let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
+    let setup = get_value(&dist, &["dist", "github-build-setup"]).and_then(Value::as_str);
+    assert_eq!(setup, Some("../dist-build-setup.yml"));
+    assert_eq!(
+        Path::new(".github/workflows").join(setup.unwrap_or_default()).components().count(),
+        4
+    );
+    assert!(BUILD_SETUP.path.ends_with("dist-build-setup.yml"));
+    assert!(get_value(&dist, &["dist", "allow-dirty"]).is_none());
 }

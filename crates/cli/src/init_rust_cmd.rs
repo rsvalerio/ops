@@ -16,6 +16,9 @@ use ops_rust_foundation::{Outcome, Report, ServiceOptions};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The cargo-dist program, which generates and checks release.yml.
+const DIST: &str = "dist";
+
 /// The `ops init --rust` flags this handler reads.
 #[derive(Debug, Clone, Copy)]
 pub struct InitRust {
@@ -33,15 +36,16 @@ pub struct InitRust {
 #[derive(Debug, Clone, Copy)]
 enum Scope {
     Foundation,
-    Release,
-    Service(ServiceOptions),
+    /// With the dist program that generates and checks release.yml.
+    Release(&'static str),
+    Service(ServiceOptions, &'static str),
 }
 
 impl Scope {
     const fn of(opts: InitRust) -> Self {
         match (opts.service, opts.release) {
-            (Some(service), _) => Self::Service(service),
-            (None, true) => Self::Release,
+            (Some(service), _) => Self::Service(service, DIST),
+            (None, true) => Self::Release(DIST),
             (None, false) => Self::Foundation,
         }
     }
@@ -49,8 +53,8 @@ impl Scope {
     const fn flags(self) -> &'static str {
         match self {
             Self::Foundation => "--rust",
-            Self::Release => "--rust --release",
-            Self::Service(_) => "--rust --service",
+            Self::Release(_) => "--rust --release",
+            Self::Service(..) => "--rust --service",
         }
     }
 }
@@ -70,8 +74,7 @@ pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode
             &mut out,
         )
     } else {
-        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)?;
-        Ok(ExitCode::SUCCESS)
+        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)
     }
 }
 
@@ -103,17 +106,19 @@ fn run_release_check_to(
     Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+/// Under `--release` and `--service`, the scope's dist program writes
+/// release.yml once the scaffold has written the config it is generated from.
 fn run_scaffold_to(
     root: &Path,
     force: bool,
     scope: Scope,
     w: &mut dyn Write,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ExitCode> {
     let mut written = ops_rust_foundation::scaffold(root, force)?;
     match scope {
         Scope::Foundation => {}
-        Scope::Release => written.extend(ops_rust_foundation::scaffold_release(root, force)?),
-        Scope::Service(options) => {
+        Scope::Release(_) => written.extend(ops_rust_foundation::scaffold_release(root, force)?),
+        Scope::Service(options, _) => {
             written.extend(ops_rust_foundation::scaffold_service(root, force, options)?);
         }
     }
@@ -135,12 +140,57 @@ fn run_scaffold_to(
              run `cargo generate-lockfile` and commit it"
         )?;
     }
+    let code = match scope {
+        Scope::Foundation => ExitCode::SUCCESS,
+        Scope::Release(dist) | Scope::Service(_, dist) => {
+            generate_release_yml(root, force, dist, w)?
+        }
+    };
     let flags = scope.flags();
     writeln!(
         w,
         "Rust foundation from ops {VERSION}. Check it any time with `ops init {flags} --check`."
     )?;
-    Ok(())
+    Ok(code)
+}
+
+/// Run `dist generate --mode=ci` when release.yml is missing, or always under
+/// `--force`; an existing one is left for `--check` (`dist plan`) to judge.
+fn generate_release_yml(
+    root: &Path,
+    force: bool,
+    dist: &str,
+    w: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    let target = ops_rust_foundation::RELEASE_YML;
+    let existed = root.join(target).symlink_metadata().is_ok();
+    if existed && !force {
+        writeln!(w, "kept     {target} (already present; --force regenerates it with dist)")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    match ops_rust_foundation::dist_cli::generate(root, dist) {
+        ops_rust_foundation::Generated::Written => {
+            let verb = if existed { "replaced" } else { "created " };
+            writeln!(w, "{verb} {target} (`{dist} generate --mode=ci`)")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        ops_rust_foundation::Generated::NoDist => {
+            writeln!(
+                w,
+                "todo     {target}: `{dist}` is not installed; install cargo-dist at \
+                 dist-workspace.toml's cargo-dist-version, then run `{dist} generate --mode=ci`"
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        ops_rust_foundation::Generated::Failed(why) => {
+            writeln!(
+                w,
+                "failed   {target}: `{dist} generate --mode=ci` failed: {}",
+                sanitise_to_string(&why)
+            )?;
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
 
 fn run_check_to(
@@ -152,8 +202,12 @@ fn run_check_to(
 ) -> anyhow::Result<ExitCode> {
     let report = match scope {
         Scope::Foundation => ops_rust_foundation::check(root, waivers, workspaces)?,
-        Scope::Release => ops_rust_foundation::check_with_release(root, waivers, workspaces)?,
-        Scope::Service(_) => ops_rust_foundation::check_with_service(root, waivers, workspaces)?,
+        Scope::Release(dist) => {
+            ops_rust_foundation::check_with_release(root, waivers, workspaces, Some(dist))?
+        }
+        Scope::Service(_, dist) => {
+            ops_rust_foundation::check_with_service(root, waivers, workspaces, Some(dist))?
+        }
     };
     render_report(&report, w)?;
     Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -207,6 +261,10 @@ fn render_report(report: &Report, w: &mut dyn Write) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// A dist program that is never installed, so tests do not depend on
+    /// whether the machine has cargo-dist.
+    const NO_DIST: &str = "ops-test-no-such-dist";
+
     fn rust_project() -> tempfile::TempDir {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
         std::fs::write(
@@ -226,7 +284,7 @@ mod tests {
     #[test]
     fn scaffold_reports_each_target_then_check_passes() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w).map(drop));
         assert!(text.contains("created  clippy.toml\n"), "{text}");
         assert!(text.contains("added    Cargo.toml:lints\n"), "{text}");
 
@@ -240,8 +298,8 @@ mod tests {
     #[test]
     fn a_second_scaffold_keeps_everything() {
         let dir = rust_project();
-        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
-        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
+        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w).map(drop));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w).map(drop));
         assert!(
             text.contains("kept     deny.toml (already present; --force replaces it)"),
             "{text}"
@@ -264,7 +322,7 @@ mod tests {
     #[test]
     fn waived_and_unused_waivers_are_listed() {
         let dir = rust_project();
-        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
+        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w).map(drop));
         std::fs::remove_file(dir.path().join("rustfmt.toml")).expect("rm");
         let waivers = IndexMap::from([
             ("rustfmt.toml".to_owned(), "keeps rustfmt defaults".to_owned()),
@@ -283,15 +341,42 @@ mod tests {
     #[test]
     fn release_scaffold_reports_its_targets_then_the_release_check_passes() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Release, w));
+        let text =
+            output(|w| run_scaffold_to(dir.path(), false, Scope::Release(NO_DIST), w).map(drop));
         assert!(text.contains("created  cog.toml\n"), "{text}");
         assert!(text.contains("created  .github/workflows/bump.yml\n"), "{text}");
+        assert!(text.contains("created  .github/dist-build-setup.yml\n"), "{text}");
         assert!(text.contains("added    Cargo.toml:profile.dist\n"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "todo     .github/workflows/release.yml: `{NO_DIST}` is not installed"
+            )),
+            "{text}"
+        );
         assert!(text.contains("`ops init --rust --release --check`"), "{text}");
 
         let mut buf = Vec::new();
-        let code = run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Release, &mut buf)
-            .expect("check");
+        let code =
+            run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Release(NO_DIST), &mut buf)
+                .expect("check");
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        assert_eq!(code, ExitCode::FAILURE, "{text}");
+        assert!(text.contains("drift   .github/workflows/release.yml: missing"), "{text}");
+
+        // What dist generate leaves: the check hands it to `dist plan`.
+        std::fs::write(dir.path().join(".github/workflows/release.yml"), "name: Release\n")
+            .expect("release.yml");
+        let mut buf = Vec::new();
+        let code =
+            run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Release(NO_DIST), &mut buf)
+                .expect("check");
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        assert_eq!(code, ExitCode::FAILURE, "{text}");
+        assert!(text.contains("release.yml: not checked"), "{text}");
+        let mut buf = Vec::new();
+        let code =
+            run_check_to(dir.path(), &IndexMap::new(), &[], Scope::Release("true"), &mut buf)
+                .expect("check");
         assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&buf));
 
         let mut buf = Vec::new();
@@ -300,12 +385,37 @@ mod tests {
         assert!(String::from_utf8(buf).expect("utf8").contains("passes the ops"));
     }
 
+    #[test]
+    fn release_yml_is_generated_only_when_missing_or_forced() {
+        let dir = rust_project();
+        // `true` stands in for a dist that succeeds.
+        let text =
+            output(|w| run_scaffold_to(dir.path(), false, Scope::Release("true"), w).map(drop));
+        assert!(
+            text.contains("created  .github/workflows/release.yml (`true generate --mode=ci`)"),
+            "{text}"
+        );
+        std::fs::write(dir.path().join(".github/workflows/release.yml"), "name: Release\n")
+            .expect("release.yml");
+        let text =
+            output(|w| run_scaffold_to(dir.path(), false, Scope::Release("true"), w).map(drop));
+        assert!(text.contains("kept     .github/workflows/release.yml"), "{text}");
+        let text =
+            output(|w| run_scaffold_to(dir.path(), true, Scope::Release("true"), w).map(drop));
+        assert!(text.contains("replaced .github/workflows/release.yml"), "{text}");
+        let mut buf = Vec::new();
+        let code =
+            run_scaffold_to(dir.path(), true, Scope::Release("false"), &mut buf).expect("scaffold");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(String::from_utf8_lossy(&buf).contains("failed   .github/workflows/release.yml"));
+    }
+
     /// The scaffolded ci.yml calls forge by tag, so `--rust` alone adds the
     /// allow entry `ops lint-actions` needs.
     #[test]
     fn a_foundation_scaffold_writes_ci_yml_and_passes_lint_actions() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w));
+        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w).map(drop));
         assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
         assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
 
@@ -325,7 +435,8 @@ mod tests {
     #[test]
     fn a_release_scaffold_passes_lint_actions_with_its_own_ops_toml() {
         let dir = rust_project();
-        let text = output(|w| run_scaffold_to(dir.path(), false, Scope::Release, w));
+        let text =
+            output(|w| run_scaffold_to(dir.path(), false, Scope::Release(NO_DIST), w).map(drop));
         assert!(text.contains("created  .ops.toml:lint_actions.allow\n"), "{text}");
 
         let ops_toml = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
@@ -354,16 +465,26 @@ mod tests {
             "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nauthors = [\"Ann <ann@example.com>\"]\n",
         )
         .expect("manifest");
-        let scope = Scope::Service(ServiceOptions::default());
-        let text = output(|w| run_scaffold_to(dir.path(), false, scope, w));
+        let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
+        let text = output(|w| run_scaffold_to(dir.path(), false, scope, w).map(drop));
         assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
         assert!(text.contains("created  Dockerfile\n"), "{text}");
+        // What dist generate leaves; `true` stands in for a `dist plan` that passes.
+        std::fs::write(dir.path().join(".github/workflows/release.yml"), "name: Release\n")
+            .expect("release.yml");
         assert!(text.contains("created  packaging/deb/svc.service\n"), "{text}");
         assert!(text.contains("added    .github/workflows/ci.yml:jobs.deb\n"), "{text}");
         assert!(text.contains("`ops init --rust --service --check`"), "{text}");
 
         let mut buf = Vec::new();
-        let code = run_check_to(dir.path(), &IndexMap::new(), &[], scope, &mut buf).expect("check");
+        let code = run_check_to(
+            dir.path(),
+            &IndexMap::new(),
+            &[],
+            Scope::Service(ServiceOptions::default(), "true"),
+            &mut buf,
+        )
+        .expect("check");
         assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&buf));
 
         let ops_toml = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
