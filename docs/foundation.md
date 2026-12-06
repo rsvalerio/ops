@@ -10,6 +10,8 @@ ops is the single source for the config every Rust repo starts from:
 | `.config/nextest.toml` | `leak-timeout = "2s"` and a `ci` profile that writes a JUnit report |
 | `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (0.77.0 or later, the first check-only `verify`), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
 | `Cargo.toml` | The lint policy: `[workspace.lints]` (or `[lints]` for a single package), plus `[lints] workspace = true` in every member |
+| `.github/workflows/ci.yml` | A wrapper around forge's `rust-ci.yml`: push and pull_request on `main` (ignoring `.backlog/**`), read-only permissions, a concurrency group that cancels superseded PR runs, and one `rust` job that runs `ops verify` and `ops qa` |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge |
 
 The templates are embedded in the ops binary (`extensions-rust/foundation/templates/`), so
 they update with ops releases. There is nothing to vendor or sync.
@@ -24,8 +26,18 @@ ops init --rust --force   # replace the files and the lint table with the templa
 ```
 
 Without `--force`, an existing file or lint table is kept and reported as `kept`. With it,
-the five files and the root lint table are replaced. Member `[lints]` tables are only
+the six files and the root lint table are replaced. Member `[lints]` tables are only
 ever added: a member that already has one is left for the check to report.
+
+`ci.yml` is how the gates run at all: forge's rust-ci runs the repo's own `ops verify`
+and `ops qa` with the tools `mise.toml` pins, so a check is added to `.ops.toml`, not
+to the workflow. Jobs the repo needs beyond the gates, such as a package build, go in
+the same file next to the `rust` job. The call to forge is pinned by its `@v1` tag,
+not a SHA, so `ops lint-actions` needs the forge entry in `[lint_actions] allow`; the
+scaffold adds it, creating `.ops.toml` when there is none and otherwise only appending
+to the list. Run `ops init` first if you want its starter `.ops.toml`, since it will
+not overwrite one that exists. An `.ops.toml` that does not parse, or whose
+`allow` is not an array, fails the scaffold before anything is written.
 
 `clippy.toml` gets `msrv` set to the root's `rust-version` when one is declared. `msrv`
 is the repo's own value and not part of the baseline.
@@ -71,6 +83,10 @@ The comparison is semantic, not textual. Each template is a baseline:
   put `#![forbid(unsafe_code)]` at the root of a crate with no unsafe at all.
 - In a workspace, every member must have `[lints] workspace = true`, or the policy
   silently does not apply to it.
+- `.github/workflows/ci.yml` passes when a `uses:` line that is not commented out calls
+  `rsvalerio/forge/.github/workflows/rust-ci.yml` at any ref. Triggers, inputs and
+  jobs the repo adds are its own. A repo that runs its gates some other way waives
+  `.github/workflows/ci.yml`.
 
 ## Compiler cache: sccache
 
@@ -129,7 +145,7 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 | `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
 | `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
 | `.github/workflows/publish-deb-dist.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
-| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`) |
 
 ```bash
 ops init --rust --release           # write whatever is missing, foundation included

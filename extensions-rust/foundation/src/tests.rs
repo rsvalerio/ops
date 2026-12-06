@@ -63,6 +63,8 @@ fn scaffold_then_check_is_clean() {
             ("Cargo.toml:workspace.lints", &Outcome::Added),
             ("crates/a/Cargo.toml:lints", &Outcome::Added),
             ("crates/b/Cargo.toml:lints", &Outcome::Added),
+            (".github/workflows/ci.yml", &Outcome::Created),
+            (".ops.toml:lint_actions.allow", &Outcome::Created),
         ]
     );
     let report = check(dir.path(), &no_waivers(), &[]).expect("check");
@@ -246,7 +248,7 @@ fn single_package_gets_lints_directly() {
     )
     .expect("manifest");
     let written = scaffold(dir.path(), false).expect("scaffold");
-    assert_eq!(written.last().map(|w| w.target.as_str()), Some("Cargo.toml:lints"));
+    assert!(written.iter().any(|w| w.target == "Cargo.toml:lints"), "{written:?}");
     let manifest = read(&dir, "Cargo.toml");
     assert!(manifest.contains("\n[lints.clippy]\n"));
     assert!(read(&dir, "clippy.toml").contains("msrv = \"1.80\""));
@@ -448,6 +450,8 @@ fn check_with_ops_pin(pin: &str) -> Vec<Drift> {
     assert!(mise.contains(floor), "template ops pin not found");
     let edited = mise.replace(floor, &format!("ops = {pin}"));
     std::fs::write(dir.path().join("mise.toml"), edited).expect("edit");
+    // The scaffolded `[lint_actions]` needs ops 0.75.0; only the floor is under test.
+    std::fs::remove_file(dir.path().join(".ops.toml")).expect("rm .ops.toml");
     check(dir.path(), &no_waivers(), &[]).expect("check").drift
 }
 
@@ -617,7 +621,7 @@ fn force_replaces_the_lint_table_of_a_single_package() {
 
     let written = scaffold(dir.path(), true).expect("force scaffold");
     assert_eq!(
-        written.last(),
+        written.iter().find(|w| w.target == "Cargo.toml:lints"),
         Some(&Written { target: "Cargo.toml:lints".to_owned(), outcome: Outcome::Replaced })
     );
     let manifest = read(&dir, "Cargo.toml");
