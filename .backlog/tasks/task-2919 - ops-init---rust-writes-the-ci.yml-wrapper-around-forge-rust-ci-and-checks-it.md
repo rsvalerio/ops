@@ -4,7 +4,7 @@ title: 'ops init --rust writes the ci.yml wrapper around forge rust-ci and check
 status: Done
 assignee: []
 created_date: '2026-12-06 09:42'
-updated_date: '2026-12-06 10:14'
+updated_date: '2026-12-06 10:35'
 labels:
   - foundation
   - scaffold
@@ -42,4 +42,7 @@ Reference: valycorp/valycheck `.github/workflows/ci.yml` (its `deb` job belongs 
 
 <!-- SECTION:NOTES:BEGIN -->
 Added templates/ci.yml (valycheck's wrapper minus its deb job) and src/ci.rs. `ops init --rust` writes .github/workflows/ci.yml (kept unless --force) and appends "rsvalerio/forge/" to [lint_actions] allow, planned before any write through the release scaffold's merge (now parameterised by the calls it must cover). The foundation check reports a missing ci.yml, or one with no uncommented uses: of forge rust-ci at any ref, as drift at .github/workflows/ci.yml; it is a foundation (not release) location for waivers. Smoke: fresh cargo new -> ops init --rust -> --check clean, ops lint-actions clean; --release on top still clean. ops verify and ops qa pass.
+
+Follow-up (user decision 2026-12-06): the check requires rust-ci at forge's moving @v1 tag, not any ref, so a repo relies on forge's releases rather than a frozen copy; a SHA or fixed release pin is drift (waivable). An unparseable .ops.toml failing plain --rust is accepted.
+
 <!-- SECTION:NOTES:END -->

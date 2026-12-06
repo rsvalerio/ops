@@ -84,9 +84,12 @@ The comparison is semantic, not textual. Each template is a baseline:
 - In a workspace, every member must have `[lints] workspace = true`, or the policy
   silently does not apply to it.
 - `.github/workflows/ci.yml` passes when a `uses:` line that is not commented out calls
-  `rsvalerio/forge/.github/workflows/rust-ci.yml` at any ref. Triggers, inputs and
-  jobs the repo adds are its own. A repo that runs its gates some other way waives
-  `.github/workflows/ci.yml`.
+  `rsvalerio/forge/.github/workflows/rust-ci.yml@v1`. The ref is part of the baseline:
+  the repo relies on forge's moving `v1` tag, which forge repoints at every release, so
+  its gates change with forge's. A SHA or a fixed release such as `@v1.4.0` freezes
+  them, and is drift. Triggers, inputs and jobs the repo adds are its own. A repo
+  that runs its gates some other way, or holds forge back, waives
+  `.github/workflows/ci.yml` with its reason.
 
 ## Compiler cache: sccache
 

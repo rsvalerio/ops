@@ -31,8 +31,7 @@ fn drift_at(dir: &tempfile::TempDir) -> Vec<String> {
 #[test]
 fn the_template_calls_rust_ci_and_matches_the_wrapper_shape() {
     let t = CI_WORKFLOW.template;
-    assert!(t.contains(&format!("uses: {}@v1", CI_WORKFLOW.calls)), "{t}");
-    assert!(release::calls_workflow(t, CI_WORKFLOW.calls));
+    assert_eq!(call_refs(t, CI_WORKFLOW.calls), vec![FORGE_REF], "{t}");
     for line in [
         "    branches: [main]\n    paths-ignore: [\".backlog/**\"]\n  pull_request:",
         "permissions:\n  contents: read\n",
@@ -106,6 +105,28 @@ fn a_ci_yml_that_does_not_call_rust_ci_is_drift_and_waivable() {
     assert!(report.drift.is_empty(), "{:?}", report.drift);
     assert_eq!(report.waived.len(), 1);
     assert!(report.unused_waivers.is_empty(), "{:?}", report.unused_waivers);
+}
+
+#[test]
+fn rust_ci_at_any_ref_but_v1_is_drift() {
+    let dir = project();
+    scaffold(dir.path(), false).expect("scaffold");
+    for pinned in ["v1.4.0", "0123456789abcdef0123456789abcdef01234567", "v10", "main"] {
+        put(
+            &dir,
+            CI_WORKFLOW.path,
+            &format!("jobs:\n  rust:\n    uses: {}@{pinned} # pinned\n", CI_WORKFLOW.calls),
+        );
+        let messages = drift_at(&dir);
+        assert_eq!(messages.len(), 1, "{pinned}: {messages:?}");
+        assert!(messages[0].contains(&format!("at @{pinned}, not @v1")), "{messages:?}");
+    }
+    put(
+        &dir,
+        CI_WORKFLOW.path,
+        &format!("jobs:\n  rust:\n    uses: \"{}@v1\"\n", CI_WORKFLOW.calls),
+    );
+    assert_eq!(drift_at(&dir), Vec::<String>::new(), "a quoted @v1 passes");
 }
 
 #[test]
