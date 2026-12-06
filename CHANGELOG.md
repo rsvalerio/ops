@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.99.0](https://github.com/rsvalerio/ops/compare/5748401696e5c618c8d0622930e81ba6c90710ed..v0.99.0) - 2026-12-06
+#### 🚀 Features
+- (**foundation**) require ci.yml to call forge rust-ci at @v1 - ([ad277c5](https://github.com/rsvalerio/ops/commit/ad277c5347cce116a12649adf5a5bda4c6952d39)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) scaffold and check the ci.yml wrapper around forge rust-ci - ([5748401](https://github.com/rsvalerio/ops/commit/5748401696e5c618c8d0622930e81ba6c90710ed)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.98.2](https://github.com/rsvalerio/ops/compare/10fcdb4ac21e673b788bc1538a68e215a3e877cb..v0.98.2) - 2026-12-03
 #### 🐛 Bug Fixes
 - (**foundation**) name the .deb wrapper publish-deb-dist, as forge's release.yml calls it - ([3da2c09](https://github.com/rsvalerio/ops/commit/3da2c09deb194b7962c0d81436434987a8044905)) - [@rsvalerio](https://github.com/rsvalerio)
