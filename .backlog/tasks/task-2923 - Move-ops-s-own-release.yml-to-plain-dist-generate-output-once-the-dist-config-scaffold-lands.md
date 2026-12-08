@@ -1,10 +1,10 @@
 ---
 id: TASK-2923
 title: 'Move ops''s own release.yml to plain dist generate output once the dist-config scaffold lands'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-06 10:56'
-updated_date: '2026-12-08 19:22'
+updated_date: '2026-12-08 20:59'
 labels:
   - release
 dependencies:
@@ -29,7 +29,7 @@ Depends on #193 merging and an ops release that ships it.
 <!-- AC:BEGIN -->
 - [x] #1 ops's release.yml equals dist generate output and allow-dirty is gone
 - [x] #2 ops foundation-release passes on ops itself
-- [ ] #3 The next ops release runs green on the regenerated file
+- [x] #3 The next ops release runs green on the regenerated file
 - [x] #4 A matching change is filed or done for valycheck
 
 <!-- AC:END -->
@@ -44,5 +44,7 @@ AC #3 open: checkable only on the first release after merge. AC #4: handled by t
 Per forge-0068 via t44: publish-homebrew now gets { contents = "read" } in [dist.github-custom-job-permissions] instead of dist's default; the wrapper mints its own App token for the tap push. The template still lacks that entry: TASK-2926.
 
 AC #4: done for valycheck in valycorp/valycheck#79 (valycheck TASK-0326), by the valycheck-2923 worker. It found one more ops gap, filed as TASK-2929: the mise.toml template has no cargo-dist pin, so foundation-release's dist plan fails in CI.
+
+AC#3 verified 2026-12-08. The v0.103.0 release (Release run 48153504116, workflow_dispatch on main) ran green on the plain dist-generated release.yml. All ten jobs passed: plan, the four build-local-artifacts targets, build-global-artifacts, host, custom-publish-homebrew, custom-publish-deb-dist and announce. The release carries every expected asset (4 target tarballs, installer, ops.rb, source).
 
 <!-- SECTION:NOTES:END -->
