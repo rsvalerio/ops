@@ -63,6 +63,22 @@ fn every_release_template_parses_and_each_workflow_calls_forge() {
     }
 }
 
+/// A repo that adds a custom publish job the template names gets the
+/// permissions its wrapper needs without editing the table.
+#[test]
+fn the_dist_template_grants_every_known_publish_wrapper_its_permissions() {
+    let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
+    let permissions = get_value(&dist, &["dist", "github-custom-job-permissions"])
+        .expect("[dist.github-custom-job-permissions]");
+    for job in ["publish-homebrew", "publish-deb-dist", "publish-ghcr"] {
+        assert_eq!(
+            permissions.get(job).and_then(|p| p.get("contents")).and_then(Value::as_str),
+            Some("read"),
+            "{job}"
+        );
+    }
+}
+
 #[test]
 fn the_cog_template_satisfies_its_own_hook_rules() {
     let cog = template_value(RELEASE_FILES[0].template).expect("cog template");
@@ -94,7 +110,7 @@ fn scaffold_then_check_is_clean() {
         ]
     );
     let mut drift = collect(dir.path(), true).expect("check");
-    crate::gates::check(dir.path(), true, &mut drift).expect("gates");
+    crate::gates::check(dir.path(), crate::gates::Scope::Release, &mut drift).expect("gates");
     assert!(drift.is_empty(), "{drift:?}");
     assert!(read(&dir, MANIFEST).starts_with(PACKAGE), "existing content kept");
     assert!(read(&dir, OPS_TOML).starts_with("[lint_actions]\nallow = [\"rsvalerio/forge/\"]\n"));
@@ -355,7 +371,38 @@ fn a_cargo_dist_version_that_differs_from_the_mise_pin_fails() {
     assert!(rules(&dir).is_empty(), "{:?}", rules(&dir));
 
     put(&dir, MISE, "[tools]\ncargo-deny = \"0.22.0\"\n");
-    assert!(rules(&dir).is_empty(), "no cargo-dist pin");
+    let drift = rules(&dir);
+    let messages = at(&drift, "dist-workspace.toml:dist.cargo-dist-version");
+    assert_eq!(messages.len(), 1, "a missing pin is drift: {drift:?}");
+    assert!(
+        messages[0].contains("pins no cargo-dist")
+            && messages[0].contains("\"github:axodotdev/cargo-dist\" = \"0.31.0\""),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn the_scaffold_pins_cargo_dist_in_mise_at_the_dist_version() {
+    let dir = project(PACKAGE);
+    put(&dir, MISE, "# keep me\n[tools]\ncargo-deny = \"0.22.0\"\n");
+    let written = scaffold_release(dir.path(), false).expect("scaffold");
+    generated(&dir);
+    let pin = written
+        .iter()
+        .find(|w| w.target == "mise.toml:tools.github:axodotdev/cargo-dist")
+        .expect("pin target");
+    assert_eq!(pin.outcome, Outcome::Added);
+    let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
+    let want = get_value(&dist, &["dist", "cargo-dist-version"]).and_then(Value::as_str);
+    let mise = read(&dir, MISE);
+    assert!(mise.starts_with("# keep me\n[tools]\ncargo-deny = \"0.22.0\"\n"), "{mise}");
+    let mise: toml::Table = toml::from_str(&mise).expect("mise parses");
+    assert_eq!(mise["tools"]["github:axodotdev/cargo-dist"].as_str(), want);
+    assert!(rules(&dir).is_empty(), "{:?}", rules(&dir));
+
+    let again = scaffold_release(dir.path(), true).expect("scaffold --force");
+    let pin = again.iter().find(|w| w.target.starts_with("mise.toml:")).expect("pin target");
+    assert_eq!(pin.outcome, Outcome::Kept, "an existing pin is never rewritten");
 }
 
 #[test]

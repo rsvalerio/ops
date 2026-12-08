@@ -4,7 +4,8 @@
 # into the running ops: every key below must keep its value, and every list
 # must keep its items. Keys and list items you add, such as more targets or
 # installers, are yours. `cargo-dist-version` is yours too; the check holds it
-# to mise.toml's cargo-dist pin when there is one. So are the action pins in
+# to mise.toml's cargo-dist pin, which `ops init --rust --release` adds at this
+# version, so CI installs the `dist` the release check runs. So are the action pins in
 # [dist.github-action-commits]: `ops lint-actions` checks them in the
 # generated release.yml.
 #
@@ -47,8 +48,10 @@ github-build-setup = "../dist-build-setup.yml"
 
 # What each custom publish job grants the wrapper it calls: exactly what forge's
 # workflow declares. dist's default (id-token and packages write) leaves
-# contents at none, which fails the call. publish-ghcr is listed for a repo that
-# adds "./publish-ghcr" to publish-jobs.
+# contents at none, which fails the call. publish-homebrew and publish-ghcr are
+# listed for a repo that adds "./publish-homebrew" or "./publish-ghcr" to
+# publish-jobs.
 [dist.github-custom-job-permissions]
+"publish-homebrew" = { contents = "read" }
 "publish-deb-dist" = { contents = "read" }
 "publish-ghcr" = { contents = "read", packages = "write" }

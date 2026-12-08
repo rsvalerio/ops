@@ -40,8 +40,11 @@ category = "Code Quality"
 # The foundation check plus the release config (cog.toml, dist-workspace.toml,
 # [profile.dist] and the forge wrapper workflows) against this ops version's
 # templates. A superset of the builtin `ops foundation`, so qa runs this one
-# in its place. The release config's static rules also run on their own as
-# `release-check`, the first step of the stack's `qa`.
+# in its place. A repo scaffolded with `ops init --rust --service` checks
+# with `--service` in place of `--release`, which adds the container and
+# service .deb files, so losing one fails `qa`. The release config's static
+# rules also run on their own as `release-check`, the first step of the
+# stack's `qa`.
 [commands.foundation-release]
 program = "ops"
 args = ["init", "--rust", "--release", "--check"]
