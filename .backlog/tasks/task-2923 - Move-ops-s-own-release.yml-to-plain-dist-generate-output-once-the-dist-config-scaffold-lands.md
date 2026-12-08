@@ -4,7 +4,7 @@ title: 'Move ops''s own release.yml to plain dist generate output once the dist-
 status: In Progress
 assignee: []
 created_date: '2026-12-06 10:56'
-updated_date: '2026-12-08 19:05'
+updated_date: '2026-12-08 19:22'
 labels:
   - release
 dependencies:
@@ -30,7 +30,7 @@ Depends on #193 merging and an ops release that ships it.
 - [x] #1 ops's release.yml equals dist generate output and allow-dirty is gone
 - [x] #2 ops foundation-release passes on ops itself
 - [ ] #3 The next ops release runs green on the regenerated file
-- [ ] #4 A matching change is filed or done for valycheck
+- [x] #4 A matching change is filed or done for valycheck
 
 <!-- AC:END -->
 
@@ -42,5 +42,7 @@ AC #2: `ops init --rust --release --check` passes with no release drift. It stil
 AC #3 open: checkable only on the first release after merge. AC #4: handled by the valycheck PR (separate worker), recorded once it reports.
 
 Per forge-0068 via t44: publish-homebrew now gets { contents = "read" } in [dist.github-custom-job-permissions] instead of dist's default; the wrapper mints its own App token for the tap push. The template still lacks that entry: TASK-2926.
+
+AC #4: done for valycheck in valycorp/valycheck#79 (valycheck TASK-0326), by the valycheck-2923 worker. It found one more ops gap, filed as TASK-2929: the mise.toml template has no cargo-dist pin, so foundation-release's dist plan fails in CI.
 
 <!-- SECTION:NOTES:END -->
