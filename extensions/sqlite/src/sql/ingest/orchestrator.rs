@@ -23,6 +23,14 @@ pub(super) struct ReentryGuard {
 }
 
 impl ReentryGuard {
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "only the release stub could be const; the debug build records the table \
+                      in a thread-local"
+        )
+    )]
     pub(super) fn new(table: &'static str) -> Self {
         #[cfg(debug_assertions)]
         {
