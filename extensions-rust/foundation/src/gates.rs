@@ -110,13 +110,18 @@ fn commands(template: &Value, scope: Scope) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-/// `spec` with its `--release` argument as `--service`.
+/// `spec` with its `--release` argument, and the check its help names, as
+/// `--service`.
 fn for_service(spec: &Value) -> Value {
     let mut spec = spec.clone();
     if let Some(args) = spec.get_mut("args").and_then(Value::as_array_mut) {
         for arg in args.iter_mut().filter(|a| a.as_str() == Some(RELEASE_FLAG)) {
             *arg = Value::String(SERVICE_FLAG.to_owned());
         }
+    }
+    if let Some(Value::String(help)) = spec.get_mut("help") {
+        *help =
+            help.replace(&format!("{RELEASE_FLAG} --check"), &format!("{SERVICE_FLAG} --check"));
     }
     spec
 }
@@ -263,6 +268,14 @@ fn merge_command(
             toml::to_string(spec).context("rendering a gates command")?.parse()?;
         if let Some(item) = rendered.get("args") {
             table.insert("args", item.clone());
+        }
+        // The template's help names the check it runs; a reworded one is the repo's.
+        let help = |v: Option<&Value>| v?.get("help")?.as_str().map(str::to_owned);
+        let have_help = table.get("help").and_then(toml_edit::Item::as_str).map(str::to_owned);
+        if have_help.is_some() && have_help == help(widen) {
+            if let Some(item) = rendered.get("help") {
+                table.insert("help", item.clone());
+            }
         }
         return Ok(Outcome::Replaced);
     }

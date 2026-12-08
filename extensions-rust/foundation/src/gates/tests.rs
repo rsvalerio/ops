@@ -166,6 +166,7 @@ fn a_release_gate_in_a_service_repo_is_drift_and_the_service_scaffold_widens_it(
         [(".ops.toml:commands.foundation-release", Outcome::Replaced)]
     );
     assert!(widened.contains(SERVICE_ARGS), "{widened}");
+    assert!(widened.contains("`ops init --rust --service --check`"), "help follows: {widened}");
     let drift = check_text(&widened, Scope::Service);
     assert!(drift.is_empty(), "{drift:?}");
 }
