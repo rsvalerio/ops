@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.102.1](https://github.com/rsvalerio/ops/compare/1fb15a249050c9d80a703fea97715cc18396e795..v0.102.1) - 2026-12-08
+#### 🐛 Bug Fixes
+- (**deps**) update serde_json to 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659 - ([1fb15a2](https://github.com/rsvalerio/ops/commit/1fb15a249050c9d80a703fea97715cc18396e795)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.102.0](https://github.com/rsvalerio/ops/compare/d7d91daaed69ac695cc6f22c2bdb65ae574a9b35..v0.102.0) - 2026-12-06
 #### 🚀 Features
 - (**foundation**) scaffold dist config so release.yml is plain dist output - ([b50b57f](https://github.com/rsvalerio/ops/commit/b50b57ffaf5a59dd551d14bab5711bdee4657ab1)) - [@rsvalerio](https://github.com/rsvalerio)
