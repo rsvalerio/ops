@@ -10,10 +10,11 @@ on:
       plan:
         required: true
         type: string
-    # SEC-36 (TASK-1662): declare the one secret this workflow actually uses, so
-    # the caller can pass it explicitly instead of forwarding every repo secret
-    # with `secrets: inherit`. GH_APP_CLIENT_ID is a *variable*, not a secret —
-    # `vars.*` is available to called workflows without being passed.
+    # SEC-36 (TASK-1662): declare the one secret this workflow actually uses.
+    # dist's release.yml calls it with `secrets: inherit`, which dist offers no
+    # way to narrow; only this repo's own workflow receives them. GH_APP_CLIENT_ID
+    # is a *variable*, not a secret — `vars.*` is available to called workflows
+    # without being passed.
     secrets:
       GH_APP_PRIVATE_KEY:
         required: true

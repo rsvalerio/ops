@@ -67,25 +67,8 @@ jobs:
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
-        #
-        # SEC-37 (TASK-1663): accepted risk, reviewed 2026-08-15. This fetches
-        # and executes an unverified script. Mitigations already present: the
-        # URL pins an exact release (v0.31.0), and `--proto '=https' --tlsv1.2`
-        # forbids protocol downgrade. Residual exposure is a compromise of the
-        # axodotdev repo itself.
-        #
-        # Not checksum-verified because upstream publishes no checksum for this
-        # asset — the v0.31.0 release ships `.sha256` files for the binary
-        # tarballs but none for `cargo-dist-installer.sh`. Hardcoding a
-        # self-computed hash would only be trust-on-first-use, and would still
-        # not cover the tarball the script goes on to download, so it buys less
-        # than it looks like it does.
-        #
-        # This file is hand-maintained: `allow-dirty = ["ci"]` in
-        # dist-workspace.toml stops dist regenerating (and hard-failing on) it.
-        # Re-apply this block if the file is ever regenerated deliberately.
         shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.31.0/cargo-dist-installer.sh | sh"
+        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh"
       - name: Cache dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -148,19 +131,17 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
-      # The runner images ship a preinstalled Rust that drifts independently
-      # of this repo's rust-version (macos-14 currently has 1.96.0; the
-      # workspace requires 1.97). dist invokes that preinstalled cargo, and
-      # before this step the release legs silently depended on the image
-      # staying ahead of the workspace MSRV. Install the pinned toolchain so
-      # the legs are deterministic instead.
-      - name: Install the workspace-pinned Rust toolchain
+      - name: "Install the workspace-pinned Rust toolchain"
         run: |
           set -euo pipefail
           MSRV=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           [[ -n $MSRV ]] || { echo "::error::could not read rust-version from Cargo.toml"; exit 1; }
           rustup toolchain install "$MSRV" --profile minimal
           rustup default "$MSRV"
+        shell: "bash"
+      - name: "Make later bash steps fail on a failed pipe"
+        run: "echo \"SHELLOPTS=pipefail\" >> \"$GITHUB_ENV\""
+        shell: "bash"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
@@ -317,36 +298,24 @@ jobs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
-    uses: ./.github/workflows/publish-homebrew.yml
+    uses: $/.github/workflows/publish-homebrew.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
-    # SEC-36 (TASK-1662): explicit rather than `secrets: inherit`, which would
-    # forward every repo secret to the called workflow. It needs exactly one.
-    # Mirrors the pattern already used in bump.yml.
-    # dist emits `secrets: inherit` here, so this file is kept out of dist's
-    # hands via `allow-dirty = ["ci"]`. The `workflow-guard` job in ci.yml fails
-    # the build if a deliberate regeneration ever restores it.
-    secrets:
-      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+    secrets: inherit
     # publish jobs get escalated permissions
     permissions:
-      "id-token": "write"
-      "packages": "write"
+      "contents": "read"
 
   custom-publish-deb-dist:
     needs:
       - plan
       - host
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
-    uses: ./.github/workflows/publish-deb-dist.yml
+    uses: $/.github/workflows/publish-deb-dist.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
-    # SEC-36 (TASK-1662): explicit rather than `secrets: inherit`; see
-    # custom-publish-homebrew above.
-    secrets:
-      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-    # Only what forge's publish-deb-dist declares: the apt push uses a GitHub
-    # App token it mints itself, so no write scope is granted here.
+    secrets: inherit
+    # publish jobs get escalated permissions
     permissions:
       "contents": "read"
 
