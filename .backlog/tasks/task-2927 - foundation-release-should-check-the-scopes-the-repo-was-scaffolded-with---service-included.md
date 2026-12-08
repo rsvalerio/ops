@@ -1,10 +1,10 @@
 ---
 id: TASK-2927
 title: 'foundation-release should check the scopes the repo was scaffolded with (--service included)'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-08 19:07'
-updated_date: '2026-12-08 19:44'
+updated_date: '2026-12-08 19:50'
 labels:
   - release
 dependencies: []
@@ -25,7 +25,8 @@ dedup_key: 'ops-foundation-release-service-scope'
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops init --rust --service scaffolds a foundation-release (or equivalent) gate that runs the --service check
-- [ ] #2 A --service repo missing a service file fails ops qa through that gate
-- [ ] #3 Repos without --service keep the --release check
+- [x] #1 ops init --rust --service scaffolds a foundation-release (or equivalent) gate that runs the --service check
+- [x] #2 A --service repo missing a service file fails ops qa through that gate
+- [x] #3 Repos without --service keep the --release check
+
 <!-- AC:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-2928
 title: 'Pin the running ops version in the scaffolded mise.toml and flag a pin older than the scaffold needs'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-08 19:07'
-updated_date: '2026-12-08 19:44'
+updated_date: '2026-12-08 19:51'
 labels:
   - release
 dependencies: []
@@ -25,6 +25,7 @@ dedup_key: 'ops-mise-template-ops-pin-floor'
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops init --rust writes mise.toml with ops pinned to the running ops version
-- [ ] #2 ops init --rust --check reports an ops pin older than the scaffolded gates need, naming the minimum
+- [x] #1 ops init --rust writes mise.toml with ops pinned to the running ops version
+- [x] #2 ops init --rust --check reports an ops pin older than the scaffolded gates need, naming the minimum
+
 <!-- AC:END -->

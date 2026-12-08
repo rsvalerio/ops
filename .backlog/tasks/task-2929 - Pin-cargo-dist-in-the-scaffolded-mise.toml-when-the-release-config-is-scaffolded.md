@@ -1,10 +1,10 @@
 ---
 id: TASK-2929
 title: 'Pin cargo-dist in the scaffolded mise.toml when the release config is scaffolded'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-08 19:22'
-updated_date: '2026-12-08 19:44'
+updated_date: '2026-12-08 19:52'
 labels:
   - release
 dependencies: []
@@ -25,6 +25,7 @@ dedup_key: 'ops-mise-template-cargo-dist-pin'
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops init --rust --release adds a cargo-dist pin to mise.toml matching dist-workspace.toml's cargo-dist-version
-- [ ] #2 The release check reports a missing cargo-dist pin in mise.toml when dist-workspace.toml exists
+- [x] #1 ops init --rust --release adds a cargo-dist pin to mise.toml matching dist-workspace.toml's cargo-dist-version
+- [x] #2 The release check reports a missing cargo-dist pin in mise.toml when dist-workspace.toml exists
+
 <!-- AC:END -->
