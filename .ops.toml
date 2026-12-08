@@ -117,11 +117,16 @@ commands = ["qa"]
 fail_fast = true
 help = "Run run-before-push checks before pushing"
 
-# ops's own release.yml is still the hand-hardened dist 0.31 output kept with
-# allow-dirty = ["ci"]; moving it to plain dist output through dist-workspace.toml
-# (as `ops init --rust --release` now scaffolds) is its own task.
+# The house gates `ops init --rust` scaffolds (#191) are not in ops's own
+# .ops.toml yet: ops redeclares qa instead of extending it, and foundation-release
+# needs dist on the CI runners. TASK-2925 adopts them and drops these waivers.
 [foundation.waivers]
-"dist-workspace.toml:dist.allow-dirty" = "release.yml is hand-hardened until ops moves to plain dist output"
-"dist-workspace.toml:dist.github-build-setup" = "release.yml carries the toolchain step itself until ops moves to plain dist output"
-"dist-workspace.toml:dist.github-custom-job-permissions" = "release.yml sets job permissions by hand until ops moves to plain dist output"
-".github/dist-build-setup.yml" = "release.yml carries its build steps itself until ops moves to plain dist output"
+".ops.toml:cargo.locked" = "[cargo] locked is not adopted yet; TASK-2925 adopts the house gates"
+".ops.toml:commands.release-lint" = "release-lint is not adopted yet; TASK-2925 adopts the house gates"
+".ops.toml:extend.qa.commands.release-lint" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds release-lint to qa"
+".ops.toml:commands.default-features" = "default-features is not adopted yet; TASK-2925 adopts the house gates"
+".ops.toml:extend.qa.commands.default-features" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds default-features to qa"
+".ops.toml:commands.msrv-install" = "msrv-install is not adopted yet; TASK-2925 adopts the house gates"
+".ops.toml:extend.qa.commands.msrv-install" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds msrv-install to qa"
+".ops.toml:commands.foundation-release" = "foundation-release is not adopted yet; TASK-2925 adopts the house gates"
+".ops.toml:extend.qa.commands.foundation-release" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds foundation-release to qa"

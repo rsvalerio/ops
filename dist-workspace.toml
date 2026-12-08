@@ -4,7 +4,7 @@ members = ["cargo:."]
 # Config for 'dist'
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
-cargo-dist-version = "0.31.0"
+cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
@@ -32,25 +32,6 @@ tap = "rsvalerio/homebrew-tap"
 publish-jobs = ["./publish-homebrew", "./publish-deb-dist"]
 # Custom formula name for Homebrew (install with `brew install ops`)
 formula = "ops"
-# Hand-maintained edits to .github/workflows/release.yml are intentional.
-#
-# `dist plan` does not merely regenerate the CI file — it asserts the on-disk
-# contents byte-match what it would generate, and hard-fails the release
-# workflow otherwise ("release.yml has out of date contents"). That check is
-# incompatible with the security hardening applied to that file: third-party
-# actions pinned to commit SHAs (SEC-35/TASK-1661) and an explicit `secrets:`
-# block on the homebrew publish job in place of `secrets: inherit`
-# (SEC-36/TASK-1662). dist emits bare tags and blanket secret forwarding, so the
-# two can never agree.
-#
-# `allow-dirty = ["ci"]` tells dist to neither check nor regenerate release.yml,
-# which makes that file ours to maintain. Consequences:
-#   - Upgrading `cargo-dist-version` no longer updates release.yml on its own.
-#     To take a new dist's CI changes, temporarily drop this key, run
-#     `dist init`, then re-apply the SHA pins and the `secrets:` block and put
-#     the key back. The `workflow-guard` job in ci.yml fails the build if either
-#     is missing, so a forgotten re-apply cannot land silently.
-allow-dirty = ["ci"]
 
 # Trigger releases by workflow_dispatch rather than by tag push.
 #
@@ -62,6 +43,35 @@ allow-dirty = ["ci"]
 # Dispatching decouples them: the marker keeps suppressing CI, and the bump job asks
 # for the release explicitly once the tag exists. See docs/releasing.md.
 dispatch-releases = true
+# Steps dist runs before `dist build` in build-local-artifacts: the
+# workspace-pinned toolchain, and pipefail for dist's own install step. The
+# path is relative to .github/workflows, and the file sits outside it so
+# GitHub does not read it as a workflow.
+github-build-setup = "../dist-build-setup.yml"
+
+# .github/workflows/release.yml is plain `dist generate --mode=ci` output.
+# Change it through this file (or .github/dist-build-setup.yml) and regenerate;
+# `dist plan` fails the release when the two disagree. See docs/foundation.md,
+# "release.yml is plain dist output".
+
+# Every action release.yml uses, pinned to a commit SHA. dist writes each value
+# after `@`, so the trailing `# vX.Y.Z` comment lands in release.yml too, as
+# `ops lint-actions` requires. Dependabot cannot move these: bump them here and
+# regenerate.
+[dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
+
+# What each custom publish job grants the wrapper it calls: exactly what its
+# workflow needs. dist's default (id-token and packages write) leaves contents
+# at none. publish-homebrew pushes to the tap with a GitHub App token it mints
+# itself, so it needs no write scope here. publish-ghcr is the scaffold's entry
+# for a repo that publishes an image.
+[dist.github-custom-job-permissions]
+"publish-homebrew" = { contents = "read" }
+"publish-deb-dist" = { contents = "read" }
+"publish-ghcr" = { contents = "read", packages = "write" }
 
 # dist's default for this target is macos-14, which GitHub retires on 2026-11-02.
 # The matrix is computed at plan time from this file, so release.yml needs no edit.

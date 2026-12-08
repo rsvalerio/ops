@@ -141,12 +141,10 @@ jobs:
   # homebrew-tap. And no workflow may forward every repo secret with
   # `secrets: inherit`.
   #
-  # This guard exists because `release.yml` is dist-generated territory: dist
-  # emits bare tags and `secrets: inherit` and would undo both. That file is
-  # now hand-maintained via `allow-dirty = ["ci"]` in dist-workspace.toml, so
-  # a regeneration is a deliberate act — this guard is what stops one landing
-  # with the hardening dropped on the floor. If it fails right after
-  # `dist generate`, re-apply the pins and the explicit `secrets:` block.
+  # `release.yml` is plain `dist generate` output: its action pins come from
+  # `[dist.github-action-commits]` in dist-workspace.toml, and its
+  # `secrets: inherit` on the `$/` calls to this repo's own publish wrappers is
+  # accepted, since each wrapper forwards to forge only the secrets it names.
   #
   # TASK-2328: the policy is the `ops lint-actions` built-in. Local `./` calls
   # and the first-party forge reusable workflows (version-pinned by deliberate

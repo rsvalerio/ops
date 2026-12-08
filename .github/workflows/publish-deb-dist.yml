@@ -15,9 +15,11 @@ on:
       plan:
         required: true
         type: string
-    # SEC-36 (TASK-1662): declare the one secret forge needs, so the caller
-    # passes it explicitly instead of `secrets: inherit`. GH_APP_CLIENT_ID is a
-    # *variable*, available to called workflows without being passed.
+    # SEC-36 (TASK-1662): declare the one secret forge needs. dist's release.yml
+    # calls this wrapper with `secrets: inherit` (it has no way to narrow it),
+    # so this wrapper is where the scope is cut: it forwards only this secret.
+    # GH_APP_CLIENT_ID is a *variable*, available to called workflows without
+    # being passed.
     secrets:
       GH_APP_PRIVATE_KEY:
         required: true
