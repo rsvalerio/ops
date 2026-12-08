@@ -1,9 +1,10 @@
 ---
 id: TASK-2917
 title: 'Scaffold a whole Rust service repo from ops init, so a new web app starts with no hand-copied CI, release or packaging files'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-06 09:41'
+updated_date: '2026-12-08 20:21'
 labels:
   - foundation
   - scaffold
@@ -28,7 +29,17 @@ Out of scope: application code and the workspace layout. Those belong to the `ru
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Every child task is done or explicitly dropped
-- [ ] #2 On a fresh cargo workspace, one documented ops init invocation followed by its --check passes, and the result matches the files valycheck carries apart from the marked per-repo values
-- [ ] #3 docs/foundation.md lists every file the scaffold writes
+- [x] #1 Every child task is done or explicitly dropped
+- [x] #2 On a fresh cargo workspace, one documented ops init invocation followed by its --check passes, and the result matches the files valycheck carries apart from the marked per-repo values
+- [x] #3 docs/foundation.md lists every file the scaffold writes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Verified 2026-12-08 against main (ops 0.102.1, built with --all-features, dist 0.34.0). On a fresh `cargo new --vcs git demo-svc` with rust-version, repository, license and description set, `ops init --rust --service` wrote all 22 foundation, release and service files. `ops init --rust --service --check` then reported "matches the ops 0.102.1 templates (0 waived)". Inputs it needed: a trusted mise config (dist generate runs under mise), `cargo generate-lockfile` (which the scaffold's note asks for), and `maintainer` in packaging/deb/package.yml, a per-repo value the check rightly reports while it is missing.
+AC#1: the children TASK-2918, 2919, 2920, 2921 and 2922 are Done, plus follow-ups TASK-2923 (ops side) and 2925..2929.
+AC#2: the scaffolded file set equals valycheck's non-application files apart from what is out of scope (AGENTS.md, README, CHANGELOG, LICENSE, plans/, examples/, backlog config, and the app's own packaging/deb/valycheck.toml) and trivy.yaml. TASK-2918 replaced trivy.yaml with the `ops sec` default, so valycheck can delete it.
+AC#3: docs/foundation.md lists every scaffolded path (the foundation table, Release config, and Service tables; the unit and env file appear as `<app>`).
+<!-- SECTION:NOTES:END -->
