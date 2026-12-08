@@ -1,10 +1,10 @@
 ---
 id: TASK-2920
 title: 'ops init --rust --release configures dist so release.yml is plain dist generate output'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-06 09:42'
-updated_date: '2026-12-06 11:29'
+updated_date: '2026-12-08 20:21'
 labels:
   - foundation
   - scaffold
@@ -91,5 +91,7 @@ Upstream (2026-12-06):
 - #2282 comment proposing github-custom-job-secrets: https://github.com/axodotdev/cargo-dist/issues/2282#issuecomment-7456466516
 
 Rebased onto #194 (--service), 2026-12-06. Ran ops init --rust --service end to end with real dist 0.34.0 in a clean env. dist generate emits custom-publish-deb-dist and custom-publish-ghcr (publish-ghcr: contents read, packages write; both use $/ with secrets: inherit). dist plan exits 0, and --service --check, lint-actions and release-check all pass. The dist program is now carried by Scope::Release/Service, and check_with_service runs dist plan as well.
+
+Closed 2026-12-08: all six ACs were checked, and PR #193 merged 2026-12-06 and shipped in v0.101.0/v0.102.0. The ops-side follow-ups are done: TASK-2923 (ops own release.yml, PR #198), and TASK-2925..2929 (wave47, PR #207).
 
 <!-- SECTION:NOTES:END -->

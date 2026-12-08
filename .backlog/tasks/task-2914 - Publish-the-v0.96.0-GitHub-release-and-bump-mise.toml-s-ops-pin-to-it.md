@@ -1,9 +1,10 @@
 ---
 id: TASK-2914
 title: 'Publish the v0.96.0 GitHub release and bump mise.toml''s ops pin to it'
-status: Triage
+status: Done
 assignee: []
 created_date: '2026-12-01 19:48'
+updated_date: '2026-12-08 20:19'
 labels:
   - code-review-rust
   - release
@@ -31,3 +32,9 @@ ordinal: 1000
 - [ ] #1 gh release view v0.96.0 shows a published release with assets
 - [ ] #2 mise.toml pins ops = "0.96.0" and ops init --rust --check still passes
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Closed as obsolete 2026-12-08 (user decision). The mise.toml pin half is moot: ops is pinned at 0.102.0, well past 0.96.0. Nobody needs the historic v0.96.0 release published, because mise installs from newer releases. Nothing was done.
+<!-- SECTION:NOTES:END -->
