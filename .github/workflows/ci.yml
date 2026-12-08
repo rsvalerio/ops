@@ -33,11 +33,13 @@ jobs:
   # each: `ops verify` (fmt-check, the whitespace and end-of-file checks,
   # clippy, build, check-json, check-yaml, doc — all check-only, TASK-2322) and
   # `ops qa` as this repo's .ops.toml defines it (deps, nextest, doctests, sec,
-  # the TEST-26 skip report, the `#[ignore]` tests and the default-feature
-  # clippy: the same gate run-before-push runs). With `run-msrv` it adds
-  # `ops msrv --install` (TASK-1669 / TASK-2327: build on the declared
-  # rust-version floor, not on latest stable). The `main-protection` ruleset
-  # requires `rust-ci / verify` and `rust-ci / qa`.
+  # the TEST-26 skip report, the `#[ignore]` tests, the default-feature clippy
+  # and the house gates: the same gate run-before-push runs). The house gates
+  # include `msrv-install` (`ops msrv --install`, TASK-1669 / TASK-2327: build
+  # on the declared rust-version floor, not on latest stable), so rust-ci's own
+  # `run-msrv` leg would build it twice and is off (TASK-2925), and
+  # `foundation-release`, whose `dist plan` runs the cargo-dist mise.toml pins.
+  # The `main-protection` ruleset requires `rust-ci / verify` and `rust-ci / qa`.
   #
   # The gates run through the ops release this repo's mise.toml pins, installed
   # by rust-ci with jdx/mise-action, not through this checkout's build: CI
@@ -49,8 +51,6 @@ jobs:
   rust-ci:
     name: rust-ci
     uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1
-    with:
-      run-msrv: true
 
   # TASK-2294: `Store::lock_allocation` has a `#[cfg(not(unix))]` branch (a
   # persistent `.allocation.lock` file instead of a lock on the `tasks/`

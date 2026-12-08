@@ -2,6 +2,14 @@
 theme = "compact"
 #theme = "classic"
 
+# Pin every cargo gate to the committed Cargo.lock. Without `--locked` a
+# manifest edit or registry update silently re-resolves the lockfile mid-gate
+# and the build passes against versions nobody reviewed; with it the gate fails
+# instead. ops adds `--locked` to every cargo command that resolves the lockfile,
+# the rust stack defaults and the commands below alike.
+[cargo]
+locked = true
+
 # TASK-2328 / TASK-2337: `ops lint-actions` exemptions. The first-party forge
 # reusable workflows are version-pinned by deliberate decision (see bump.yml),
 # not SHA-pinned. CI's Workflow Guard job reads this same list.
@@ -67,15 +75,68 @@ commands = ["verify-fix","end-of-file-fixer","trailing-whitespace","lint-actions
 fail_fast = true
 help = "Run run-before-commit checks before committing"
 
+# The house gates `ops init --rust --release` scaffolds (#191, TASK-2925), from
+# extensions-rust/foundation/templates/ops-gates.toml. ops redeclares `qa`
+# below rather than extending it, so they are listed there in place of an
+# `[extend.qa]` entry; `ops init --rust --release --check` accepts either.
+
+# The stack's `verify` and `qa` both run cargo in the dev profile, so neither
+# ever compiles a `#[cfg(not(debug_assertions))]` arm. This leg is the one gate
+# that sees them, so it belongs in `qa`.
+[commands.release-lint]
+program = "cargo"
+args = ["clippy", "--release", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
+help = "Clippy the workspace in the release profile (-D warnings)"
+category = "Code Quality"
+
+# Every other cargo leg runs `--all-features` or builds dev targets. This leg
+# lints every member's lib and bins with default features and no dev targets,
+# so dev-dependency features stay out of resolution and a non-test call to a
+# test-only helper fails here.
+[commands.default-features]
+program = "cargo"
+args = ["clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"]
+help = "Clippy every member's lib and bins with default features and no dev targets"
+category = "Code Quality"
+
+# `ops msrv` on its own fails on a machine that lacks the MSRV toolchain, and
+# mise.toml's rust pin is the gate toolchain, not the MSRV. `--install` has
+# rustup install the toolchain `rust-version` names (minimal profile) before
+# building, so the qa leg needs no manual setup and the version stays declared
+# only in Cargo.toml (and clippy.toml's `msrv`, which `ops msrv` checks
+# against it).
+[commands.msrv-install]
+program = "ops"
+args = ["msrv", "--install"]
+help = "Install the rust-version toolchain if missing, then build the workspace on it"
+category = "Code Quality"
+
+# The foundation check plus the release config (cog.toml, dist-workspace.toml,
+# [profile.dist] and the forge wrapper workflows) against this ops version's
+# templates. A superset of the builtin `ops foundation`, so qa runs this one
+# in its place. A repo scaffolded with `ops init --rust --service` checks
+# with `--service` in place of `--release`, which adds the container and
+# service .deb files, so losing one fails `qa`. The release config's static
+# rules also run on their own as `release-check`, the first step of the
+# stack's `qa`.
+[commands.foundation-release]
+program = "ops"
+args = ["init", "--rust", "--release", "--check"]
+help = "Check the Rust foundation and the release config for drift (`ops init --rust --release --check`)"
+category = "Code Quality"
+
 # The full gate, identical locally and in CI: forge's rust-ci runs `ops qa` as
 # its qa job, and run-before-push runs exactly `qa`. On top of the built-in qa's
 # deps, tests, doctests and sec, it uses nextest (`qax`), reports skipped
-# preconditions (TEST-26), runs the `#[ignore]` tests, and lints the
-# default-feature build (`clippy-default`).
+# preconditions (TEST-26), runs the `#[ignore]` tests, lints the default-feature
+# build (`clippy-default`), and runs the house gates above: the release-profile
+# and lib-and-bins clippy legs, the build on the declared rust-version, and the
+# foundation and release config check (which runs `dist plan`, so mise.toml
+# pins cargo-dist).
 [commands.qa]
-commands = ["qax","skip-report","next-ignored","clippy-default"]
+commands = ["qax","skip-report","next-ignored","clippy-default","release-lint","default-features","msrv-install","foundation-release"]
 fail_fast = true
-help = "Run the full gate: deps, tests, doctests, sec, ignored tests, default-feature clippy"
+help = "Run the full gate: deps, tests, doctests, sec, ignored tests, default-feature clippy, the house gates"
 
 # TEST-26 / TASK-2252: `skip_precondition` prints `skip: …` when a test bails on
 # an unmet precondition, but nextest captures passing tests' output, so a green
@@ -89,17 +150,3 @@ category = "Testing"
 commands = ["qa"]
 fail_fast = true
 help = "Run run-before-push checks before pushing"
-
-# The house gates `ops init --rust` scaffolds (#191) are not in ops's own
-# .ops.toml yet: ops redeclares qa instead of extending it, and foundation-release
-# needs dist on the CI runners. TASK-2925 adopts them and drops these waivers.
-[foundation.waivers]
-".ops.toml:cargo.locked" = "[cargo] locked is not adopted yet; TASK-2925 adopts the house gates"
-".ops.toml:commands.release-lint" = "release-lint is not adopted yet; TASK-2925 adopts the house gates"
-".ops.toml:extend.qa.commands.release-lint" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds release-lint to qa"
-".ops.toml:commands.default-features" = "default-features is not adopted yet; TASK-2925 adopts the house gates"
-".ops.toml:extend.qa.commands.default-features" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds default-features to qa"
-".ops.toml:commands.msrv-install" = "msrv-install is not adopted yet; TASK-2925 adopts the house gates"
-".ops.toml:extend.qa.commands.msrv-install" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds msrv-install to qa"
-".ops.toml:commands.foundation-release" = "foundation-release is not adopted yet; TASK-2925 adopts the house gates"
-".ops.toml:extend.qa.commands.foundation-release" = "ops redeclares [commands.qa] rather than extending it; TASK-2925 adds foundation-release to qa"

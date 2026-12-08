@@ -2,8 +2,8 @@
 # rust-ci and this repo's own CI jobs install exactly this file with jdx/mise-action, and
 # `mise install` gives a laptop the same. Kept at forge's pins (forge docs/foundation.md,
 # "Pipeline tools"), except ops, which tracks the newest published release here; the floor
-# is 0.77.0, the first check-only `verify`. These are the Rust foundation template's pins,
-# and `ops init --rust --check` holds them to it.
+# is the template's, the oldest release that runs every gate the scaffold writes. These are
+# the Rust foundation template's pins, and `ops init --rust --check` holds them to it.
 [tool_alias]
 ops = "github:rsvalerio/ops"
 cargo-nextest = "github:nextest-rs/nextest"
@@ -19,3 +19,5 @@ cargo-machete = "0.10.1"
 cargo-edit = "0.13.14"
 trivy = "0.76.2"
 "aqua:taiki-e/cargo-llvm-cov" = "0.9.2"
+# `dist plan` in the foundation-release gate, at dist-workspace.toml's cargo-dist-version.
+"github:axodotdev/cargo-dist" = "0.34.0"
