@@ -2,6 +2,30 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.103.0](https://github.com/rsvalerio/ops/compare/a82d78b94003b65e867bdc52f3c4ce6ff956408b..v0.103.0) - 2026-12-08
+#### 🚀 Features
+- (**foundation**) scope foundation-release to --service and pin ops and cargo-dist in mise.toml - ([e733e0b](https://github.com/rsvalerio/ops/commit/e733e0b12bb29a5c54c2c8b165c354e1902d3848)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**foundation**) widen the release gate's help with its args under --service - ([3737065](https://github.com/rsvalerio/ops/commit/373706511e8b24aa810b3490813192aa9ceed51b)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**sqlite**) expect missing_const_for_fn on the release-only ReentryGuard stub - ([2b8dbaa](https://github.com/rsvalerio/ops/commit/2b8dbaa4b6483d6d2ca4c7a564d468b851fe3faf)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- clear private intra-doc links and drop the doc override - ([221778f](https://github.com/rsvalerio/ops/commit/221778f2d677b61fd48e5a6a0f764bd1f019e287)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🔄 CI/CD
+- (**release**) make release.yml plain dist generate output - ([d4c7e3d](https://github.com/rsvalerio/ops/commit/d4c7e3d7c9b0c6612c68c4d3bd386f625319fe08)) - [@rsvalerio](https://github.com/rsvalerio)
+- adopt the house gates in ops's own qa and install cargo-dist through mise - ([854943c](https://github.com/rsvalerio/ops/commit/854943c51679111b9eab9d28828fc6051ae6c136)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) close code-review wave 47 - ([e56ac20](https://github.com/rsvalerio/ops/commit/e56ac206ad90ad5f5a34f4fb7139c65c8c87da99)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) triage TASK-2925..2929 into wave47 (TASK-2930) - ([973d809](https://github.com/rsvalerio/ops/commit/973d809ab33e6ebc44ea94190bbfb49d2a078d54)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file TASK-2929 and record the valycheck PR on TASK-2923 - ([60c7962](https://github.com/rsvalerio/ops/commit/60c796293bc738c42ffa1ed67a48e1d8c650abd1)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file TASK-2927 and TASK-2928 - ([ac8cebf](https://github.com/rsvalerio/ops/commit/ac8cebf75586ab373c25072810e9fd6391e49315)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) mark TASK-2924 done - ([38a6370](https://github.com/rsvalerio/ops/commit/38a63706d4dfb3b0718448b51026ff76f9386b3b)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file TASK-2925 and TASK-2926 - ([0d87f74](https://github.com/rsvalerio/ops/commit/0d87f74a7453a02c27581ed60b62cd9bd7f3daee)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file the release.yml migration and private doc-link follow-ups - ([a82d78b](https://github.com/rsvalerio/ops/commit/a82d78b94003b65e867bdc52f3c4ce6ff956408b)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bundle dependabot bumps (#199-#203) - ([f75d915](https://github.com/rsvalerio/ops/commit/f75d91542ed222f8018c2c9e96ec607b5df75ca3)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**mise**) pin ops to 0.102.0 - ([94161c6](https://github.com/rsvalerio/ops/commit/94161c69eb7243fd71f3210d15c7e05b9cf0b50d)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.102.1](https://github.com/rsvalerio/ops/compare/1fb15a249050c9d80a703fea97715cc18396e795..v0.102.1) - 2026-12-08
 #### 🐛 Bug Fixes
 - (**deps**) update serde_json to 1.0.157 for RUSTSEC-2026-0649, 0650 and 0659 - ([1fb15a2](https://github.com/rsvalerio/ops/commit/1fb15a249050c9d80a703fea97715cc18396e795)) - [@rsvalerio](https://github.com/rsvalerio)
