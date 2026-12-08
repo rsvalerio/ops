@@ -62,7 +62,7 @@ tempfile = "3"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 # Bundled SQLite: plain-C build, no link env, JSON1 built in (>= 3.38).
 # 0.41 bundles SQLite >= 3.54.0 (RUSTSEC-2026-0459 / CVE-2026-119375).
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.11"
 hex = "0.4"
 signal-hook = "0.4"
