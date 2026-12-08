@@ -164,7 +164,7 @@ impl Store {
         Ok(located)
     }
 
-    /// Resolve one task id across [`LOOKUP_DIRS`] in precedence order.
+    /// Resolve one task id across `LOOKUP_DIRS` in precedence order.
     /// Matching follows [`same_task_id`]: case-insensitive on the full id,
     /// and also the bare forms `N` / `N.M` (any prefix or zero padding) via
     /// [`task_id_key`] — `1765`, `1764.02` and `task-1764.02` all resolve.

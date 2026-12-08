@@ -117,8 +117,8 @@ fn cached_subprocess_timeout() -> Option<u64> {
 /// disable the helper's bounded-wait contract.
 ///
 /// The env knob is resolved at most once per process
-/// via [`cached_subprocess_timeout`]. Tests that exercise the parse/clamp
-/// matrix should call [`parse_subprocess_timeout`] directly to bypass the
+/// via `cached_subprocess_timeout`. Tests that exercise the parse/clamp
+/// matrix should call `parse_subprocess_timeout` directly to bypass the
 /// cache.
 #[must_use]
 pub fn default_timeout(op_default: Duration) -> Duration {

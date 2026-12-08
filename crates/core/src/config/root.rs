@@ -36,7 +36,7 @@ pub struct Config {
     pub commands: IndexMap<String, CommandSpec>,
     /// `[extend.<target>]` sections — commands appended to an existing
     /// composite, or args to an existing exec command (often a stack
-    /// default), at load time; applied by [`crate::config::extend`] after
+    /// default), at load time; applied by `crate::config::extend` after
     /// every config layer has merged. Kept on the config after application
     /// so diagnostics can show what was declared.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -153,9 +153,9 @@ impl Config {
     /// - every exec spec ([`crate::config::ExecCommandSpec::validate`]);
     /// - every theme ([`ThemeConfig::validate`]);
     /// - `after` cycles among the config's own commands
-    ///   ([`Config::validate_after`]);
+    ///   (`Config::validate_after`);
     /// - alias hygiene against the config's own command names
-    ///   ([`Config::validate_aliases`]).
+    ///   (`Config::validate_aliases`).
     ///
     /// **Composite reference, cycle, and depth checks are not run here.** A
     /// composite may reference a stack default or an extension-registered

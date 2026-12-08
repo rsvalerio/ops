@@ -686,7 +686,7 @@ pub enum CappedReadError {
     /// The file (or a component on the way to it) does not exist.
     NotFound(std::io::Error),
     /// The open failed for any other reason, including a refused symlink or
-    /// non-regular file (`InvalidInput`, see [`open_refusing_symlinks`]).
+    /// non-regular file (`InvalidInput`, see `open_refusing_symlinks`).
     Open(std::io::Error),
     /// The open succeeded but reading the bytes failed.
     Read(std::io::Error),

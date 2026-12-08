@@ -122,7 +122,7 @@ fn is_bare_safe(value: &str) -> bool {
 /// Refuse a frontmatter list item that cannot be written bare and read back.
 ///
 /// Applies to `labels`, `assignee`, `dependencies` and `modified_files`;
-/// see [`is_bare_safe`] for the rules. Callers run it at the write
+/// see `is_bare_safe` for the rules. Callers run it at the write
 /// boundary, before anything touches disk.
 ///
 /// # Errors

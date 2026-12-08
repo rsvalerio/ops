@@ -59,12 +59,9 @@ So doc-complete crates opt in through `.ops.toml` instead. The `missing-docs`
 command runs one
 `cargo doc --no-deps --lib --all-features -p <crate> -p <crate> ...` with
 `RUSTDOCFLAGS="-D warnings -D missing_docs"`. `--no-deps` keeps rustdoc off
-dependencies, so the lint reaches only the listed crates. `-D warnings` also
-holds them to the public-only intra-doc check that `public-docs` runs for the
-other crates. `ops verify` runs it. Currently opted in: `ops-text-fixers` and
-`ops-config-checkers`. Once a crate builds clean under the lint, add a `-p`
-pair for it to `missing-docs`, and drop it from `public-docs` if it is listed
-there.
+dependencies, so the lint reaches only the listed crates. `ops verify` runs
+it. Currently opted in: `ops-text-fixers` and `ops-config-checkers`. Once a
+crate builds clean under the lint, add a `-p` pair for it to `missing-docs`.
 
 ## The three layers
 

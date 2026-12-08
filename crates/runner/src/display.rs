@@ -1,12 +1,12 @@
 //! Progress display: step-line rendering, progress bars, and CLI event handling.
 //!
 //! The module is split for cohesion:
-//! - [`error_detail`] — error block rendering
-//! - [`render_config`] — render config + constructor options
-//! - [`style`] — progress-bar style construction
-//! - [`progress_state`] — per-plan step bookkeeping (bars, steps, captured stderr)
-//! - [`github`] — GitHub Actions groups, annotations and step summary
-//! - [`junit`] — `--junit <file>` `JUnit` XML report of step results
+//! - `error_detail` — error block rendering
+//! - `render_config` — render config + constructor options
+//! - `style` — progress-bar style construction
+//! - `progress_state` — per-plan step bookkeeping (bars, steps, captured stderr)
+//! - `github` — GitHub Actions groups, annotations and step summary
+//! - `junit` — `--junit <file>` `JUnit` XML report of step results
 
 mod error_detail;
 mod finalize;
@@ -58,8 +58,8 @@ pub(super) fn write_stderr(line: Option<&str>) {
 
 /// Encapsulates progress bar state and rendering for the CLI event loop.
 ///
-/// Per-plan step bookkeeping lives in [`ProgressState`];
-/// tap-file lifecycle lives in [`tap::TapWriter`];
+/// Per-plan step bookkeeping lives in `ProgressState`;
+/// tap-file lifecycle lives in `tap::TapWriter`;
 /// error rendering lives in [`ErrorDetailRenderer`]. This struct retains the
 /// rendering config, the `MultiProgress` handle, the header/footer bars, and
 /// the run-scoped counters — i.e. only what depends on `RenderConfig` + the

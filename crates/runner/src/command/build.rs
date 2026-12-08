@@ -229,7 +229,7 @@ pub fn test_default_workspace_cache() -> &'static Arc<WorkspaceCanonicalCache> {
 /// Carried as the inner error of the `io::Error` the build
 /// functions return, so the exec layer can tell a build failure from a real
 /// spawn failure ([`build_failure`]) and report the cause instead of
-/// "failed to spawn `<program>`: <ErrorKind>". Every message is fixed and
+/// "failed to spawn `<program>`: `<ErrorKind>`". Every message is fixed and
 /// path-free; the offending path or variable name is logged at
 /// `tracing::debug!` where the failure is detected, so it never reaches
 /// `StepFailed` text or uploaded CI logs.
@@ -336,9 +336,9 @@ pub enum CwdEscapePolicy {
     /// # Residual TOCTOU window
     ///
     /// The check happens in
-    /// [`detect_workspace_escape`], which calls `std::fs::canonicalize`,
+    /// `detect_workspace_escape`, which calls `std::fs::canonicalize`,
     /// while the actual `chdir` is performed by the OS when the child is
-    /// spawned. To shrink the window, [`resolve_spec_cwd`] canonicalizes
+    /// spawned. To shrink the window, `resolve_spec_cwd` canonicalizes
     /// the joined path on a best-effort basis under *both* policies and
     /// hands the symlink-free result to `current_dir`, so the kernel does
     /// not re-resolve any symlinks at exec time. The two policies share
@@ -363,7 +363,7 @@ pub enum CwdEscapePolicy {
     ///    the workspace, and the spawn fails on its own.
     /// 2. **No runner-lifetime memo of the decision.** `Deny`
     ///    canonicalizes both sides per spawn rather than reading the
-    ///    [`WorkspaceCanonicalCache`], so a symlink swapped after the
+    ///    `WorkspaceCanonicalCache`, so a symlink swapped after the
     ///    first spawn of a path is re-detected on the next spawn. The
     ///    cache still serves `WarnAndAllow`, whose check is advisory.
     Deny,

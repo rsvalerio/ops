@@ -5,7 +5,7 @@
 //! one review target, identified by its package name, with the
 //! `code-review-rust` skill named in the subtask titles. A single-package
 //! project (no `[workspace]` table) yields its root package as the one
-//! review target — see [`provider`].
+//! review target — see `provider`.
 
 pub(crate) mod provider;
 

@@ -30,11 +30,11 @@
 //! This module is a re-export hub; the types live in focused submodules:
 //!
 //!
-//! - [`root`] — the root [`Config`] type and its validation.
-//! - [`sections`] — the `[extensions]`, `[about]`, `[data]`, `[output]` sections.
-//! - [`commands`] / [`command_id`] — command specs and the [`CommandId`] newtype.
+//! - `root` — the root [`Config`] type and its validation.
+//! - `sections` — the `[extensions]`, `[about]`, `[data]`, `[output]` sections.
+//! - `commands` / `command_id` — command specs and the [`CommandId`] newtype.
 //! - `history` — the release each field arrived in, behind `ops config check`.
-//! - [`extend`] — the `[extend.<target>]` sections appending commands to an
+//! - `extend` — the `[extend.<target>]` sections appending commands to an
 //!   existing composite at load time.
 //! - `locked` — the `[cargo] locked = true` switch, adding `--locked` to
 //!   every lockfile-resolving cargo command after `[extend]`.
@@ -43,10 +43,10 @@
 //!   workspace after `[extend]`.
 //! - `clone` — the `[commands.<name>] clone = "<source>"` declarations,
 //!   materialized into concrete specs at load time before `[extend]` runs.
-//! - [`overlay`] / [`merge`] — the partial-config mirror types and their merge.
-//! - [`loader`] — the file/env resolution order described above.
-//! - [`init`] — `ops init` template rendering.
-//! - [`edit`] — in-place `.ops.toml` editing.
+//! - `overlay` / `merge` — the partial-config mirror types and their merge.
+//! - `loader` — the file/env resolution order described above.
+//! - `init` — `ops init` template rendering.
+//! - `edit` — in-place `.ops.toml` editing.
 //! - [`theme_types`] — the `[themes]` payload types.
 //! - `strategy` — `[commands.<name>.strategy]` matrices: one exec command
 //!   run once per cell as a single plan step.

@@ -52,7 +52,7 @@ const MAX_GITDIR_POINTER_BYTES: u64 = 64 * 1024;
 ///    `gitdir: <path>`. The path is resolved relative to the working copy root
 ///    and returned.
 /// 3. No `.git` entry at all: walks up to the parent, up to
-///    [`FIND_GIT_DIR_MAX_DEPTH`] times.
+///    `FIND_GIT_DIR_MAX_DEPTH` times.
 ///
 /// The walk **stops at the first `.git` entry it finds**, like git itself.
 /// An entry that exists but is refused — a symlink, an unreadable, oversize

@@ -59,7 +59,7 @@ use super::{CommandSpec, Config, ExecCommandSpec, Matrix};
 /// `target`.
 ///
 /// Exactly one list field applies per target kind — `commands` for
-/// composites, `args` for exec commands — and [`apply`] rejects the
+/// composites, `args` for exec commands — and `apply` rejects the
 /// mismatched pair naming the target. `help` / `category` apply to either
 /// kind. All fields are serde-optional; an entry that sets none of them
 /// (typically a typo'd key) is rejected at apply time rather than silently
@@ -71,12 +71,12 @@ pub struct ExtendEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// Args appended to the target exec command's `args` list — before its
-    /// first `--` separator when one is present (see [`append_exec_args`]).
+    /// first `--` separator when one is present (see `append_exec_args`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Replaces the target's `help` (either kind). Without it, appending
     /// `commands` to a composite that has help extends the help to name the
-    /// appended commands (see [`apply_to_spec`]).
+    /// appended commands (see `apply_to_spec`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
     /// Replaces the target's `category` (either kind).
@@ -84,7 +84,7 @@ pub struct ExtendEntry {
     pub category: Option<String>,
     /// Appended to the target exec command's `strategy.matrix`:
     /// `matrix.<key> = [...]` extends an existing axis, `include` /
-    /// `exclude` entries extend those lists (see [`append_matrix`]).
+    /// `exclude` entries extend those lists (see `append_matrix`).
     #[serde(default, skip_serializing_if = "Matrix::is_empty")]
     pub matrix: Matrix,
 }

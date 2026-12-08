@@ -59,7 +59,7 @@ impl Drop for ReentryGuard {
 ///
 /// "Loaded" means `table_name` exists **and** `data_sources` holds a
 /// provenance row for `ingestor.name()` (see
-/// [`source_is_loaded`](super::sql::source_is_loaded)). The row count is not
+/// [`super::sql::source_is_loaded`]). The row count is not
 /// the signal: a source that legitimately loaded zero rows stays loaded and
 /// is not re-collected on every call, and a table left without its
 /// provenance row by an incomplete load is collected and loaded again.

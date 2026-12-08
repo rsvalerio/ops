@@ -51,8 +51,8 @@ pub struct WaveCreateOptions {
 /// Every check runs before the first write: each member must be a task in
 /// `tasks/` (resolved with [`same_task_id`], so bare and padded forms work),
 /// must not already belong to another wave — a `parent_task_id`, or any
-/// link [`is_member`] honours to an open wave — and must not itself be a
-/// wave ([`is_wave`]). A failure there writes nothing and names every
+/// link `is_member` honours to an open wave — and must not itself be a
+/// wave (`is_wave`). A failure there writes nothing and names every
 /// offending id. Only an I/O failure after that point can leave a partial
 /// result, and its error says which members were linked and which were not.
 ///

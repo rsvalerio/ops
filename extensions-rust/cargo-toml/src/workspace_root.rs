@@ -194,7 +194,7 @@ pub fn find_workspace_root_with_depth(
 ///   resolved; only a symlinked `Cargo.toml` (check 2) and a mid-walk
 ///   ancestor swap (check 1) are rejected.
 ///
-/// The per-candidate decision is factored into [`strict_candidate_action`]
+/// The per-candidate decision is factored into `strict_candidate_action`
 /// so every rejection arm is directly testable without racing the
 /// filesystem.
 ///

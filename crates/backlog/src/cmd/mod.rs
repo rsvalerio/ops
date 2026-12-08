@@ -247,11 +247,11 @@ pub(crate) fn link_noclobber(from: &std::path::Path, to: &std::path::Path) -> an
     }
 }
 
-/// [`atomic_write`] for a destination that must not already exist: new task
+/// `atomic_write` for a destination that must not already exist: new task
 /// files and the config-creation path (`backlog.config.yml`).
 ///
 /// The content is fully written and synced to a staging file first and the
-/// committed name is then claimed with [`link_noclobber`], so the
+/// committed name is then claimed with `link_noclobber`, so the
 /// destination is either absent or complete — never empty or half-written
 /// to a concurrent reader — and an existing file is never replaced. A crash
 /// before the staging name is removed leaves one recoverable copy under the

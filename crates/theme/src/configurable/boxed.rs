@@ -95,7 +95,7 @@ impl ConfigurableTheme {
 
     /// Columns the boxed frame reserves around a step line.
     ///
-    /// [`LayoutKind::Boxed`] reserves [`BOX_STEP_RESERVE`] cells
+    /// [`LayoutKind::Boxed`] reserves `BOX_STEP_RESERVE` cells
     /// (`│ X  … │`); [`LayoutKind::Flat`] reserves none.
     #[must_use]
     pub const fn step_column_reserve(&self) -> u16 {
@@ -171,7 +171,7 @@ impl ConfigurableTheme {
     ///
     /// Returns `inner` unchanged when the layout kind is not
     /// [`LayoutKind::Boxed`]. When boxed, the content is clamped to the
-    /// interior budget left after both outer pads and [`BOX_STEP_RESERVE`],
+    /// interior budget left after both outer pads and `BOX_STEP_RESERVE`,
     /// and right-padded so the closing bar lands at the same column as the
     /// borders whatever `inner`'s width.
     #[must_use]

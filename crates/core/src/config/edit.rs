@@ -23,10 +23,10 @@ use anyhow::Context;
 /// necessarily writing back.
 ///
 /// Routes through
-/// [`super::loader::read_capped_toml_file`] so an oversized `.ops.toml`
+/// `super::loader::read_capped_toml_file` so an oversized `.ops.toml`
 /// fails fast with a typed bounded-read error rather than slurping the
 /// whole file. Cap is overridable via
-/// [`super::loader::OPS_TOML_MAX_BYTES_ENV`].
+/// `super::loader::OPS_TOML_MAX_BYTES_ENV`.
 ///
 /// # Errors
 ///

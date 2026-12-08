@@ -156,7 +156,7 @@ static LOAD_CONFIG_CALL_COUNT: std::sync::atomic::AtomicUsize =
 
 /// Snapshot the current `load_config` invocation count.
 ///
-/// **Hazard**: process-global state. See [`LOAD_CONFIG_CALL_COUNT`] for the
+/// **Hazard**: process-global state. See `LOAD_CONFIG_CALL_COUNT` for the
 /// race details. Callers MUST be `#[serial_test::serial]`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn load_config_call_count() -> usize {
@@ -165,7 +165,7 @@ pub fn load_config_call_count() -> usize {
 
 /// Reset the `load_config` invocation count to zero.
 ///
-/// **Hazard**: process-global state. See [`LOAD_CONFIG_CALL_COUNT`] for the
+/// **Hazard**: process-global state. See `LOAD_CONFIG_CALL_COUNT` for the
 /// race details. Callers MUST be `#[serial_test::serial]`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_load_config_call_count() {

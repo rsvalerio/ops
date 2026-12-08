@@ -8,16 +8,6 @@ theme = "compact"
 [lint_actions]
 allow = ["rsvalerio/forge/"]
 
-# The rust stack's `doc` builds public and private-items docs under
-# `RUSTDOCFLAGS=-D warnings`. This workspace still has private intra-doc
-# links outside the crates `public-docs` and `missing-docs` hold to that, so
-# it keeps the single private-items build until they are cleared.
-[commands.doc]
-program = "cargo"
-args = ["doc", "--workspace", "--no-deps", "--document-private-items", "--all-features"]
-help = "Build docs including private items"
-category = "Code Quality"
-
 [commands.install]
 program = "cargo"
 args = ["install", "--path", "crates/cli", "--force", "--all-features"]
@@ -46,43 +36,26 @@ category = "Code Quality"
 # is instead documented by one `cargo doc --no-deps` run with
 # `RUSTDOCFLAGS="-D missing_docs"`, which reaches only the `-p` crates
 # (`--no-deps` never runs rustdoc on dependencies), reusing the `doc` gate's
-# build. A doc-complete crate is also held to the public-only check below
-# (`-D warnings`), so it is listed here and not in `public-docs`. To opt a
-# crate in, add a `-p` pair here (and drop it from `public-docs`).
+# build. To opt a crate in, add a `-p` pair here.
 # See docs/clippy.md, "missing_docs is opt-in per crate".
 [commands.missing-docs]
 program = "cargo"
 args = ["doc", "--no-deps", "--lib", "--all-features", "-p", "ops-text-fixers", "-p", "ops-config-checkers"]
 env = { RUSTDOCFLAGS = "-D warnings -D missing_docs" }
-help = "Fail on undocumented public items or private intra-doc links in the crates that opted in to missing_docs"
+help = "Fail on undocumented public items in the crates that opted in to missing_docs"
 category = "Code Quality"
 
-# Public-only rustdoc for crates whose private intra-doc links were cleared
-# (public docs linking private items render dead links in published docs).
-# The `doc` gate documents the workspace with `--document-private-items`, so
-# it can never see the regression; this run builds the crates without it, and
-# `-D warnings` turns `rustdoc::private_intra_doc_links` (warn by default) into
-# a failure. The `missing-docs` crates get the same check there. To cover
-# another crate, add a `-p` pair.
-[commands.public-docs]
-program = "cargo"
-args = ["doc", "--no-deps", "--lib", "--all-features", "-p", "ops-about", "-p", "ops-extension", "-p", "ops-rust-foundation"]
-env = { RUSTDOCFLAGS = "-D warnings" }
-help = "Build public-only docs for the crates whose private intra-doc links were cleared"
-category = "Code Quality"
-
-# The rust stack's default `verify` with `doc-ids`, `missing-docs` and
-# `public-docs` appended. The `doc-ids` scan is read-only and finishes in
-# milliseconds, so it overlaps the parallel checks without slowing the gate,
-# and the repo that ships the check is held to it. `missing-docs` re-documents
-# only the opted-in crates and `public-docs` only the cleared crates, each on
-# top of the `doc` gate's build.
+# The rust stack's default `verify` with `doc-ids` and `missing-docs`
+# appended. The `doc-ids` scan is read-only and finishes in milliseconds, so
+# it overlaps the parallel checks without slowing the gate, and the repo that
+# ships the check is held to it. `missing-docs` re-documents only the
+# opted-in crates, on top of the `doc` gate's build.
 [commands.verify]
-commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids", "missing-docs", "public-docs"]
+commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids", "missing-docs"]
 aliases = ["verify-check"]
 parallel = true
 fail_fast = true
-help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids, missing-docs, public-docs in parallel; fixes nothing in place"
+help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids, missing-docs in parallel; fixes nothing in place"
 category = "Code Quality"
 
 # TASK-2343: `lint-actions` (the workflow SHA-pin / `secrets: inherit` policy,
