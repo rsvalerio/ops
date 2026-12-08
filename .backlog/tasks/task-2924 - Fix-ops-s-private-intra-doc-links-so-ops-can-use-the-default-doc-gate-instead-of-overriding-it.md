@@ -1,10 +1,10 @@
 ---
 id: TASK-2924
 title: 'Fix ops''s private intra-doc links so ops can use the default doc gate instead of overriding it'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-06 11:03'
-updated_date: '2026-12-08 19:03'
+updated_date: '2026-12-08 19:06'
 labels:
   - docs
 dependencies:
