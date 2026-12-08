@@ -1,13 +1,15 @@
 ---
 id: TASK-2925
 title: 'Adopt the house gates in ops''s own .ops.toml'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-08 19:03'
+updated_date: '2026-12-08 19:44'
 labels:
   - release
   - ci
 dependencies: []
+parent_task_id: 'TASK-2930'
 modified_files: []
 priority: medium
 ordinal: 1000

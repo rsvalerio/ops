@@ -1,12 +1,14 @@
 ---
 id: TASK-2927
 title: 'foundation-release should check the scopes the repo was scaffolded with (--service included)'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-08 19:07'
+updated_date: '2026-12-08 19:44'
 labels:
   - release
 dependencies: []
+parent_task_id: 'TASK-2930'
 modified_files: []
 priority: medium
 ordinal: 1000

@@ -1,12 +1,14 @@
 ---
 id: TASK-2929
 title: 'Pin cargo-dist in the scaffolded mise.toml when the release config is scaffolded'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-08 19:22'
+updated_date: '2026-12-08 19:44'
 labels:
   - release
 dependencies: []
+parent_task_id: 'TASK-2930'
 modified_files: []
 priority: medium
 ordinal: 1000

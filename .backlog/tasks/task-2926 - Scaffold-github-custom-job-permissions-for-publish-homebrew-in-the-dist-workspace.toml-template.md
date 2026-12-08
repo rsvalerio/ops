@@ -1,12 +1,14 @@
 ---
 id: TASK-2926
 title: 'Scaffold github-custom-job-permissions for publish-homebrew in the dist-workspace.toml template'
-status: Triage
+status: To Do
 assignee: []
 created_date: '2026-12-08 19:05'
+updated_date: '2026-12-08 19:44'
 labels:
   - release
 dependencies: []
+parent_task_id: 'TASK-2930'
 modified_files: []
 priority: medium
 ordinal: 1000
