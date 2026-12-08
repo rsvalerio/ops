@@ -317,7 +317,7 @@ impl ThemeConfig {
     /// time. `Config::validate` — the one validation `load_config_at` runs —
     /// calls this for every entry in `[themes]`.
     ///
-    /// The serde layer ([`deserialize_left_pad`]) already rejects an
+    /// The serde layer (`deserialize_left_pad`) already rejects an
     /// out-of-range `left_pad` before it can be stored, so for a TOML-sourced
     /// theme this is defence in depth; it is the *only* screen for a
     /// programmatically-built [`ThemeConfig`] (extensions, test-support

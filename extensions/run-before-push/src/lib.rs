@@ -253,7 +253,7 @@ fn is_zero_object_id(field: &str) -> bool {
 /// Every line must be four whitespace-separated fields with well-formed
 /// object ids (shape is validated before acting on it), and a deletion must
 /// carry git's `(delete)` local ref together with an all-zero local oid. Anything else — a
-/// malformed line, or more than [`MAX_REF_UPDATE_LINES`] of them — yields
+/// malformed line, or more than `MAX_REF_UPDATE_LINES` of them — yields
 /// [`PushRefs::Run`]: the classifier only ever *skips* work on input it
 /// fully understood, so a parser gap can never silently disable the gate.
 /// The same invariant holds one boundary up: the installed hook aborts

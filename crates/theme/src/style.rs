@@ -5,9 +5,9 @@
 //! rendering-private TTY/`NO_COLOR` gating that owns the SGR application
 //! path.
 //!
-//! - [`sgr`]   — SGR token parsing, gated style application,
+//! - `sgr`   — SGR token parsing, gated style application,
 //!   `precompute_sgr_prefix` / `apply_with_prefix_gated`.
-//! - [`strip`] — ANSI escape stripping, visible-width measurement and
+//! - `strip` — ANSI escape stripping, visible-width measurement and
 //!   width-bounded truncation (cross-crate read-only API; no TTY/env
 //!   coupling).
 //!

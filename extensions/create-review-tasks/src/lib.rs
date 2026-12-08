@@ -8,7 +8,7 @@
 //!
 //! Task shapes (main `review-request-<date>-<n>` plus one `REVIEW: Run skill
 //! <skill> against <target>` subtask per review target) are rendered by
-//! [`backlog`] to be byte-compatible with the backlog.md CLI.
+//! `backlog` to be byte-compatible with the backlog.md CLI.
 
 // This crate holds no `unsafe` and must stay that way. `forbid` rather than
 // the workspace's inherited `deny` so a later scoped `#[allow(unsafe_code)]`
@@ -204,7 +204,7 @@ const MAX_ALLOCATION_ATTEMPTS: u32 = 32;
 ///   over-long, or carries a control character.
 /// - A task file could not be written (the error names the path;
 ///   [`RunMode::DryRun`] never takes this branch).
-/// - [`MAX_ALLOCATION_ATTEMPTS`] consecutive allocations all lost the race to
+/// - `MAX_ALLOCATION_ATTEMPTS` consecutive allocations all lost the race to
 ///   a concurrent writer ([`RunMode::DryRun`] never takes this branch).
 /// - The report could not be written after the set was committed. In
 ///   [`RunMode::DryRun`] this fails the run (nothing is on disk). In

@@ -117,7 +117,7 @@ pub struct StatusIndex<'a> {
 impl<'a> StatusIndex<'a> {
     /// Index `docs` by id. On a duplicate id the first document wins.
     /// `terminal` is the configured terminal status
-    /// ([`crate::cmd::cleanup::terminal_status`]); `None` means nothing is
+    /// (`crate::cmd::cleanup::terminal_status`); `None` means nothing is
     /// ever complete.
     #[must_use = "the index exists to answer lookups"]
     pub fn new(docs: impl IntoIterator<Item = &'a TaskDoc>, terminal: Option<&'a str>) -> Self {

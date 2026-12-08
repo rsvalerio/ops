@@ -292,7 +292,7 @@ pub struct MiseOpsPin {
 }
 
 /// The fields set by the workspace's `.ops.toml` and `.ops.d/*.toml`, in
-/// those files' load order. A key [`HISTORY`] does not know is skipped: this
+/// those files' load order. A key `HISTORY` does not know is skipped: this
 /// binary's own load is what rejects it.
 ///
 /// # Errors
@@ -348,7 +348,7 @@ pub fn minimum_version(fields: &[UsedField]) -> OpsVersion {
 /// The `ops` pin a project's mise configuration declares, if it declares
 /// one.
 ///
-/// `[tools]` is read in each of [`MISE_FILES`], mise's precedence order,
+/// `[tools]` is read in each of `MISE_FILES`, mise's precedence order,
 /// under `ops` or under the backend key `github:rsvalerio/ops` (within one
 /// file, `ops` wins). The last file naming a pin is the one that installs,
 /// as in mise.

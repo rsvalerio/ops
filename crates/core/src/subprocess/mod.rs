@@ -12,9 +12,9 @@
 //!
 //! # Module layout
 //!
-//! - [`cap`] — env-knob parsers for the timeout and per-stream byte cap.
-//! - [`drain`] — bounded pipe-drain primitives and the post-timeout reaper.
-//! - [`spawn`] — the process-wide spawn lock every spawn takes.
+//! - `cap` — env-knob parsers for the timeout and per-stream byte cap.
+//! - `drain` — bounded pipe-drain primitives and the post-timeout reaper.
+//! - `spawn` — the process-wide spawn lock every spawn takes.
 //! - this `mod.rs` — error types, the public `run_with_timeout` and
 //!   `run_cargo` shells, and the cargo/rustup binary resolvers.
 //!

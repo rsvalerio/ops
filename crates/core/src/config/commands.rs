@@ -359,7 +359,7 @@ impl ExecCommandSpec {
     /// `ops run <cmd>` under a hostile workspace config.
     ///
     /// The `env` map is screened too — see
-    /// [`Self::validate_env`]. Every string this spec hands to
+    /// `Self::validate_env`. Every string this spec hands to
     /// `std::process::Command` now passes through this function.
     ///
     /// # Errors

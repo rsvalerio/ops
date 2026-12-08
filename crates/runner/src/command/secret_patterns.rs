@@ -106,7 +106,7 @@ const SECRET_SCAN_LIMIT: usize = 4096;
 /// - `looks_like_aws_key`: 40 chars, alphanumeric plus +/=
 /// - `looks_like_uuid`: 36 chars with 4 hyphens in UUID format
 ///
-/// Scanning is bounded to the first [`SECRET_SCAN_LIMIT`] bytes so an
+/// Scanning is bounded to the first `SECRET_SCAN_LIMIT` bytes so an
 /// oversized env value cannot turn this detector into a per-spawn `DoS`.
 #[must_use]
 pub fn looks_like_secret_value(value: &str) -> bool {

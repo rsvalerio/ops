@@ -6,18 +6,18 @@
 //! sibling modules so this file stays focused on construction, accessors,
 //! and the top-level [`CommandRunner::run`] dispatch:
 //!
-//! - [`build`] — building a tokio `Command` from an `ExecCommandSpec`,
+//! - `build` — building a tokio `Command` from an `ExecCommandSpec`,
 //!   workspace-escape policy.
-//! - [`events`] — `RunnerEvent` enum + `PlanLifecycle` bookend.
-//! - [`exec`] — spawning a single child, capturing/streaming output.
-//! - [`resolve`] — config / stack / extension lookup, alias resolution,
+//! - `events` — `RunnerEvent` enum + `PlanLifecycle` bookend.
+//! - `exec` — spawning a single child, capturing/streaming output.
+//! - `resolve` — config / stack / extension lookup, alias resolution,
 //!   composite expansion.
-//! - [`sequential`] — `run_plan` / `run_plan_raw` / `run_raw` orchestration.
-//! - [`parallel`] — bounded mpsc channel, fail-fast cancellation, `JoinSet`
+//! - `sequential` — `run_plan` / `run_plan_raw` / `run_raw` orchestration.
+//! - `parallel` — bounded mpsc channel, fail-fast cancellation, `JoinSet`
 //!   collection.
-//! - [`process_group`] — process-group ownership so cancellation reaches a
+//! - `process_group` — process-group ownership so cancellation reaches a
 //!   step's whole descendant tree, not just its direct child.
-//! - [`secret_patterns`] — env-value secret heuristics.
+//! - `secret_patterns` — env-value secret heuristics.
 //!
 //! ## Command Resolution Priority
 //!

@@ -478,14 +478,14 @@ impl Variables {
     /// Build from environment and workspace root.
     ///
     /// `TMPDIR` is read from the process environment at
-    /// most once per process and cached in [`TMPDIR_DISPLAY`]. Setting
+    /// most once per process and cached in `TMPDIR_DISPLAY`. Setting
     /// `TMPDIR` via `std::env::set_var` *after* the first call here will
     /// **not** be observed by later callers. If a test needs a specific
     /// `TMPDIR`, set it before any `Variables::from_env` runs in that
     /// process.
     ///
     /// `OPS_BIN` (the running binary's absolute path) is cached the same
-    /// way in [`OPS_BIN_CACHE`]; it is a builtin, so an ambient `OPS_BIN`
+    /// way in `OPS_BIN_CACHE`; it is a builtin, so an ambient `OPS_BIN`
     /// in the environment is always shadowed.
     ///
     /// # Errors

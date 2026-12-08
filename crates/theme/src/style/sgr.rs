@@ -16,7 +16,7 @@ use std::borrow::Cow;
 /// Everything this crate renders goes to stderr — the runner writes step
 /// lines and error blocks through `write_stderr` and indicatif's
 /// stderr-backed `MultiProgress` — so stdout's TTY state is deliberately not
-/// consulted. See [`color_enabled`].
+/// consulted. See `color_enabled`.
 ///
 /// Honors the [NO_COLOR](https://no-color.org) convention: if `NO_COLOR` is
 /// set to any non-empty value, styling is disabled regardless of TTY state.
@@ -91,7 +91,7 @@ pub fn precompute_sgr_prefix(spec: &str) -> Option<String> {
 /// Apply a precomputed SGR prefix to `text`.
 ///
 /// Returns `Cow::Borrowed` when `prefix` is `None` or color is disabled —
-/// i.e. stderr is not a TTY, or `NO_COLOR` is set (see [`color_enabled`]).
+/// i.e. stderr is not a TTY, or `NO_COLOR` is set (see `color_enabled`).
 /// Paired with [`precompute_sgr_prefix`].
 ///
 /// Takes `Option<&str>` rather than `&Option<String>` so callers aren't
@@ -100,7 +100,7 @@ pub fn precompute_sgr_prefix(spec: &str) -> Option<String> {
 ///
 /// The gate is an explicit argument — the same injection seam as
 /// [`apply_style_gated`] and `render_error_block_gated` — so a render entry
-/// point resolves [`color_enabled`] once and threads the boolean through
+/// point resolves `color_enabled` once and threads the boolean through
 /// its private helpers instead of re-reading `NO_COLOR` per styled segment.
 /// There is deliberately no convenience form that resolves the gate per
 /// call: every entry point styles several segments per invocation and must

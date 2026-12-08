@@ -197,7 +197,7 @@ fn harden_existing_ingest_dir(data_dir: &Path) -> std::io::Result<()> {
 /// A verified, anchored handle on the ingest staging directory.
 ///
 /// Owns a directory descriptor that was confirmed to be the private directory
-/// [`create_ingest_dir`] hardened: the same `(dev, ino)` as an `lstat` of the
+/// `create_ingest_dir` hardened: the same `(dev, ino)` as an `lstat` of the
 /// path, owned by this user, and closed to group and other. Every staged
 /// write, read, rename and unlink goes through `*at(2)` syscalls anchored on
 /// that descriptor, so replacing the directory's *name* after the handle is
@@ -224,7 +224,7 @@ fn harden_existing_ingest_dir(data_dir: &Path) -> std::io::Result<()> {
 ///
 /// The anchoring is Unix-only: there is no portable `*at` family, so non-Unix
 /// targets resolve entries by name and keep the symlink / reparse-point
-/// rejection in [`reject_untrusted_ingest_dir`].
+/// rejection in `reject_untrusted_ingest_dir`.
 #[derive(Debug)]
 pub struct IngestDir {
     path: PathBuf,
@@ -239,7 +239,7 @@ impl IngestDir {
     /// Create (and harden) the ingest directory, then open a verified handle on
     /// it.
     ///
-    /// The directory is created and hardened by [`create_ingest_dir`], opened
+    /// The directory is created and hardened by `create_ingest_dir`, opened
     /// with `O_DIRECTORY | O_NOFOLLOW`, and the opened inode is checked against
     /// a fresh `lstat`, its owner and its mode, so the descriptor is provably
     /// the private directory that was just hardened rather than a name that

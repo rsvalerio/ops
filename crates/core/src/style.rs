@@ -54,7 +54,7 @@ pub const fn color_enabled_from(stdout_tty: bool, stderr_tty: bool, no_color: bo
 /// tables (or styled lines) are emitted, and the two subsystems cannot
 /// disagree mid-render after a redirect.
 ///
-/// [`STDOUT_TTY_QUERIES`] counts calls to **this
+/// `STDOUT_TTY_QUERIES` counts calls to **this
 /// accessor**, not initialisations of the cache behind it. The counter used
 /// to live inside the `get_or_init` closure, where `OnceLock` caps it at 1 by
 /// construction — so the regression test reading it could not fail whatever

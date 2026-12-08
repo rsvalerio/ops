@@ -288,8 +288,8 @@ impl ConfigurableTheme {
     /// `columns = reserved_chrome + prefix_width + space + sep_count +
     /// space + duration`, where `reserved_chrome` is the row's left pad plus,
     /// on a running row, the template overhead (see
-    /// [`Self::reserved_chrome`]). We invert that equation to derive the
-    /// separator run, floored at [`MIN_SEP_GLYPHS`] columns *including* its
+    /// `Self::reserved_chrome`). We invert that equation to derive the
+    /// separator run, floored at `MIN_SEP_GLYPHS` columns *including* its
     /// leading space, so the run is always at least two glyphs wide.
     #[must_use]
     pub fn render_separator(
@@ -371,7 +371,7 @@ impl ConfigurableTheme {
     /// single source of truth.
     ///
     /// The colour gate is resolved once here — not once
-    /// per styled segment — and threaded through [`Self::render_slot_gated`],
+    /// per styled segment — and threaded through `Self::render_slot_gated`,
     /// the same injection pattern `render_error_block_gated` established.
     #[must_use]
     pub fn render_slot(&self, slot: &SlotLine<'_>, columns: u16) -> String {
@@ -499,7 +499,7 @@ impl ConfigurableTheme {
     /// `"Done in 1.20s"`; reports pass their `footer_text()`.
     ///
     /// Resolves the colour gate once per call via
-    /// [`Self::render_summary_text_gated`].
+    /// `Self::render_summary_text_gated`.
     #[must_use]
     pub fn render_summary_text(&self, body: &str) -> String {
         self.render_summary_text_gated(body, color_enabled())

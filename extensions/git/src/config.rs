@@ -210,7 +210,7 @@ pub fn read_origin_url(git_dir: &Path) -> Option<RedactedUrl> {
 /// decoded with the `\\` / `\"` escapes and keeps any `#` / `;` inside it.
 ///
 /// Trailing comments on a *section header* (`[remote "origin"] # primary`)
-/// are stripped too — see [`strip_header_comment`]. The other looseness git
+/// are stripped too — see `strip_header_comment`. The other looseness git
 /// allows on a header line, a key sharing it
 /// (`[remote "origin"] url = https://…`), is **not** supported: the trimmed
 /// line does not end in `]`, so the header itself fails to parse and the

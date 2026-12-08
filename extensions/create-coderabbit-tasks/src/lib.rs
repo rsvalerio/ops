@@ -3,7 +3,7 @@
 //!
 //! CodeRabbit's CLI only reviews changes, so a review target is made to look
 //! new: in a throwaway worktree switched to an orphan branch whose only
-//! commit is empty ([`worktree`]), every file is untracked and
+//! commit is empty (`worktree`), every file is untracked and
 //! `coderabbit review --uncommitted --include-untracked --dir <crate>` covers
 //! all of it.
 //!
@@ -13,7 +13,7 @@
 //!   `coderabbit-review-request-<date>-<n>` main task plus one subtask per
 //!   target whose body spells out the steps, for an agent or a person to run;
 //! - with `--run`, [`run_coderabbit_reviews`] does those steps per target and
-//!   files one Triage task per finding ([`finding`]) in the main checkout's
+//!   files one Triage task per finding (`finding`) in the main checkout's
 //!   backlog, then commits them.
 
 // This crate holds no `unsafe` and must stay that way. `forbid` rather than

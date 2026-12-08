@@ -3,11 +3,11 @@
 //!
 //! The crate is split into:
 //!
-//! - [`subprocess`]: cargo argv + run/check helpers + exit formatter.
-//! - [`parse`]: llvm-cov JSON → `CoverageRow` flattening + soft-fail policy.
-//! - [`provider`]: `CoverageProvider` impl + `SQLite` readback.
-//! - [`ingestor`]: `CoverageIngestor` (sidecar writer + `SQLite` loader).
-//! - [`views`]: `SQLite` view DDL.
+//! - `subprocess`: cargo argv + run/check helpers + exit formatter.
+//! - `parse`: llvm-cov JSON → `CoverageRow` flattening + soft-fail policy.
+//! - `provider`: `CoverageProvider` impl + `SQLite` readback.
+//! - `ingestor`: `CoverageIngestor` (sidecar writer + `SQLite` loader).
+//! - `views`: `SQLite` view DDL.
 //!
 //! `lib.rs` holds the wiring + `load_coverage` (the crate's public ingest
 //! entry point).

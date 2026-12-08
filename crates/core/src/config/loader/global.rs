@@ -131,7 +131,7 @@ impl Default for GlobalConfigPathResetToken {
     }
 }
 
-/// Clear the `GLOBAL_CONFIG_PATH` cache so the next [`global_config_path`]
+/// Clear the `GLOBAL_CONFIG_PATH` cache so the next `global_config_path`
 /// call re-resolves from the live env.
 ///
 /// Test-support only: it lets a test change the base-directory env vars

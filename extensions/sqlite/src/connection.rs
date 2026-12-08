@@ -162,7 +162,7 @@ impl Sqlite {
 
     /// The path this handle was opened with, as given: a file path (absolute
     /// or relative) for [`Self::open`] / [`Self::open_readonly`], or the
-    /// [`IN_MEMORY_PATH`] sentinel for [`Self::open_in_memory`].
+    /// `IN_MEMORY_PATH` sentinel for [`Self::open_in_memory`].
     pub fn path(&self) -> &Path {
         &self.db_path
     }
