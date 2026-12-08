@@ -1,12 +1,14 @@
 ---
 id: TASK-2926
 title: 'Scaffold github-custom-job-permissions for publish-homebrew in the dist-workspace.toml template'
-status: Triage
+status: Done
 assignee: []
 created_date: '2026-12-08 19:05'
+updated_date: '2026-12-08 19:47'
 labels:
   - release
 dependencies: []
+parent_task_id: 'TASK-2930'
 modified_files: []
 priority: medium
 ordinal: 1000
@@ -23,6 +25,7 @@ dedup_key: 'ops-dist-template-homebrew-permissions'
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 The dist-workspace.toml template carries "publish-homebrew" = { contents = "read" } under [dist.github-custom-job-permissions]
-- [ ] #2 docs/foundation.md lists it with the other custom-job permissions
+- [x] #1 The dist-workspace.toml template carries "publish-homebrew" = { contents = "read" } under [dist.github-custom-job-permissions]
+- [x] #2 docs/foundation.md lists it with the other custom-job permissions
+
 <!-- AC:END -->

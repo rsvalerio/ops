@@ -81,6 +81,9 @@ pub const LINTS_TEMPLATE: &str = include_str!("../templates/lints.toml");
 const MANIFEST: &str = "Cargo.toml";
 const MISE: &str = "mise.toml";
 
+/// The running ops, which the scaffold pins in `mise.toml`.
+const OPS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// What [`scaffold`] did with one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -209,9 +212,14 @@ fn is_plain_version(v: &str) -> bool {
 }
 
 /// The bytes written for `file`: the template, plus `msrv` for clippy when
-/// the root declares a `rust-version`. `msrv` is the repo's own value, so it
-/// is not part of the baseline the check compares.
+/// the root declares a `rust-version`, and with the running ops as the
+/// `mise.toml` ops pin in place of the template's floor. `msrv` and the
+/// ops pin are the repo's own values, so neither is part of the baseline the
+/// check compares exactly.
 fn render(file: &ConfigFile, rust_version: Option<&str>) -> String {
+    if file.path == MISE {
+        return pin_running_ops(file.template);
+    }
     let mut out = file.template.to_owned();
     if file.path == "clippy.toml" {
         if let Some(version) = rust_version {
@@ -226,6 +234,20 @@ fn render(file: &ConfigFile, rust_version: Option<&str>) -> String {
         }
     }
     out
+}
+
+/// `template` with its `[tools] ops` floor replaced by [`OPS_VERSION`], so a
+/// repo's CI runs the ops that scaffolded it, never one older than its gates.
+fn pin_running_ops(template: &str) -> String {
+    let floor = template_value(template)
+        .ok()
+        .and_then(|t| t.get("tools")?.get("ops")?.as_str().map(str::to_owned));
+    floor.map_or_else(
+        || template.to_owned(),
+        |floor| {
+            template.replacen(&format!("ops = \"{floor}\""), &format!("ops = \"{OPS_VERSION}\""), 1)
+        },
+    )
 }
 
 fn render_lints(shape: Shape) -> String {
@@ -260,7 +282,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
     let lint_allow = ci::plan_lint_allow(root)?;
-    gates::plan(root, false)?;
+    gates::plan(root, gates::Scope::Foundation)?;
     let mut written = Vec::new();
     for file in &FILES {
         let outcome =
@@ -274,7 +296,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         }
     }
     written.extend(ci::scaffold(root, force, lint_allow)?);
-    written.extend(gates::scaffold(root, force, false)?);
+    written.extend(gates::scaffold(root, force, gates::Scope::Foundation)?);
     written.push(gitignore::scaffold(root)?);
     Ok(written)
 }
@@ -454,7 +476,7 @@ pub fn check_with_release(
 ) -> anyhow::Result<Report> {
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
-    gates::check(root, true, &mut drift)?;
+    gates::check(root, gates::Scope::Release, &mut drift)?;
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
 }
@@ -477,7 +499,7 @@ pub fn check_with_service(
     drift.extend(release::collect(root, true)?);
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     drift.extend(service::collect(root)?);
-    gates::check(root, true, &mut drift)?;
+    gates::check(root, gates::Scope::Service, &mut drift)?;
     Ok(apply_waivers(drift, waivers, |_| true))
 }
 
@@ -511,7 +533,7 @@ fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> 
         check_file(root, file, &mut drift)?;
     }
     ci::check(root, &mut drift)?;
-    gates::check(root, false, &mut drift)?;
+    gates::check(root, gates::Scope::Foundation, &mut drift)?;
     check_lints(&manifest, &mut drift)?;
     for member in &manifest.members {
         check_member_opt_in(root, member, &mut drift)?;
@@ -639,9 +661,9 @@ fn parse_failure(text: &str, err: &toml::de::Error) -> String {
 }
 
 /// The ops pin is a floor, not an equality: the template names the oldest ops
-/// the pipeline works with, and the ops running the check is the one the repo
-/// pins, so a repo on a newer release must pass. Takes the pin out
-/// of `expected` so the exact comparison skips it.
+/// that runs every gate the scaffold writes, and the ops running the check is
+/// the one the repo pins, so a repo on a newer release must pass. Takes the
+/// pin out of `expected` so the exact comparison skips it.
 fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
     let Some(floor) = expected
         .get_mut("tools")
@@ -659,7 +681,13 @@ fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
         v.as_str().or_else(|| v.get("version")?.as_str()).and_then(|v| v.parse::<OpsVersion>().ok())
     };
     if version(pin).zip(version(&floor)).is_none_or(|(have, want)| have < want) {
-        out.push(Drift::new(location, format!("expected {floor} or later, found {pin}")));
+        out.push(Drift::new(
+            location,
+            format!(
+                "expected {floor} or later, found {pin}: an older ops cannot run the gates \
+                 `ops init --rust` scaffolds"
+            ),
+        ));
     }
 }
 

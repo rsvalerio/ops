@@ -8,7 +8,7 @@ ops is the single source for the config every Rust repo starts from:
 | `deny.toml` | The cargo-deny baseline: advisory DB, permissive license allow list, bans, sources |
 | `rustfmt.toml` | Stable rustfmt settings (`max_width = 100`, `use_small_heuristics = "Max"`) |
 | `.config/nextest.toml` | `leak-timeout = "2s"` and a `ci` profile that writes a JUnit report |
-| `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (0.77.0 or later, the first check-only `verify`), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
+| `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (pinned to the ops that scaffolds the file; the check takes 0.102.0 or later, the oldest release that runs every gate the scaffold writes), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
 | `Cargo.toml` | The lint policy: `[workspace.lints]` (or `[lints]` for a single package), plus `[lints] workspace = true` in every member |
 | `.github/workflows/ci.yml` | A wrapper around forge's `rust-ci.yml`: push and pull_request on `main` (ignoring `.backlog/**`), read-only permissions, a concurrency group that cancels superseded PR runs, and one `rust` job that runs `ops verify` and `ops qa` |
 | `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge, and the [house gates](#house-gates-in-opstoml): `[cargo] locked = true`, the `release-lint`, `default-features` and `msrv-install` commands, and `[extend.qa]` entries running them |
@@ -73,10 +73,15 @@ The comparison is semantic, not textual. Each template is a baseline:
 - In `mise.toml`, every tool the template pins must keep its exact version (drift is
   reported at `mise.toml:tools.<tool>`), and tools the repo adds, such as `cocogitto`,
   are its own. Hold a pin back with a waiver on that location. The ops pin is the one
-  exception: the template's version is a floor, so any `x.y.z` release from it on
+  exception: the scaffold writes the running ops, and the check holds the pin only to
+  the template's version, the oldest ops that runs every gate the scaffold writes
+  (`ops init --rust --release --check` and `--service --check`, `ops msrv --install`,
+  `ops release-check`, and `ops lint-actions` accepting dist's `$/` calls). It is a
+  floor, so any `x.y.z` release from it on
   passes, including the ops running the check, and a leading `v` (`v0.90.1`) is read
   the same way `ops config check` reads it. A pin below the floor, or one that is
-  not a plain version such as `latest`, is drift at `mise.toml:tools.ops`.
+  not a plain version such as `latest`, is drift at `mise.toml:tools.ops`, naming the
+  floor: CI installs the pin, and an older ops fails the gates there.
 - A config field newer than the ops pin is drift at `<file>:<field>`, such as
   `.ops.toml:commands.build.raw`, because CI runs the pin and fails on it. This is the
   same check as [`ops config check`](configuration.md#checking-a-config-against-an-ops-version).
@@ -114,7 +119,7 @@ comment:
 | `release-lint` | `cargo clippy --release`: the one gate that compiles `#[cfg(not(debug_assertions))]` arms | One more clippy pass |
 | `default-features` | Clippy of every member's lib and bins with default features and no dev targets, where every other leg uses `--all-features` and dev targets | One more clippy pass |
 | `msrv-install` | `ops msrv --install`: build on the `rust-version` toolchain, installing it first | Needs a `rust-version` in `Cargo.toml`, and downloads a toolchain |
-| `foundation-release` (`--release` only) | `ops init --rust --release --check` | Only a repo with the release config has it to check |
+| `foundation-release` (`--release` and `--service` only) | `ops init --rust --release --check`, or `ops init --rust --service --check` in a repo scaffolded with `--service`, so a lost service file fails `ops qa` too | Only a repo with the release config has it to check |
 
 Each command is added to `[extend.qa] commands`, so `ops qa` runs it. Existing
 entries are kept (`--force` rewrites a gate command's keys and a `locked = false`),
@@ -131,7 +136,11 @@ waives just that one:
 - `.ops.toml:extend.qa.commands.<name>` when neither `[extend.qa] commands` nor a
   redeclared `[commands.qa] commands` names it.
 
-`foundation-release` is checked only by `ops init --rust --release --check`.
+`foundation-release` is checked only by `ops init --rust --release --check`, which takes
+either form, and by `ops init --rust --service --check`, which requires the `--service`
+one. `ops init --rust --service` rewrites a `foundation-release` that still runs the
+`--release` check, `--force` or not; one the repo changed otherwise is kept and
+reported.
 
 ## Compiler cache: sccache
 
@@ -192,6 +201,7 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 | `.github/workflows/publish-deb-dist.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
 | `.github/dist-build-setup.yml` | The steps dist's `release.yml` runs before `dist build`: the workspace-pinned toolchain, and pipefail for dist's install step |
 | `.github/workflows/release.yml` | Not written by ops: the scaffold runs `dist generate --mode=ci` once the files above exist |
+| `mise.toml` | `"github:axodotdev/cargo-dist"` pinned at `dist-workspace.toml`'s `cargo-dist-version`, unless it already pins cargo-dist, so CI (which installs only what `mise.toml` pins) has the `dist` that `foundation-release` runs |
 | `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`), and the `foundation-release` gate with its `[extend.qa]` entry (see [House gates](#house-gates-in-opstoml)) |
 
 ```bash
@@ -219,7 +229,7 @@ forge release needs from it is dist configuration (dist 0.34.0):
 | Need | Where it is configured |
 |------|------------------------|
 | Every action pinned to a commit SHA with a `# vX.Y.Z` comment | `[dist.github-action-commits]`: dist writes the value after `@`, comment included |
-| Each custom publish job grants its wrapper exactly what forge's workflow declares | `[dist.github-custom-job-permissions]` (`publish-deb-dist`: `contents: read`; `publish-ghcr`: `contents: read`, `packages: write`). dist's default, `id-token` and `packages` write, leaves `contents` at none and the call fails |
+| Each custom publish job grants its wrapper exactly what forge's workflow declares | `[dist.github-custom-job-permissions]` (`publish-deb-dist`: `contents: read`; `publish-homebrew`: `contents: read`, for a repo that adds `"./publish-homebrew"` to `publish-jobs`; `publish-ghcr`: `contents: read`, `packages: write`). dist's default, `id-token` and `packages` write, leaves `contents` at none and the call fails |
 | Builds use the workspace's `rust-version`, not the runner image's Rust | A step in `.github/dist-build-setup.yml` (`github-build-setup`) |
 | A failed dist download fails the build's "Install dist" step | A step in `.github/dist-build-setup.yml` that sets `SHELLOPTS=pipefail` for the job's later bash steps. Not yet proven on a GitHub runner; it goes once dist's step sets pipefail itself |
 
@@ -279,7 +289,7 @@ a release that would fail only after the tag, and each message names the fix:
 |----------|------------|
 | `Cargo.toml:profile.dist` | `dist-workspace.toml` exists and `[profile.dist]` is missing or does not inherit `release` |
 | `cog.toml:pre_bump_hooks` | A hook runs cargo while `.cargo/config.toml` sets `build.rustc-wrapper`, and the hook does not clear it with `env RUSTC_WRAPPER=` |
-| `dist-workspace.toml:dist.cargo-dist-version` | It differs from mise.toml's cargo-dist pin (a tool whose name or `[tool_alias]` target ends in `cargo-dist`) |
+| `dist-workspace.toml:dist.cargo-dist-version` | It differs from mise.toml's cargo-dist pin (a tool whose name or `[tool_alias]` target ends in `cargo-dist`), or `mise.toml` exists and pins no cargo-dist, so CI has no `dist` |
 | `cog.toml:post_bump_hooks` | A hook pushes; forge's bump publishes the commit and tag itself, and rejects such a `cog.toml` |
 | `Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the root package sets `publish = false`, and `dist = true` is missing, so dist finds nothing to release |
 | `.cargo/config.toml:build.rustc-wrapper` | `dist-workspace.toml` exists and `.cargo/config.toml` sets a rustc wrapper, which dist's release runners do not install; set it in `mise.toml` `[env]` instead |

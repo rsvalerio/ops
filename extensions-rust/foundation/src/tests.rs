@@ -458,9 +458,9 @@ fn check_with_ops_pin(pin: &str) -> Vec<Drift> {
     let dir = workspace();
     scaffold(dir.path(), false).expect("scaffold");
     let mise = read(&dir, "mise.toml");
-    let floor = "ops = \"0.77.0\"";
-    assert!(mise.contains(floor), "template ops pin not found");
-    let edited = mise.replace(floor, &format!("ops = {pin}"));
+    let running = format!("ops = \"{}\"", env!("CARGO_PKG_VERSION"));
+    assert!(mise.contains(&running), "the scaffold pins the running ops: {mise}");
+    let edited = mise.replace(&running, &format!("ops = {pin}"));
     std::fs::write(dir.path().join("mise.toml"), edited).expect("edit");
     // The scaffolded `[lint_actions]` needs ops 0.75.0; only the floor is under test.
     std::fs::remove_file(dir.path().join(".ops.toml")).expect("rm .ops.toml");
@@ -471,13 +471,13 @@ fn check_with_ops_pin(pin: &str) -> Vec<Drift> {
 fn the_ops_pin_is_a_floor_so_the_running_ops_passes_unwaived() {
     for pin in [
         format!("\"{}\"", env!("CARGO_PKG_VERSION")),
-        "\"0.77.0\"".to_owned(),
-        "\"0.77.1\"".to_owned(),
+        "\"0.102.0\"".to_owned(),
+        "\"0.102.1\"".to_owned(),
         "\"1.0.0\"".to_owned(),
         // The config check reads a pin through `OpsVersion`, which takes a
         // leading `v`; the floor check parses it the same way.
         "\"v1.0.0\"".to_owned(),
-        "{ version = \"0.100.0\" }".to_owned(),
+        "{ version = \"0.103.0\" }".to_owned(),
     ] {
         let drift = check_with_ops_pin(&pin);
         assert!(drift.is_empty(), "{pin}: {drift:?}");
@@ -490,14 +490,20 @@ fn a_config_field_newer_than_the_ops_pin_is_drift_and_waivable() {
     scaffold(dir.path(), false).expect("scaffold");
     std::fs::write(dir.path().join(".ops.toml"), "[commands.a]\nprogram = \"x\"\nraw = true\n")
         .expect("write");
+    let running = format!("ops = \"{}\"", env!("CARGO_PKG_VERSION"));
+    let mise = read(&dir, "mise.toml").replace(&running, "ops = \"0.77.0\"");
+    std::fs::write(dir.path().join("mise.toml"), mise).expect("edit");
     let location = ".ops.toml:commands.a.raw";
     let report = check(dir.path(), &no_waivers(), &[]).expect("check");
-    assert_eq!(
-        without_gates(report.drift),
-        vec![Drift::new(location, "needs ops 0.85.0, but mise.toml pins 0.77.0")]
-    );
+    let drift = without_gates(report.drift);
+    assert_eq!(drift.len(), 2, "{drift:?}");
+    assert_eq!(drift[0].location, "mise.toml:tools.ops", "below the floor: {drift:?}");
+    assert_eq!(drift[1], Drift::new(location, "needs ops 0.85.0, but mise.toml pins 0.77.0"));
 
-    let waivers = IndexMap::from([(location.to_owned(), "held back".to_owned())]);
+    let waivers = IndexMap::from([
+        (location.to_owned(), "held back".to_owned()),
+        ("mise.toml:tools.ops".to_owned(), "held back".to_owned()),
+    ]);
     let report = check(dir.path(), &waivers, &[]).expect("check");
     let drift = without_gates(report.drift);
     assert!(drift.is_empty(), "{drift:?}");
@@ -531,16 +537,40 @@ fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
 
 #[test]
 fn an_ops_pin_below_the_floor_or_unversioned_is_drift() {
-    for pin in ["\"0.76.9\"", "\"0.9.0\"", "\"latest\"", "77", "\"77\"", "\"1.0\"", "\"1.0.0.0\""] {
+    for pin in [
+        "\"0.101.9\"",
+        "\"0.77.0\"",
+        "\"0.9.0\"",
+        "\"latest\"",
+        "77",
+        "\"77\"",
+        "\"1.0\"",
+        "\"1.0.0.0\"",
+    ] {
         assert_eq!(
             check_with_ops_pin(pin),
             vec![Drift::new(
                 "mise.toml:tools.ops",
-                format!("expected \"0.77.0\" or later, found {pin}")
+                format!(
+                    "expected \"0.102.0\" or later, found {pin}: an older ops cannot run the \
+                     gates `ops init --rust` scaffolds"
+                )
             )],
             "{pin}"
         );
     }
+}
+
+#[test]
+fn the_scaffold_pins_the_running_ops_which_meets_the_floor() {
+    let dir = workspace();
+    scaffold(dir.path(), false).expect("scaffold");
+    let mise: toml::Table = toml::from_str(&read(&dir, "mise.toml")).expect("mise.toml parses");
+    assert_eq!(mise["tools"]["ops"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(mise["tool_alias"]["ops"].as_str(), Some("github:rsvalerio/ops"), "alias kept");
+    let floor = mise_template()["tools"]["ops"].as_str().map(str::parse::<OpsVersion>);
+    let running = env!("CARGO_PKG_VERSION").parse::<OpsVersion>().expect("running version");
+    assert!(floor.expect("floor").expect("floor parses") <= running, "the floor is released");
 }
 
 #[test]

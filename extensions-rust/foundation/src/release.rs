@@ -30,6 +30,8 @@ const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_LOCATION: &str = "Cargo.toml:package.metadata.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
 const SCAFFOLD_FLAGS: &str = "--rust --release";
+/// The mise tool key the scaffold pins cargo-dist under.
+const DIST_MISE_KEY: &str = "github:axodotdev/cargo-dist";
 const OPS_TOML: &str = ".ops.toml";
 pub const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
 
@@ -454,8 +456,10 @@ fn mise_cargo_dist_pin(mise: &Value) -> Option<(&str, &str)> {
 }
 
 /// release.yml installs `cargo-dist-version` while `dist plan` on a laptop runs
-/// mise's pin, so a mismatch passes locally and fails in the release. A
-/// `mise.toml` that is missing or broken is the gate check's to report.
+/// mise's pin, so a mismatch passes locally and fails in the release. With
+/// no pin at all, CI (which installs only what mise.toml pins) has no `dist`
+/// and the `foundation-release` gate fails there. A `mise.toml` that is
+/// missing or broken is the gate check's to report.
 fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
     let Some(want) = get_value(dist, &["dist", "cargo-dist-version"]).and_then(Value::as_str)
     else {
@@ -468,6 +472,15 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
         return;
     };
     let Some((key, have)) = mise_cargo_dist_pin(&mise) else {
+        out.push(Drift::new(
+            format!("{DIST}:dist.cargo-dist-version"),
+            format!(
+                "{DIST} pins cargo-dist {want}, but {MISE} pins no cargo-dist, so CI, which \
+                 installs only what {MISE} pins, has no `dist` for `dist plan`; add \
+                 \"{DIST_MISE_KEY}\" = \"{want}\" to its [tools] (`ops init {SCAFFOLD_FLAGS}` \
+                 adds it)"
+            ),
+        ));
         return;
     };
     if have.trim_start_matches('v') != want.trim_start_matches('v') {
@@ -567,12 +580,14 @@ pub fn scaffold_release_for(
     // Planned before any write, so a `.ops.toml` the merge cannot handle
     // fails the scaffold with nothing written.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
-    crate::gates::plan(root, true)?;
+    let gates = if service { crate::gates::Scope::Service } else { crate::gates::Scope::Release };
+    crate::gates::plan(root, gates)?;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
         let outcome = write_file(root, file.path, file.template, force)?;
         written.push(Written { target: file.path.to_owned(), outcome });
     }
+    written.extend(scaffold_dist_pin(root)?);
     if service {
         written.push(crate::service::scaffold_publish_job(root)?);
     }
@@ -588,8 +603,56 @@ pub fn scaffold_release_for(
         ops_core::config::write_ops_toml(&root.join(OPS_TOML), &doc)?;
         written.push(Written { target: LINT_ALLOW_LOCATION.to_owned(), outcome });
     }
-    written.extend(crate::gates::scaffold(root, force, true)?);
+    written.extend(crate::gates::scaffold(root, force, gates)?);
     Ok(written)
+}
+
+/// Pin cargo-dist in `mise.toml` at `dist-workspace.toml`'s
+/// `cargo-dist-version`, so `mise install` (and CI's mise-action) puts the
+/// `dist` that `foundation-release` runs on PATH. A pin already there is
+/// kept, even one at another version: the check reports that mismatch.
+/// `None` when there is nothing to pin from or into: no version in
+/// `dist-workspace.toml`, or a `mise.toml` that is missing or does not parse,
+/// which the gate check reports.
+///
+/// # Errors
+///
+/// If `mise.toml` exists but cannot be read or written, or its `[tools]` is
+/// not a table.
+fn scaffold_dist_pin(root: &Path) -> anyhow::Result<Option<Written>> {
+    let Ok(dist) = std::fs::read_to_string(root.join(DIST)) else {
+        return Ok(None);
+    };
+    let Some(version) = toml::from_str::<toml::Table>(&dist)
+        .ok()
+        .map(Value::Table)
+        .and_then(|d| get_value(&d, &["dist", "cargo-dist-version"])?.as_str().map(str::to_owned))
+    else {
+        return Ok(None);
+    };
+    let path = root.join(MISE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {MISE}")),
+    };
+    let (Ok(mut doc), Ok(mise)) =
+        (text.parse::<toml_edit::DocumentMut>(), toml::from_str::<toml::Table>(&text))
+    else {
+        return Ok(None);
+    };
+    let target = format!("{MISE}:tools.{}", compare::key_segment(DIST_MISE_KEY));
+    if mise_cargo_dist_pin(&Value::Table(mise)).is_some() {
+        return Ok(Some(Written { target, outcome: Outcome::Kept }));
+    }
+    doc.entry("tools")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .with_context(|| format!("[tools] is not a table in {MISE}"))?
+        .insert(DIST_MISE_KEY, toml_edit::value(version));
+    ops_core::config::atomic_write(&path, doc.to_string().as_bytes())
+        .with_context(|| format!("writing {MISE}"))?;
+    Ok(Some(Written { target, outcome: Outcome::Added }))
 }
 
 /// `.ops.toml` with [`FORGE_LINT_ALLOW`] appended to `[lint_actions] allow`,

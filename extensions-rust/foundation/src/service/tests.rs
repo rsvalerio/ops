@@ -92,6 +92,35 @@ fn scaffold_writes_every_file_then_the_check_is_clean() {
     assert!(report.drift.is_empty(), "{:?}", report.drift);
 }
 
+/// The scaffolded `foundation-release` gate runs the service check, so a
+/// service file lost later fails `ops qa` through it.
+#[test]
+fn the_release_gate_checks_the_service_config() {
+    let dir = scaffolded();
+    crate::scaffold(dir.path(), false).expect("foundation");
+    std::fs::write(
+        dir.path().join(crate::RELEASE_YML),
+        "name: Release
+",
+    )
+    .expect("release.yml");
+    let ops: toml::Table = toml::from_str(&read(&dir, ".ops.toml")).expect(".ops.toml parses");
+    let args: Vec<&str> = ops["commands"]["foundation-release"]["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(args, ["init", "--rust", "--service", "--check"]);
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+
+    std::fs::remove_file(dir.path().join(DOCKERFILE)).expect("rm Dockerfile");
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None).expect("check");
+    let locations: Vec<&str> = report.drift.iter().map(|d| d.location.as_str()).collect();
+    assert_eq!(locations, [DOCKERFILE], "{:?}", report.drift);
+}
+
 #[test]
 fn a_second_scaffold_keeps_everything() {
     let dir = scaffolded();
