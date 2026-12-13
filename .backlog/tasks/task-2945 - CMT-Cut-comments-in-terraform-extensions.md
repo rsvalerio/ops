@@ -1,10 +1,10 @@
 ---
 id: TASK-2945
 title: 'CMT: Cut comments in terraform extensions'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:22'
 labels:
   - comments
   - cleanup
@@ -45,8 +45,15 @@ operator prose. Measure with `comment-cleanup`'s `scripts/comments.py measure <p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Comment lines in these files are cut by at least half
-- [ ] #2 No code change: the diff touches comment and blank lines only
-- [ ] #3 Every remaining comment says something the code does not
-- [ ] #4 The repo's gate passes
+- [x] #1 Comment lines in these files are cut by at least half
+- [x] #2 No code change: the diff touches comment and blank lines only
+- [x] #3 Every remaining comment says something the code does not
+- [x] #4 The repo's gate passes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Comment lines 1584 -> 412 (74% cut) across the 7 files. PlanOptions (clap::Args) doc comments left untouched: they are the CLI --help text. check-diff ok; ops verify clean; tests of ops-about-terraform and ops-tfplan pass.
+<!-- SECTION:NOTES:END -->
