@@ -1,10 +1,7 @@
 //! Deserialization contract with terraform's JSON plan format.
 //!
-//! The types below map `terraform show -json` output (plan JSON
-//! `format_version` 1.x, pinned in tests against 1.2; nothing here gates on
-//! the version field). Throughout, an `Option` field means "absent from the
-//! document", not "not applicable" — terraform omits keys rather than
-//! nulling them.
+//! An `Option` field means "absent from the document": terraform omits keys rather
+//! than nulling them.
 
 use serde::Deserialize;
 
@@ -12,14 +9,11 @@ use serde::Deserialize;
 #[derive(Deserialize, Debug)]
 #[non_exhaustive]
 pub struct Plan {
-    /// Plan format version string (e.g. `"1.2"`); informational, not gated
-    /// on. `None` when the document omits it.
+    /// Plan format version string; informational, not gated on.
     pub format_version: Option<String>,
-    /// One entry per resource terraform plans to touch; `None` when the
-    /// document carries no `resource_changes` array.
+    /// One entry per resource terraform plans to touch.
     pub resource_changes: Option<Vec<ResourceChange>>,
-    /// Planned output value changes keyed by output name; `None` when the
-    /// document carries no `output_changes` object.
+    /// Planned output value changes keyed by output name.
     pub output_changes: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -29,8 +23,7 @@ pub struct Plan {
 pub struct ResourceChange {
     /// Terraform address of the resource (e.g. `aws_instance.web[0]`).
     pub address: String,
-    /// Module path prefix terraform reports the resource under; `None` for
-    /// root-module resources. Terraform names the key `module_address`.
+    /// Module path prefix; `None` for root-module resources.
     #[serde(rename = "module_address", alias = "module")]
     pub module: Option<String>,
     /// Management mode, `"managed"` or `"data"`; `None` when omitted.
@@ -41,8 +34,7 @@ pub struct ResourceChange {
     pub name: Option<String>,
     /// The change itself: its action sequence.
     pub change: Change,
-    /// Why terraform chose this action (e.g. `"replace_because_tainted"`);
-    /// `None` when terraform gives no reason.
+    /// Why terraform chose this action (e.g. `"replace_because_tainted"`).
     pub action_reason: Option<String>,
 }
 
@@ -50,8 +42,7 @@ pub struct ResourceChange {
 #[derive(Deserialize, Debug)]
 #[non_exhaustive]
 pub struct Change {
-    /// Raw action verbs in order (e.g. `["delete", "create"]` for a
-    /// replace).
+    /// Raw action verbs in order (e.g. `["delete", "create"]` for a replace).
     pub actions: Vec<String>,
     /// Resource state before the change; `None` for creates and data reads.
     pub before: Option<serde_json::Value>,
@@ -61,11 +52,9 @@ pub struct Change {
     pub before_sensitive: Option<serde_json::Value>,
     /// Sensitivity mask for `after`; `true` or an object of per-key flags.
     pub after_sensitive: Option<serde_json::Value>,
-    /// Attributes terraform will only know after apply, as `true` flags
-    /// mirroring `after`'s shape.
+    /// Attributes known only after apply, as `true` flags mirroring `after`.
     pub after_unknown: Option<serde_json::Value>,
-    /// Attribute paths that force a replace (e.g. `[["source_details",
-    /// "image_id"]]`); steps are strings or list indexes.
+    /// Attribute paths that force a replace; steps are strings or list indexes.
     pub replace_paths: Option<Vec<Vec<serde_json::Value>>>,
 }
 
@@ -85,21 +74,16 @@ pub enum Action {
     Read,
     /// Nothing will happen.
     NoOp,
-    /// A Terraform plan action this build does not recognize (e.g. `forget`,
-    /// `import`, or a future variant). The renderer surfaces these with a
-    /// distinct colour and a warning banner so operators do not miss
-    /// audit-relevant changes the tool cannot name.
+    /// An action this build does not recognize (e.g. `forget`); rendered with a warning
+    /// so audit-relevant changes are not missed.
     Unknown,
 }
 
 impl Action {
     /// Classifies a raw terraform action sequence into one [`Action`].
     ///
-    /// Returns `None` for an empty action list (no actions reported by
-    /// Terraform); this crate's callers turn that into `Action::Unknown` with
-    /// a warning rather than dropping the change. For non-empty lists that do not match a known shape,
-    /// returns `Some(Action::Unknown)` and emits a `tracing::warn!` with
-    /// the raw action strings — fail loud, not fail open.
+    /// `None` for an empty list; an unknown shape is `Some(Action::Unknown)` with a warn
+    /// (fail loud, not open).
     #[must_use = "the classified action drives rendering, colour and sorting"]
     pub fn classify(actions: &[String]) -> Option<Self> {
         match actions {
@@ -156,9 +140,7 @@ impl Action {
         }
     }
 
-    /// Sort priority for resource table ordering. Lower = listed first.
-    /// `Unknown` sorts first so audit-relevant unrecognized changes are
-    /// the first thing the operator sees.
+    /// Sort priority, lower first; `Unknown` sorts first so it is seen first.
     #[must_use = "use the returned priority for ordering; it has no side effect"]
     pub const fn sort_priority(self) -> u8 {
         match self {
@@ -174,12 +156,6 @@ impl Action {
 }
 
 /// One sanitized, display-ready change produced by `classify_plan`.
-///
-/// Every field is sanitized display data — no secret-bearing surface — so
-/// the common traits hold trivially and are derived here rather than left
-/// for consumers to wish for (`Debug` to log or assert on a misclassified
-/// plan, `Clone` to keep a copy across a move into a renderer); adding them
-/// later would be a semver-visible change.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClassifiedChange {
@@ -193,19 +169,13 @@ pub struct ClassifiedChange {
     pub name: String,
     /// Sanitized module path; `None` for root-module resources.
     pub module: Option<String>,
-    /// Sanitized human name of what the change is about: the resource's
-    /// `display_name` or `name` attribute, else its module/`for_each`/`count`
-    /// keys; empty when none exists.
+    /// Sanitized human name of what the change is about; empty when none exists.
     pub target: String,
-    /// Sanitized resource kind: the type without its provider prefix, spaced
-    /// (`oci_core_public_ip` → `core public ip`), plus the resource name
-    /// when it adds information.
+    /// Sanitized resource kind (`oci_core_public_ip` → `core public ip`).
     pub kind: String,
-    /// Sanitized attribute paths the change touches, or why a replace
-    /// happens; empty for creates, deletes and reads.
+    /// Sanitized attribute paths the change touches, or why a replace happens.
     pub changed: Vec<String>,
-    /// Management mode, defaulted to `"managed"` when terraform omitted it.
-    /// Populated and sanitized but not rendered by this crate.
+    /// Management mode, defaulted to `"managed"`; not rendered by this crate.
     pub mode: String,
 }
 
@@ -255,16 +225,11 @@ mod tests {
 
     #[test]
     fn classify_unknown_single_surfaces_as_unknown() {
-        // An unrecognized single action is surfaced as `Action::Unknown`,
-        // not silently dropped.
         assert_eq!(Action::classify(&["forget".into()]), Some(Action::Unknown));
     }
 
     #[test]
     fn classify_unknown_combination_surfaces_as_unknown() {
-        // A combined-action sequence that is not enumerated (e.g.
-        // ["create", "delete", "create"] or ["import", "update"]) must
-        // surface, not vanish.
         assert_eq!(Action::classify(&["import".into(), "update".into()]), Some(Action::Unknown));
     }
 

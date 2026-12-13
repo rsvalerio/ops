@@ -1,9 +1,8 @@
 //! Human-readable description of one resource change: *what* it is about
 //! (target), *what kind* of thing (kind) and *which attributes* change.
 //!
-//! Everything here is derived deterministically from the plan JSON so the
-//! table an operator approves an apply from reads the same on every run.
-//! Callers sanitize the returned strings before they leave the crate.
+//! Deterministic, so the table an operator approves an apply from is stable;
+//! callers sanitize the returned strings.
 
 use serde_json::Value;
 
@@ -15,9 +14,8 @@ const GENERIC_NAMES: [&str; 4] = ["this", "main", "default", "self"];
 /// Attributes that name the real-world object, in preference order.
 const NAME_ATTRIBUTES: [&str; 2] = ["display_name", "name"];
 
-/// Human name of the object the change is about: its `display_name` or
-/// `name` attribute (new value first, so a rename shows the new name), else
-/// the module/`for_each`/`count` keys in its address joined by `/`.
+/// Human name: `display_name` / `name` (new value first, so a rename shows the new
+/// name), else the address's module/`for_each`/`count` keys joined by `/`.
 pub fn target(rc: &ResourceChange) -> String {
     let c = &rc.change;
     NAME_ATTRIBUTES
@@ -69,7 +67,6 @@ pub fn changed(rc: &ResourceChange, action: Action) -> Vec<String> {
     rc.action_reason.as_deref().map(humanize_reason).into_iter().collect()
 }
 
-/// A string attribute that is present, non-empty and not marked sensitive.
 fn known_str<'a>(state: Option<&'a Value>, mask: Option<&Value>, key: &str) -> Option<&'a str> {
     let sensitive = match mask {
         Some(Value::Bool(b)) => *b,
@@ -82,9 +79,8 @@ fn known_str<'a>(state: Option<&'a Value>, mask: Option<&Value>, key: &str) -> O
     state?.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
-/// Instance keys in a terraform address, in order:
-/// `module.vm["vm1"].aws_eip.ip[0]` → `["vm1", "0"]`. Quoted keys may hold
-/// `.`, `]` and escaped quotes, so this scans rather than splits.
+/// `module.vm["vm1"].aws_eip.ip[0]` → `["vm1", "0"]`. Quoted keys may hold `.`, `]`
+/// and escaped quotes, so this scans rather than splits.
 fn address_keys(address: &str) -> Vec<String> {
     let mut keys = Vec::new();
     let mut chars = address.chars();
@@ -102,7 +98,6 @@ fn address_keys(address: &str) -> Vec<String> {
                         _ => key.push(k),
                     }
                 }
-                // Consume the closing `]`.
                 chars.next();
             }
             Some(first) => {
@@ -138,8 +133,7 @@ fn format_path(steps: &[Value]) -> String {
     out
 }
 
-/// Top-level attributes whose value differs or becomes known only after
-/// apply. Nested changes are reported at their top-level attribute.
+/// Nested changes are reported at their top-level attribute.
 fn changed_keys(
     before: Option<&Value>,
     after: Option<&Value>,
@@ -161,7 +155,6 @@ fn changed_keys(
         .collect()
 }
 
-/// Whether an `after_unknown` subtree flags anything as unknown.
 fn has_unknown(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,

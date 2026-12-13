@@ -5,15 +5,11 @@ use ops_core::table::{Cell, OpsTable};
 
 use crate::model::{Action, ClassifiedChange};
 
-/// Minimum width for the wrapping `Changes` column. Below this the table
-/// looks broken, so the list is wrapped instead.
+/// Minimum width for the wrapping `Changes` column.
 const CHANGES_COL_MIN_WIDTH: usize = 20;
 
-/// Columns the change table's frame takes: the five `│` separators plus one
-/// space of padding on each side of the four cells. Together with the
-/// widest `Action`, `Target` and `Resource` cells, this is subtracted from
-/// the terminal width to size the `Changes` column. Update it alongside
-/// `set_header(...)` if a column is added or removed.
+/// Columns the change table's frame takes (five `│` plus padding on four cells);
+/// update alongside `set_header(...)`.
 const FRAME_COLS: usize = 13;
 
 /// Changed attributes listed per row before the rest collapse into `+N`.
@@ -29,20 +25,14 @@ const ACTION_DISPLAY_ORDER: [Action; 7] = [
     Action::NoOp,
 ];
 
-/// Whether a renderer may probe the real terminal's width.
-///
-/// A separate knob from [`TableColor`]: width probing depends on whether the
-/// writer is a terminal, colour on the user's preference. Conflating them
-/// would make piped-but-coloured output environment-sensitive and would
-/// disable width probing on a real TTY under `--no-color`.
+/// Whether a renderer may probe the real terminal's width; separate from
+/// [`TableColor`] because it depends on the writer, not the user's preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TableWidth {
-    /// The writer is a terminal: size the wrapping `Changes` column to the
-    /// terminal's width.
+    /// The writer is a terminal: size the `Changes` column to its width.
     Probe,
-    /// The writer is a buffer, file or pipe: never consult the terminal, so
-    /// the output is byte-identical whatever the host terminal's size.
+    /// The writer is a buffer, file or pipe: never consult the terminal.
     Fixed,
 }
 
@@ -75,16 +65,9 @@ impl TableColor {
 }
 
 /// Strips terminal control sequences from untrusted plan text.
-///
-/// `OpsTable` is the shared sink for every table in the workspace, so the
-/// defence lives there and every caller gets it. It is re-exported under a
-/// local name because the plan model also sanitizes values that are logged
-/// rather than tabulated (see `lib.rs`).
 pub(crate) use ops_core::table::sanitise_table_text as sanitize_terminal_text;
 
-/// Banner shown above a table whose rows carry an action this build cannot
-/// name, so an operator does not miss audit-relevant changes. Shared by the
-/// resource and outputs tables on the same terms.
+/// Banner above a table whose rows carry an action this build cannot name.
 fn unknown_banner(unknown_count: usize, noun: &str) -> String {
     if unknown_count == 0 {
         return String::new();
@@ -97,20 +80,12 @@ Inspect the rows marked `unknown` before applying.\n"
 
 /// Renders the per-action count table and the closing `Plan: …` line.
 ///
-/// The table has one `Action` / `Count` row for each action present in
-/// `changes`, followed by `Plan: N to add, N to change, N to destroy.`, where
-/// "change" counts updates and replacements together. `color` decides
-/// whether the action cells are coloured.
-///
-/// An empty `changes` returns the `No changes. Infrastructure is up-to-date.`
-/// line, never an empty string.
+/// An empty `changes` returns the `No changes.` line, never an empty string.
 #[must_use]
 pub fn render_summary_table(changes: &[ClassifiedChange], color: TableColor) -> String {
     let mut counts: HashMap<Action, usize> = HashMap::new();
     for c in changes {
-        // Each tally counts a distinct element of the in-memory `changes`
-        // slice, so no count can exceed `changes.len()` (at most `isize::MAX`)
-        // and `saturating_add` is exactly `+ 1`.
+        // Bounded by `changes.len()`, so `saturating_add` is exactly `+ 1`.
         let count = counts.entry(c.action).or_default();
         *count = count.saturating_add(1);
     }
@@ -119,10 +94,7 @@ pub fn render_summary_table(changes: &[ClassifiedChange], color: TableColor) -> 
         return "No changes. Infrastructure is up-to-date.\n".to_string();
     }
 
-    // `OpsTable::with_tty` only gates colour in
-    // `cell()`, so the colour preference (not TTY detection) is what
-    // belongs here. Width-aware rendering is decoupled in
-    // `render_resource_table` via a separate `TableWidth` knob.
+    // `with_tty` only gates colour, so the colour preference belongs here.
     let mut table = OpsTable::with_tty(color.enabled());
     table.set_header(vec!["Action", "Count"]);
 
@@ -135,8 +107,7 @@ pub fn render_summary_table(changes: &[ClassifiedChange], color: TableColor) -> 
     }
 
     let adds = counts.get(&Action::Create).copied().unwrap_or(0);
-    // Disjoint tallies over the same slice, so the sum is at most
-    // `changes.len()` and `saturating_add` is exactly `+`.
+    // Disjoint tallies over the same slice: the sum is at most `changes.len()`.
     let changes_count = counts
         .get(&Action::Update)
         .copied()
@@ -152,12 +123,7 @@ pub fn render_summary_table(changes: &[ClassifiedChange], color: TableColor) -> 
 
 /// Renders the per-resource change table.
 ///
-/// `width` and `color` are deliberately separate types: `width` drives
-/// terminal-width probing (right-sizing the `Changes` column) while `color`
-/// drives whether `Action::color()` is applied to cells, so swapping them
-/// does not compile. Callers derive `width` from `IsTerminal` on the actual
-/// writer ([`TableWidth::for_terminal`], or [`TableWidth::Fixed`] for
-/// buffered sinks) and `color` from the user's preference.
+/// `width` and `color` are distinct types so they cannot be swapped.
 #[must_use]
 pub fn render_resource_table(
     changes: &[ClassifiedChange],
@@ -171,10 +137,7 @@ pub fn render_resource_table(
         return String::new();
     }
 
-    // If any change carries an unrecognized action,
-    // prepend a banner so an operator does not miss audit-relevant rows
-    // they cannot name. The rows themselves render with `Action::Unknown`
-    // styling and sort to the top of the table.
+    // Banner so an operator cannot miss rows they cannot name.
     let unknown_count = filtered.iter().filter(|c| matches!(c.action, Action::Unknown)).count();
     let banner = unknown_banner(unknown_count, "resource");
 
@@ -187,16 +150,10 @@ pub fn render_resource_table(
             .then_with(|| a.address.cmp(&b.address))
     });
 
-    // `OpsTable::with_tty` gates colour in
-    // `cell()`, so the colour preference is what belongs here. The
-    // `width` knob controls width probing below.
     let mut table = OpsTable::with_tty(color.enabled());
     table.set_header(vec!["Action", "Target", "Resource", "Changes"]);
 
-    // Only consult the real terminal size when the caller actually has a
-    // TTY. Probing it under `TableWidth::Fixed` (piped, tests, CI snapshots) would
-    // make render output environment-sensitive and break byte-identical
-    // snapshot reproducibility.
+    // Probing under `Fixed` would make output environment-sensitive.
     let term_width = if matches!(width, TableWidth::Probe) {
         terminal_size::terminal_size().map(|(w, _)| usize::from(w.0))
     } else {
@@ -239,11 +196,6 @@ fn summarize_changed(changed: &[String]) -> String {
 
 /// Renders the `Output` / `Action` table for a plan's output changes.
 ///
-/// `outputs` maps each output name to its change object, whose `actions`
-/// array decides the row's action. When any output's action cannot be read,
-/// a `WARNING:` banner naming the count precedes the table. `color`
-/// decides whether the action cells are coloured.
-///
 /// An empty `outputs` returns an empty string, so the caller prints nothing.
 #[must_use]
 pub fn render_outputs_table(
@@ -254,9 +206,6 @@ pub fn render_outputs_table(
         return String::new();
     }
 
-    // See `render_summary_table`. The outputs
-    // table has no width-aware column, so it only needs the colour
-    // preference.
     let mut table = OpsTable::with_tty(color.enabled());
     table.set_header(vec!["Output", "Action"]);
 
@@ -264,8 +213,7 @@ pub fn render_outputs_table(
     for (name, value) in outputs {
         let action = classify_output_action(name, value);
         if matches!(action, Action::Unknown) {
-            // At most one increment per entry of `outputs`, so this can
-            // never exceed `outputs.len()`; `saturating_add` is `+ 1`.
+            // At most `outputs.len()`, so `saturating_add` is `+ 1`.
             unknown_count = unknown_count.saturating_add(1);
         }
         let cell = table.cell(action.label(), action.color());
@@ -275,20 +223,10 @@ pub fn render_outputs_table(
     format!("{}{table}\n", unknown_banner(unknown_count, "output"))
 }
 
-/// Classifies one output's planned change, failing closed when it cannot be
-/// read.
-///
-/// A missing `actions` key, a value that is not an array, an array holding
-/// non-string entries, and an empty sequence all yield `Action::Unknown` with
-/// a `tracing::warn!` — never `Action::NoOp`, which would label the row
-/// "nothing is happening to this output" precisely when this build could not
-/// tell. Terraform outputs are frequently a stack's sensitive surface
-/// (generated credentials, endpoints) and the operator reads this table before
-/// approving an apply, so the degradation matches what `Action::classify` does
-/// on the resource side.
+/// Classifies one output's planned change, failing closed: any unreadable
+/// `actions` shape is `Action::Unknown`, never `NoOp`, as on the resource side.
 fn classify_output_action(name: &str, value: &serde_json::Value) -> Action {
-    // The output key is untrusted plan text and this
-    // event may land on a terminal, so sanitize before logging it too.
+    // Untrusted plan text that may reach a terminal.
     let Some(array) = value.get("actions").and_then(serde_json::Value::as_array) else {
         tracing::warn!(
             output = %sanitize_terminal_text(name),
@@ -368,8 +306,6 @@ mod tests {
         assert!(output.contains("No changes"), "empty should say no changes: {output}");
     }
 
-    /// `ACTION_DISPLAY_ORDER` lists `Unknown` first, so an unrecognized
-    /// action is the first thing in the summary.
     #[test]
     fn summary_table_lists_unknown_before_other_actions() {
         let changes = vec![
@@ -402,8 +338,6 @@ mod tests {
         assert!(create_pos < update_pos, "create should appear before update");
     }
 
-    /// The banner exists so an operator cannot miss rows the tool cannot
-    /// name; this pins both the condition that raises it and its label.
     #[test]
     fn resource_table_unknown_action_shows_warning_banner() {
         let changes = vec![
@@ -424,7 +358,6 @@ mod tests {
         );
     }
 
-    /// No banner is shown when nothing is unrecognized.
     #[test]
     fn resource_table_without_unknown_has_no_banner() {
         let changes = vec![make_change(Action::Create, "aws_instance", "web")];
@@ -432,8 +365,6 @@ mod tests {
         assert!(!output.contains("WARNING"), "no banner without unknown rows: {output}");
     }
 
-    /// `sort_priority() == 0` puts Unknown above Delete, even when Unknown's
-    /// resource type sorts later alphabetically.
     #[test]
     fn resource_table_sorts_unknown_above_delete() {
         let changes = vec![
@@ -449,8 +380,6 @@ mod tests {
         );
     }
 
-    /// Rows read as "target / resource / what changes", so two instances
-    /// of the same resource (one per VM) stay distinguishable.
     #[test]
     fn resource_table_renders_target_kind_and_changes() {
         let changes = vec![
@@ -492,10 +421,6 @@ mod tests {
         assert!(output.is_empty(), "only no-op should produce empty output");
     }
 
-    /// An escape sequence or a bare carriage return
-    /// in a resource name must never reach the operator's terminal — it
-    /// can erase the rows already printed and redraw a fake summary line
-    /// on the screen an apply is approved from.
     #[test]
     fn resource_table_strips_control_characters() {
         let changes = vec![make_change_in_module(
@@ -514,9 +439,6 @@ mod tests {
         );
     }
 
-    /// `render_resource_table(.., TableWidth::Fixed, ..)` must be byte-identical
-    /// regardless of the host TTY size, so snapshot tests stay reproducible
-    /// across CI / local / piped invocations.
     #[test]
     fn resource_table_non_tty_output_is_stable_across_term_widths() {
         let changes = vec![
@@ -524,15 +446,10 @@ mod tests {
             make_change(Action::Update, "aws_s3_bucket", "logs"),
             make_change(Action::Delete, "null_resource", "old"),
         ];
-        // Drive two non-TTY renders back-to-back. Any branch that consults
-        // the real terminal size could theoretically observe a window
-        // resize between them; under `TableWidth::Fixed` they must NOT call
-        // terminal_size at all and the output is therefore identical.
+        // Under `Fixed` the terminal size is never consulted, so the renders match.
         let a = render_resource_table(&changes, TableWidth::Fixed, TableColor::Off);
         let b = render_resource_table(&changes, TableWidth::Fixed, TableColor::Off);
         assert_eq!(a, b, "non-TTY output must be deterministic");
-        // Sanity: width-dependent Changes-column truncation should not
-        // appear when no TTY is available.
         assert!(a.contains("aws_instance"), "full type must be present: {a}");
     }
 
@@ -556,9 +473,6 @@ mod tests {
         assert!(output.is_empty(), "expected empty: {output:?}");
     }
 
-    /// Fail closed: every unreadable `actions` shape renders as `unknown`,
-    /// never as `no-op`, which would tell the operator nothing is happening
-    /// to an output whose planned change this build could not read.
     #[test]
     fn outputs_table_degraded_actions_render_as_unknown() {
         for (label, value) in [
@@ -581,7 +495,6 @@ mod tests {
         }
     }
 
-    /// A mixed table counts only the degraded rows.
     #[test]
     fn outputs_table_banner_counts_only_unreadable_outputs() {
         let mut outputs = serde_json::Map::new();
@@ -596,7 +509,6 @@ mod tests {
         assert!(output.contains("create"), "readable row still renders");
     }
 
-    /// The output map key is untrusted plan text too.
     #[test]
     fn outputs_table_strips_control_characters_from_keys() {
         let mut outputs = serde_json::Map::new();

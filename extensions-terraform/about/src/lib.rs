@@ -1,34 +1,7 @@
 //! Terraform stack `project_identity` provider.
 //!
-//! Parses `.tf` files for `required_version` constraints and counts local
-//! modules under `modules/*/`. No terraform subprocess — purely filesystem.
-//!
-//! The crate root holds only the extension and provider wiring. Filesystem
-//! discovery (which `.tf` files to read, which `modules/` children count)
-//! lives in `discovery`, and the hand-written HCL lexer that locates
-//! `required_version` in one file's text lives in `hcl_scan`.
-//!
-//! # Manifest IO policy
-//!
-//! Every `.tf` read goes through
-//! [`ops_about::manifest_io::read_optional_text`], so the project-wide rule
-//! "missing manifest is silent, real IO error is `tracing::warn!`-and-fall-
-//! back" applies here the same way it does in the Python / Go siblings.
-//! A permission-denied / EIO / "is a directory" failure on `versions.tf`
-//! is therefore distinguishable from "no version declared" in the logs.
-//! Directory enumeration follows the same policy through
-//! `discovery::read_dir_logged`: a missing directory is silent, while any other
-//! `read_dir` failure, and a failure reading a single entry, is logged at
-//! `warn`.
-//!
-//! # Rendered values are untrusted
-//!
-//! `ops about` runs inside repositories the operator cloned but did not
-//! audit, and `stack_detail` reaches the terminal with no escaping layer in
-//! between. `hcl_scan::sanitize_required_version` is the single producing-side gate:
-//! a value carrying a control or Unicode formatting codepoint is dropped, not
-//! stripped, matching `ops_about::text_util`'s policy for manifest URL and
-//! repository fields.
+//! Every rendered value is untrusted: `hcl_scan::sanitize_required_version` drops,
+//! rather than strips, values carrying control or formatting codepoints.
 
 #![cfg_attr(
     test,
@@ -52,8 +25,7 @@ const DESCRIPTION: &str = "Terraform project identity";
 const SHORTNAME: &str = "about-terraform";
 const DATA_PROVIDER_NAME: &str = "project_identity";
 
-/// Datasource extension supplying the Terraform stack's about providers
-/// (identity, read from `.tf` files) to the generic `ops_about` renderers.
+/// Datasource extension supplying the Terraform about providers.
 #[non_exhaustive]
 pub struct AboutTerraformExtension;
 
@@ -104,26 +76,18 @@ impl DataProvider for TerraformIdentityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The `write` fixture helper is shared with the sibling about crates, so
-    // a future tightening (error propagation, a setup message) lands once
-    // rather than four times.
     use ops_about::test_support::write_file as write;
     use ops_core::project_identity::ProjectIdentity;
     use ops_core::stack::Stack;
     use ops_extension::{DataRegistry, Extension};
 
-    // The crate's public surface is the `Extension` impl, so it is exercised
-    // directly here: a drift between `DATA_PROVIDER_NAME` and the
-    // registration key produces an extension that compiles, links into the
-    // `linkme` registry and silently provides nothing.
+    // A `DATA_PROVIDER_NAME` / registration-key drift would compile and silently provide nothing.
     ops_extension::test_datasource_extension!(
         AboutTerraformExtension,
         name: "about-terraform",
         data_provider: "project_identity"
     );
 
-    /// The other half of the host contract: the metadata the extension host
-    /// dispatches on.
     #[test]
     fn extension_metadata_matches_contract() {
         let ext = AboutTerraformExtension;
@@ -134,8 +98,6 @@ mod tests {
         assert_eq!(ext.data_provider_name(), Some("project_identity"));
     }
 
-    /// The registered provider must be the terraform one,
-    /// not merely *a* provider under the right key.
     #[test]
     fn registered_provider_is_the_terraform_identity_provider() {
         let mut registry = DataRegistry::new();
@@ -157,11 +119,6 @@ mod tests {
         assert_eq!(provider.name(), "project_identity");
     }
 
-    /// The terraform provider exposes exactly the base about fields, in the
-    /// base order — no stack-specific extras and none missing. The expected
-    /// ids are pinned here rather than read back from `base_about_fields()`
-    /// (which the implementation delegates to), so a change on either side
-    /// of that delegation fails this test.
     #[test]
     fn about_fields_match_base() {
         let provider = TerraformIdentityProvider;
@@ -225,7 +182,6 @@ mod tests {
         write(&dir.path().join("main.tf"), "");
         write(&dir.path().join("modules").join("api").join("main.tf"), "");
         write(&dir.path().join("modules").join("network").join("main.tf"), "");
-        // Not a module (no main.tf)
         std::fs::create_dir_all(dir.path().join("modules").join("empty")).unwrap();
 
         let provider = TerraformIdentityProvider;
