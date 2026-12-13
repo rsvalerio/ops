@@ -9,9 +9,7 @@ rust-version.workspace = true
 [features]
 default = []
 sqlite = ["dep:ops-sqlite", "ops-extension/sqlite"]
-# Shared `assert_debug_escapes_control_chars` helper for the
-# Debug-escaping regression tests in the about extensions. Enabled only by
-# dev-dependencies; production code never sees it.
+# Shared test helpers for the about extensions; enabled only by dev-dependencies.
 test-support = ["ops-core/test-support"]
 
 [dependencies]

@@ -3,11 +3,8 @@
 # `ops init --rust --release --check` compares this file with the copy built
 # into the running ops: every key below must keep its value, and every list
 # must keep its items. Keys and list items you add, such as more targets or
-# installers, are yours. `cargo-dist-version` is yours too; the check holds it
-# to mise.toml's cargo-dist pin, which `ops init --rust --release` adds at this
-# version, so CI installs the `dist` the release check runs. So are the action pins in
-# [dist.github-action-commits]: `ops lint-actions` checks them in the
-# generated release.yml.
+# installers, are yours. So are `cargo-dist-version`, which the check holds to
+# mise.toml's cargo-dist pin, and the [dist.github-action-commits] pins.
 #
 # .github/workflows/release.yml is plain `dist generate --mode=ci` output.
 # Change it through this file and regenerate; `dist plan` (and so
@@ -25,32 +22,25 @@ install-path = "CARGO_HOME"
 hosting = "github"
 unix-archive = ".tar.gz"
 install-updater = false
-# .github/workflows/publish-deb-dist.yml, a wrapper around forge's
-# publish-deb-dist. dist calls it from its custom-publish-deb-dist job.
+# .github/workflows/publish-deb-dist.yml, a wrapper around forge's publish-deb-dist.
 publish-jobs = ["./publish-deb-dist"]
 # Releases are dispatched by forge's bump once the tag exists: the bump commit's
 # [skip ci] also suppresses the tag push, so a tag trigger would never fire.
 dispatch-releases = true
-# Steps dist runs before `dist build` in build-local-artifacts: the
-# workspace-pinned toolchain, and pipefail for dist's own install step. The
-# path is relative to .github/workflows, and the file sits outside it so
-# GitHub does not read it as a workflow.
+# Steps dist runs before `dist build`. The path is relative to .github/workflows;
+# the file sits outside it so GitHub does not read it as a workflow.
 github-build-setup = "../dist-build-setup.yml"
 
-# Every action release.yml uses, pinned to a commit SHA. dist writes each value
-# after `@`, so the trailing `# vX.Y.Z` comment lands in release.yml too, as
-# `ops lint-actions` requires. Dependabot cannot move these: bump them here and
-# regenerate (docs/foundation.md, "Release config").
+# dist writes each value after `@`, so the `# vX.Y.Z` comment lands in release.yml
+# as `ops lint-actions` requires. Dependabot cannot move these: bump them here and
+# regenerate.
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
 "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
 
-# What each custom publish job grants the wrapper it calls: exactly what forge's
-# workflow declares. dist's default (id-token and packages write) leaves
-# contents at none, which fails the call. publish-homebrew and publish-ghcr are
-# listed for a repo that adds "./publish-homebrew" or "./publish-ghcr" to
-# publish-jobs.
+# dist's default (id-token and packages write) leaves contents at none, which fails
+# the call. The homebrew and ghcr entries serve a repo that adds them to publish-jobs.
 [dist.github-custom-job-permissions]
 "publish-homebrew" = { contents = "read" }
 "publish-deb-dist" = { contents = "read" }

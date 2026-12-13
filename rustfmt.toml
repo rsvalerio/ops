@@ -4,9 +4,8 @@
 # running ops: every key below must keep its value, and keys you add are yours.
 # Record a deliberate divergence under `[foundation.waivers]` in `.ops.toml`.
 #
-# `edition` is deliberately absent. `cargo fmt` passes the edition from each
-# crate's Cargo.toml, and hardcoding it here would silently format a
-# 2024-edition crate under 2021 rules.
+# No `edition`: `cargo fmt` passes each crate's own, and hardcoding one would format
+# a 2024-edition crate under 2021 rules.
 
 max_width = 100
 use_small_heuristics = "Max"
@@ -14,10 +13,7 @@ newline_style = "Auto"
 hard_tabs = false
 tab_spaces = 4
 
-# Everything below requires nightly rustfmt. CI runs stable, so they are listed
-# rather than enabled: on stable, rustfmt warns and ignores them, which reads as
-# "configured" while doing nothing.
-#
+# Nightly-only: stable rustfmt warns and ignores these, so they stay disabled.
 # imports_granularity = "Crate"
 # group_imports = "StdExternalCrate"
 # wrap_comments = true

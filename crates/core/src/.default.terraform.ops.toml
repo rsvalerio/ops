@@ -1,8 +1,7 @@
 # Default commands for Terraform stack.
 
-# Not `init`: `ops init` is the builtin that scaffolds `.ops.toml`, and clap
-# matches builtins before config commands, so a default named `init` could
-# never run as `ops init` (TASK-2297).
+# Not `init`: builtins win over config commands, so a default named `init` could
+# never run as `ops init`.
 [commands.tf-init]
 program = "terraform"
 args = ["init"]
@@ -15,7 +14,6 @@ args = ["fmt", "-recursive"]
 help = "Format all files"
 category = "Code Quality"
 
-# The non-mutating twin of `fmt`: fails on unformatted files, writes nothing.
 [commands.fmt-check]
 program = "terraform"
 args = ["fmt", "-check", "-recursive"]
@@ -61,9 +59,7 @@ args = ["-rf", ".terraform"]
 help = "Remove provider cache (keeps .terraform.lock.hcl)"
 category = "Build"
 
-# `verify` only checks: a formatter or text fixer that would change a file
-# fails the gate instead of rewriting it, so the same command is safe in CI
-# and on a dev machine. `verify-fix` is the rewriting form.
+# Check-only: a file a fixer would change fails the gate, so it is safe in CI.
 [commands.verify]
 commands = ["fmt-check", "validate", "trailing-whitespace-check", "end-of-file-fixer-check", "check-json", "check-yaml"]
 parallel = false
@@ -71,8 +67,6 @@ fail_fast = true
 help = "Run fmt-check, validate, trailing-whitespace-check, end-of-file-fixer-check, check-json, check-yaml; fixes nothing in place"
 category = "Code Quality"
 
-# `verify` with the rewriters: formats and fixes files in place, then runs
-# the same gates.
 [commands.verify-fix]
 commands = ["fmt", "validate", "trailing-whitespace", "end-of-file-fixer", "check-json", "check-yaml"]
 parallel = false

@@ -14,12 +14,9 @@
     rustup toolchain install "$MSRV" --profile minimal
     rustup default "$MSRV"
 
-# dist's "Install dist" step runs `curl ... | sh` under the default bash,
-# which has no pipefail, so a failed download passes and the build fails later
-# with `dist: command not found`. bash enables the options SHELLOPTS names
-# when it starts, so later bash steps in this job run with pipefail.
-# UNPROVEN on a GitHub runner: checked with bash locally only. Remove this step
-# once dist gives that step pipefail itself.
+# dist's "Install dist" step pipes curl into sh without pipefail, so a failed
+# download surfaces later as `dist: command not found`. Later bash steps read
+# SHELLOPTS at start. Remove once dist sets pipefail itself.
 - name: Make later bash steps fail on a failed pipe
   shell: bash
   run: echo "SHELLOPTS=pipefail" >> "$GITHUB_ENV"

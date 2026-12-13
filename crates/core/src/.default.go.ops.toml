@@ -6,11 +6,8 @@ args = ["fmt", "./..."]
 help = "Format all code"
 category = "Code Quality"
 
-# The non-mutating twin of `fmt`. `gofmt -l` lists the files it would
-# reformat but exits 0, so the shell turns a non-empty list into a failure.
-# The files come from `go list`, the same set `go fmt ./...` formats (so
-# vendor/, testdata/ and nested modules are out), and a gofmt error such as a
-# syntax error fails the check too.
+# `gofmt -l` exits 0 even when it lists files, so the shell fails on a non-empty
+# list. Files come from `go list`, the set `go fmt ./...` formats.
 [commands.fmt-check]
 program = "sh"
 args = ["-c", "files=$(go list -e -f '{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}{{\"\\n\"}}{{end}}{{range .CgoFiles}}{{$d}}/{{.}}{{\"\\n\"}}{{end}}{{range .TestGoFiles}}{{$d}}/{{.}}{{\"\\n\"}}{{end}}{{range .XTestGoFiles}}{{$d}}/{{.}}{{\"\\n\"}}{{end}}{{range .IgnoredGoFiles}}{{$d}}/{{.}}{{\"\\n\"}}{{end}}' ./...) || exit 1; [ -n \"$files\" ] || exit 0; out=$(printf '%s\\n' \"$files\" | tr '\\n' '\\0' | xargs -0 gofmt -l) || exit 1; [ -z \"$out\" ] || { printf 'gofmt would reformat:\\n%s\\n' \"$out\" >&2; exit 1; }"]
@@ -42,9 +39,7 @@ args = ["clean", "./..."]
 help = "Remove build artifacts"
 category = "Build"
 
-# `verify` only checks: a formatter or text fixer that would change a file
-# fails the gate instead of rewriting it, so the same command is safe in CI
-# and on a dev machine. `verify-fix` is the rewriting form.
+# Check-only: a file a fixer would change fails the gate, so it is safe in CI.
 [commands.verify]
 commands = ["fmt-check", "build", "trailing-whitespace-check", "end-of-file-fixer-check", "check-json", "check-yaml"]
 parallel = false
@@ -52,8 +47,6 @@ fail_fast = true
 help = "Run fmt-check, build, trailing-whitespace-check, end-of-file-fixer-check, check-json, check-yaml; fixes nothing in place"
 category = "Code Quality"
 
-# `verify` with the rewriters: formats and fixes files in place, then runs
-# the same gates.
 [commands.verify-fix]
 commands = ["fmt", "build", "trailing-whitespace", "end-of-file-fixer", "check-json", "check-yaml"]
 parallel = false

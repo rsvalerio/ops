@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 serde_json = { workspace = true }
-# Calendar arithmetic is never hand-rolled (TIME-1 lineage).
+# Calendar arithmetic is never hand-rolled.
 jiff = { workspace = true }
 # Every spawn takes the process-wide spawn lock.
 ops-core = { workspace = true }

@@ -23,51 +23,31 @@ all-features = true
 install-updater = false
 # Homebrew tap for formula publishing
 tap = "rsvalerio/homebrew-tap"
-# Publish homebrew formula to tap via the user-owned custom publish job
-# (.github/workflows/publish-homebrew.yml), which mints a GitHub App token
-# instead of using a static HOMEBREW_TAP_TOKEN PAT. Being a custom job, it
-# survives `dist generate` regeneration. ./publish-deb-dist
-# (.github/workflows/publish-deb-dist.yml) packages the linux-gnu tarballs as .debs
-# for the rsvalerio/apt repository through forge's publish-deb-dist.
+# Custom jobs survive `dist generate`, so publish-homebrew can mint a GitHub App
+# token instead of using a static PAT.
 publish-jobs = ["./publish-homebrew", "./publish-deb-dist"]
 # Custom formula name for Homebrew (install with `brew install ops`)
 formula = "ops"
 
-# Trigger releases by workflow_dispatch rather than by tag push.
-#
-# The Bump workflow marks its commit `[skip ci]` so the bump does not re-trigger the
-# CI + Bump cycle. GitHub applies that marker per *push event*, and a tag push is a
-# push — so the release tag inherited the skip and `release.yml` never ran. The two
-# behaviours shared one mechanism and could not both win.
-#
-# Dispatching decouples them: the marker keeps suppressing CI, and the bump job asks
-# for the release explicitly once the tag exists. See docs/releasing.md.
+# Releases are dispatched by forge's bump once the tag exists: the bump commit's
+# [skip ci] also suppresses the tag push, so a tag trigger would never fire.
 dispatch-releases = true
-# Steps dist runs before `dist build` in build-local-artifacts: the
-# workspace-pinned toolchain, and pipefail for dist's own install step. The
-# path is relative to .github/workflows, and the file sits outside it so
-# GitHub does not read it as a workflow.
+# Steps dist runs before `dist build`. The path is relative to .github/workflows;
+# the file sits outside it so GitHub does not read it as a workflow.
 github-build-setup = "../dist-build-setup.yml"
 
-# .github/workflows/release.yml is plain `dist generate --mode=ci` output.
-# Change it through this file (or .github/dist-build-setup.yml) and regenerate;
-# `dist plan` fails the release when the two disagree. See docs/foundation.md,
-# "release.yml is plain dist output".
+# .github/workflows/release.yml is plain `dist generate --mode=ci` output: change it
+# through this file and regenerate; `dist plan` fails when the two disagree.
 
-# Every action release.yml uses, pinned to a commit SHA. dist writes each value
-# after `@`, so the trailing `# vX.Y.Z` comment lands in release.yml too, as
-# `ops lint-actions` requires. Dependabot cannot move these: bump them here and
-# regenerate.
+# dist writes each value after `@`, so the `# vX.Y.Z` comment lands in release.yml
+# as `ops lint-actions` requires. Dependabot cannot move these: bump them here.
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2"
 "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
 
-# What each custom publish job grants the wrapper it calls: exactly what its
-# workflow needs. dist's default (id-token and packages write) leaves contents
-# at none. publish-homebrew pushes to the tap with a GitHub App token it mints
-# itself, so it needs no write scope here. publish-ghcr is the scaffold's entry
-# for a repo that publishes an image.
+# dist's default (id-token and packages write) leaves contents at none, which fails
+# the call. publish-homebrew mints its own App token, so read is enough.
 [dist.github-custom-job-permissions]
 "publish-homebrew" = { contents = "read" }
 "publish-deb-dist" = { contents = "read" }

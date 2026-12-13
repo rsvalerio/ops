@@ -58,7 +58,7 @@ tokio = { version = "1", features = ["process", "macros", "rt-multi-thread", "sy
 libc = "0.2"
 unicode-ident = "1.0"
 tempfile = "3"
-# TIME-1: calendar arithmetic is never hand-rolled.
+# Calendar arithmetic is never hand-rolled.
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 # Bundled SQLite: plain-C build, no link env, JSON1 built in (>= 3.38).
 # 0.41 bundles SQLite >= 3.54.0 (RUSTSEC-2026-0459 / CVE-2026-119375).
@@ -87,11 +87,8 @@ wait-timeout = "0.2"
 comfy-table = "8"
 terminal_size = "0.4"
 shellexpand = { version = "3.1.2", default-features = false, features = ["base-0"] }
-# SEC-27 / TASK-1806: `config` is a *live* dependency of `ops-core`, not dead
-# weight -- `crates/core/src/config/loader/env.rs` builds the `OPS__*`
-# environment overlay on `config::Environment::with_prefix("OPS")`. The
-# `use config as config_crate;` alias is why a `config::` path grep over
-# `crates/core/src` finds nothing.
+# Used by ops-core's `OPS__*` env overlay through `use config as config_crate;`,
+# so a `config::` grep finds nothing.
 config = "0.15"
 strum = { version = "0.28", features = ["derive"] }
 saphyr-parser = "0.4.1"
@@ -101,14 +98,11 @@ syn = { version = "3", features = ["full", "parsing", "printing"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 
-# Centralized lint policy (ARCH-11). Every workspace member opts in with
-# `[lints] workspace = true`; no crate may set its own lint levels in Cargo.toml.
+# Every member opts in with `[lints] workspace = true`; no crate sets its own lint levels.
 [workspace.lints.rust]
 elided_lifetimes_in_paths = "warn"
 # `deny`, not `forbid`: `impl_extension!` puts `#[allow(unsafe_code)]` on the
-# linkme static it generates, which `forbid` rejects. Unsafe-free crates that
-# do not invoke it add `#![forbid(unsafe_code)]` at their root; a production
-# unsafe site carries a scoped `#[expect(unsafe_code, reason = "..")]`.
+# linkme static it generates, which `forbid` rejects.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
@@ -116,8 +110,6 @@ unused_lifetimes = "warn"
 # deliberate `extern crate` lines in crates/cli/src/main.rs that keep
 # linkme-only extension crates from being dropped by the linker.
 
-# Broken intra-doc links are errors, so `cargo doc` (the `doc` command in
-# the rust stack defaults) fails instead of warning.
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
 
@@ -126,9 +118,8 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 
-# Panics and silent wrap-around are banned in production code. Test code opts
-# out through the `allow-*-in-tests` keys in clippy.toml (unwrap, expect, panic,
-# indexing) and through the crate-root `#![cfg_attr(test, allow(..))]` blocks.
+# Production code only: tests opt out via clippy.toml `allow-*-in-tests` and
+# crate-root `#![cfg_attr(test, allow(..))]`.
 unwrap_used = "deny"
 arithmetic_side_effects = "deny"
 as_conversions = "deny"
@@ -143,19 +134,10 @@ expect_used = "deny"
 unreachable = "deny"
 panic_in_result_fn = "deny"
 
-# Style preferences this codebase deliberately does not share: local `const`,
-# `type` and helper declarations are written at their point of use, and clap
-# flag structs are legitimately bool-heavy.
+# Local items are declared at their point of use, and clap flag structs are bool-heavy.
 items_after_statements = "allow"
 struct_excessive_bools = "allow"
 similar_names = "allow"
-
-# The `# --- Temporary allows ---` block that used to sit here is gone: it held
-# the 948 pre-existing sites that turning on `nursery` and the panic/arithmetic
-# lints surfaced, and it only ever shrank. TASK-1671 through TASK-1682 drained
-# it. Nothing goes back in — a lint that fires on code written from now on is a
-# code problem, not a policy problem, so the exception belongs at the call site
-# with a reason next to the code it excuses (docs/clippy.md).
 
 [patch.crates-io]
 # RUSTSEC-2026-0037: patch quinn-proto to 0.11.14 (DoS fix)
