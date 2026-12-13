@@ -12,36 +12,23 @@ use crate::remote::{RemoteInfo, parse_remote_url};
 pub const DATA_PROVIDER_NAME: &str = "git_info";
 
 /// Local git repository metadata collected from `.git` directly (no subprocess).
-///
-/// Every field is `None` when the corresponding datum is absent or failed the
-/// parser's safety checks; [`GitInfo::collect`] never fails.
 #[derive(Debug, Clone, Default, Serialize)]
 #[non_exhaustive]
 pub struct GitInfo {
-    /// Remote host, canonicalised to ASCII lowercase (`GitHub.com` →
-    /// `github.com`) so comparisons and grouping are case-insensitive.
-    /// `None` outside a git checkout or when the remote URL is rejected.
+    /// Remote host, ASCII-lowercased so comparisons are case-insensitive.
     pub host: Option<String>,
     /// Remote owner segment, case-preserved (forge paths are case-sensitive).
-    /// `None` when the remote URL cannot be parsed.
     pub owner: Option<String>,
-    /// Repository name without the `.git` suffix, case-preserved. `None`
-    /// when the remote URL cannot be parsed.
+    /// Repository name without the `.git` suffix, case-preserved.
     pub repo: Option<String>,
-    /// Normalised `scheme://host[:port]/owner/repo` URL rebuilt by
-    /// [`parse_remote_url`] with userinfo stripped and the port preserved.
-    /// `None` when the raw remote is not a recognisable remote URL.
+    /// Normalised `scheme://host[:port]/owner/repo` URL, userinfo stripped.
     pub remote_url: Option<String>,
-    /// Current branch from `.git/HEAD`; `None` on a detached HEAD or an
-    /// unreadable `HEAD` file.
+    /// Current branch from `.git/HEAD`; `None` on a detached HEAD.
     pub branch: Option<String>,
 }
 
 /// Resolve a project repository URL by preferring the manifest-declared value
 /// (when non-empty) and falling back to the local git remote.
-///
-/// Shared helper so every language's `project_identity` provider applies the
-/// same precedence.
 #[must_use]
 pub fn resolve_repository_with_git_fallback(
     cwd: &Path,
@@ -61,8 +48,6 @@ impl GitInfo {
         let Some(raw) = config::read_origin_url(&git_dir) else {
             return Self { branch, ..Self::default() };
         };
-        // `raw` is a `RedactedUrl`, so the type system guarantees userinfo
-        // has been stripped. Pull the inner str only at the parse boundary.
         if let Some(RemoteInfo { host, owner, repo, url }) = parse_remote_url(raw.as_str()) {
             Self {
                 host: Some(host),
@@ -72,18 +57,8 @@ impl GitInfo {
                 branch,
             }
         } else {
-            // The parser intentionally rejects bracketed-IPv6 hosts and
-            // other shapes outside the reg-name allowlist. Without this
-            // breadcrumb the about card silently loses host/owner/repo with
-            // no operator clue why; debug-level keeps it out of the default
-            // log volume while remaining discoverable when someone goes
-            // looking.
-            //
-            // The parser is the canonical "this is a recognisable remote
-            // URL" gate, so a value it rejects is dropped entirely rather
-            // than shipped as `remote_url`: pathological scp-style inputs
-            // trim to a single segment after redaction and would otherwise
-            // reach operator-facing logs / about cards as a plausible URL.
+            // A rejected value is dropped rather than shipped as `remote_url`:
+            // pathological scp-style inputs redact to a plausible-looking URL.
             tracing::debug!(
                 raw_remote = %raw.as_str(),
                 "git remote URL did not match parse_remote_url shape; host/owner/repo and remote_url will be omitted"
@@ -93,8 +68,7 @@ impl GitInfo {
     }
 }
 
-/// Data provider serving [`GitInfo`] collected from the context's working
-/// directory under the `git_info` key.
+/// Data provider serving [`GitInfo`] under the `git_info` key.
 pub struct GitInfoProvider;
 
 impl DataProvider for GitInfoProvider {
@@ -118,10 +92,6 @@ impl DataProvider for GitInfoProvider {
                 data_field!(
                     "remote_url",
                     "Option<String>",
-                    // The schema string is the description consumers
-                    // read, so it must not promise TLS: the input scheme is
-                    // preserved. An explicit port is preserved too, so the
-                    // URL keeps naming the endpoint the remote points at.
                     "Normalized origin remote URL, preserving the input scheme (https/http/ssh/git; scp-style becomes ssh) and any explicit port"
                 ),
                 data_field!(
@@ -182,9 +152,6 @@ mod tests {
         assert!(info.host.is_none());
     }
 
-    /// When `parse_remote_url` rejects the redacted value, `remote_url` is
-    /// dropped entirely, so a shape like `weird-value-without-shape` never
-    /// masquerades as a remote URL on operator-facing surfaces.
     #[test]
     fn collect_unparseable_remote_drops_remote_url() {
         let dir = tempfile::tempdir().unwrap();
@@ -205,10 +172,7 @@ mod tests {
         assert!(info.host.is_none());
     }
 
-    /// Same fail-closed posture for a credentialed remote: the value is
-    /// dropped entirely. The redacted form `https://host.example/weird`
-    /// happens to be parseable, so we use a shape `parse_remote_url` rejects
-    /// (bracketed IPv6) to exercise the fallback.
+    /// Bracketed IPv6 because the redacted form of a reg-name host would parse.
     #[test]
     fn collect_unparseable_remote_with_credentials_drops_remote_url() {
         let dir = tempfile::tempdir().unwrap();
@@ -228,29 +192,13 @@ mod tests {
         );
     }
 
-    /// A `.git/config` whose
-    /// `url = ...` value contains ASCII control bytes (raw newline, ANSI
-    /// escape) must not surface those bytes through `info.remote_url`.
-    /// The redaction layer fails closed — `RedactedUrl::redact` returns
-    /// `None` for any control byte, so the fallback at `GitInfo::collect`
-    /// never observes the poisoned value and `remote_url` ends up `None`.
-    /// There is deliberately no "no raw newline / no ANSI escape in the
-    /// emitted value" assertion here: on this path no value is emitted at
-    /// all, and asserting against an `unwrap_or_default()` empty string
-    /// would be vacuous. The no-leak property against a value that *is*
-    /// emitted is pinned by the parse-level tests in `remote.rs`
-    /// (`rejects_owner_or_repo_with_smuggled_chars`,
-    /// `rejects_invalid_host_charset`).
+    /// `RedactedUrl::redact` fails closed on control bytes, so nothing is
+    /// emitted; the no-leak property for emitted values is pinned in `remote.rs`.
     #[test]
     fn collect_drops_remote_url_with_control_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         std::fs::create_dir(&git_dir).unwrap();
-        // Write the config bytes directly so the embedded ANSI escape +
-        // raw newline survive into the file. A newline inside the value
-        // would normally end the line, so we use only the ESC byte here
-        // and pin the post-newline `fake` content as a separate line that
-        // the parser should not pick up either.
         let cfg = "[remote \"origin\"]\n\turl = https://host/repo\u{1b}[31m fake\n";
         std::fs::write(git_dir.join("config"), cfg.as_bytes()).unwrap();
 
@@ -267,9 +215,7 @@ mod tests {
         );
     }
 
-    /// Pin that `read_origin_url_from` returns redacted values, so the
-    /// provider can trust it without re-redacting. If this test breaks, the
-    /// provider must redact the value itself.
+    /// The provider relies on this and does not re-redact.
     #[test]
     fn read_origin_url_from_already_redacts_credentials() {
         let cfg = "[remote \"origin\"]\n\turl = https://user:secret@host.example/repo.git\n";
@@ -300,7 +246,6 @@ mod tests {
 
         let mut ctx = ops_extension::Context::test_context(dir.path().to_path_buf());
         let v = GitInfoProvider.provide(&mut ctx).unwrap();
-        // Scp-style remote synthesises ssh:// URL.
         assert_eq!(v.get("remote_url").and_then(|s| s.as_str()), Some("ssh://github.com/o/r"));
         assert_eq!(v.get("host").and_then(|s| s.as_str()), Some("github.com"));
     }

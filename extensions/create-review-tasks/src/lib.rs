@@ -1,20 +1,9 @@
-//! Generic engine for `ops create-review-tasks`.
-//!
-//! Mirrors the about split: this crate owns the stack-independent work —
-//! querying the `review_targets` data provider, allocating backlog ids, and
-//! writing backlog.md task files — while stack-specific crates
-//! (`extensions-<stack>/create-review-tasks`) register the provider that
-//! decides what a review target is for their stack.
-//!
-//! Task shapes (main `review-request-<date>-<n>` plus one `REVIEW: Run skill
-//! <skill> against <target>` subtask per review target) are rendered by
-//! `backlog` to be byte-compatible with the backlog.md CLI.
+//! Generic engine for `ops create-review-tasks`: queries the `review_targets`
+//! provider a stack-specific crate registers, allocates backlog ids and writes
+//! backlog.md task files.
 
-// This crate holds no `unsafe` and must stay that way. `forbid` rather than
-// the workspace's inherited `deny` so a later scoped `#[allow(unsafe_code)]`
-// cannot lift it; a crate-root attribute because this crate inherits
-// `[workspace.lints]` and Cargo cannot merge a per-crate lints table with
-// `workspace = true`.
+// `forbid` rather than the workspace `deny` so no scoped `#[allow]` can lift it;
+// crate-root because Cargo cannot merge a lints table with `workspace = true`.
 #![forbid(unsafe_code)]
 
 mod backlog;
@@ -30,17 +19,11 @@ use serde::Deserialize;
 
 use ops_backlog::clock::UtcStamp;
 
-/// Name of the data provider this engine queries. Stack-specific
-/// create-review-tasks extensions register under this name.
+/// Name of the data provider stack-specific extensions register for this engine.
 pub const DATA_PROVIDER_NAME: &str = "review_targets";
 
-/// Whether a run writes task files or only reports what it would create.
-///
-/// The mode is a type, not a bool, so call sites read
-/// `RunMode::DryRun` instead of decoding a bare `true`. Both modes share
-/// every step except the file writes — a dry run validates the backlog tree,
-/// queries the provider, and allocates ids exactly like a real run, so a
-/// succeeding dry run is a faithful predictor of the run that follows.
+/// Whether a run writes task files or only reports them. A dry run does every
+/// other step, so its success predicts the real run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     /// Write the task files under `.backlog/tasks/`.
@@ -49,12 +32,8 @@ pub enum RunMode {
     DryRun,
 }
 
-/// Payload contract of the [`DATA_PROVIDER_NAME`] provider: the review skill
-/// to invoke (e.g. `code-review-rust`) plus one target per review unit.
-///
-/// Unknown fields are rejected at decode time so a
-/// provider that drifts from this contract (renamed or not-yet-learned keys)
-/// fails loudly instead of yielding a confusing "no targets" bail.
+/// Payload contract of the [`DATA_PROVIDER_NAME`] provider. Unknown fields are
+/// rejected so a drifting provider fails loudly.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewTargets {
@@ -64,8 +43,7 @@ pub struct ReviewTargets {
     pub targets: Vec<ReviewTarget>,
 }
 
-/// One review target: a display name (unique per workspace, e.g. the cargo
-/// package name) and its member path relative to the workspace root.
+/// One review target: a unique display name and its workspace-relative path.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewTarget {
@@ -75,15 +53,11 @@ pub struct ReviewTarget {
     pub path: String,
 }
 
-/// The kind of review request a run files.
-///
-/// It decides the main-task title stem and labels, and how each target's
-/// subtask is titled and described. The task set mechanics — id allocation, the claim re-check, rollback — are shared;
-/// only these strings differ between schemes.
+/// The kind of review request a run files. Only these strings differ between
+/// schemes; allocation, the claim re-check and rollback are shared.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestScheme {
-    /// Main-task title stem; the title is `<stem>-<date>-<n>`, and `<n>`
-    /// counts per stem and day.
+    /// Main-task title stem; `<n>` in `<stem>-<date>-<n>` counts per stem and day.
     pub stem: &'static str,
     /// Main-task frontmatter labels, in order.
     pub main_labels: &'static [&'static str],
@@ -91,15 +65,13 @@ pub struct RequestScheme {
     pub subtask_labels: &'static [&'static str],
     /// The subtask title for one target, given the provider's `skill`.
     pub subtask_title: fn(skill: &str, target: &ReviewTarget) -> String,
-    /// The main task's Description section, given the provider's `skill`
-    /// and the main task's id; empty writes no body.
+    /// The main task's Description section; empty writes no body.
     pub main_description: fn(skill: &str, main_id: &str) -> String,
     /// The subtask's Description section; empty writes no body.
     pub subtask_description: fn(subtask: &SubtaskRef<'_>) -> String,
 }
 
-/// Everything a scheme may cite in one subtask's description: the
-/// provider's skill, the target, and the ids the subtask was allocated.
+/// What a scheme may cite in one subtask's description.
 #[derive(Debug, Clone, Copy)]
 pub struct SubtaskRef<'a> {
     /// Skill name from the provider payload, e.g. `code-review-rust`.
@@ -112,12 +84,8 @@ pub struct SubtaskRef<'a> {
     pub parent_id: &'a str,
 }
 
-/// The `create-review-tasks` scheme.
-///
-/// A `review-request-<date>-<n>` main task whose description tells an agent
-/// how to run the whole request (one subagent per subtask), plus one
-/// `REVIEW: Run skill <skill> against <target>` subtask per target
-/// describing that single review.
+/// The `create-review-tasks` scheme: a fan-out main task plus one
+/// `REVIEW: Run skill <skill> against <target>` subtask per target.
 pub const SKILL_REVIEW: RequestScheme = RequestScheme {
     stem: "review-request",
     main_labels: &["code-review-request", "code-review", "qa"],
@@ -127,13 +95,10 @@ pub const SKILL_REVIEW: RequestScheme = RequestScheme {
     subtask_description: skill_review_steps,
 };
 
-/// Most review subagents the main task's instructions run at once. Each one
-/// reads a whole crate, so an unbounded fan-out over a large workspace costs
-/// more than it saves in wall-clock time.
+/// Most review subagents run at once; each reads a whole crate.
 const MAX_CONCURRENT_REVIEWS: usize = 4;
 
-/// The main task's body: how an agent told to "execute" the request runs it
-/// — one subagent per open subtask, bounded, then a checked close.
+/// The main task's body: a bounded fan-out over open subtasks, then a checked close.
 fn skill_review_fan_out(skill: &str, main_id: &str) -> String {
     format!(
         "Execute this review request by running one subagent per open subtask. Each subtask \
@@ -175,43 +140,25 @@ fn skill_review_steps(subtask: &SubtaskRef<'_>) -> String {
     )
 }
 
-/// Bound on allocation retries when another writer wins the race to a task
-/// filename. Every retry rescans the backlog tree, so the number it picks
-/// strictly advances past the winner; the bound only guards against a
-/// pathological writer creating tasks faster than this run can allocate them.
+/// Bound on allocation retries. Each retry rescans and so strictly advances;
+/// this only guards against a pathological concurrent writer.
 const MAX_ALLOCATION_ATTEMPTS: u32 = 32;
 
 /// Create the review-request task set: one main task plus one subtask per
-/// review target, written as markdown files under `.backlog/tasks/`.
+/// review target.
 ///
-/// [`RunMode::DryRun`] prints the same report with `would create` verbs and
-/// writes nothing.
-///
-/// The set is all-or-nothing: every file is created exclusively, a filename
-/// another run already took sends this one back to reallocate its ids, and
-/// any failure removes the files this run staged before returning. The
+/// All-or-nothing: any failure removes the files this run staged, and the
 /// report is printed only once the whole set is on disk.
 ///
 /// # Errors
 ///
-/// - No `.backlog/tasks` directory in `workspace_root` (hint: `ops backlog init`).
-/// - No `review_targets` provider registered for the detected stack.
-/// - The registered provider failed, or its payload did not match
-///   [`ReviewTargets`].
-/// - The host clock reads before 1970-01-01, so the run has no date to stamp
-///   the task set with.
-/// - A provider-supplied `skill`, target name or target path is empty,
-///   over-long, or carries a control character.
-/// - A task file could not be written (the error names the path;
-///   [`RunMode::DryRun`] never takes this branch).
-/// - `MAX_ALLOCATION_ATTEMPTS` consecutive allocations all lost the race to
-///   a concurrent writer ([`RunMode::DryRun`] never takes this branch).
-/// - The report could not be written after the set was committed. In
-///   [`RunMode::DryRun`] this fails the run (nothing is on disk). In
-///   [`RunMode::Write`] the run still succeeds — the task set is durably
-///   committed and stays committed — and the failure is surfaced as a
-///   `tracing` warning naming the main task id, recoverable via
-///   `ops backlog task list --parent <id>`.
+/// - No `.backlog/tasks` directory, or no `review_targets` provider.
+/// - The provider failed, or its payload is malformed or fails validation.
+/// - The host clock reads before 1970-01-01.
+/// - A task file could not be written, or every allocation attempt lost the
+///   race to a concurrent writer (never in [`RunMode::DryRun`]).
+/// - The report could not be written in [`RunMode::DryRun`]; in
+///   [`RunMode::Write`] that only logs a warning, since the set is committed.
 pub fn run_create_review_tasks(
     registry: &DataRegistry,
     workspace_root: &Path,
@@ -221,8 +168,7 @@ pub fn run_create_review_tasks(
     run_create_review_tasks_with_clock(registry, workspace_root, out, mode, UtcStamp::now)
 }
 
-/// Which request to file, for which targets, and whether to write it:
-/// grouped so the entry point stays within the argument budget.
+/// Which request to file, for which targets, and whether to write it.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestOptions<'a> {
     /// Write the set, or only report it.
@@ -234,12 +180,11 @@ pub struct RequestOptions<'a> {
 }
 
 /// [`run_create_review_tasks`] for any [`RequestScheme`], optionally narrowed
-/// to the targets named in [`RequestOptions::only`].
+/// to [`RequestOptions::only`].
 ///
 /// # Errors
 ///
-/// As [`run_create_review_tasks`], plus a name in `only` that matches no
-/// provider target (the error lists the known names).
+/// As [`run_create_review_tasks`], plus a name in `only` matching no target.
 pub fn run_create_request_tasks(
     registry: &DataRegistry,
     workspace_root: &Path,
@@ -250,11 +195,8 @@ pub fn run_create_request_tasks(
     run_create_tasks_at(registry, workspace_root, out, request, &stamp)
 }
 
-/// [`run_create_review_tasks`] against an explicit clock.
-///
-/// The clock is read first and its failure aborts the run, in both
-/// modes, before any id is allocated or any file created — an unreadable
-/// clock must never date a whole task set `1970-01-01`.
+/// [`run_create_review_tasks`] against an explicit clock; a clock failure aborts
+/// before any allocation so a set is never dated `1970-01-01`.
 fn run_create_review_tasks_with_clock(
     registry: &DataRegistry,
     workspace_root: &Path,
@@ -278,8 +220,7 @@ fn run_create_review_tasks_at(
     run_create_tasks_at(registry, workspace_root, out, &request, stamp)
 }
 
-/// Clock-injecting core of [`run_create_request_tasks`]; the `stamp` pins
-/// the `created_date` frontmatter and the main-task title date for tests.
+/// Core of [`run_create_request_tasks`] at a pinned `stamp`.
 fn run_create_tasks_at(
     registry: &DataRegistry,
     workspace_root: &Path,
@@ -293,20 +234,13 @@ fn run_create_tasks_at(
     let scheme = request.scheme;
 
     let plan = match mode {
-        // A dry run allocates exactly like a real run and stops there, so the
-        // ids it reports are the ones the next real run will try to take.
+        // A dry run allocates like a real run, so it reports the ids the next run takes.
         RunMode::DryRun => plan_task_set(workspace_root, &targets, scheme, stamp)?,
         RunMode::Write => commit_task_set(workspace_root, &targets, scheme, stamp)?,
     };
-    // Deferred until the set exists: the operator is never told a task was
-    // created that a rollback then removed.
-    //
-    // Once the set is durably committed (Write), a report write failure —
-    // closed stdout, broken pipe, a terminated pager — must not fail the
-    // run: the command's work is done, a non-zero exit invites a retry that
-    // allocates a duplicate review request, and the ids stay recoverable
-    // from the warning. A dry run has written nothing, so there an honest
-    // error is still correct.
+    // Reported only once the set exists. After a Write commit a report failure
+    // must not fail the run: a non-zero exit invites a retry that duplicates the
+    // request, and the warning keeps the ids recoverable.
     if let Err(report_err) = report(out, &plan, mode) {
         if mode == RunMode::Write {
             tracing::warn!(
@@ -322,13 +256,11 @@ fn run_create_tasks_at(
     Ok(())
 }
 
-/// Keep the targets named in `only`, in provider order; an empty `only`
-/// keeps them all.
+/// Keep the targets named in `only`, in provider order; empty keeps all.
 ///
 /// # Errors
 ///
-/// No target is left — the provider returned none, or a name in `only`
-/// matches no target (the error lists the known names).
+/// No target is left, or a name in `only` matches none.
 pub fn select_targets(
     mut targets: ReviewTargets,
     only: &[String],
@@ -351,19 +283,16 @@ pub fn select_targets(
     Ok(targets)
 }
 
-/// Query the [`DATA_PROVIDER_NAME`] provider, decode its payload and
-/// validate every string in it.
+/// Query the provider, decode its payload and validate every string in it.
 ///
 /// # Errors
 ///
-/// No provider is registered, it failed, or its payload does not match
-/// [`ReviewTargets`] or fails validation.
+/// No provider, it failed, or its payload is malformed or invalid.
 pub fn fetch_review_targets(
     registry: &DataRegistry,
     workspace_root: &Path,
 ) -> anyhow::Result<ReviewTargets> {
-    // The provider only consumes `ctx.working_directory()`; matching the
-    // ops-about precedent, an empty Config is sufficient here.
+    // The provider reads only the working directory, so an empty Config suffices.
     let config = Arc::new(Config::empty());
     let mut ctx = Context::new(config, workspace_root.to_path_buf());
     let payload = registry
@@ -382,27 +311,17 @@ pub fn fetch_review_targets(
     Ok(targets)
 }
 
-/// Longest accepted `skill` or target `name`, in characters. Both end up in a
-/// task title, a YAML scalar and a filename slug; a workspace member name far
-/// past this is a mistake or an attack, not a display name.
+/// Longest accepted `skill` or target `name`, in characters.
 const MAX_NAME_CHARS: usize = 200;
-/// Longest accepted target `path`, in characters — generous enough for any
-/// real workspace-relative member path.
+/// Longest accepted target `path`, in characters.
 const MAX_PATH_CHARS: usize = 1_024;
 
-/// Validate the decoded payload at the one boundary
-/// it enters through, rather than hardening each of the three sinks it
-/// reaches — the YAML frontmatter, the on-disk filename, and the stdout
-/// report. A repository under review controls these strings (the Rust
-/// provider reads them from each member's `[package].name`), so a newline
-/// would otherwise break the frontmatter out of its scalar, an ANSI escape
-/// would rewrite the operator's terminal around the run report, and a bidi
-/// override or zero-width character would make a report line read as a title
-/// other than the one written.
+/// Validate the payload at its one entry rather than at each sink (YAML,
+/// filename, terminal report): the repository under review controls these
+/// strings, and a newline, ANSI escape or bidi override would forge output.
 fn validate(targets: &ReviewTargets) -> anyhow::Result<()> {
     validate_field("skill", &targets.skill, MAX_NAME_CHARS)?;
     for (position, target) in targets.targets.iter().enumerate() {
-        // `position` indexes an in-memory slice, so `saturating_add` is exact.
         let index = position.saturating_add(1);
         validate_field(&format!("targets[{index}].name"), &target.name, MAX_NAME_CHARS)?;
         validate_field(&format!("targets[{index}].path"), &target.path, MAX_PATH_CHARS)?;
@@ -410,12 +329,8 @@ fn validate(targets: &ReviewTargets) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reject one payload string that cannot be carried safely to the sinks
-/// above: empty, over `max_chars`, or holding a character
-/// [`ops_core::text::is_unsafe_display_char`] rejects — the Unicode control
-/// (`Cc`) and format (`Cf`) categories plus the line and paragraph
-/// separators. Offending values are rendered with `{:?}`, which escapes those
-/// characters, so the rejection itself cannot forge terminal output.
+/// Reject an empty, over-long or unsafe-display string; the value is echoed
+/// with `{:?}` so the rejection itself cannot forge terminal output.
 fn validate_field(field: &str, value: &str, max_chars: usize) -> anyhow::Result<()> {
     if value.is_empty() {
         anyhow::bail!("{field} is empty");
@@ -425,8 +340,7 @@ fn validate_field(field: &str, value: &str, max_chars: usize) -> anyhow::Result<
         anyhow::bail!("{field} is {chars} characters long, over the {max_chars}-character bound");
     }
     if let Some(rejected) = value.chars().find(|&ch| ops_core::text::is_unsafe_display_char(ch)) {
-        // LINE SEPARATOR and PARAGRAPH SEPARATOR are `Zl` and `Zp`, neither
-        // control nor format, so they are named for what they are.
+        // `Zl`/`Zp` are neither control nor format.
         let class = match rejected {
             '\u{2028}' | '\u{2029}' => "separator",
             ch if ch.is_control() => "control",
@@ -440,31 +354,24 @@ fn validate_field(field: &str, value: &str, max_chars: usize) -> anyhow::Result<
     Ok(())
 }
 
-/// The task set one run allocates: the main task plus one subtask per review
-/// target, with every id fixed by a single scan of the backlog tree.
+/// The task set one run allocates, every id fixed by a single scan.
 struct TaskPlan<'a> {
     /// Main-task number; the id and both filename families share it.
     main_number: u32,
-    /// Zero-padded main-task id, e.g. `TASK-<number>`.
     main_id: String,
-    /// Main-task title, `<stem>-<date>-<n>`.
     main_title: String,
     /// Main-task Description section; empty for none.
     main_description: String,
-    /// The scheme the set is filed under.
     scheme: &'a RequestScheme,
     /// Subtasks, index-aligned with the provider's targets.
     subtasks: Vec<PlannedSubtask<'a>>,
 }
 
-/// One planned subtask. The identity fields travel as one struct rather
-/// than as positional parameters.
+/// One planned subtask.
 struct PlannedSubtask<'a> {
     /// 1-based position among the sibling subtasks.
     index: usize,
-    /// Dotted id, e.g. `TASK-<number>.<pos>`.
     id: String,
-    /// Subtask title.
     title: String,
     /// Subtask Description section; empty for none.
     description: String,
@@ -472,9 +379,8 @@ struct PlannedSubtask<'a> {
     path: &'a str,
 }
 
-/// Allocate the ids for one attempt. One fallible directory scan apart from
-/// nothing, so a dry run and a real run reach identical plans from identical
-/// state — and fail identically on a backlog tree that cannot be fully read.
+/// Allocate the ids for one attempt; a dry run and a real run reach identical
+/// plans from identical state.
 fn plan_task_set<'a>(
     workspace_root: &Path,
     targets: &'a ReviewTargets,
@@ -489,8 +395,6 @@ fn plan_task_set<'a>(
         .iter()
         .enumerate()
         .map(|(position, target)| {
-            // `position` indexes an in-memory slice, so it is at most
-            // `len - 1` and `saturating_add(1)` is exact.
             let index = position.saturating_add(1);
             let id = backlog::subtask_id(main_number, index);
             let description = (scheme.subtask_description)(&SubtaskRef {
@@ -519,21 +423,10 @@ fn plan_task_set<'a>(
     Ok(plan)
 }
 
-/// Allocate and write the whole task set, returning the plan that committed.
-///
-/// The guarantee is the backlog store's allocation lock
-/// ([`ops_backlog::store::Store::lock_allocation`]), held across every
-/// attempt's id scan and every task-file publish — the same lock `ops
-/// backlog task create` and `task edit` hold — so no `ops` writer can
-/// allocate between this run's scan and its writes, and two review-request
-/// runs cannot take the same daily sequence. Two guards remain for writers
-/// that do not take the lock (the external backlog.md CLI, a hand-copied
-/// file): every file is published no-clobber, so the filesystem decides who
-/// owns a filename, and once the main task file exists
-/// [`backlog::conflicting_claim`] re-reads the tree for the same main number
-/// or daily sequence under a *different* name. A loser on either guard rolls
-/// back and rescans instead of leaving a duplicate id or a duplicate
-/// `review-request-<date>-<n>` title behind.
+/// Allocate and write the whole task set under the backlog allocation lock
+/// shared with `ops backlog task create`. For writers outside the lock, files
+/// are published no-clobber and [`backlog::conflicting_claim`] re-checks once
+/// the main file exists; a loser rolls back and rescans.
 fn commit_task_set<'a>(
     workspace_root: &Path,
     targets: &'a ReviewTargets,
@@ -556,11 +449,8 @@ fn commit_task_set<'a>(
     )
 }
 
-/// Write one attempt's task set. `Ok(true)` means every file committed;
-/// `Ok(false)` means another run already holds one of this attempt's
-/// identifiers — its filename, its main number, or its daily sequence — and
-/// the caller must reallocate. Either way — and on any error — the files this attempt created
-/// are gone by the time it returns.
+/// Write one attempt's task set. `Ok(false)` means another run holds one of its
+/// ids and the caller must reallocate; unless `Ok(true)`, its files are removed.
 fn write_task_set(
     workspace_root: &Path,
     plan: &TaskPlan<'_>,
@@ -582,11 +472,8 @@ fn write_task_set(
     if !stage_task_file(&mut staged, &tasks_dir, &main, stamp)? {
         return Ok(false);
     }
-    // The main file now exists, so it is a reservation every concurrent
-    // writer can see. `ops` writers are already excluded by the allocation
-    // lock; re-reading the tree here catches a writer that does not take it
-    // and landed on the same number or the same daily sequence under a
-    // different filename, which the no-clobber publish structurally cannot.
+    // The main file is now a visible reservation: re-read the tree to catch an
+    // unlocked writer that took the same number or sequence under another name.
     let claim = backlog::MainTaskClaim {
         file_name: &main.name,
         number: plan.main_number,
@@ -619,30 +506,18 @@ fn write_task_set(
     Ok(true)
 }
 
-/// One task file to create: grouped rather than passed as positional
-/// parameters.
+/// One task file to create.
 struct TaskFile<'a> {
     /// Filename inside `.backlog/tasks/`.
     name: String,
-    /// Zero-padded id, e.g. `TASK-<number>` or `TASK-<number>.<pos>`.
     id: &'a str,
-    /// Task title.
     title: &'a str,
     /// Place in the set, labels and description.
     content: backlog::TaskContent<'a>,
 }
 
-/// Render one task file and publish it under its final name, registering it
-/// with `staged` so a later failure rolls it back. `Ok(false)` means the
-/// name was already taken.
-///
-/// The document is rendered in memory and published with
-/// [`ops_backlog::cmd::atomic_write_noclobber`]: written and synced to a
-/// staging file, then claimed with a hard link that refuses an existing
-/// name. A concurrent scan therefore never sees the file empty or
-/// half-written, and a crash never leaves a truncated task file behind.
-///
-/// Errors name the exact file path.
+/// Render and publish one task file no-clobber, tracking it in `staged` for
+/// rollback. `Ok(false)` means the name was taken. Errors name the path.
 fn stage_task_file(
     staged: &mut StagedTasks,
     tasks_dir: &Path,
@@ -661,11 +536,8 @@ fn stage_task_file(
     }
 }
 
-/// The task files one attempt has created. Dropping this without
-/// [`StagedTasks::keep`] deletes them, so neither a lost allocation race nor
-/// a failed write leaves a half-created set behind — and a half-created set
-/// is worse than none, because the backlog CLI would show a review request
-/// whose subtasks silently stop short of the targets it names.
+/// Task files one attempt created; dropped without [`StagedTasks::keep`] they
+/// are deleted, since a half-created set is worse than none.
 struct StagedTasks {
     /// Paths created so far, in creation order.
     paths: Vec<std::path::PathBuf>,
@@ -674,12 +546,10 @@ struct StagedTasks {
 }
 
 impl StagedTasks {
-    /// An attempt with nothing staged yet.
     const fn new() -> Self {
         Self { paths: Vec::new(), committed: false }
     }
 
-    /// Register a file this attempt created.
     fn track(&mut self, path: std::path::PathBuf) {
         self.paths.push(path);
     }
@@ -696,11 +566,8 @@ impl Drop for StagedTasks {
             return;
         }
         for path in self.paths.iter().rev() {
-            // Best effort: the caller is already returning an error or about
-            // to retry, and a failed cleanup must not mask that outcome. But
-            // a failed delete leaves exactly the half-created set this type
-            // exists to prevent, so surface it as a warning rather than
-            // discarding it silently.
+            // Best effort, so cleanup cannot mask the caller's outcome, but surface
+            // the leftover half-created set as a warning.
             if let Err(err) = std::fs::remove_file(path) {
                 tracing::warn!(
                     path = ?path.display(),
@@ -712,11 +579,7 @@ impl Drop for StagedTasks {
     }
 }
 
-/// Print the run report for a committed (or, in a dry run, planned) set.
-///
-/// Every provider string reaching this sink passed [`validate`], so
-/// no title or path can carry a newline or an ANSI escape that would forge or
-/// rewrite report lines.
+/// Print the run report. Every provider string here passed [`validate`].
 fn report(out: &mut dyn Write, plan: &TaskPlan<'_>, mode: RunMode) -> anyhow::Result<()> {
     let verb = match mode {
         RunMode::Write => "created",
@@ -732,8 +595,7 @@ fn report(out: &mut dyn Write, plan: &TaskPlan<'_>, mode: RunMode) -> anyhow::Re
     for subtask in &plan.subtasks {
         writeln!(out, "{verb} {} {} ({})", subtask.id, subtask.title, subtask.path)?;
     }
-    // Printed in both modes: even a dry run shows the id the eventual real
-    // run will allocate, so the filter is usable as soon as the tasks exist.
+    // Printed in both modes so the filter is usable as soon as the tasks exist.
     writeln!(out, "list subtasks: ops backlog task list --parent {}", plan.main_id)?;
     Ok(())
 }
@@ -743,8 +605,7 @@ mod tests {
     use super::*;
     use ops_extension::DataProvider;
 
-    /// Minimal provider returning a fixed JSON payload; enough to drive the
-    /// engine without a stack-specific crate.
+    /// Fixed-payload provider standing in for a stack-specific crate.
     struct FixedTargets(serde_json::Value);
 
     impl DataProvider for FixedTargets {
@@ -824,9 +685,6 @@ mod tests {
         assert!(sub2.contains("id: TASK-0001.02\n"));
         assert!(sub2.contains("ordinal: 2002\n"));
 
-        // The main task carries the fan-out instructions an agent follows when
-        // told to execute it: list the open subtasks, run one bounded
-        // subagent per subtask, wait, then close only when all are Done.
         assert!(main.contains("## Description"), "got: {main}");
         for needle in [
             "`ops backlog task list --parent TASK-0001 --status \"To Do\" --plain`",
@@ -837,7 +695,6 @@ mod tests {
         ] {
             assert!(main.contains(needle), "main task must say {needle:?}; got: {main}");
         }
-        // Each subtask names its own target and is its review's tracking task.
         for needle in [
             "`code-review-rust` skill against `crates/core` (`ops-core`)",
             "`ops backlog task edit <new-id> --parent TASK-0001.01 --plain`",
@@ -858,8 +715,6 @@ mod tests {
         );
     }
 
-    /// Second run on the same day must allocate the next main number and the
-    /// next per-day sequence, never overwriting the first set.
     #[test]
     fn second_run_same_day_increments_number_and_sequence() {
         let dir = scratch_backlog();
@@ -881,8 +736,7 @@ mod tests {
         );
     }
 
-    /// A `Write` sink whose every operation fails, standing in for a closed
-    /// stdout, a broken pipe, or a terminated pager.
+    /// Stands in for a closed stdout, broken pipe or terminated pager.
     struct FailingWriter;
 
     impl std::io::Write for FailingWriter {
@@ -894,10 +748,7 @@ mod tests {
         }
     }
 
-    /// After a durable commit, a report write failure must not fail the run:
-    /// a non-zero exit would invite a retry that allocates a duplicate
-    /// review request, while the committed set is exactly what the operator
-    /// asked for. Pins both halves: the run succeeds and the files exist.
+    /// A non-zero exit after commit would invite a duplicate-request retry.
     #[test]
     fn report_write_failure_after_commit_still_succeeds() {
         let dir = scratch_backlog();
@@ -924,9 +775,6 @@ mod tests {
         );
     }
 
-    /// In a dry run nothing is on disk, so a report write failure is an
-    /// honest run failure — the operator asked for a prediction and got
-    /// none, and no state was left behind to recover.
     #[test]
     fn report_write_failure_in_dry_run_fails_the_run() {
         let dir = scratch_backlog();
@@ -990,8 +838,6 @@ mod tests {
         );
     }
 
-    /// A payload that does not match the contract must surface as a decoding
-    /// error, not silently produce tasks with missing fields.
     #[test]
     fn malformed_payload_is_a_decoding_error() {
         let dir = scratch_backlog();
@@ -1004,8 +850,6 @@ mod tests {
         );
     }
 
-    /// Dry run reports the same lines as a real run with `would create`
-    /// verbs, and leaves `.backlog/tasks` empty.
     #[test]
     fn dry_run_reports_without_writing() {
         let dir = scratch_backlog();
@@ -1030,9 +874,7 @@ mod tests {
         );
     }
 
-    /// Repeated dry runs must report the identical allocation: nothing was
-    /// consumed, so the next dry run (and the eventual real run) still sees
-    /// number 1 and sequence 1.
+    /// Nothing was consumed, so repeated dry runs report the same allocation.
     #[test]
     fn repeated_dry_runs_report_identical_allocation() {
         let dir = scratch_backlog();
@@ -1044,11 +886,8 @@ mod tests {
         assert_eq!(out1, out2);
     }
 
-    /// A task filename taken between the id scan and the create must send the
-    /// run back to reallocate — never truncate the winner's file — and must
-    /// leave nothing behind from the attempt it abandoned. The pre-created
-    /// `task-0001.02` file stands in for the file a concurrent run wrote
-    /// after this one scanned the directory.
+    /// The pre-created `task-0001.02` stands in for a concurrent run's file
+    /// written after this one scanned.
     #[test]
     fn taken_filename_reallocates_and_leaves_no_partial_set() {
         let dir = scratch_backlog();
@@ -1067,8 +906,7 @@ mod tests {
             "the foreign file must not be truncated"
         );
         assert!(
-            // The squatter is not a `review-request-` task, so it advances the
-            // main-task number but not the per-day sequence.
+            // Not a `review-request-` task: advances the number but not the sequence.
             out.starts_with("created TASK-0002 review-request-2026-08-20-1 (2 subtasks)\n"),
             "got: {out}"
         );
@@ -1084,14 +922,8 @@ mod tests {
         );
     }
 
-    /// The duplicate-sequence case the post-reservation re-check exists for,
-    /// driven directly: a plan whose title is already claimed under a
-    /// *different* main number lands on an unused filename, so `create_new`
-    /// succeeds and only the re-check can reject it.
-    ///
-    /// It is driven at this level because the interleaving that produces such
-    /// a plan — one id scan landing either side of a concurrent rollback —
-    /// cannot be forced through the public entry point.
+    /// Driven at this level because the interleaving that yields such a plan cannot
+    /// be forced through the public entry point; only the re-check catches it.
     #[test]
     fn write_task_set_rejects_a_claim_another_number_already_holds() {
         let dir = scratch_backlog();
@@ -1129,11 +961,7 @@ mod tests {
         );
     }
 
-    /// A provider payload carrying a key the engine has
-    /// not learned about must fail at decode time, naming the key — not
-    /// surface later as a confusing "no targets" bail or silently missing
-    /// information. The same strictness applies one level down: an unknown
-    /// key inside a single target object is rejected too.
+    /// Unknown keys fail at decode time, at the top level and inside a target.
     #[test]
     fn unknown_payload_keys_are_rejected_at_decode_time() {
         let dir = scratch_backlog();
@@ -1167,17 +995,9 @@ mod tests {
         );
     }
 
-    /// A failing task-file write must roll the whole set back and report
-    /// nothing: a review request whose subtasks stop short of the targets it
-    /// names is worse than no request at all.
-    ///
-    /// The failure is injected with a target name at the payload validator's
-    /// length bound — accepted at the boundary, but long enough that its
-    /// subtask filename exceeds the filesystem's per-component limit — so the
-    /// *second* subtask fails after the main task and the first are on disk.
-    /// The generated name is `task-0001.02 - ` (15) + the slugged title
-    /// prefix (42) + the target name + `.md` (3) = 260 bytes, past the
-    /// 255-byte component limit every filesystem this runs on enforces.
+    /// A failing write rolls the whole set back. The name at the validator's
+    /// length bound makes the second subtask's filename 260 bytes, past the
+    /// 255-byte component limit, so it fails after two files are on disk.
     #[test]
     fn failed_write_rolls_back_the_whole_set_and_reports_nothing() {
         let dir = scratch_backlog();
@@ -1204,10 +1024,7 @@ mod tests {
         );
     }
 
-    /// A backlog scan running beside a run never sees a task file empty or
-    /// half-written: every file is published complete, so the scan — the
-    /// one `ops backlog task list` and `task create --unless-exists` make —
-    /// never fails to parse.
+    /// A concurrent scan never sees a task file empty or half-written.
     #[test]
     fn concurrent_scans_never_see_a_partial_task_file() {
         const RUNS: usize = 6;
@@ -1235,9 +1052,7 @@ mod tests {
         assert_eq!(store.scan_tasks().expect("scan").len(), RUNS * 3);
     }
 
-    /// A run serialises with an `ops backlog` writer holding the allocation
-    /// lock: it cannot scan until that writer has published, so the two
-    /// never take the same main-task number.
+    /// A run serialises with an `ops backlog` writer holding the allocation lock.
     #[test]
     fn a_run_waits_for_a_lock_holding_writer_and_takes_a_distinct_number() {
         let dir = scratch_backlog();
@@ -1248,9 +1063,8 @@ mod tests {
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let out = std::thread::scope(|scope| {
             scope.spawn(|| {
-                // The critical section `ops backlog task create` runs: lock,
-                // scan, publish — with a pause between scan and publish so an
-                // unlocked allocator would scan the same number.
+                // `ops backlog task create`'s critical section, paused between scan and
+                // publish so an unlocked allocator would scan the same number.
                 let _lock = store.lock_allocation().expect("lock");
                 let number = store.next_task_number().expect("scan");
                 locked_tx.send(number).expect("signal");
@@ -1276,9 +1090,7 @@ mod tests {
         );
     }
 
-    /// Concurrent runs against one backlog must each get their own main-task
-    /// number and their own complete set of files — no truncation, no
-    /// interleaved ids, no missing subtask.
+    /// Concurrent runs each get their own number and complete set of files.
     #[test]
     fn concurrent_runs_allocate_disjoint_task_sets() {
         const RUNS: usize = 8;
@@ -1304,8 +1116,7 @@ mod tests {
                 .collect()
         });
 
-        /// `created TASK-<n> review-request-2026-08-20-1 (2 subtasks)` → the
-        /// whitespace-separated field at `field`.
+        /// `created TASK-<n> <title> (<k> subtasks)` → its `field`th word.
         fn reported(out: &str, field: usize) -> &str {
             out.split_whitespace().nth(field).expect("report names the id and title")
         }
@@ -1316,10 +1127,8 @@ mod tests {
         main_ids.dedup();
         assert_eq!(main_ids.len(), RUNS, "main ids must be unique across runs");
 
-        // ...and a distinct review-request title. This asserts the invariant
-        // end to end; it does not reproduce the interleaving that breaks it —
-        // `write_task_set_rejects_a_claim_another_number_already_holds` drives
-        // that case directly.
+        // ...and a distinct title. The interleaving itself is driven by
+        // `write_task_set_rejects_a_claim_another_number_already_holds`.
         let mut titles: Vec<&str> = outputs.iter().map(|out| reported(out, 2)).collect();
         titles.sort_unstable();
         titles.dedup();
@@ -1355,8 +1164,6 @@ mod tests {
         }
     }
 
-    /// A dry run after a real run previews the *next* allocation, mirroring
-    /// what the next real run would create.
     #[test]
     fn dry_run_after_real_run_previews_next_allocation() {
         let dir = scratch_backlog();
@@ -1371,10 +1178,7 @@ mod tests {
         );
     }
 
-    /// An unreadable clock aborts the run in both modes, naming the
-    /// clock and leaving the backlog untouched — never a task set dated
-    /// 1970-01-01. The failure is driven through the real `UtcStamp` path,
-    /// not a stubbed error.
+    /// Driven through the real `UtcStamp` path, not a stubbed error.
     #[test]
     fn unreadable_clock_aborts_the_run_and_writes_nothing() {
         for mode in [RunMode::Write, RunMode::DryRun] {
@@ -1405,8 +1209,6 @@ mod tests {
         }
     }
 
-    /// The public entry point — and with it `UtcStamp::now` — is
-    /// exercised, not only its clock-injecting core.
     #[test]
     fn public_entry_point_writes_a_set_dated_by_the_host_clock() {
         let dir = scratch_backlog();
@@ -1428,11 +1230,7 @@ mod tests {
         );
     }
 
-    /// The give-up bail, driven deterministically. A backlog whose
-    /// highest main number *and* highest daily sequence are both `u32::MAX`
-    /// saturates every allocation, so each attempt re-derives the same
-    /// filename — the one the fixture already occupies — and loses the
-    /// `create_new` race forever.
+    /// Both maxima at `u32::MAX` saturate every attempt onto the squatter's filename.
     #[test]
     fn allocation_gives_up_after_max_attempts_and_rolls_back() {
         const SQUATTER: &str = "task-4294967295 - review-request-2026-08-20-4294967295.md";
@@ -1468,8 +1266,6 @@ mod tests {
         );
     }
 
-    /// A control character in a provider-supplied string is rejected
-    /// at the boundary, before any file is written or any line reported.
     #[test]
     fn control_characters_in_the_payload_are_rejected() {
         let dir = scratch_backlog();
@@ -1498,9 +1294,7 @@ mod tests {
         );
     }
 
-    /// Format characters are invisible to `char::is_control` but
-    /// reorder or hide text on a terminal, so they are rejected at the same
-    /// boundary — before any file is written or any line reported.
+    /// Format characters pass `char::is_control` but reorder or hide text.
     #[test]
     fn format_characters_in_the_payload_are_rejected() {
         // RIGHT-TO-LEFT OVERRIDE, an isolate, ZERO WIDTH SPACE, BOM.
@@ -1532,9 +1326,6 @@ mod tests {
         }
     }
 
-    /// The line and paragraph separators break a line like a newline
-    /// does but belong to neither the control nor the format category, so the
-    /// rejection names them as separators.
     #[test]
     fn separator_characters_in_the_payload_are_rejected() {
         // LINE SEPARATOR, PARAGRAPH SEPARATOR.

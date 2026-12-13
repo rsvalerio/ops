@@ -1,10 +1,5 @@
-//! backlog.md task-file layout for review requests: daily-sequence id
-//! allocation, claim re-checks, and frontmatter rendering.
-//!
-//! The generic shapes — filename slugs, the YAML scalar codec, id-number
-//! scanning across the backlog tree, zero-padded ids, dotted subtask ids —
-//! live in `ops-backlog` (shared with `ops backlog task ...`); what stays
-//! here is everything specific to the `review-request-<date>-<n>` scheme.
+//! backlog.md task-file layout for `review-request-<date>-<n>` requests; the
+//! generic shapes live in `ops-backlog`.
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -18,24 +13,12 @@ const MAIN_ORDINAL: u32 = 1_000;
 /// Ordinal base the backlog CLI assigns to subtasks (child i → 2000 + i).
 const SUBTASK_ORDINAL_BASE: u32 = 2_000;
 
-/// Id prefix and zero-padding width for every id and filename this module
-/// writes: one named pair, not four repeated literals.
-///
-/// These deliberately do not follow `BacklogConfig::task_prefix` /
-/// `zero_padded_ids` per run: the `review-request-<date>-<n>` scheme
-/// allocates from the same `task-<n>` numbering the backlog CLI already
-/// owns in the target tree, so the ids and filenames written here must be
+/// Pinned rather than read from `BacklogConfig`: ids written here must be
 /// byte-identical to the ones `ops backlog task create` writes beside them.
-/// Every existing task file was allocated under the values below — the
-/// backlog.md defaults this repo's `backlog.config.yml` pins explicitly —
-/// and a tree that reconfigured them would need this extension taught to
-/// discover the width from the files on disk, not just from the config's
-/// claim. Until then the coupling is pinned here, in one place.
 const TASK_PREFIX: &str = "TASK";
 const ID_WIDTH: usize = 4;
 
-/// Ensure the backlog tree this writer targets actually exists. The
-/// error names the missing directory so the operator knows what to create.
+/// Ensure the backlog tree this writer targets exists.
 pub fn require_backlog_tasks_dir(workspace_root: &Path) -> anyhow::Result<()> {
     let tasks_dir = workspace_root.join(".backlog").join("tasks");
     if tasks_dir.is_dir() {
@@ -49,39 +32,27 @@ pub fn require_backlog_tasks_dir(workspace_root: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// The identifiers one allocation attempt claims, both read from a single
-/// scan of the backlog tree.
+/// Both ids one allocation attempt claims, read from a single scan.
 #[derive(Debug)]
 pub struct NextIds {
     /// Next free main-task number; 1 for an empty backlog.
     pub number: u32,
-    /// Next `review-request-<date>-<n>` sequence for the requested date; 1
-    /// when this is the first request of the day.
+    /// Next `review-request-<date>-<n>` sequence for the date; 1 if none yet.
     pub sequence: u32,
 }
 
-/// Allocate both ids from **one** walk of every task directory that exists
-/// (see [`ops_backlog::store::TASK_DIRS`]): one more than the highest `task-<n>` id (dotted
-/// subtask ids share their parent's number, so the integer part alone
-/// determines allocation), and one more than the highest `<n>` in a
-/// `<stem>-<date>-<n>` slug for `date` (`stem` is e.g. `review-request`).
-///
-/// Deriving both maxima from one listing makes them consistent with each
-/// other by construction — no concurrent writer can land between them — and
-/// costs one directory walk per attempt rather than two.
+/// Allocate the next task number and daily sequence from one walk of every
+/// task directory, so the two maxima are consistent with each other.
 ///
 /// # Errors
 ///
-/// A task directory exists but cannot be listed, or one of its entries
-/// cannot be read (see [`ops_backlog::store::walk_task_files`]); the error
-/// names the directory. Allocating from a partial listing could hand out a
-/// number or sequence that lives only in the unreadable directory.
+/// A task directory exists but cannot be read; allocating from a partial
+/// listing could reuse an id.
 pub fn next_ids(workspace_root: &Path, stem: &str, date: &str) -> anyhow::Result<NextIds> {
     let prefix = format!("{stem}-{date}-");
     let backlog_root = workspace_root.join(".backlog");
     let mut max_number = 0u32;
     let mut max_sequence = 0u32;
-    // A full walk: the closure never breaks, hence the `()` break type.
     walk_task_files::<()>(&backlog_root, |_dir, file_name| {
         let Some(parsed) = TaskFileName::parse(file_name) else {
             return ControlFlow::Continue(());
@@ -97,12 +68,8 @@ pub fn next_ids(workspace_root: &Path, stem: &str, date: &str) -> anyhow::Result
     Ok(NextIds { number: max_number.saturating_add(1), sequence: max_sequence.saturating_add(1) })
 }
 
-/// The `<n>` of a `review-request-<date>-<n>` slug, where `prefix` is
-/// `review-request-<date>-`. Anchored at both ends: the prefix must *start*
-/// the slug and the digits must be all that follows it, so a task merely
-/// mentioning a review request in its title (`task-1900 -
-/// Fix-review-request-2026-08-27-3-flakiness.md`) contributes nothing to
-/// that day's sequence.
+/// Anchored at both ends so a title merely mentioning a review-request id
+/// does not count toward that day's sequence.
 fn review_request_sequence(slug: &str, prefix: &str) -> Option<u32> {
     let digits = slug.strip_prefix(prefix)?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -111,9 +78,7 @@ fn review_request_sequence(slug: &str, prefix: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-/// Identifiers one run has reserved by creating its main task file: the file
-/// itself, its main-task number, and its `review-request-<date>-<n>` title.
-/// Grouped rather than passed as four positional parameters.
+/// Identifiers one run reserved by creating its main task file.
 pub struct MainTaskClaim<'a> {
     /// Name of the main task file this run created, inside `tasks`.
     pub(crate) file_name: &'a str,
@@ -123,33 +88,19 @@ pub struct MainTaskClaim<'a> {
     pub title: &'a str,
 }
 
-/// A task file, other than the claimant's own, that already claims the
-/// main-task number or the review-request title in `claim`. Returns the
-/// offending filename, or `None` when the claim is uncontested.
-///
-/// Allocation reads the tree once, but that read is not atomic with the write
-/// that follows it. A run that allocates between this run's scan and its
-/// create can reach a plan sharing this run's number or its sequence while
-/// landing on a *different* filename, which `create_new` cannot detect.
-/// Re-reading the tree once the main task file exists closes that gap: the
-/// file is a reservation every other run can see, so whichever run observes a
-/// conflict stands down. At most one run can miss the conflict, because
-/// whoever checks last necessarily sees both files.
+/// A task file, other than the claimant's own, already claiming its number or
+/// title. Re-checked once the main file exists because allocation is not atomic
+/// with the write: whichever run checks last sees both files.
 ///
 /// # Errors
 ///
-/// A task directory exists but cannot be listed, or one of its entries
-/// cannot be read (see [`ops_backlog::store::walk_task_files`]); the error
-/// names the directory. A re-check made against a partial listing could miss
-/// a conflicting file that lives only in the unreadable directory.
+/// A task directory cannot be read; a partial listing could miss a conflict.
 pub fn conflicting_claim(
     workspace_root: &Path,
     claim: &MainTaskClaim<'_>,
 ) -> anyhow::Result<Option<String>> {
     let backlog_root = workspace_root.join(".backlog");
     let own_slug = ops_backlog::model::slugify(claim.title);
-    // Early-exit traversal: the walk stops at the first conflicting file
-    // instead of flag-checking every remaining entry.
     walk_task_files(&backlog_root, |dir, file_name| {
         // The claimant's own reservation lives in `tasks`; an identically
         // named file in `completed` or an archive is somebody else's.
@@ -168,16 +119,8 @@ pub fn conflicting_claim(
     })
 }
 
-/// Render one task markdown file: frontmatter plus, when `content` carries
-/// one, a Description section.
-/// `subtask_of` is the parent's zero-padded id plus the
-/// 1-based subtask position for a subtask, or `None` for the main task.
-///
-/// The bytes come from the shared `ops_backlog` task-document
-/// renderer — the same encoder `ops backlog task create` uses — so the two
-/// writers cannot drift. Everything specific to review requests (label
-/// sets, ordinals, `parent_task_id`) enters as a [`Frontmatter`] field
-/// here, not as a second frontmatter implementation.
+/// Render one task file through the shared `ops_backlog` renderer, so it
+/// cannot drift from `ops backlog task create`.
 #[must_use = "the rendered document is the whole point of the call"]
 pub fn render_task_file(
     id: &str,
@@ -187,9 +130,7 @@ pub fn render_task_file(
 ) -> String {
     let ordinal = match content.subtask_of {
         None => MAIN_ORDINAL,
-        // Ordinals only order sibling rows, so pinning an absurd `index` at
-        // `u32::MAX` (the sort-last slot) is the correct degraded value —
-        // the same one the `try_from` fallback already picks.
+        // Ordinals only order siblings, so `u32::MAX` (sort last) is a fine fallback.
         Some((_parent_id, index)) => {
             SUBTASK_ORDINAL_BASE.saturating_add(u32::try_from(index).unwrap_or(u32::MAX))
         }
@@ -214,9 +155,7 @@ pub fn render_task_file(
                 }
             },
         },
-        // An empty description (e.g. a CodeRabbit main task) ends the file
-        // at the closing `---` with no body sections; a non-empty one
-        // becomes the Description section.
+        // An empty description ends the file at the closing `---`.
         body: if content.description.is_empty() {
             Body::default()
         } else {
@@ -226,8 +165,7 @@ pub fn render_task_file(
     doc.render()
 }
 
-/// What one task file holds beyond its id and title: its place in the set
-/// and the content the request scheme decides.
+/// What a task file holds beyond its id and title.
 pub struct TaskContent<'a> {
     /// Parent id plus 1-based position for a subtask; `None` for a main task.
     pub subtask_of: Option<(&'a str, usize)>,
@@ -247,17 +185,12 @@ pub fn main_task_file_name(number: u32, title: &str) -> String {
     ops_backlog::store::main_task_file_name(number, ID_WIDTH, title)
 }
 
-/// Id for the subtask at 1-based `index` under main-task `number`:
-/// the shared main-task id plus the dotted position, so
-/// the prefix and padding come from `format_task_id` with the pinned
-/// `TASK_PREFIX`/`ID_WIDTH` above, not from an inline format spec.
+/// Id for the subtask at 1-based `index` under main-task `number`.
 pub fn subtask_id(number: u32, index: usize) -> String {
     format!("{}.{index:02}", ops_backlog::store::format_task_id(TASK_PREFIX, number, ID_WIDTH))
 }
 
-/// Filename for a subtask: `task-0042.03 - <slug>.md` — the subtask id in
-/// the filename's lowercase form, so the number's padding is derived, not
-/// re-implemented.
+/// Filename for a subtask: `task-0042.03 - <slug>.md`.
 pub fn subtask_file_name(number: u32, index: usize, title: &str) -> String {
     format!(
         "{} - {}.md",
@@ -270,8 +203,7 @@ pub fn subtask_file_name(number: u32, index: usize, title: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Date for the cases that only assert on the main-task number; no
-    /// fixture below carries a review request for it.
+    /// Date for cases asserting only on the main-task number.
     const ANY_DATE: &str = "2026-01-01";
 
     fn scratch_backlog(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -297,9 +229,7 @@ mod tests {
         assert_eq!(next_ids(dir.path(), "review-request", ANY_DATE).expect("allocate").number, 8);
     }
 
-    /// Id allocation must never reuse a number that lives in `completed`
-    /// or either archive directory, or the CLI would treat the new task as
-    /// the resurrected old one.
+    /// Numbers in `completed` and the archives must never be reused.
     #[test]
     fn next_number_scans_completed_and_archive_dirs() {
         let dir = scratch_backlog(&[
@@ -321,8 +251,6 @@ mod tests {
             ("tasks", "notes.md"),
             ("tasks", "task-0020 - real.md"),
         ]);
-        // A slugless name still reserves its number: allocation must never
-        // hand out an id some file already carries.
         assert_eq!(
             next_ids(dir.path(), "review-request", ANY_DATE).expect("allocate").number,
             21,
@@ -354,10 +282,7 @@ mod tests {
         );
     }
 
-    /// A request from another day must not inflate today's sequence, and a
-    /// same-prefix different-day date (2026-08-2 vs 2026-08-20) must not be
-    /// confused with today either — the date prefix includes the trailing
-    /// `-` precisely so `…-08-2-…` cannot match `…-08-20-…`.
+    /// The trailing `-` in the prefix keeps `…-08-2-…` from matching `…-08-20-…`.
     #[test]
     fn daily_sequence_ignores_other_days() {
         let dir = scratch_backlog(&[
@@ -379,9 +304,8 @@ mod tests {
         );
     }
 
-    /// The claim helper the concurrent commit path relies on. The
-    /// interleaving it guards against cannot be forced single-threaded, so
-    /// the predicate itself is pinned here.
+    /// The concurrent interleaving cannot be forced single-threaded, so the
+    /// predicate is pinned here.
     #[test]
     fn conflicting_claim_detects_number_and_title_squatters() {
         const OWN: &str = "task-0001 - review-request-2026-08-20-1.md";
@@ -394,11 +318,9 @@ mod tests {
             .expect("re-check")
         };
 
-        // Uncontested: only the claimant's own reservation is present.
         let dir = scratch_backlog(&[("tasks", OWN)]);
         assert_eq!(claim(&dir), None, "own file must not count against itself");
 
-        // Unrelated tasks leave the claim alone.
         let dir = scratch_backlog(&[
             ("tasks", OWN),
             ("tasks", "task-0002 - review-request-2026-08-20-2.md"),
@@ -406,8 +328,7 @@ mod tests {
         ]);
         assert_eq!(claim(&dir), None, "distinct number and title must not clash");
 
-        // Same main number under a different title — the case `create_new`
-        // cannot see, because the filenames differ.
+        // Same number, different title: invisible to `create_new`.
         let dir = scratch_backlog(&[
             ("tasks", OWN),
             ("tasks", "task-0001 - review-request-2026-08-20-4.md"),
@@ -426,8 +347,7 @@ mod tests {
             "another run's subtask claims the number too"
         );
 
-        // Same title under a different main number — the duplicate-sequence
-        // case, likewise invisible to `create_new`.
+        // Same title, different number.
         let dir = scratch_backlog(&[
             ("tasks", OWN),
             ("tasks", "task-0009 - review-request-2026-08-20-1.md"),
@@ -438,8 +358,6 @@ mod tests {
             "a duplicate review-request title must be reported"
         );
 
-        // An identically named file outside `tasks` is somebody else's, not
-        // the claimant's own reservation.
         let dir = scratch_backlog(&[("tasks", OWN), ("completed", OWN)]);
         assert_eq!(
             claim(&dir).as_deref(),
@@ -464,10 +382,7 @@ mod tests {
         require_backlog_tasks_dir(dir.path()).expect("must pass");
     }
 
-    /// Byte-shape of a main-task file as the backlog CLI writes it (golden
-    /// test against the shared renderer's output — the same encoder
-    /// `backlog task create` uses, hence the `modified_files: []` key every
-    /// CLI-created task carries).
+    /// Golden test against the shape `backlog task create` writes.
     #[test]
     fn render_main_task_matches_cli_shape() {
         let stamp = UtcStamp { date: "2026-08-20".to_string(), minutes: "19:02".to_string() };
@@ -547,9 +462,6 @@ mod tests {
         );
     }
 
-    /// A task whose *title* embeds a review-request id must not
-    /// inflate that day's sequence — the prefix has to start the slug and the
-    /// digits have to be all that follows it.
     #[test]
     fn daily_sequence_ignores_a_review_request_id_embedded_in_a_title() {
         let dir = scratch_backlog(&[
@@ -562,8 +474,6 @@ mod tests {
         );
     }
 
-    /// Both ids come from the same listing: one call answers for the task
-    /// number and the review-request sequence alike.
     #[test]
     fn next_ids_reads_number_and_sequence_from_one_scan() {
         let dir = scratch_backlog(&[
@@ -575,10 +485,7 @@ mod tests {
         assert_eq!(ids.sequence, 5);
     }
 
-    /// An unreadable task directory must surface from id
-    /// allocation as an error naming the directory — here, a file squatting
-    /// where `completed/` belongs — instead of allocating from the partial
-    /// listing of the remaining directories.
+    /// A file squatting where `completed/` belongs makes that directory unreadable.
     #[test]
     fn next_ids_read_failure_names_the_directory() {
         let dir = scratch_backlog(&[("tasks", "task-0001 - live.md")]);
@@ -591,9 +498,6 @@ mod tests {
         );
     }
 
-    /// The claim re-check must fail the same way, not
-    /// report "uncontested" off a partial listing that never saw the
-    /// conflicting file.
     #[test]
     fn conflicting_claim_read_failure_names_the_directory() {
         let dir = scratch_backlog(&[("tasks", "task-0001 - live.md")]);
@@ -610,8 +514,6 @@ mod tests {
         );
     }
 
-    /// At the boundary, a backlog whose highest id is `u32::MAX` cannot
-    /// advance, so allocation returns the same number rather than wrapping.
     #[test]
     fn next_number_saturates_at_u32_max() {
         let dir = scratch_backlog(&[("tasks", "task-4294967295 - highest.md")]);
@@ -621,8 +523,6 @@ mod tests {
         );
     }
 
-    /// At the boundary, non-ASCII letters are outside the slug alphabet, and
-    /// a wholly non-ASCII title must not produce `task-NNNN.MM - .md`.
     #[test]
     fn slugify_and_file_names_pin_non_ascii_titles() {
         assert_eq!(ops_backlog::model::slugify("naïve-crate"), "na-ve-crate");
@@ -635,8 +535,7 @@ mod tests {
         assert_eq!(subtask_file_name(42, 1, "日本語"), "task-0042.01 - untitled.md");
     }
 
-    /// A title carrying a newline must still render as a single YAML
-    /// document — a single-quoted scalar cannot encode one.
+    /// A single-quoted YAML scalar cannot encode a newline.
     #[test]
     fn control_characters_render_as_a_double_quoted_scalar() {
         let stamp = UtcStamp { date: "2026-08-20".to_string(), minutes: "19:02".to_string() };

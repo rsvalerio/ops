@@ -1,14 +1,9 @@
-//! Behavioural tests of the shared `git diff --cached` probe,
-//! [`has_staged_files_with_timeout`], driven through its public API.
+//! Behavioural tests of [`has_staged_files_with_timeout`].
 //!
-//! Every test here spawns a child process and most hold
-//! [`hermetic_git_env`], which mutates the process environment, so every
-//! test carries `#[serial_test::serial]`.
+//! Every test spawns a child and most mutate the environment, so all are serial.
 
-// An integration-test target is its own crate (docs/clippy.md layer 2), so
-// `allow-unwrap-in-tests` and friends cover only `#[test]` bodies, not the
-// fixture helpers below, where a panic on a broken fixture is the desired
-// failure mode.
+// Integration tests are their own crate, so `allow-unwrap-in-tests` does not
+// cover the fixture helpers below.
 #![allow(clippy::unwrap_used, clippy::panic, reason = "fixture helpers fail the test by panicking")]
 
 use std::assert_matches;
@@ -56,16 +51,9 @@ fn write_fake_git(dir: &Path, name: &str, script: &str) -> PathBuf {
     path
 }
 
-/// Run `probe`, retrying while the exec loses the `ETXTBSY` race.
-///
-/// Writing an executable and exec'ing it straight away is racy under a
-/// multi-threaded harness: any thread that forks between our `write` and
-/// our `execve` hands the child an inherited write fd, and the kernel
-/// answers `execve` on a file that is open for writing with `ETXTBSY`.
-/// The window is short, so retry briefly instead of failing the run.
-///
-/// The retry is sleep-based, so its worst case is 50 x 20 ms = **1 s of
-/// added runtime per test**, paid only when the race actually fires.
+/// Run `probe`, retrying while the exec loses the `ETXTBSY` race: a thread
+/// forking between our `write` and `execve` holds the file open for writing.
+/// Worst case 1 s of retries, paid only when the race fires.
 #[cfg(unix)]
 fn retry_while_text_file_busy(
     mut probe: impl FnMut() -> Result<bool, HasStagedFilesError>,
@@ -103,10 +91,7 @@ fn has_staged_files_true_when_file_staged() {
     assert!(probe("git", dir.path()).unwrap());
 }
 
-/// A delete-only index is staged work: a probe filtered to
-/// adds/modifications/renames would make `git rm` read as "nothing staged"
-/// and skip the whole pre-commit gate with exit 0, on exactly the commits
-/// most likely to break a build.
+/// A delete-only index is staged work; a filtered probe would skip the gate.
 #[test]
 #[serial_test::serial]
 fn has_staged_files_true_when_only_a_deletion_is_staged() {
@@ -119,8 +104,7 @@ fn has_staged_files_true_when_only_a_deletion_is_staged() {
     assert!(probe("git", dir.path()).unwrap(), "a staged deletion must count as staged work");
 }
 
-/// A type change (`T`) is staged work too, alongside deletions and unmerged
-/// paths.
+/// A type change (`T`) is staged work too.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -137,18 +121,14 @@ fn has_staged_files_true_when_only_a_type_change_is_staged() {
     assert!(probe("git", dir.path()).unwrap(), "a staged type change must count as staged work");
 }
 
-/// Outside a repository git refuses `diff --cached` with a usage error: exit
-/// 129 and an unknown-option error naming `cached` on current git, which falls back to
-/// `--no-index` mode there; exit 128 and "not a git repository" on older
-/// releases. The probe must report that as `NonZeroExit` carrying git's
-/// diagnostic, not as a spawn failure or a timeout.
+/// Outside a repo git exits 129 (unknown option `cached`) on current git or
+/// 128 ("not a git repository") on older releases: reported as `NonZeroExit`.
 #[test]
 #[serial_test::serial]
 fn has_staged_files_errors_outside_git_repo() {
     let _env = hermetic_git_env();
     let dir = tempfile::tempdir().expect("tempdir");
-    // Stop git's discovery at the tempdir, so a repository enclosing the
-    // temp root cannot turn this into an in-repo probe.
+    // Stop git's discovery so an enclosing repository cannot interfere.
     let _ceiling = EnvGuard::set("GIT_CEILING_DIRECTORIES", dir.path());
 
     let err = probe("git", dir.path()).unwrap_err();
@@ -183,8 +163,7 @@ fn has_staged_files_errors_when_git_binary_missing() {
     assert_matches!(err, HasStagedFilesError::Spawn { .. });
 }
 
-/// A fake git that hangs forever must trigger the bounded-wait timeout
-/// rather than blocking the commit indefinitely.
+/// A hanging fake git triggers the bounded-wait timeout.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -204,9 +183,7 @@ fn has_staged_files_times_out_on_hanging_git() {
     let elapsed = started.elapsed();
 
     assert_matches!(err, HasStagedFilesError::Timeout { .. });
-    // A hang detector, not a performance budget. The fake git sleeps 30 s,
-    // so only a bounded wait that never fired can exceed this; 25x the
-    // configured 200 ms timeout leaves a loaded machine ample room.
+    // A hang detector, not a performance budget: the fake git sleeps 30 s.
     assert!(
         elapsed < Duration::from_secs(5),
         "the bounded wait did not fire, elapsed = {elapsed:?}"
@@ -238,12 +215,8 @@ fn has_staged_files_captures_late_stderr_within_drain_grace() {
     );
 }
 
-/// Large output over the pipe buffer doesn't deadlock.
-///
-/// The timeout is deliberately generous and there is no wall-clock
-/// assertion: a deadlock hangs forever, so any bound distinguishes it from
-/// slowness equally well, and the property under test is `Ok(true)`, not
-/// machine speed.
+/// Large output over the pipe buffer doesn't deadlock; no wall-clock
+/// assertion, since a deadlock hangs forever.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
