@@ -101,10 +101,3 @@ category = "Testing"
 commands = ["qa"]
 fail_fast = true
 help = "Run run-before-push checks before pushing"
-
-# Remove once mise.toml pins ops 0.104.1 or later, the first release carrying these template pins.
-[foundation.waivers]
-"mise.toml:tools.rust.version" = "template moves to rust 1.100.1 in this release; the pinned ops still expects 1.100.0"
-"mise.toml:tools.cargo-deny" = "template moves to cargo-deny 0.22.3 in this release"
-"mise.toml:tools.trivy" = "template moves to trivy 0.77.0 in this release"
-"mise.toml:tools.aqua:taiki-e/cargo-llvm-cov" = "template moves to cargo-llvm-cov 0.9.4 in this release"
