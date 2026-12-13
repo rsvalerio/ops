@@ -27,4 +27,6 @@ jobs:
       packages: write
     with:
       plan: ${{ inputs.plan }}
+      # The image takes the release's own binary instead of compiling again.
+      binary: dist
       # ops:image-metadata

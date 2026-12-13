@@ -135,7 +135,14 @@ fn a_second_scaffold_keeps_everything() {
 fn the_files_carry_the_name_port_and_settings_prefix() {
     let dir = scaffolded();
     let dockerfile = read(&dir, DOCKERFILE);
-    assert!(dockerfile.contains("cargo build --release --locked --bin web-app"), "{dockerfile}");
+    assert!(
+        dockerfile.contains("cargo build --profile dist --locked --bin web-app"),
+        "{dockerfile}"
+    );
+    assert!(dockerfile.contains("COPY dist-bin/web-app /usr/local/bin/web-app\n"), "{dockerfile}");
+    let docker = read(&dir, DOCKER_WORKFLOW);
+    assert!(docker.contains("cp target/dist/web-app dist-bin/web-app\n"), "{docker}");
+    assert!(docker.contains("build-args: BINARY=dist\n"), "{docker}");
     assert!(dockerfile.contains("WEB_APP_LISTEN=0.0.0.0:3001"), "{dockerfile}");
     assert!(dockerfile.contains("/dev/tcp/127.0.0.1/3001"), "{dockerfile}");
     let env = read(&dir, "packaging/deb/web-app.env");
@@ -147,6 +154,7 @@ fn the_files_carry_the_name_port_and_settings_prefix() {
     assert!(unit.contains("\nCapabilityBoundingSet=\n"), "{unit}");
     let ghcr = read(&dir, GHCR_WORKFLOW.path);
     assert!(ghcr.contains("      image: ghcr.io/acme/web-app\n"), "{ghcr}");
+    assert!(ghcr.contains("      binary: dist\n"), "{ghcr}");
     assert!(ghcr.contains("org.opencontainers.image.licenses=Apache-2.0\n"), "{ghcr}");
     let spec = read(&dir, SPEC);
     assert!(spec.contains("app: web-app\n"), "{spec}");
@@ -225,6 +233,84 @@ fn the_check_reports_a_base_image_without_a_digest_but_not_a_stage() {
     assert!(messages[0].contains("`FROM debian:trixie-slim`"), "{}", messages[0]);
 }
 
+fn binary_drift(dockerfile: &str) -> Vec<String> {
+    let dir = scaffolded();
+    put(&dir, DOCKERFILE, dockerfile);
+    at(&drift(&dir), DOCKERFILE_BINARY_LOCATION).into_iter().map(str::to_owned).collect()
+}
+
+fn template_dockerfile() -> String {
+    read(&scaffolded(), DOCKERFILE)
+}
+
+#[test]
+fn the_dockerfile_template_takes_a_prebuilt_binary_and_its_context_keeps_it() {
+    let messages = binary_drift(&template_dockerfile());
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(!DOCKERIGNORE_TEMPLATE.contains("dist-bin"), "{DOCKERIGNORE_TEMPLATE}");
+}
+
+#[test]
+fn the_check_reports_a_dockerfile_without_the_binary_arg() {
+    let text = template_dockerfile().replace("ARG BINARY=source\n", "");
+    let messages = binary_drift(&text);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("`ARG BINARY=source` before the first FROM"), "{}", messages[0]);
+    assert!(messages[0].contains("compiles the service again"), "{}", messages[0]);
+    assert!(messages[0].contains("--rust --service --force"), "{}", messages[0]);
+}
+
+#[test]
+fn an_arg_declared_inside_a_stage_does_not_reach_from() {
+    let text = template_dockerfile()
+        .replace("ARG BINARY=source\n", "")
+        .replace("WORKDIR /src\n", "WORKDIR /src\nARG BINARY=source\n");
+    let messages = binary_drift(&text);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("`ARG BINARY=source`"), "{}", messages[0]);
+}
+
+#[test]
+fn the_check_reports_a_dockerfile_without_the_dist_stage_or_its_copy() {
+    let text = template_dockerfile().replace("FROM scratch AS binary-dist\n", "");
+    let messages = binary_drift(&text);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("a `binary-dist` stage that copies the binary from dist-bin/"),
+        "{}",
+        messages[0]
+    );
+
+    let text = template_dockerfile().replace("COPY dist-bin/web-app", "COPY target/web-app");
+    let messages = binary_drift(&text);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("copies the binary from dist-bin/"), "{}", messages[0]);
+}
+
+#[test]
+fn the_check_reports_a_dockerfile_without_the_source_stage_or_the_selection() {
+    let text = template_dockerfile()
+        .replace("FROM builder AS binary-source\n", "")
+        .replace("FROM binary-${BINARY} AS binary\n", "FROM builder AS binary\n");
+    let messages = binary_drift(&text);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("a `binary-source` stage"), "{}", messages[0]);
+    assert!(messages[0].contains("a stage built `FROM binary-${BINARY}`"), "{}", messages[0]);
+    assert!(!messages[0].contains("binary-dist"), "{}", messages[0]);
+}
+
+#[test]
+fn the_check_reports_a_ghcr_wrapper_that_does_not_pass_the_dist_binary() {
+    let dir = scaffolded();
+    let wrapper = read(&dir, GHCR_WORKFLOW.path).replace("binary: dist", "# binary: dist");
+    put(&dir, GHCR_WORKFLOW.path, &wrapper);
+    let drift = drift(&dir);
+    let messages = at(&drift, GHCR_BINARY_LOCATION);
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains("does not pass `binary: dist`"), "{}", messages[0]);
+    assert!(at(&drift, GHCR_WORKFLOW.path).is_empty(), "{drift:?}");
+}
+
 #[test]
 fn the_check_reports_missing_files_and_a_ghcr_wrapper_that_does_not_call_forge() {
     let dir = scaffolded();
@@ -235,6 +321,7 @@ fn the_check_reports_missing_files_and_a_ghcr_wrapper_that_does_not_call_forge()
     assert_eq!(ghcr.len(), 1, "{drift:?}");
     assert!(ghcr[0].contains("does not call forge's"), "{}", ghcr[0]);
     assert!(ghcr[0].contains("--rust --service --force"), "{}", ghcr[0]);
+    assert!(at(&drift, GHCR_BINARY_LOCATION).is_empty(), "{drift:?}");
     assert_eq!(at(&drift, DOCKERIGNORE).len(), 1, "{drift:?}");
 }
 
