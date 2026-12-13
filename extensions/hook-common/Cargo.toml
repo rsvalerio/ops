@@ -9,10 +9,8 @@ rust-version.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 ops-core = { workspace = true }
-# Randomised temp-file paths for atomic-rename hook
-# upgrades — concurrent installs against shared worktrees must not collide
-# on a fixed sibling name (`.<hook>.ops-tmp`) and clobber each other's
-# mid-write payload.
+# Random temp names for atomic-rename hook upgrades, so concurrent installs in
+# shared worktrees do not clobber each other's payload.
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml_edit = { workspace = true }
@@ -20,8 +18,6 @@ tracing = { workspace = true }
 wait-timeout = { workspace = true }
 
 [dev-dependencies]
-# `ops_core::test_utils::is_root_euid` gates the DAC-permission
-# tests, which are silent no-ops under root.
 ops-core = { workspace = true, features = ["test-support"] }
 # Self dev-dependency: turns `test-helpers` on for the integration tests in
 # `tests/`, which link the library built without `cfg(test)`.
@@ -30,10 +26,8 @@ serial_test = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-# Exposes `test_helpers` (e.g. `EnvGuard`) so wrapper crates can reuse the
-# same env-mutation guard from their own #[cfg(test)] modules without
-# duplicating the implementation. `CwdGuard` is re-exported
-# from `ops_core::test_utils`, so the feature has to turn that surface on.
+# Shares the env/cwd guards with wrapper crates' tests; `CwdGuard` is
+# re-exported from `ops_core::test_utils`.
 test-helpers = ["ops-core/test-support"]
 
 [lints]

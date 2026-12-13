@@ -12,15 +12,11 @@ ops-extension = { workspace = true }
 ops-about = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-# HCL identifiers are UAX #31, and heredoc terminators are identifiers, so
-# matching one needs the ID_Start / ID_Continue tables (combining marks
-# included).
+# HCL heredoc terminators are UAX #31 identifiers, so matching one needs the
+# ID_Start / ID_Continue tables.
 unicode-ident = { workspace = true }
 
 [dev-dependencies]
-# The shared `write_file` fixture helper lives behind `ops-about`'s
-# `test-support` feature; the `capture_warn` tracing harness comes from
-# `ops_core::test_utils`.
 ops-core = { workspace = true, features = ["test-support"] }
 ops-about = { workspace = true, features = ["test-support"] }
 ops-extension = { workspace = true, features = ["test-support"] }
