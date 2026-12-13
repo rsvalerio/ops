@@ -33,18 +33,14 @@ category = "Code Quality"
 # help = "Run molecule test suite"
 # category = "Code Quality"
 
-# Spawns `rm` through `sh -c`: the runner execs program+args directly (no
-# shell), so a bare `rm -rf .ansible *.retry` would pass the glob through
-# literally and never match retry files.
+# Through `sh -c` so `*.retry` expands: the runner execs program+args without a shell.
 [commands.clean]
 program = "sh"
 args = ["-c", "rm -rf .ansible *.retry"]
 help = "Remove ansible caches"
 category = "Build"
 
-# `verify` only checks: a formatter or text fixer that would change a file
-# fails the gate instead of rewriting it, so the same command is safe in CI
-# and on a dev machine. `verify-fix` is the rewriting form.
+# Check-only: a file a fixer would change fails the gate, so it is safe in CI.
 [commands.verify]
 commands = ["lint", "check", "trailing-whitespace-check", "end-of-file-fixer-check", "check-json", "check-yaml"]
 parallel = false
@@ -52,8 +48,6 @@ fail_fast = true
 help = "Run lint, check, trailing-whitespace-check, end-of-file-fixer-check, check-json, check-yaml; fixes nothing in place"
 category = "Code Quality"
 
-# `verify` with the rewriters: formats and fixes files in place, then runs
-# the same gates.
 [commands.verify-fix]
 commands = ["lint", "check", "trailing-whitespace", "end-of-file-fixer", "check-json", "check-yaml"]
 parallel = false

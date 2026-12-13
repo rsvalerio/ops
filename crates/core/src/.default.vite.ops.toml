@@ -1,12 +1,8 @@
 # Default commands for the Vite + TypeScript stack (bun).
 #
-# Detected by a `vite.config.{ts,js,mjs,mts,cjs,cts}` manifest, which is checked
-# before the generic Node stack so Vite projects get type-checking + Vite-aware
-# defaults instead of the bare `npm run build` delegation.
-#
-# Commands invoke the toolchain directly through `bunx` so they work even when a
-# project has not wired up matching `package.json` scripts. Override `program`
-# in `.ops.toml` to switch the runner (e.g. `npx`, `pnpm dlx`, `yarn dlx`).
+# Commands call the toolchain through `bunx`, so they work without matching
+# `package.json` scripts. Override `program` in `.ops.toml` to switch the runner
+# (e.g. `npx`, `pnpm dlx`, `yarn dlx`).
 
 [commands.install]
 program = "bun"
@@ -58,9 +54,7 @@ args = ["-rf", "node_modules", "dist"]
 help = "Remove build artifacts and deps"
 category = "Build"
 
-# `verify` only checks: a formatter or text fixer that would change a file
-# fails the gate instead of rewriting it, so the same command is safe in CI
-# and on a dev machine. `verify-fix` is the rewriting form.
+# Check-only: a file a fixer would change fails the gate, so it is safe in CI.
 [commands.verify]
 commands = ["install", "typecheck", "lint", "build", "trailing-whitespace-check", "end-of-file-fixer-check", "check-json", "check-yaml"]
 parallel = false
@@ -68,8 +62,6 @@ fail_fast = true
 help = "Run install, typecheck, lint, build, trailing-whitespace-check, end-of-file-fixer-check, check-json, check-yaml; fixes nothing in place"
 category = "Code Quality"
 
-# `verify` with the rewriters: formats and fixes files in place, then runs
-# the same gates.
 [commands.verify-fix]
 commands = ["install", "typecheck", "lint", "build", "trailing-whitespace", "end-of-file-fixer", "check-json", "check-yaml"]
 parallel = false

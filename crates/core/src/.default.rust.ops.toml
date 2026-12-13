@@ -7,8 +7,7 @@ exclusive = true
 help = "Format all code"
 category = "Code Quality"
 
-# The non-mutating twin of `fmt` for CI: fails on unformatted code, writes
-# nothing, and so needs no `exclusive`.
+# The non-mutating twin of `fmt`; it writes nothing, so it needs no `exclusive`.
 [commands.fmt-check]
 program = "cargo"
 args = ["fmt", "--all", "--", "--check"]
@@ -28,12 +27,9 @@ aliases = ["lint"]
 help = "Lint with clippy"
 category = "Code Quality"
 
-# Two doc legs, both with rustdoc warnings denied. The public leg is what a
-# dependant's `cargo doc` renders: a public item linking a private one, or a
-# link that only resolves with private items present, warns there and nowhere
-# else. The private leg also checks the docs on private items. `parallel`
-# because `verify` runs `doc` in its parallel group, whose flag a composite
-# must match; cargo's build-directory lock still runs the legs one at a time.
+# The public leg catches what only a dependant's `cargo doc` warns on, such as a
+# public item linking a private one. `parallel` because `verify` runs `doc` in its
+# parallel group; cargo's build-directory lock still runs the legs one at a time.
 [commands.doc]
 commands = ["doc-public", "doc-private"]
 parallel = true
@@ -61,8 +57,7 @@ args = ["build", "--workspace", "--all-features", "--all-targets"]
 help = "Build all targets"
 category = "Build"
 
-# No --all-targets here: for `cargo test` it *disables doctests*
-# ("Test all targets (does not include doctests)" — cargo test --help).
+# No --all-targets: for `cargo test` it disables doctests.
 [commands.test]
 program = "cargo"
 args = ["test", "--workspace", "--all-features"]
@@ -99,22 +94,10 @@ args = ["clean"]
 help = "Remove build artifacts"
 category = "Build"
 
-# `verify` only checks: every step is a check, so nothing is rewritten and a
-# dirty tree fails instead of being repaired. The same command is therefore
-# safe in CI and on a dev machine. With no exclusive step the whole plan runs
-# as one parallel stage. `verify-check` (TASK-2322) is kept as an alias for
-# callers that name the CI form, such as forge's rust-ci.
-#
-# `check` is deliberately absent — `build --all-targets` subsumes it and clippy
-# type-checks independently, so including it compiled the workspace a third
-# time under a third fingerprint. It remains available as a standalone command.
-#
-# `test-doc` is deliberately absent — it runs tests, which is `qa`'s job, so a
-# doctest that does not compile passes `verify` and fails in `qa`/CI.
-#
-# `doc-ids` (an ops builtin) fails on a task or review-rule id in a `///` or
-# `//!` comment, where it rots once the task closes. It needs no build and
-# runs in milliseconds.
+# Check-only: a dirty tree fails instead of being repaired, so it is safe in CI.
+# No `check` (`build --all-targets` and clippy cover it, and it would be a third
+# compile) and no `test-doc` (running tests is `qa`'s job). `doc-ids` fails on a
+# task id in a doc comment, where it rots once the task closes.
 [commands.verify]
 commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids"]
 aliases = ["verify-check"]
@@ -123,16 +106,9 @@ fail_fast = true
 help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids in parallel; fixes nothing in place"
 category = "Code Quality"
 
-# `verify` with the rewriters. Staged: the steps that rewrite files run alone
-# and in order, then the readers run together:
-#
-#   fmt → trailing-whitespace → end-of-file-fixer
-#       → (clippy | build | check-json | check-yaml | doc | doc-ids)
-#
-# `fmt` is exclusive above; the two text fixers are exclusive in their own
-# definitions (`ExecCommandSpec::ops_subcommand`). trailing-whitespace must
-# precede end-of-file-fixer: the EOF fixer strips only newlines, so running it
-# first leaves a double newline where a whitespace-only last line was.
+# `verify` with the rewriters, which run alone and in order before the readers.
+# trailing-whitespace must precede end-of-file-fixer: the EOF fixer strips only
+# newlines, so running it first leaves a double newline.
 [commands.verify-fix]
 commands = ["fmt", "trailing-whitespace", "end-of-file-fixer", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids"]
 parallel = true
@@ -140,10 +116,8 @@ fail_fast = true
 help = "Run fmt, trailing-whitespace, end-of-file-fixer, then clippy, build, check-json, check-yaml, doc, doc-ids in parallel; rewrites files in place"
 category = "Code Quality"
 
-# `release-check` is the static check of cog.toml, dist-workspace.toml and the
-# dist profile: it passes with nothing to check in a repo that has neither
-# file, and runs in milliseconds, so it goes first and a broken release config
-# fails before the test legs.
+# `release-check` passes with nothing to check and runs in milliseconds, so it goes
+# first and a broken release config fails before the test legs.
 [commands.qa]
 commands = ["release-check", "deps", "test", "test-doc", "sec"]
 parallel = false
