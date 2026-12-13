@@ -1,34 +1,7 @@
 //! Command execution engine: exec and composite commands, `RunnerEvent` stream.
 //!
-//! # Architecture
-//!
-//! `CommandRunner` is the central orchestrator. Concerns are split across
-//! sibling modules so this file stays focused on construction, accessors,
-//! and the top-level [`CommandRunner::run`] dispatch:
-//!
-//! - `build` — building a tokio `Command` from an `ExecCommandSpec`,
-//!   workspace-escape policy.
-//! - `events` — `RunnerEvent` enum + `PlanLifecycle` bookend.
-//! - `exec` — spawning a single child, capturing/streaming output.
-//! - `resolve` — config / stack / extension lookup, alias resolution,
-//!   composite expansion.
-//! - `sequential` — `run_plan` / `run_plan_raw` / `run_raw` orchestration.
-//! - `parallel` — bounded mpsc channel, fail-fast cancellation, `JoinSet`
-//!   collection.
-//! - `process_group` — process-group ownership so cancellation reaches a
-//!   step's whole descendant tree, not just its direct child.
-//! - `secret_patterns` — env-value secret heuristics.
-//!
-//! ## Command Resolution Priority
-//!
-//! Commands are resolved in this order (highest to lowest priority):
-//! 1. **Config commands**: From `.ops.toml` or internal defaults
-//! 2. **Stack commands**: Language/stack-specific defaults (e.g., `cargo fmt` for Rust)
-//! 3. **Extension commands**: Commands registered by extensions
-//!
-//! Why one struct and not three? All concerns share the same config/cwd
-//! context, the data cache must span resolution and execution, and the
-//! public API is stable and well-tested.
+//! Commands resolve from config first, then stack defaults, extension
+//! commands, and finally builtins.
 
 mod abort;
 mod build;
@@ -53,18 +26,12 @@ pub use secret_patterns::is_sensitive_env_key;
 pub use secret_patterns::looks_like_secret_value;
 
 /// Shared "id not found in any store" failure.
-///
-/// [`ResolveExecError`] and [`ExpandError`] both wrap this struct for their
-/// `Unknown` variant, so the message lives in one place and a caller can
-/// convert between the parent enums via `#[from]` without reconstructing the
-/// inner string.
 #[derive(Debug, thiserror::Error, PartialEq, Eq, Clone)]
 #[error("unknown command: {0}")]
 pub struct UnknownCommand(pub String);
 
 impl UnknownCommand {
-    /// Convenience constructor accepting any borrowed-string-ish input so
-    /// call sites stay terse: `UnknownCommand::new(id)`.
+    /// Build from any string-like id.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
     }
@@ -81,10 +48,8 @@ pub enum ResolveExecError {
     /// The command exists but is a composite; leaf plans must be exec-only.
     #[error("internal error: composite in leaf plan: {0}")]
     CompositeInLeafPlan(String),
-    /// The command exists but is an unmaterialized `clone` declaration. The
-    /// loader resolves clones at config load time (`config::clone::apply`),
-    /// so this only reaches the runner through a `Config` built outside
-    /// `load_config_at`.
+    /// The command is an unmaterialized `clone` declaration, only reachable
+    /// through a `Config` built outside `load_config_at`.
     #[error("internal error: unmaterialized clone in leaf plan: {0}")]
     CloneInLeafPlan(String),
 }
@@ -106,15 +71,6 @@ pub enum ExpandError {
     /// A composite tree declares scheduling flags its flat stage cannot
     /// honour: a `parallel = false` group inside a parallel stage, or a
     /// `fail_fast` value that disagrees with the stage root's.
-    ///
-    /// A `parallel = true` group flattens its whole subtree into one leaf
-    /// plan that the runner schedules as a single unit, by that group. A
-    /// parallel root would run a nested sequential group's steps concurrently,
-    /// and a `fail_fast = false` descendant would disable fail-fast
-    /// stage-wide — either would make the flag mean something other than what
-    /// it says, so those are rejected at expansion time. A sequential group
-    /// is unaffected: its entries are separate plans with their own flags
-    /// , so mixed values under a sequential root are fine.
     #[error(
         "conflicting `{flag}` in the plan for `{root}`: `{root}` sets {flag} = {root_value}, \
          but `{conflicting}` sets {flag} = {conflicting_value}\n\
@@ -138,12 +94,10 @@ pub enum ExpandError {
     /// A step's `after` names no command in any store.
     #[error("command `{step}`: `after` names unknown command `{after}`")]
     UnknownAfter { step: String, after: String },
-    /// A step's `after` names a composite. A composite is never a step of
-    /// the plan, so the constraint could not hold.
+    /// A step's `after` names a composite, which is never a step of the plan.
     #[error("command `{step}`: `after` names composite `{after}`; name its steps instead")]
     AfterComposite { step: String, after: String },
-    /// `after` chains in one plan form a cycle. The loader rejects cycles
-    /// among config commands, so this only fires for specs built elsewhere.
+    /// `after` chains in one plan form a cycle (only for specs built outside the loader).
     #[error("`after` cycle among commands: {}", .steps.join(", "))]
     AfterCycle { steps: Vec<String> },
     /// A step's `after` names a step an `exclusive` barrier schedules later.
@@ -152,10 +106,8 @@ pub enum ExpandError {
          an exclusive step sits between them, so list `{after}` before that step"
     )]
     AfterLaterStage { step: String, after: String },
-    /// A `[commands.<name>] clone` declaration reached the runner without
-    /// being materialized. The loader resolves clones at config load time
-    /// (`config::clone::apply`), so this only happens through a `Config`
-    /// built outside `load_config_at`.
+    /// A `[commands.<name>] clone` declaration reached the runner unmaterialized,
+    /// only possible through a `Config` built outside `load_config_at`.
     #[error(
         "command `{0}` is an unmaterialized `clone` declaration; \
          ops resolves clones at config load time"
@@ -176,53 +128,27 @@ use tracing::{debug, instrument};
 /// Runs commands from config; emits `RunnerEvent` stream.
 pub struct CommandRunner {
     pub(super) config: Arc<Config>,
-    // OWN-2 / TASK-0462: Arc-wrapped so the parallel hot path only does
-    // Arc::clone (atomic refcount bump) per spawn rather than deep-cloning
-    // the inner `PathBuf` / `HashMap`. Sequential callers wrap once at
-    // construction.
+    // Arc-wrapped so parallel spawns share it by refcount bump.
     pub(super) cwd: Arc<PathBuf>,
     pub(super) vars: Arc<Variables>,
     pub(super) stack_commands: IndexMap<CommandId, CommandSpec>,
     pub(super) extension_commands: IndexMap<CommandId, CommandSpec>,
-    /// Always-available commands that mirror clap-level subcommands
-    /// (`end-of-file-fixer`, `trailing-whitespace`, …). Registered by
-    /// [`builtins::builtin_commands`] so composite `commands = [...]` lists
-    /// can reference them by name or visible-alias. Lowest priority in
-    /// resolution so user config / stack / extension entries can still
-    /// shadow.
+    /// Always-available commands mirroring clap subcommands; lowest priority so
+    /// config / stack / extension entries can shadow them.
     pub(super) builtin_commands: IndexMap<CommandId, CommandSpec>,
-    /// Pre-built `alias → canonical` map over the stack + extension command
-    /// stores, keeping `canonical_with_spec` O(1) rather
-    /// than O(N·A) per lookup. Config aliases are served by
-    /// `Config::resolve_alias`, which maintains its own map. Rebuilt when
+    /// `alias → canonical` map over the non-config stores; rebuilt when
     /// `register_commands` mutates the extension store.
     pub(super) non_config_alias_map: std::collections::HashMap<String, String>,
     pub(super) data_registry: DataRegistry,
-    /// Single source of truth for the per-runner data cache. Storing the
-    /// [`ops_extension::Context`] directly means transitive
-    /// `ctx.get_or_provide(...)` results survive across `query_data`
-    /// calls (a provider that composes others does not pay recompute cost
-    /// on every outer query) and `in_flight` markers are not duplicated
-    /// state.
+    /// Per-runner data cache; persisting it lets transitive provider results
+    /// survive across `query_data` calls.
     pub(super) data_context: ops_extension::Context,
     pub(super) detected_stack: Option<Stack>,
-    /// Cwd-escape policy applied to every spawn this runner orchestrates.
-    /// Hook-triggered entry points construct the runner with
-    /// `CwdEscapePolicy::Deny` so a coworker-landed `.ops.toml` cannot
-    /// escape the workspace on the next commit; the default interactive
-    /// path keeps `WarnAndAllow`.
+    /// Cwd-escape policy for every spawn; hook entry points use `Deny` so a
+    /// coworker-landed `.ops.toml` cannot escape the workspace.
     pub(super) cwd_escape_policy: CwdEscapePolicy,
-    /// Bounded, runner-scoped cache of `canonicalize(workspace)` results.
-    /// The cache is bounded (LRU eviction at
-    /// [`build::WORKSPACE_CANONICAL_CACHE_CAP`]); folding it onto the
-    /// runner means its lifetime ends with the runner instead of the
-    /// process. The runner exposes [`Self::invalidate_workspace_cache`]
-    /// so embedders that observe an on-disk symlink swap can force a
-    /// re-canonicalize without dropping the runner.
-    ///
-    /// This is the authoritative instance: the spawn path threads a clone of
-    /// it into `build_command_async` via [`Self::exec_env`], so every escape
-    /// decision consults the same cache the invalidate APIs mutate.
+    /// Bounded, runner-scoped `canonicalize(workspace)` cache; the spawn path
+    /// shares it via `exec_env`, so invalidation reaches every escape check.
     pub(super) workspace_cache: Arc<WorkspaceCanonicalCache>,
 }
 
@@ -233,12 +159,6 @@ impl CommandRunner {
     }
 
     /// Construct a runner from an already-shared `Arc<Config>`.
-    ///
-    /// Callers that already hold the loaded config behind an `Arc` (the CLI
-    /// threads `early_config` from `main` through `dispatch` into here) avoid
-    /// a deep clone of the inner `Config` — every nested `IndexMap`,
-    /// `String`, and theme block is shared rather than duplicated per CLI
-    /// invocation.
     pub fn from_arc_config(config: Arc<Config>, cwd: PathBuf) -> Self {
         let detected_stack = Stack::resolve(config.stack.as_deref(), &cwd);
 
@@ -253,23 +173,9 @@ impl CommandRunner {
                 defaults.into_iter().map(|(k, v)| (CommandId::from(k), v)).collect()
             });
 
-        // ERR-1 / TASK-1462: a non-UTF-8 workspace root would otherwise
-        // lossy-render into the OPS_ROOT builtin and defeat the
-        // strict-expand contract. `Variables::from_env` surfaces it as an
-        // `ExpandError` instead; the runner constructor is infallible, so
-        // we degrade through a `tracing::warn!` + fail-closed fallback
-        // rather than panicking the CLI.
-        //
-        // SEC-31 / TASK-1854: the fallback is `Variables::poisoned`, not
-        // the old empty-builtins `Variables`. The latter was believed to
-        // "fail loud on the missing variable", but `shellexpand` leaves an
-        // undefined reference literal, so `try_expand("$OPS_ROOT/...")`
-        // returned `Ok("$OPS_ROOT/...")` and that literal was materialised
-        // as an argv element or cwd — and an ambient `OPS_ROOT` resolved to
-        // an unrelated directory rather than failing. A poisoned
-        // `Variables` returns the original error from every `try_expand`,
-        // so strict callers really do fail. Strict downstream callers
-        // should adopt the Result-returning `Variables::from_env` directly.
+        // A non-UTF-8 root must not lossy-render into OPS_ROOT. The constructor is
+        // infallible, so fall back to `Variables::poisoned`, which fails every
+        // `try_expand` (an empty set would leave `$OPS_ROOT` literal).
         let vars = match Variables::from_env(&cwd) {
             Ok(v) => v,
             Err(e) => {
@@ -309,10 +215,7 @@ impl CommandRunner {
         }
     }
 
-    /// Forget the cached canonicalization for `workspace`.
-    ///
-    /// The next escape check re-runs `std::fs::canonicalize`, picking up any
-    /// symlink swap that happened after the entry was cached.
+    /// Forget the cached canonicalization for `workspace`, picking up a later symlink swap.
     pub fn invalidate_workspace_cache(&self, workspace: &std::path::Path) {
         self.workspace_cache.invalidate(workspace);
     }
@@ -324,28 +227,13 @@ impl CommandRunner {
     }
 
     /// Set the cwd-escape policy for every spawn this runner orchestrates.
-    ///
-    /// Hook-triggered entry points (`run-before-commit`, `run-before-push`)
-    /// pass [`CwdEscapePolicy::Deny`] so a `.ops.toml` `cwd = "/etc"` or
-    /// `cwd = "../../"` is refused at spawn time instead of producing a
-    /// tracing warning and proceeding.
     pub const fn set_cwd_escape_policy(&mut self, policy: CwdEscapePolicy) {
         self.cwd_escape_policy = policy;
     }
 
-    /// Merge a single `(id, spec)` pair into the non-config alias map
-    /// without re-iterating the stack + extension stores.
-    ///
-    /// The incremental merge is O(aliases-of-spec) per registration, so N
-    /// successive single-entry `register_commands` calls stay linear rather
-    /// than O(N · (|stack| + |extensions|)). Stale aliases owned by an
-    /// earlier version of the same id are pruned first, so a re-registration
-    /// that drops an alias does not leave the map pointing at a spec that no
-    /// longer claims it.
+    /// Merge one `(id, spec)` into the non-config alias map, pruning aliases the
+    /// id's previous spec owned so the map never points at a stale claim.
     fn merge_alias_for(&mut self, id: &CommandId, new_spec: &CommandSpec) {
-        // Both branches route through the `Entry` API so each alias is
-        // looked up exactly once; a `get` → `remove` / `get` → `insert` pair
-        // would probe the map twice and invite drift between the lookups.
         use std::collections::hash_map::Entry;
         if let Some(old_spec) = self.extension_commands.get(id) {
             for old_alias in old_spec.aliases() {
@@ -359,14 +247,7 @@ impl CommandRunner {
             }
         }
         for alias in new_spec.aliases() {
-            // CONC-3 / TASK-1137: also flag cross-store collisions against
-            // the config alias map. `register_commands` already warns on
-            // duplicate command-id registration (SEC-31 / TASK-0402) and
-            // intra-store alias collisions are caught below; without this
-            // check, an extension whose alias matches a config-defined
-            // alias is silently shadowed at lookup time (config wins via
-            // `canonical_entry` ordering at resolve.rs) with no audit trail
-            // for operators reading `RUST_LOG=ops=debug`.
+            // Warn when a config alias silently shadows this one at lookup time.
             if let Some(config_owner) = self.config.resolve_alias(alias.as_str()) {
                 if config_owner != id.as_str() {
                     tracing::warn!(
@@ -428,23 +309,13 @@ impl CommandRunner {
 
     /// Replace the internal data registry (e.g. with one populated by extensions).
     ///
-    /// Also drops every entry the runner's `data_context` cached against the
-    /// outgoing registry. Without that invalidation, a later
-    /// [`Self::query_data`] for a key whose provider was replaced or removed
-    /// would still hand back a stale `Arc<serde_json::Value>`. Calling this
-    /// is the operator's signal to rebuild the data view, and the cache
-    /// follows it.
+    /// Also drops `data_context` entries cached against the outgoing registry.
     pub fn register_data_providers(&mut self, registry: DataRegistry) {
         self.data_registry = registry;
         self.data_context.clear_provider_results();
     }
 
     /// Query cached data or compute via provider.
-    ///
-    /// Dispatches into the persistent [`ops_extension::Context`] held on the
-    /// runner, so transitive `ctx.get_or_provide(other)` calls made inside a
-    /// provider are cached too: composed providers pay the inner cost once
-    /// per runner rather than once per query.
     ///
     /// # Errors
     ///
@@ -455,10 +326,7 @@ impl CommandRunner {
 
     /// Register commands from extensions (merged with config commands).
     ///
-    /// Duplicates are detected at this final consolidation point: an id
-    /// already present in the extension store logs a warning, so the CLI
-    /// shadowing behaviour is never silent. (Duplicates seen earlier, in
-    /// `register_extension_commands`, have already warned there.)
+    /// A duplicate id logs a warning so CLI shadowing is never silent.
     pub fn register_commands(
         &mut self,
         commands: impl IntoIterator<Item = (CommandId, CommandSpec)>,
@@ -470,17 +338,13 @@ impl CommandRunner {
                     "duplicate extension command registration; later registration shadows earlier"
                 );
             }
-            // Merge this entry's aliases into the alias map before swapping
-            // the spec into the store, so the outgoing spec (if any) is still
-            // visible and its aliases can be pruned.
+            // Merge before the insert so the outgoing spec's aliases can be pruned.
             self.merge_alias_for(&id, &spec);
             self.extension_commands.insert(id, spec);
         }
     }
 
-    /// Bundle the runner-scoped execution handles for the spawn paths this
-    /// runner owns (`run_exec`, `run_plan_raw`, `spawn_parallel_tasks`).
-    /// Building one costs an `Arc` refcount bump per field.
+    /// Bundle the runner-scoped execution handles for the spawn paths.
     fn exec_env(&self) -> exec::ExecEnv {
         exec::ExecEnv {
             cwd: Arc::clone(&self.cwd),
@@ -498,11 +362,7 @@ impl CommandRunner {
         spec: &std::sync::Arc<ExecCommandSpec>,
         on_event: &mut impl FnMut(RunnerEvent),
     ) -> StepResult {
-        // PERF-3 / TASK-1125: `&Arc<ExecCommandSpec>` — Arc::clone per
-        // build_command_async dispatch, no spec deep clone per spawn. The
-        // `ExecEnv` handles Arc::clone once each if the build needs to
-        // spawn_blocking, no deep clone.
-        // TASK-2277: a matrix command runs its cells as this one step.
+        // A matrix command runs its cells as this one step.
         if let Some(prepared) = matrix::MatrixRun::prepare(id, spec) {
             return match prepared {
                 Ok(run) => self.run_matrix_step(run, on_event).await,
@@ -535,10 +395,7 @@ impl CommandRunner {
         result
     }
 
-    /// The progress rows `leaf_ids` render as: each matrix command becomes
-    /// one row per cell (`name [key=value]`), every other leaf
-    /// stays one row. `PlanStarted` carries these, so the display has a row
-    /// for every cell event.
+    /// The progress rows `leaf_ids` render as: one per matrix cell, one per other leaf.
     #[must_use]
     pub fn row_ids(&self, leaf_ids: &[CommandId]) -> Vec<CommandId> {
         let mut rows = Vec::with_capacity(leaf_ids.len());
@@ -564,21 +421,14 @@ impl CommandRunner {
     /// conflicting schedule flags, bad `after`). A step that cannot be built
     /// or spawned does not return `Err`: it comes back inside `Ok` as a
     /// [`StepResult`] with `success == false`, so check every result.
-    // Same `!Send` reasoning as `run_plan_parallel`: the `on_event` sink is
-    // backed by non-`Send` `indicatif` state (docs/clippy.md layer 3).
+    // Same `!Send` reasoning as `run_plan_parallel`.
     #[allow(clippy::future_not_send)]
     pub async fn run(
         &self,
         command_id: &str,
         on_event: &mut impl FnMut(RunnerEvent),
     ) -> anyhow::Result<Vec<StepResult>> {
-        // PERF-3 / TASK-2086: one walk of the command stores. The plan and
-        // the scheduling flags both come from `expand_to_plan`; a separate
-        // `resolve` of the root was a second traversal and a second source
-        // of truth for the same decision. Each stage keeps its own flags
-        // (TASK-2275): `parallel` from the parallel group that roots the
-        // stage, `fail_fast` agreed across the stage's subtree, and a
-        // sequential group's entries run as their own plans in order.
+        // `expand_to_plan` yields both the plan and each stage's scheduling flags.
         let plan = self.expand_to_plan(command_id).map_err(anyhow::Error::from)?;
         debug!(command_id, steps = plan.leaf_ids().len(), "running command");
         Ok(self.run_plan_tree(&plan, false, on_event).await)
@@ -586,13 +436,8 @@ impl CommandRunner {
 
     /// Run one expanded [`CommandPlan`] tree.
     ///
-    /// A stage runs under its own schedule (`run_plan` / `run_plan_parallel`,
-    /// or `run_plan_raw` when `raw`); a sequence runs its children in order,
-    /// each under its own schedule, stopping after a failing child when the
-    /// sequence declares `fail_fast = true` and the failing child's
-    /// [`CommandPlan::effective_fail_fast`] is true.
-    // Same `!Send` reasoning as `run_plan_parallel`: the `on_event` sink is
-    // backed by non-`Send` `indicatif` state (docs/clippy.md layer 3).
+    /// A sequence stops after a failing child when both it and the child are fail-fast.
+    // Same `!Send` reasoning as `run_plan_parallel`.
     #[allow(clippy::future_not_send)]
     pub async fn run_plan_tree(
         &self,
@@ -618,14 +463,9 @@ impl CommandRunner {
 
     /// Run each named command's plan one after another.
     ///
-    /// Scheduling is per-name and never merged: a parallel `verify` followed
-    /// by a sequential `qax` runs verify's stages concurrently, then the
-    /// `qax` steps one at a time. The sequence stops after a failing name
-    /// whose [`CommandPlan::effective_fail_fast`] is true — the same rule a
-    /// sequential group applies to its entries, because the
-    /// invocation sequence is the implicit fail-fast group.
-    // Same `!Send` reasoning as `run_plan_parallel`: the `on_event` sink is
-    // backed by non-`Send` `indicatif` state (docs/clippy.md layer 3).
+    /// Scheduling is per-name, never merged; the invocation sequence is an
+    /// implicit fail-fast group.
+    // Same `!Send` reasoning as `run_plan_parallel`.
     #[allow(clippy::future_not_send)]
     pub async fn run_named_plans<'a, I>(
         &self,
@@ -642,8 +482,7 @@ impl CommandRunner {
     /// Shared body of every ordered run: children in order, stopping after
     /// a failing child when `own_fail_fast` and the failing child's own
     /// effective fail-fast both say so.
-    // Same `!Send` reasoning as `run_plan_parallel`: the `on_event` sink is
-    // backed by non-`Send` `indicatif` state (docs/clippy.md layer 3).
+    // Same `!Send` reasoning as `run_plan_parallel`.
     #[allow(clippy::future_not_send)]
     async fn run_plan_sequence<'a, I>(
         &self,
@@ -657,10 +496,7 @@ impl CommandRunner {
     {
         let mut all = Vec::new();
         for child in children {
-            // `run_plan_tree` recurses through here (a sequence child may
-            // itself be a sequence), and async recursion requires boxing.
-            // Only sequence children pay the allocation — stages, the leaf
-            // of the recursion, run unboxed.
+            // Async recursion (a sequence child may be a sequence) requires boxing.
             let results = Box::pin(self.run_plan_tree(child, raw, on_event)).await;
             let failed = results.iter().any(|r| !r.success);
             all.extend(results);

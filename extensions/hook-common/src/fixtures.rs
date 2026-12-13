@@ -1,12 +1,5 @@
-//! Shared test fixtures.
-//!
-//! The one definition of the `commit_config` / `push_config` values the test
-//! modules in `lib.rs`, `install.rs`, and `config.rs` share, so a change to
-//! `HookConfig`'s fields is made in one place.
-//!
-//! The `hook_script` values use the `#!/bin/sh` shebang the wrapper crates
-//! install, so the fixtures stay a true reference for what an ops hook looks
-//! like.
+//! Shared `HookConfig` test fixtures, using the `#!/bin/sh` shebang the
+//! wrapper crates install.
 
 #![cfg(test)]
 
@@ -34,14 +27,9 @@ pub fn push_config() -> HookConfig {
     }
 }
 
-/// A strict, non-empty prefix of `cfg`'s installed script: what a write that
-/// died mid-stream leaves on disk, and therefore what
-/// `install::classify_existing_hook` must report as `Partial` rather than as
-/// a foreign user-authored hook.
-///
-/// Derived from `cfg.hook_script` rather than spelled out as a literal: a
-/// literal prefix is coupled to the fixture's shebang, and stops being a
-/// prefix — `Foreign`, not `Partial` — the moment the fixture is edited.
+/// A strict, non-empty prefix of `cfg`'s script: what a write that died
+/// mid-stream leaves, which `install::classify_existing_hook` must report as
+/// `Partial`. Derived, not literal, so editing the fixture keeps it a prefix.
 pub fn truncated_hook_script(cfg: &HookConfig) -> &'static str {
     // Everything up to and including the first `ops ` token: still inside the
     // second line, so the result cannot equal the whole script.

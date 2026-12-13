@@ -47,9 +47,7 @@ fn resolve_theme_not_found_preserves_name() {
 
 #[test]
 fn resolve_theme_returns_distinct_instances_per_call() {
-    // Regression guard: resolver should clone the backing config so mutations
-    // to one returned theme cannot affect another. If the resolver were ever
-    // refactored to return a shared reference, both calls below would alias.
+    // The resolver must clone, so mutating one returned theme cannot affect another.
     let mut themes = IndexMap::new();
     themes.insert("compact".into(), ThemeConfig::compact());
     let a = resolve_theme("compact", &themes).unwrap();
@@ -70,14 +68,12 @@ fn resolve_theme_is_case_sensitive() {
 
 #[test]
 fn resolve_theme_owned_takes_ownership_no_clone() {
-    // The owning variant pulls the entry out of the map
-    // via swap_remove, so no ThemeConfig clone is performed.
+    // swap_remove moves the entry out, so no ThemeConfig clone.
     let mut themes = IndexMap::new();
     themes.insert("compact".into(), ThemeConfig::compact());
     themes.insert("classic".into(), ThemeConfig::classic());
     let theme = resolve_theme_owned("compact", &mut themes).unwrap();
     assert_eq!(theme.status_icon(StepStatus::Succeeded), "✓");
-    // The named entry must be gone afterwards; siblings remain.
     assert!(!themes.contains_key("compact"));
     assert!(themes.contains_key("classic"));
 }
@@ -90,7 +86,6 @@ fn resolve_theme_owned_not_found_preserves_name_and_map() {
         Err(ThemeError::NotFound(name)) => assert_eq!(name, "missing"),
         _ => panic!("expected NotFound"),
     }
-    // Map untouched on miss.
     assert!(themes.contains_key("compact"));
 }
 

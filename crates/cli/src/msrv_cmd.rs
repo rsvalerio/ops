@@ -1,11 +1,7 @@
 //! `ops msrv`: build the workspace on its declared `rust-version`.
 //!
-//! `clippy::incompatible_msrv` (driven by `clippy.toml`'s `msrv`) catches
-//! standard-library calls above the floor but is blind to language features;
-//! only compiling on the floor covers both. The floor is read from
-//! `Cargo.toml`, never written down a second time, and `clippy.toml`'s `msrv`
-//! must agree with it — otherwise the lint and the build each let through
-//! what the other rejects.
+//! `clippy::incompatible_msrv` misses language features, so only compiling on the floor
+//! covers both; `clippy.toml`'s `msrv` must agree with `Cargo.toml`.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -14,18 +10,14 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Context};
 
-/// What `cargo check` runs with on the declared toolchain. `--all-targets`
-/// so test and bench code is type-checked too.
+/// `--all-targets` so test and bench code is type-checked too.
 const CHECK_ARGS: &[&str] = &["cargo", "check", "--workspace", "--all-features", "--all-targets"];
 
-/// `ops msrv`: verify `clippy.toml`'s `msrv` matches `rust-version`, then
-/// `cargo check` the workspace on that toolchain (installed first under
-/// `install`). `dry_run` prints the plan after the agreement check.
+/// `ops msrv`: check clippy's `msrv` matches `rust-version`, then `cargo check` on that toolchain.
 ///
 /// # Errors
 ///
-/// No `rust-version`, a malformed one, a missing or mismatched clippy
-/// `msrv`, or a failure to spawn rustup.
+/// No or malformed `rust-version`, a missing or mismatched clippy `msrv`, or rustup failed to spawn.
 pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<ExitCode> {
     let version = checked_msrv(root)?;
     let rustup = ops_core::subprocess::resolve_rustup_bin();
@@ -49,9 +41,7 @@ pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<Exi
             Command::new(&rustup)
                 .args(&args)
                 .current_dir(root)
-                // A parent `cargo run` / cargo-subcommand context would point the
-                // nested cargo at the parent toolchain's binaries, silently
-                // building on the wrong compiler.
+                // A parent cargo context would point the nested cargo at the wrong toolchain.
                 .env_remove("CARGO")
                 .env_remove("RUSTC"),
         )

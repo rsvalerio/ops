@@ -1,11 +1,7 @@
 //! Matrix commands run once per cell as one plan step.
 //!
-//! Cells are `sh -c` scripts so a cell's outcome is picked by its value.
-//! Overlap is proven with a lock file rather than timing: under `set -C`
-//! the shell creates the file with `O_EXCL`, which fails when it exists, so
-//! two cells (or a cell and a sibling step) holding the lock at once make
-//! one of them fail, deterministically. Not `mkdir`: uutils coreutils'
-//! `mkdir` can report success to every racing caller.
+//! Overlap is proven with an `O_EXCL` lock file under `set -C`, not timing
+//! (and not `mkdir`, which uutils may report as success to racing callers).
 #![cfg(unix)]
 
 use super::*;
@@ -54,8 +50,8 @@ fn skipped(e: &RunnerEvent) -> Option<&CommandId> {
     }
 }
 
-/// AC #1/#5/#6: one aggregate result, one row per cell labelled by its
-/// values, and `fail_fast = false` runs every cell and names each failure.
+/// One aggregate result, one row per cell labelled by its values, and
+/// `fail_fast = false` runs every cell and names each failure.
 #[tokio::test]
 async fn sequential_matrix_runs_every_cell_and_names_each_failure() {
     let mut commands = HashMap::new();
@@ -100,8 +96,7 @@ async fn sequential_matrix_runs_every_cell_and_names_each_failure() {
     );
 }
 
-/// AC #5: `strategy.fail_fast = true` stops the remaining cells after the
-/// first failure; they render as skipped and the summary counts them.
+/// `strategy.fail_fast = true` skips the remaining cells after the first failure.
 #[tokio::test]
 async fn fail_fast_matrix_skips_the_remaining_cells() {
     let mut commands = HashMap::new();
@@ -119,7 +114,7 @@ async fn fail_fast_matrix_skips_the_remaining_cells() {
     );
 }
 
-/// AC #5: `max_parallel = 1` never overlaps two cells.
+/// `max_parallel = 1` never overlaps two cells.
 #[tokio::test(flavor = "multi_thread")]
 async fn max_parallel_one_runs_cells_one_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -156,10 +151,8 @@ async fn unbounded_cells_overlap() {
     assert!(!results[0].success, "three cells at once must contend");
 }
 
-/// AC #4: nested in a `fail_fast = true` parallel group, a
-/// `strategy.fail_fast = false` matrix passes expansion (the agreement check
-/// is for groups, not matrices), runs every cell although cells fail, and
-/// fails the plan as one step.
+/// A `fail_fast = false` matrix inside a `fail_fast = true` group passes
+/// expansion, runs every cell, and fails the plan as one step.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_in_fail_fast_parallel_group_runs_all_cells() {
     let mut commands = HashMap::new();
@@ -189,8 +182,7 @@ async fn matrix_in_fail_fast_parallel_group_runs_all_cells() {
     assert!(results.iter().any(|r| r.id.as_str() == "other" && r.success));
 }
 
-/// AC #4: `exclusive` covers the whole matrix — no sibling step overlaps
-/// any cell, while the cells themselves may run together.
+/// `exclusive` covers the whole matrix; its cells may still run together.
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_matrix_runs_alone_in_a_parallel_plan() {
     let dir = tempfile::tempdir().unwrap();
@@ -214,8 +206,7 @@ async fn exclusive_matrix_runs_alone_in_a_parallel_plan() {
     );
 }
 
-/// AC #5, `--raw`: cells run one after another and the aggregate names
-/// every failed cell.
+/// `--raw` runs cells sequentially and names every failed cell.
 #[tokio::test]
 async fn raw_matrix_runs_cells_sequentially() {
     let mut commands = HashMap::new();
@@ -227,10 +218,8 @@ async fn raw_matrix_runs_cells_sequentially() {
     assert_eq!(results[0].message.as_deref(), Some("2 of 3 cells failed: [n=1], [n=3]"));
 }
 
-/// Inside a parallel batch, cells draw from the batch's `OPS_MAX_PARALLEL`
-/// semaphore too: with a shared budget of 1, an otherwise unbounded matrix
-/// runs its cells one at a time — and does not deadlock on the permit its
-/// own step task gave back.
+/// In a parallel batch, cells share the batch's `OPS_MAX_PARALLEL` semaphore
+/// without deadlocking on the permit their own step task released.
 #[tokio::test(flavor = "multi_thread")]
 async fn cells_share_the_enclosing_batch_budget() {
     use crate::command::matrix::{run_matrix, Enclosing, MatrixRun};

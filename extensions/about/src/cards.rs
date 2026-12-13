@@ -1,7 +1,4 @@
 //! Card rendering and grid layout for project unit display.
-//!
-//! Stack-agnostic. Fed by `ops_core::project_identity::ProjectUnit` values
-//! returned from stack-specific `project_units` data providers.
 
 use ops_core::output::display_width;
 use ops_core::project_identity::ProjectUnit;
@@ -12,20 +9,12 @@ use crate::text_util::get_terminal_width;
 use crate::text_util::{pad_to_width_plain, truncate_to_width, tty_style, wrap_text};
 use ops_core::text::format_number;
 
-/// Layout constants for about pages.
-///
-/// Kept crate-private. Out-of-crate consumers do not
-/// need to compose card layouts; the struct exists only as a namespace for
-/// the constants below.
+/// Namespace for the about-page card layout constants.
 struct CardLayoutConfig;
 
 impl CardLayoutConfig {
-    /// Width of each unit card in characters.
-    ///
-    /// Minimum supported value is 4 — `render_card`
-    /// passes `CARD_WIDTH - 2` to `truncate_to_width`, which keeps
-    /// `max_width - 1` columns of an overflowing line and produces a
-    /// single-ellipsis card when `inner_width < 2`. The compile-time assertion below pins this.
+    /// Width of each unit card in characters; at least 4 (asserted below) so
+    /// `truncate_to_width` never yields a single-ellipsis card.
     const CARD_WIDTH: usize = 32;
     /// Maximum lines for description in a card.
     const CARD_DESC_LINES: usize = 3;
@@ -55,9 +44,7 @@ pub fn format_unit_name(member: &str) -> String {
         .map_or_else(String::new, |first| first.to_uppercase().collect::<String>() + chars.as_str())
 }
 
-/// Builds the single `loc · files · deps` stats line for a unit card.
-///
-/// Returns `None` when the unit carries none of those counts.
+/// The `loc · files · deps` stats line for a unit card, `None` when it has no counts.
 #[must_use = "render the returned stats line; recomputing it re-reads the unit"]
 pub fn build_card_stats_line(unit: &ProjectUnit) -> Option<String> {
     let parts: Vec<String> = [
@@ -77,8 +64,6 @@ pub fn build_card_stats_line(unit: &ProjectUnit) -> Option<String> {
     }
 }
 
-/// `s` truncated to `inner_width` display columns when it overflows,
-/// borrowed unchanged when it already fits.
 fn fit_line(s: &str, inner_width: usize) -> std::borrow::Cow<'_, str> {
     if display_width(s) > inner_width {
         std::borrow::Cow::Owned(truncate_to_width(s, inner_width))
@@ -87,8 +72,6 @@ fn fit_line(s: &str, inner_width: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Append the card's description rows: one row per [`CardLayoutConfig`]
-/// description-line slot, wrapped text styled and padded, empty slots blank.
 fn push_description_rows(
     lines: &mut Vec<String>,
     desc_lines: &[String],
@@ -113,8 +96,6 @@ pub fn render_card(unit: &ProjectUnit, is_tty: bool) -> Vec<String> {
 
     let inner_width = CardLayoutConfig::CARD_WIDTH - 2;
 
-    // The borrowed form covers the common no-version case; the owned
-    // `name vX.Y` shape exists only when a version is present.
     let title: Cow<'_, str> = unit.version.as_ref().map_or_else(
         || Cow::Borrowed(unit.name.as_str()),
         |v| Cow::Owned(format!("{} v{}", unit.name, v)),
@@ -158,37 +139,17 @@ pub fn render_card(unit: &ProjectUnit, is_tty: bool) -> Vec<String> {
     lines
 }
 
-/// Lay out cards using a width probed from stdout (TTY size, then `COLUMNS`,
-/// then a hard-coded 120-column fallback).
-///
-/// The 120-column fallback fires silently when stdout is
-/// not a TTY and `COLUMNS` is unset — piped invocations get layout sized for
-/// a wide terminal regardless of caller intent. Reserve this entry point for
-/// direct stdout renders. Buffer-writing callers must use
-/// [`layout_cards_in_grid_with_width`] and supply a width that reflects the
-/// destination they are rendering into.
+/// Lay out cards using a width probed from stdout (TTY, `COLUMNS`, else 120).
+/// Buffer-writing callers must use [`layout_cards_in_grid_with_width`] instead.
 #[cfg(test)]
 pub(crate) fn layout_cards_in_grid(cards: &[Vec<String>]) -> Vec<String> {
     layout_cards_in_grid_with_width(cards, get_terminal_width())
 }
 
-/// Lay out a slice of pre-rendered cards into a grid sized for `term_width`.
+/// Lay out pre-rendered cards into a grid of 3, 2 or 1 per row for `term_width`.
 ///
-/// Render contract:
-///
-/// The grid switches between 3, 2, and 1 cards per row at the
-/// `CardLayoutConfig::MIN_WIDTH_3_CARDS` and
-/// `CardLayoutConfig::MIN_WIDTH_2_CARDS` thresholds, but each card is
-/// always rendered at fixed `CardLayoutConfig::CARD_WIDTH` (32) columns —
-/// the underlying [`render_card`] is width-agnostic.
-///
-/// Minimum supported terminal width is therefore `CARD_WIDTH` + 2 (the leading
-/// indent), i.e. 34 columns. Below that, single-card rows still render at
-/// 32 columns and visibly overflow narrower terminals; the layout itself is
-/// preserved (no truncated borders or mangled rows). The grid does not
-/// further narrow `CARD_WIDTH` because `render_card` pre-computes its content
-/// against a fixed inner-width and reflowing it would invalidate the
-/// pre-rendered card lines.
+/// Cards stay at the fixed `CARD_WIDTH`, so below 34 columns single-card rows
+/// overflow rather than reflow: [`render_card`] content is pre-computed.
 pub fn layout_cards_in_grid_with_width(cards: &[Vec<String>], term_width: usize) -> Vec<String> {
     if cards.is_empty() {
         return vec![];
@@ -227,9 +188,7 @@ pub fn layout_cards_in_grid_with_width(cards: &[Vec<String>], term_width: usize)
     result
 }
 
-/// The cells of one grid row, borrowed from the cards rather than cloned.
-///
-/// The caller's `[&str].join(&str)` then allocates once for the whole row.
+/// The cells of one grid row, borrowed so the row join allocates once.
 fn row_parts(chunk: &[Vec<String>], line_idx: usize) -> Vec<&str> {
     chunk.iter().map(|card| card.get(line_idx).map_or("", String::as_str)).collect()
 }
@@ -347,18 +306,11 @@ mod tests {
         assert!(result.iter().any(|l| l.contains("line1")));
     }
 
-    /// Below the minimum supported terminal width the
-    /// grid stays in single-card mode and renders each card at the fixed
-    /// `CARD_WIDTH`. Pin this so a future "responsive" refactor that picks
-    /// 0-cards-per-row or panics on small terminals fails the test rather
-    /// than the user.
     #[test]
     fn layout_cards_in_24col_terminal_uses_single_card_mode() {
         let card = render_card(&unit("T", "t"), false);
         let result = layout_cards_in_grid_with_width(std::slice::from_ref(&card), 24);
         assert!(!result.is_empty(), "must not return empty for narrow term");
-        // Borders are preserved at fixed CARD_WIDTH (=32 inner cols + 2
-        // border chars) regardless of terminal width.
         assert!(result.iter().any(|l| l.contains('\u{256d}')), "top border missing: {result:?}");
         // Single-card mode: no two cards on the same line.
         let top_border_lines = result.iter().filter(|l| l.matches('\u{256d}').count() > 0).count();
@@ -375,15 +327,7 @@ mod tests {
             .collect()
     }
 
-    /// Row cells must borrow the card lines, not copy them.
-    ///
-    /// The check is pointer identity rather than a wall-clock bound: a
-    /// per-cell clone is still linear, so a timing comparison against a
-    /// large workspace only moves the constant, and timing itself is the
-    /// least reliable failure signal once tests run in parallel. Pointer
-    /// identity sees the clone immediately and cannot flake — the same
-    /// reasoning as `emit_output_events_shares_buffer_across_lines` in
-    /// ops-runner.
+    /// Pointer identity rather than a timing bound: it cannot flake under parallel tests.
     #[test]
     fn layout_row_parts_borrow_card_lines_instead_of_cloning() {
         let cards = build_cards(3);
@@ -401,10 +345,6 @@ mod tests {
         }
     }
 
-    /// A large workspace lays out
-    /// into the documented grid shape — 3 cards per row at 120 columns, one
-    /// blank line between rows and none trailing — and the row count grows
-    /// with the number of card rows, not faster.
     #[test]
     fn layout_cards_handles_large_workspace() {
         for n in [50_usize, 500] {

@@ -8,12 +8,6 @@ use ops_core::ui::sanitise_to_string;
 use ops_runner::command::{is_sensitive_env_key, looks_like_secret_value};
 
 /// Preview commands without executing.
-///
-/// Prints the resolved command(s) that would be run, including all
-/// arguments and environment variables. Used for:
-/// - Verifying config changes before running
-/// - Auditing what commands are defined
-/// - Debugging composite command expansion
 pub fn run_command_dry_run(
     runner: &ops_runner::command::CommandRunner,
     name: &str,
@@ -21,8 +15,7 @@ pub fn run_command_dry_run(
     run_command_dry_run_to(runner, name, &mut std::io::stdout())
 }
 
-/// Render the dry-run preview of one named command to `w`: the command, its
-/// resolved steps, and each step's expanded spec.
+/// Render the dry-run preview of one named command to `w`.
 pub fn run_command_dry_run_to(
     runner: &ops_runner::command::CommandRunner,
     name: &str,
@@ -30,12 +23,8 @@ pub fn run_command_dry_run_to(
 ) -> anyhow::Result<ExitCode> {
     let leaf_ids = runner.expand_to_leaves(name).map_err(anyhow::Error::from)?;
 
-    // The command name and resolved leaf ids both
-    // originate from `.ops.toml` keys (TOML quoted keys permit arbitrary
-    // Unicode, including ESC/NUL/CR), so route them through `sanitise_to_string`
-    // before writing to the operator's audit channel. Without this an
-    // attacker-controlled `.ops.toml` key like `"build[2J"` could repaint
-    // the terminal during `ops --dry-run`.
+    // Names and leaf ids are `.ops.toml` keys, which may hold control characters;
+    // sanitise them so a key cannot repaint the terminal.
     writeln!(w, "Command: {}", sanitise_to_string(name))?;
     writeln!(w, "Resolved to {} step(s):", leaf_ids.len())?;
 
@@ -63,8 +52,7 @@ pub fn run_command_dry_run_to(
     Ok(ExitCode::SUCCESS)
 }
 
-/// A matrix step previews its schedule and then every cell with
-/// its fully expanded program and args — what each spawn will actually run.
+/// Preview a matrix's schedule, then every cell's expanded program and args.
 fn print_matrix_spec(
     w: &mut dyn Write,
     name: &str,
@@ -89,16 +77,13 @@ fn print_matrix_spec(
     Ok(())
 }
 
-/// Render one exec step's expanded program, args, env and cwd for the
-/// dry-run preview.
+/// Render one exec step's expanded program, args, env and cwd.
 pub fn print_exec_spec(
     w: &mut dyn Write,
     e: &ops_core::config::ExecCommandSpec,
     vars: &ops_core::expand::Variables,
 ) -> anyhow::Result<()> {
-    // Use strict expansion so a non-UTF-8 env var
-    // surfaces in the dry-run preview instead of being silently logged while
-    // the literal `${VAR}` flows to display.
+    // Strict expansion, so a non-UTF-8 var errors here instead of showing a literal `${VAR}`.
     if let Some(wrap) = e.expanded_wrap_display(vars)? {
         writeln!(w, "      wrap:    {}", sanitise_to_string(&wrap))?;
     }
@@ -109,36 +94,14 @@ pub fn print_exec_spec(
     if !e.env.is_empty() {
         writeln!(w, "      env:")?;
         for (k, v) in &e.env {
-            // Previously only redacted when the *key* matched the narrow
-            // `SENSITIVE_REDACTION_PATTERNS` allowlist. Any env var
-            // with a non-matching name (DATABASE_URL, GITHUB_PAT,
-            // SLACK_WEBHOOK, …) printed in cleartext to stdout — which a
-            // user then copy-pasted into a bug report. Mirror the
-            // broader `warn_if_sensitive_env` policy: redact when the key
-            // looks sensitive *or* the (expanded) value itself looks like
-            // a secret per the JWT/UUID/high-entropy heuristics.
-            //
-            // Known false-negatives — values that *will* leak through
-            // when the key name does not match `is_sensitive_env_key`:
-            //   - Short bearer tokens (<20 chars), e.g. shortened API keys.
-            //   - Lowercase-hex-only strings (git SHAs, MD5/SHA1 hashes used
-            //     as deploy tokens) — see hex-only handling in `secret_patterns`.
-            //   - Connection strings whose host/path is the only secret
-            //     (e.g. `https://hooks.slack.com/services/T.../B.../X...`).
-            //   - Base32 / non-base64 encodings (TOTP seeds).
-            // Defense in depth: name sensitive env vars with one of the
-            // standard prefixes (TOKEN, SECRET, PASSWORD, KEY, AUTH, …) so
-            // key-based redaction kicks in even if the value heuristic misses.
+            // Known misses when the key name is not sensitive: short tokens, hex-only
+            // strings, URLs whose path is the secret, base32 seeds.
             let display_val = sanitise_to_string(&env_display_value(k, v, vars)?);
             writeln!(w, "        {}={}", sanitise_to_string(k), display_val)?;
         }
     }
     if let Some(cwd) = &e.cwd {
-        // Path::display() lossily replaces non-UTF-8 bytes
-        // with U+FFFD before expansion. The actual spawn (resolve_spec_cwd)
-        // uses to_string_lossy() too, so the preview is consistent — but the
-        // user has no way to know the rendered path is approximate. Annotate
-        // explicitly when the underlying PathBuf is not valid UTF-8.
+        // The spawn uses the same lossy path; annotate so the user knows it is approximate.
         let lossy = cwd.to_string_lossy();
         let expanded = vars.try_expand(&lossy)?;
         if cwd.to_str().is_some() {
@@ -160,11 +123,8 @@ pub fn print_exec_spec(
     Ok(())
 }
 
-/// An env value as previews show it: `${VAR}`-expanded, or redacted when
-/// the key looks sensitive *or* the expanded value itself looks like a
-/// secret (see the known false-negatives listed in [`print_exec_spec`]).
-/// Shared by the dry-run and `ops explain` so the two previews cannot
-/// disagree about what they reveal.
+/// An env value as previews show it: `${VAR}`-expanded, or redacted when the
+/// key or the expanded value looks sensitive. Shared with `ops explain`.
 ///
 /// # Errors
 ///

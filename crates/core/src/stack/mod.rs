@@ -1,10 +1,5 @@
-//! Stack detection and stack-specific defaults.
-//!
-//! A "stack" represents a language, framework, or toolchain (Rust, Node, Go, etc.).
-//! Each stack has:
-//! - Manifest files used for detection (Cargo.toml, package.json, go.mod)
-//! - Default commands (build, test, lint) loaded from embedded `.default.<stack>.ops.toml`
-//! - Default data directory location
+//! Stack detection and stack-specific defaults (manifests, default commands loaded
+//! from embedded `.default.<stack>.ops.toml`, data directory).
 
 use crate::config::{CommandSpec, Config};
 use indexmap::IndexMap;
@@ -18,17 +13,8 @@ mod metadata;
 
 /// The set of project stacks `ops` can detect and accept.
 ///
-/// The enum is the single source of truth for both the
-/// list of stacks accepted in `config.stack` overrides (`Stack::VARIANTS`,
-/// derived by `strum::VariantNames`) and the priority order used by
-/// `Stack::detect` (declaration order, iterated via `strum::EnumIter`).
-///
-/// Variant order matters: detection probes earlier variants first, so
-/// `JavaGradle` is declared before `JavaMaven` to win on mixed Gradle/Maven
-/// workspaces (see `gradle_prioritized_over_maven` test). `Vite` is declared
-/// before `Node` for the same reason: every Vite project also ships a
-/// `package.json`, so without the earlier probe Node would claim it (see
-/// `vite_prioritized_over_node` test).
+/// Declaration order is detection priority: `JavaGradle` before `JavaMaven` and
+/// `Vite` before `Node`, since the latter's manifests also appear in the former.
 #[derive(
     Debug,
     Clone,
@@ -68,25 +54,15 @@ impl Stack {
         metadata::metadata(*self).0
     }
 
-    /// This stack's default build output and dependency directories
-    /// : `target` for Rust/Maven, `node_modules`/`dist` for Node,
-    /// and so on. Generated artefacts, not source — the directories a
-    /// whole-tree scanner should skip at any depth.
+    /// This stack's generated build output and dependency directories, which a
+    /// whole-tree scanner skips at any depth.
     #[must_use]
     pub const fn build_dirs(&self) -> &'static [&'static str] {
         metadata::metadata(*self).2
     }
 
-    /// Resolve stack from config override or auto-detection.
-    ///
-    /// Shared by `CommandRunner::new()` and `extensions::resolve_stack()`.
-    ///
-    /// An unparseable `config.stack` value emits a
-    /// `tracing::warn!` event and a user-visible `ui::warn` listing accepted
-    /// stack names before falling back to filesystem detection. Without the
-    /// diagnostic the override is silently dropped and users debugging
-    /// "wrong stack detected" have no signal that their config typo was
-    /// rejected.
+    /// Resolve stack from config override or auto-detection. An unparseable
+    /// `config.stack` warns, listing accepted names, before falling back to detection.
     pub fn resolve(config_stack: Option<&str>, workspace_root: &Path) -> Option<Self> {
         if let Some(raw) = config_stack {
             if let Ok(stack) = raw.parse::<Self>() {
@@ -107,14 +83,8 @@ impl Stack {
         Self::detect(workspace_root)
     }
 
-    /// Maximum number of parent directories `detect` walks before giving up.
-    ///
-    /// Stack manifests realistically live within a few dozen levels of any
-    /// project root; capping the walk guards against pathological cwds
-    /// (thousands of components on FUSE/network mounts) and accidental
-    /// symlink loops above the cwd that could otherwise trigger an
-    /// unbounded chain of `Path::join` + `exists` syscalls per CLI
-    /// invocation.
+    /// Maximum number of parent directories `detect` walks, guarding against
+    /// pathological cwd depths and symlink loops.
     pub const MAX_DETECT_DEPTH: usize = 64;
 
     #[must_use]
@@ -123,45 +93,27 @@ impl Stack {
     }
 
     /// Embedded TOML content for this stack's default commands, or None for Generic.
-    // `&self` for consistency with the sibling `default_commands_*` methods,
-    // which cannot take `self` by value.
+    // `&self` for consistency with the sibling `default_commands_*` methods.
     #[allow(clippy::trivially_copy_pass_by_ref)]
     const fn default_commands_toml(&self) -> Option<&'static str> {
         metadata::metadata(*self).1
     }
 
-    /// The parsed default-commands map is memoized
-    /// per-process. First call eagerly parses every variant's embedded
-    /// TOML once; subsequent calls clone from the cache (`IndexMap<String,
-    /// CommandSpec>` clone is O(n) on entries, but avoids re-running the
-    /// TOML parser on every `ops <cmd>` dispatch).
-    ///
-    /// Prefer [`Self::default_commands_ref`] for
-    /// read-only callers; this owning form exists for callers that need
-    /// to move the map into a mutable target (e.g. `ops init` scaffolds
-    /// the result into a writable [`Config`]).
+    /// The parsed default-commands map, cloned from a per-process cache. Prefer
+    /// [`Self::default_commands_ref`] unless the map must be owned.
     #[must_use]
     pub fn default_commands(&self) -> IndexMap<String, CommandSpec> {
         self.default_commands_ref().clone()
     }
 
-    /// Borrowing accessor over the memoized
-    /// default-commands map. Returns a `'static` reference into the
-    /// process-wide cache so repeat calls allocate zero `CommandSpec`
-    /// contents.
-    ///
-    /// `default_commands_cache` populates an entry for every `Stack`
-    /// variant during `OnceLock` initialisation (via `Self::iter`), so the
-    /// `expect` is a documented invariant violation rather than a runtime
-    /// concern.
+    /// Borrow the memoized default-commands map from the process-wide cache.
     ///
     /// # Panics
     ///
     /// If the cache is missing an entry for `self`, which can only happen if
     /// `Self::iter` stops yielding every `Stack` variant.
-    // The cache is built from `Self::iter()`, so every `Stack` variant has an
-    // entry by construction; a miss is an unreachable invariant violation, not a
-    // runtime condition to report (docs/clippy.md layer 3).
+    // The cache is built from `Self::iter()`, so a miss is an unreachable invariant
+    // violation (docs/clippy.md layer 3).
     #[allow(clippy::expect_used)]
     #[must_use]
     pub fn default_commands_ref(&self) -> &'static IndexMap<String, CommandSpec> {
@@ -186,28 +138,15 @@ impl Stack {
     }
 }
 
-/// Build-dir names that are plausible *checked-in* source directories too
-/// (a `services/build` full of Dockerfiles), so they must never be skipped
-/// by name alone — only as discovered generated output (see
-/// [`is_generated_build_dir`]). Everything else a stack declares
-/// (`target`, `node_modules`, `.venv`, `vendor`, …) is an unambiguous
-/// cache/output name and stays in [`scan_skip_dirs`].
+/// Build-dir names that are also plausible checked-in source dirs, so they are skipped
+/// only as discovered generated output (see [`is_generated_build_dir`]).
 const GENERIC_BUILD_DIR_NAMES: &[&str] = &["build", "dist"];
 
-/// Unambiguous skip dirs — every stack's [`Stack::build_dirs`] names that
-/// are never plausible source paths, plus `.git`.
+/// Unambiguous skip dirs: every stack's [`Stack::build_dirs`] names minus the generic
+/// ones, plus `.git`, in stable order.
 ///
-/// Stable order: `.git` first, then stack declaration order, first
-/// occurrence wins on duplicates. Generic names ([`generic_build_dirs`])
-/// are excluded — they are skipped per-path as discovered generated output,
-/// never globally by name.
-///
-/// Both halves of `ops sec` consume this list — the detection
-/// walk and every Trivy invocation — so the two cannot drift apart. It is
-/// a union rather than "the detected stack's dirs" because detection
-/// itself must skip build output before it knows which stack it will find,
-/// and a monorepo legitimately carries several stacks' outputs at once
-/// (a Rust `target/` next to a JS `node_modules/`).
+/// A union because detection must skip build output before it knows the stack, and
+/// monorepos carry several stacks' outputs.
 #[must_use]
 pub fn scan_skip_dirs() -> Vec<&'static str> {
     let mut dirs: Vec<&'static str> = vec![".git"];
@@ -221,12 +160,7 @@ pub fn scan_skip_dirs() -> Vec<&'static str> {
     dirs
 }
 
-/// The build-dir names too generic to skip by name.
-///
-/// `build` and `dist` are declared as build output by Gradle, Python, Node
-/// and Vite, but they are equally plausible names for checked-in source
-/// directories. They are skipped only where they are generated output —
-/// see [`is_generated_build_dir`].
+/// The build-dir names too generic to skip by name (see [`is_generated_build_dir`]).
 #[must_use]
 pub fn generic_build_dirs() -> Vec<&'static str> {
     let mut dirs: Vec<&'static str> = Vec::new();
@@ -240,18 +174,11 @@ pub fn generic_build_dirs() -> Vec<&'static str> {
     dirs
 }
 
-/// Whether `parent/dir_name` is generated build output rather than a
-/// checked-in source directory.
+/// Whether `parent/dir_name` is generated build output: some stack declaring
+/// `dir_name` has a manifest directly in `parent`.
 ///
-/// Some stack that declares `dir_name` among its build dirs has a manifest
-/// file directly in `parent` (a `build/` beside `build.gradle.kts`, a
-/// `dist/` beside `package.json`).
-///
-/// Adjacency, not ancestry: a Gradle subproject's `build/` sits beside its
-/// own `build.gradle`, so the immediate parent is the right probe — and an
-/// ancestor-wide check would skip a checked-in `services/build` merely
-/// because the repo root happens to have a Gradle build, which is exactly
-/// the false exclusion this predicate exists to prevent.
+/// Adjacency, not ancestry, so a checked-in `services/build` is not skipped just
+/// because the root has a Gradle build.
 #[must_use]
 pub fn is_generated_build_dir(parent: &Path, dir_name: &str) -> bool {
     let mut manifests: Vec<&'static str> = Vec::new();
@@ -269,18 +196,9 @@ pub fn is_generated_build_dir(parent: &Path, dir_name: &str) -> bool {
     entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| manifests.contains(&n)))
 }
 
-/// Parse an embedded `.default.<stack>.ops.toml` payload, falling back to an
-/// empty `IndexMap` on parse failure.
-///
-/// The embedded TOML is validated by
-/// `tests::all_embedded_default_tomls_parse`; reaching the failure branch
-/// at runtime means the CI gate was bypassed and the next `ops init` would
-/// otherwise scaffold an empty command section with no operator-visible
-/// signal. Emit both a structured `tracing::warn` (for logs / debugging) and
-/// a `crate::ui::warn` so the user sees the failure on stderr regardless of
-/// `OPS_LOG_LEVEL`. The `ui_writer` parameter is the test seam: production
-/// routes through stderr, tests pass a `Vec<u8>` and assert the captured
-/// output.
+/// Parse an embedded `.default.<stack>.ops.toml` payload, falling back to an empty map
+/// with a `tracing` and a `ui` warning so a bypassed CI gate is still visible.
+/// `ui_writer` is the test seam.
 fn parse_default_commands<W: std::io::Write>(
     stack: Stack,
     toml: &str,
@@ -335,9 +253,7 @@ mod tests {
         assert!("unknown".parse::<Stack>().is_err());
     }
 
-    /// Tracing fields for stack-detection paths flow
-    /// through the `?` formatter so an attacker-controlled CWD ancestor
-    /// path containing newlines or ANSI escapes cannot forge log records.
+    /// An attacker-controlled cwd path with newlines or ANSI escapes cannot forge log records.
     #[test]
     fn stack_detection_path_debug_escapes_control_characters() {
         let p = Path::new("a\nb\u{1b}[31mc/Cargo.toml");
@@ -347,22 +263,8 @@ mod tests {
         assert!(rendered.contains("\\n"));
     }
 
-    /// a per-entry `read_dir` error during the
-    /// extension-based detection (e.g. Terraform `*.tf` walk) must leave a
-    /// `tracing::debug` breadcrumb rather than silently falling through to
-    /// the next stack. Mirrors the `manifest_present` policy and the
-    /// the rest of the sweep. Tests the debug-level emission via the
-    /// in-process fmt subscriber pattern already used by
-    /// `resolve_unknown_config_override_emits_tracing_warning`.
-    /// The chmod-0o000 mechanism this test uses to
-    /// provoke a per-entry IO error only fires for non-root callers; root's
-    /// DAC bypass means the locked dir is readable, no error is emitted,
-    /// and the assertion `detected == Some(Stack::Terraform)` would pass
-    /// for the wrong reason (it reduces to "Terraform detection still
-    /// works at all"). Skipping under root keeps the breadcrumb-emission
-    /// contract pinned to a meaningful fs configuration. DO NOT strip this
-    /// guard without first replacing chmod with a deterministic error
-    /// source (e.g. injected `read_dir` failure via a trait seam).
+    /// A per-entry `read_dir` error during extension-based detection leaves a debug
+    /// breadcrumb. Skipped under root, whose DAC bypass makes chmod 0o000 provoke nothing.
     #[cfg(unix)]
     #[test]
     fn extension_walk_per_entry_error_logs_debug_breadcrumb() {
@@ -372,15 +274,8 @@ mod tests {
             return;
         }
 
-        // Drop a `.tf` file inside a 0o000 dir: read_dir on the *parent*
-        // succeeds and yields the dir entry, but stat-ing it (or any deeper
-        // operation triggered by readdir on some platforms) may surface as
-        // a per-entry IO error. The contract under test is: even if this
-        // particular fs configuration does not synthesize a per-entry
-        // error, the function must not panic and must still resolve other
-        // entries normally. The new explicit `match` arm is exercised
-        // structurally by the source change; this test pins the behavioral
-        // contract that detection remains monotonic.
+        // A `.tf` inside a 0o000 dir may or may not yield a per-entry error; either way
+        // detection must not panic and must still resolve the other entries.
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("main.tf"), "").expect("write tf");
         let locked = dir.path().join("locked");
@@ -392,7 +287,6 @@ mod tests {
         let (_log, detected) =
             crate::test_utils::capture_tracing(tracing::Level::DEBUG, || Stack::detect(dir.path()));
 
-        // Restore permissions for tempdir cleanup.
         let mut restore = std::fs::metadata(&locked).unwrap().permissions();
         restore.set_mode(0o755);
         std::fs::set_permissions(&locked, restore).unwrap();
@@ -404,18 +298,8 @@ mod tests {
         );
     }
 
-    /// The `read_dir` call itself — where the most likely
-    /// error lands, EACCES on an unreadable directory — used to be dropped by
-    /// an `if let Ok(..)` with no else arm, two lines above a comment
-    /// asserting the opposite policy. Terraform is the only stack using
-    /// extension-based detection, so the silent failure made an unreadable
-    /// directory report "no manifest" and the user got `Generic` with zero
-    /// signal at any log level.
-    ///
-    /// Chmod 0o000 does not deny root, whose DAC bypass
-    /// would make `read_dir` succeed and the breadcrumb never fire — the
-    /// assertion would then fail for an environmental reason. Skip under
-    /// root, as the sibling test above does.
+    /// An unreadable directory (EACCES on `read_dir` itself) must leave a breadcrumb, not
+    /// silently report "no manifest". Skipped under root, as above.
     #[cfg(unix)]
     #[test]
     fn extension_walk_read_dir_error_logs_debug_breadcrumb() {
@@ -448,7 +332,6 @@ mod tests {
     #[test]
     fn resolve_config_override_wins_over_detect() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Filesystem would detect Rust, but config override picks Node.
         std::fs::write(dir.path().join("Cargo.toml"), "").expect("write");
         let resolved = Stack::resolve(Some("node"), dir.path());
         assert_eq!(resolved, Some(Stack::Node));
@@ -462,10 +345,6 @@ mod tests {
         assert_eq!(resolved, Some(Stack::Rust));
     }
 
-    /// a typo in `config.stack` must surface a tracing
-    /// warning rather than silently fall through to detection. Captures the
-    /// tracing fmt output in-process and asserts the offending value plus the
-    /// list of accepted names appears.
     #[test]
     fn resolve_unknown_config_override_emits_tracing_warning() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -483,7 +362,6 @@ mod tests {
         );
     }
 
-    /// Companion to the typo case: an accepted value must not emit a warning.
     #[test]
     fn resolve_known_config_override_silent() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -504,7 +382,6 @@ mod tests {
     #[test]
     fn resolve_generic_override_returns_generic() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Even with a Rust manifest, explicit "generic" override takes precedence.
         std::fs::write(dir.path().join("Cargo.toml"), "").expect("write");
         let resolved = Stack::resolve(Some("generic"), dir.path());
         assert_eq!(resolved, Some(Stack::Generic));
@@ -524,10 +401,7 @@ mod tests {
         assert!(cmds.contains_key("verify"));
     }
 
-    /// The 7-command stack contract (fmt/lint/build/test/clean/verify/qa):
-    /// every concrete stack ships an active `clean` — the native tool where
-    /// one exists (`cargo clean`, `./mvnw clean`, …) and a targeted `rm`
-    /// otherwise.
+    /// Every concrete stack ships an active `clean`.
     #[test]
     fn every_non_generic_stack_ships_clean() {
         for stack in Stack::iter() {
@@ -541,9 +415,7 @@ mod tests {
         }
     }
 
-    /// `clean` must not delete `.terraform.lock.hcl`: the lock file is
-    /// normally committed and shared by the team, so removing it forces a
-    /// re-lock against potentially newer provider hashes.
+    /// `.terraform.lock.hcl` is normally committed; removing it forces a re-lock.
     #[test]
     fn terraform_clean_preserves_lock_file() {
         let cmds = Stack::Terraform.default_commands_ref();
@@ -594,9 +466,6 @@ mod tests {
         assert_eq!(Stack::detect(dir.path()), Some(Stack::Vite));
     }
 
-    /// A Vite project always also ships a `package.json`; `Vite` is declared
-    /// before `Node` so the more specific stack wins (mirrors the
-    /// `gradle_prioritized_over_maven` precedent).
     #[test]
     fn vite_prioritized_over_node() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -605,7 +474,6 @@ mod tests {
         assert_eq!(Stack::detect(dir.path()), Some(Stack::Vite));
     }
 
-    /// A `package.json` with no Vite config must still resolve to `Node`.
     #[test]
     fn detect_finds_node_without_vite_config() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -656,16 +524,13 @@ mod tests {
 
     #[test]
     fn detect_caps_walk_at_max_depth() {
-        // ERR-1 / TASK-0529: pathological cwd depths must terminate. We
-        // build a deep tree with no manifests and ensure detect bails out
-        // after MAX_DETECT_DEPTH instead of walking to /.
+        // Pathological depths must stop at MAX_DETECT_DEPTH instead of walking to /.
         let dir = tempfile::tempdir().expect("tempdir");
         let mut deep = dir.path().to_path_buf();
         for i in 0..(Stack::MAX_DETECT_DEPTH + 4) {
             deep = deep.join(format!("d{i}"));
         }
         std::fs::create_dir_all(&deep).expect("create_dir_all");
-        // No manifest exists in any ancestor inside the tempdir.
         assert_eq!(Stack::detect(&deep), None);
     }
 
@@ -678,24 +543,19 @@ mod tests {
         assert_eq!(Stack::detect(&subdir), Some(Stack::Rust));
     }
 
-    /// Detection through a symlinked cwd must resolve
-    /// to the same Stack as the canonical path. Without canonicalization
-    /// the lexical `..` walk would yield ancestors outside the canonical
-    /// workspace and pick up an unrelated parent project's manifest.
+    /// Without canonicalization the lexical `..` walk could pick up an unrelated parent
+    /// project's manifest.
     #[cfg(unix)]
     #[test]
     fn detect_resolves_symlinked_cwd_to_same_stack() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Real workspace: <dir>/real/Cargo.toml + <dir>/real/src/
         let real_root = dir.path().join("real");
         std::fs::create_dir_all(real_root.join("src")).expect("mkdir real/src");
         std::fs::write(real_root.join("Cargo.toml"), "").expect("write Cargo.toml");
 
-        // Symlink: <dir>/alias -> <dir>/real
         let alias_root = dir.path().join("alias");
         std::os::unix::fs::symlink(&real_root, &alias_root).expect("symlink");
 
-        // Detection through the alias must find the Rust workspace.
         let canonical = Stack::detect(&real_root.join("src"));
         let via_alias = Stack::detect(&alias_root.join("src"));
         assert_eq!(canonical, Some(Stack::Rust));
@@ -726,7 +586,6 @@ mod tests {
         assert_eq!(Stack::detect(dir.path()), Some(Stack::Node));
     }
 
-    // DUP-011 regression: detect must check all manifest_files()
     #[test]
     fn detect_finds_requirements_txt() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -770,10 +629,7 @@ mod tests {
         assert_eq!(Stack::detect(dir.path()), Some(Stack::JavaGradle));
     }
 
-    /// Regression: every embedded `.default.<stack>.ops.toml` must
-    /// parse cleanly. `Stack::default_commands` panics if it does not, and
-    /// that panic is reachable from production via `ops init`, so this test
-    /// guards against regressions in the checked-in TOML files.
+    /// `ops init` reaches `Stack::default_commands`, which panics on a broken embedded TOML.
     #[test]
     fn all_embedded_default_tomls_parse() {
         for stack in [
@@ -844,13 +700,7 @@ mod tests {
         }
     }
 
-    /// Compile-and-lint commands must cover tests, benches and examples.
-    ///
-    /// Without `--all-targets` cargo only builds the default targets (lib and
-    /// bins), so test code is never type-checked or linted and lint escapes ship
-    /// unnoticed. Their `help` strings already claim "all targets"; this makes
-    /// the args match. It also aligns with the Go stack, whose `./...` spans
-    /// test files already.
+    /// Without `--all-targets` cargo never type-checks or lints tests, benches or examples.
     #[test]
     fn rust_compile_commands_cover_all_targets() {
         for name in ["check", "clippy", "build"] {
@@ -862,11 +712,7 @@ mod tests {
         }
     }
 
-    /// `--all-targets` must NOT reach `cargo test`.
-    ///
-    /// For `cargo test` the flag *disables* doctests — "Test all targets (does
-    /// not include doctests)" per `cargo test --help` — so adding it for
-    /// symmetry with the compile commands would silently drop doctest coverage.
+    /// For `cargo test`, `--all-targets` disables doctests.
     #[test]
     fn rust_test_commands_omit_all_targets_to_keep_doctests() {
         for name in ["test", "test-ignored"] {
@@ -878,12 +724,8 @@ mod tests {
         }
     }
 
-    /// For cargo's build-system subcommands `--all` is a deprecated alias for
-    /// `--workspace` (`cargo build --help`).
-    ///
-    /// `fmt` is deliberately excluded: `cargo fmt --all` is rustfmt's own flag
-    /// ("Format all packages, and also their local path-based dependencies"),
-    /// not the deprecated cargo alias, and rustfmt offers no `--workspace`.
+    /// `--all` is a deprecated alias of `--workspace` for cargo's build subcommands;
+    /// `cargo fmt --all` is rustfmt's own flag and has no `--workspace`, so it is exempt.
     #[test]
     fn rust_uses_workspace_not_deprecated_all() {
         for name in ["check", "clippy", "build", "test", "test-ignored"] {
@@ -895,14 +737,8 @@ mod tests {
         }
     }
 
-    /// `verify` must finish every step that rewrites files before anything
-    /// reads them.
-    ///
-    /// `fmt`, `trailing-whitespace` and `end-of-file-fixer` rewrite files the
-    /// checks read. In a parallel plan that holds only if each rewriter is
-    /// exclusive (a stage of its own) and listed before every reader. `fmt`'s
-    /// flag lives in the stack TOML and is checked here; the text fixers are
-    /// exclusive in their own definitions (tested next to them).
+    /// `verify` must finish every step that rewrites files before anything reads them:
+    /// each rewriter exclusive and listed first. Text fixers are tested in their own definitions.
     #[test]
     fn rust_verify_fix_runs_rewriters_alone_before_readers() {
         let cmds = Stack::Rust.default_commands_ref();
@@ -941,10 +777,8 @@ mod tests {
         );
     }
 
-    /// Stack defaults are not validated at load like `.ops.toml` commands, so
-    /// pin that each one would pass: a control character in a default (a
-    /// multi-line `sh -c` script, say) would otherwise break only a user who
-    /// clones or overrides it.
+    /// Stack defaults skip load-time validation, so a control character in one would only
+    /// break a user who clones or overrides it.
     #[test]
     fn every_stack_default_exec_command_validates() {
         for stack in Stack::iter() {
@@ -957,13 +791,11 @@ mod tests {
         }
     }
 
-    /// Every stack's `verify` only checks, and `verify-fix` is its rewriting
-    /// form: no step of `verify` may rewrite the files it gates.
+    /// No step of `verify` may rewrite the files it gates; `verify-fix` is the rewriting form.
     #[test]
     fn every_stack_verify_names_no_rewriter() {
         const REWRITERS: [&str; 5] =
             ["fmt", "trailing-whitespace", "end-of-file-fixer", "ruff-fix", "black-fmt"];
-        // Generic ships no default commands.
         for stack in Stack::iter().filter(|s| *s != Stack::Generic) {
             let cmds = stack.default_commands_ref();
             let Some(CommandSpec::Composite(verify)) = cmds.get("verify") else {
@@ -982,9 +814,8 @@ mod tests {
         }
     }
 
-    /// `verify` is `verify-fix` with every rewriter swapped for its check
-    /// twin — the same gates, none of which writes — and still answers to
-    /// `verify-check`, its name before it became the default.
+    /// `verify` is `verify-fix` with each rewriter swapped for its check twin, and still
+    /// answers to `verify-check`.
     #[test]
     fn rust_verify_is_verify_fix_without_rewriters() {
         let cmds = Stack::Rust.default_commands_ref();
@@ -1029,16 +860,8 @@ mod tests {
         assert!(cmds.contains_key("lint"), "python must define `lint` composite");
     }
 
-    /// Collect every composite reachable from `root` that carries
-    /// `parallel = true`, following the composite tree transitively.
-    ///
-    /// Children that do not resolve inside the stack's own map are builtins
-    /// (`trailing-whitespace`, `check-json`, …) registered by the runner. Those
-    /// are always `CommandSpec::Exec` leaves (see `runner/src/command/builtins.rs`),
-    /// so skipping them cannot hide a parallel composite.
-    ///
-    /// `seen` guards against the diamond/cycle shapes that `expand_inner`
-    /// tolerates, so a malformed default cannot hang the test suite.
+    /// Collect every `parallel = true` composite reachable from `root`. Children outside
+    /// the stack's map are runner builtins, always exec leaves; `seen` guards against cycles.
     fn parallel_descendants(
         cmds: &IndexMap<String, CommandSpec>,
         root: &str,
@@ -1059,13 +882,8 @@ mod tests {
         }
     }
 
-    /// a stack default declaring `parallel = false` must not have any
-    /// parallel descendant, at any depth.
-    ///
-    /// The plan's root schedules the whole flattened plan, so a nested
-    /// `parallel = true` under a sequential root silently runs sequentially:
-    /// the flag would claim a concurrency the default never gets. Asserted for
-    /// every stack so a default cannot ship a flag that misleads.
+    /// A nested `parallel = true` under a sequential root silently runs sequentially, so
+    /// the flag would mislead.
     #[test]
     fn sequential_composites_have_no_parallel_descendant_in_any_stack() {
         for stack in Stack::iter() {
@@ -1090,10 +908,7 @@ mod tests {
         }
     }
 
-    /// `fmt` promises "Run ruff --fix then black" in its help text.
-    /// Both rewrite the same `.py` files, so the ordering must hold at runtime,
-    /// which requires every ancestor scheduling it to be sequential too —
-    /// covered by `sequential_composites_have_no_parallel_descendant_in_any_stack`.
+    /// ruff and black rewrite the same `.py` files, so `fmt` must stay sequential.
     #[test]
     fn python_fmt_runs_ruff_fix_strictly_before_black() {
         let cmds = Stack::Python.default_commands_ref();
@@ -1117,10 +932,8 @@ mod tests {
         );
     }
 
-    /// `verify` schedules the formatters (`fmt`), the checkers
-    /// (`lint`) and the type checker (`type`) over one source tree. If any of
-    /// them can overlap, `black` rewrites files while `black --check` and
-    /// `pyright` read them.
+    /// Formatters, checkers and the type checker share one source tree, so `verify` must
+    /// not let them overlap.
     #[test]
     fn python_verify_fix_is_sequential_so_formatters_cannot_race_checkers() {
         let cmds = Stack::Python.default_commands_ref();
@@ -1154,12 +967,7 @@ mod tests {
         }
     }
 
-    /// Two back-to-back calls must return equal-content
-    /// maps, exercising the OnceLock-cached parse path on the second call.
-    /// Repeat `detect` calls with the same start
-    /// path must not re-issue `std::fs::canonicalize`. Asserted via the
-    /// `canonicalize_cache_contains` test seam: the cache is empty for the
-    /// (unique tempdir) start before the first call, populated after.
+    /// Repeat `detect` calls must not re-issue `std::fs::canonicalize`.
     #[test]
     fn detect_canonicalize_memoized_per_start_path() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1194,9 +1002,6 @@ mod tests {
         }
     }
 
-    /// `default_commands_ref` must hand out a stable
-    /// pointer into the process-wide cache so read-only callers do not
-    /// deep-clone the `IndexMap`/`CommandSpec` payload on every dispatch.
     #[test]
     fn default_commands_ref_returns_identical_pointer_across_calls() {
         let a: *const IndexMap<String, CommandSpec> = Stack::Rust.default_commands_ref();
@@ -1204,10 +1009,6 @@ mod tests {
         assert_eq!(a, b, "cached default_commands_ref must not reallocate");
     }
 
-    /// When the embedded TOML fails to parse, the
-    /// helper must emit a `ui::warn` message that names the stack and the
-    /// parser error. Test exercises the `ui_writer` seam with a synthetic
-    /// broken TOML payload.
     #[test]
     fn parse_default_commands_emits_ui_warn_on_parse_failure() {
         let mut buf: Vec<u8> = Vec::new();
@@ -1240,8 +1041,6 @@ mod tests {
         }
     }
 
-    /// Every stack declares its default build/dependency
-    /// directories — the generated artefacts a whole-tree scan skips.
     #[test]
     fn stacks_declare_their_build_dirs() {
         assert_eq!(Stack::Rust.build_dirs(), ["target"]);
@@ -1252,8 +1051,7 @@ mod tests {
         assert_eq!(Stack::Python.build_dirs(), [".venv", "venv", "__pycache__", "build", "dist"]);
         assert_eq!(Stack::Go.build_dirs(), ["vendor"]);
         assert_eq!(Stack::Terraform.build_dirs(), [".terraform"]);
-        // Ansible's collection/role caches default to $HOME/.ansible, not
-        // the repo, so it declares nothing in-tree.
+        // Ansible's caches default to $HOME/.ansible, nothing in-tree.
         assert!(
             Stack::Ansible.build_dirs().is_empty(),
             "expected empty: {:?}",
@@ -1261,9 +1059,6 @@ mod tests {
         );
     }
 
-    /// The shared scan-skip list is every stack's build dirs
-    /// plus `.git`, deduplicated, in a stable order — minus the generic
-    /// names, which are skipped per-path as discovered generated output.
     #[test]
     fn scan_skip_dirs_is_the_deduped_union_plus_git() {
         let dirs = scan_skip_dirs();
@@ -1291,15 +1086,10 @@ mod tests {
             assert!(seen.insert(*dir), "duplicate {dir} in {dirs:?}");
         }
 
-        // The generic half of the split: exactly the ambiguous names, in
-        // stack declaration order (Vite/Node's `dist` before Python's
-        // `build`).
         let generic = generic_build_dirs();
         assert_eq!(generic, vec!["dist", "build"], "generic set is stable");
     }
 
-    /// A `build/` beside a Gradle or Python manifest is generated output;
-    /// the same name with no declaring manifest beside it is not.
     #[test]
     fn is_generated_build_dir_requires_a_declaring_manifest_in_the_parent() {
         let dir = tempfile::tempdir().unwrap();
@@ -1324,14 +1114,12 @@ mod tests {
             "services/build with no manifest beside it is checked-in source"
         );
 
-        // `package.json` declares `dist` (Node/Vite) but not `build`, so a
-        // bare JS project's `build/` is not generated output by adjacency.
+        // `package.json` declares `dist` but not `build`.
         let node = tempfile::tempdir().unwrap();
         std::fs::write(node.path().join("package.json"), "").unwrap();
         assert!(is_generated_build_dir(node.path(), "dist"));
         assert!(!is_generated_build_dir(node.path(), "build"));
 
-        // A name no stack declares as a build dir is never generated output.
         assert!(!is_generated_build_dir(dir.path(), "src"));
     }
 }

@@ -1,8 +1,4 @@
 //! Pure type definitions for Cargo.toml parsing.
-//!
-//! This module provides strongly-typed structures that map directly to Cargo.toml sections.
-//! All types derive `Deserialize` for parsing and implement `Clone` for caching.
-//! Workspace inheritance resolution lives in [`crate::inheritance`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,16 +7,12 @@ use std::collections::BTreeMap;
 #[derive(Debug, thiserror::Error)]
 #[error("failed to parse Cargo.toml")]
 pub struct ParseError(
-    /// The underlying `toml` deserialization error, carrying the exact
-    /// position and reason the manifest was rejected.
+    /// The underlying `toml` deserialization error.
     #[from]
     toml::de::Error,
 );
 
 /// Root Cargo.toml structure.
-///
-/// Represents the complete manifest with all sections. Use [`CargoToml::parse`]
-/// to parse from TOML source, or access via the `cargo_toml` data provider.
 ///
 /// # Example
 ///
@@ -48,19 +40,11 @@ pub struct CargoToml {
 
     /// Dev dependencies from `[dev-dependencies]`.
     ///
-    /// `rename`, not `alias`, so the *serialised* key is `dev-dependencies`
-    /// too — the spelling Cargo uses and the one
-    /// `CargoTomlProvider::schema` publishes. With `alias` the JSON emitted
-    /// by `DataProvider::provide` would carry the Rust name, so a consumer
-    /// reading the documented key would silently get nothing. The
-    /// `snake_case` spelling stays accepted on the read side via `alias`.
+    /// `rename`, not `alias`, so the serialised JSON key matches Cargo and the provider schema.
     #[serde(default, rename = "dev-dependencies", alias = "dev_dependencies")]
     pub dev_dependencies: BTreeMap<String, DepSpec>,
 
     /// Build dependencies from `[build-dependencies]`.
-    ///
-    /// See [`CargoToml::dev_dependencies`] for why this is `rename` rather
-    /// than `alias`.
     #[serde(default, rename = "build-dependencies", alias = "build_dependencies")]
     pub build_dependencies: BTreeMap<String, DepSpec>,
 
@@ -179,22 +163,8 @@ pub struct Package {
 
 /// A field that can be inherited from workspace.
 ///
-/// # Absence is a state, not a sentinel
-///
-/// The `Default` for this type is [`InheritableField::Absent`], **not**
-/// `Value(T::default())`. Every `#[serde(default)]` field on [`Package`]
-/// therefore parses to `Absent` when the key is missing, which keeps
-/// "the manifest omitted `version`" distinguishable from `version = ""`.
-/// The distinction is load-bearing: an empty-string default would make
-/// `as_str()` return `Some("")` for every unset string field, which is
-/// truthy in an `Option`-based fallback chain, so consumers resolving
-/// `[package]` first and `[workspace.package]` second (notably
-/// `extensions-rust/about`'s identity resolver) would never reach the
-/// workspace fallback for a field the member omitted entirely — they
-/// would report an empty value instead of the inherited one.
-///
-/// `Absent` serialises as `null` and deserialises back from it, so the
-/// provider's JSON round-trip preserves the distinction.
+/// Defaults to [`InheritableField::Absent`], not `Value(T::default())`, so an omitted key
+/// stays distinct from `""` and `[workspace.package]` fallbacks still apply.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(untagged)]
 pub enum InheritableField<T> {
@@ -202,10 +172,8 @@ pub enum InheritableField<T> {
     Value(T),
     /// Inherited from workspace: `field = { workspace = true }`
     Inherited { workspace: bool },
-    /// The key is not present in the manifest at all.
-    ///
-    /// Declared last so untagged deserialisation only falls back to it once
-    /// `Value` and `Inherited` have both been ruled out.
+    /// The key is not present in the manifest. Declared last so untagged
+    /// deserialisation falls back to it only after `Value` and `Inherited`.
     #[default]
     Absent,
 }
@@ -221,9 +189,6 @@ impl<T> InheritableField<T> {
     }
 
     /// Returns `true` when the manifest did not declare this field at all.
-    ///
-    /// Distinct from a declared-but-empty value (`version = ""`) and from an
-    /// unresolved `{ workspace = true }` reference.
     #[must_use]
     pub const fn is_absent(&self) -> bool {
         matches!(self, Self::Absent)
@@ -231,10 +196,7 @@ impl<T> InheritableField<T> {
 }
 
 impl InheritableField<String> {
-    /// Returns the string value as &str if present.
-    ///
-    /// `None` covers both "inherited but unresolved" and "absent"; use
-    /// [`InheritableField::is_absent`] to tell them apart.
+    /// Returns the string value; `None` for both unresolved-inherited and absent.
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         self.value().map(std::string::String::as_str)
@@ -277,20 +239,8 @@ pub enum PublishSpec {
 }
 
 impl PublishSpec {
-    /// Returns `Some(true)` if publishing is allowed (to any registry),
-    /// `Some(false)` if publishing is explicitly disabled, and `None` for
-    /// unresolved [`PublishSpec::Inherited`] values.
-    ///
-    /// `None` is returned for **any** `Inherited` variant, regardless of
-    /// the inner `workspace` flag: both `workspace = true` (actual
-    /// inheritance request) and `workspace = false` (no-op declaration
-    /// that Cargo rejects) map to `None`. Callers should resolve
-    /// workspace inheritance before querying publishability, or treat
-    /// `None` as "do not publish" — gating `cargo publish` on the
-    /// unresolved shape without handling `None` would silently flip the
-    /// safe default. The [`PublishSpec::None`] variant — *no* `publish`
-    /// field at all — maps to `Some(true)` because that is Cargo's
-    /// documented default and requires no resolution.
+    /// Returns whether publishing is allowed, or `None` for an unresolved
+    /// [`PublishSpec::Inherited`]; treat `None` as "do not publish".
     #[must_use]
     pub const fn is_publishable(&self) -> Option<bool> {
         match self {
@@ -384,13 +334,6 @@ pub struct WorkspacePackage {
 }
 
 /// Dependency specification from `[dependencies]`, `[dev-dependencies]`, etc.
-///
-/// Handles all dependency forms:
-/// - Simple: `serde = "1.0"`
-/// - Table: `serde = { version = "1.0", features = ["derive"] }`
-/// - Path: `my-crate = { path = "../my-crate" }`
-/// - Git: `my-crate = { git = "https://...", branch = "main" }`
-/// - Workspace: `my-crate = { workspace = true }`
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum DepSpec {
@@ -495,12 +438,8 @@ pub struct DetailedDepSpec {
     #[serde(default)]
     pub optional: bool,
 
-    /// Whether default features are enabled: `None` when the manifest does
-    /// not write `default-features`, which cargo treats as `true`.
-    ///
-    /// Kept as an `Option` because workspace inheritance needs to tell "not
-    /// written" from an explicit `true` (see the inheritance resolver);
-    /// [`DepSpec::uses_default_features`] applies the `true` default.
+    /// Whether default features are enabled; `None` when not written (cargo's `true`),
+    /// kept distinct so workspace inheritance can tell it from an explicit `true`.
     #[serde(default, rename = "default-features", alias = "default_features")]
     pub default_features: Option<bool>,
 

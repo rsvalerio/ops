@@ -1,16 +1,11 @@
 //! Error-block rendering: SGR wrapping rules around the rail/top/mid/bottom
 //! glyphs, gutter geometry, and width invariance under unknown color specs.
-//!
-//! These tests drive the shipped renderer through its injected colour
-//! gate, so the properties they pin hold on the code that ships — not on a
-//! local copy of `render_error_block` that could drift from it.
 
 use super::*;
 use crate::render::render_error_block_gated;
 use crate::style::visible_width;
 use ops_core::config::theme_types::ErrorBlockChars;
 
-/// Icon column width of the theme the assertions are written against.
 fn icon_column_width() -> usize {
     ConfigurableTheme::new(ThemeConfig::compact()).icon_column_width()
 }
@@ -61,9 +56,7 @@ fn error_block_unknown_color_does_not_change_display_width() {
     }
 }
 
-/// The railless gutter is `icon_column_width + 3`
-/// spaces, not the four spaces the old copy hardcoded — so a theme with wider
-/// icons is covered by the same assertion.
+/// The railless gutter is `icon_column_width + 3` spaces.
 #[test]
 fn error_block_gutter_width_tracks_icon_column_width() {
     let chars = ErrorBlockChars { rail: String::new(), ..boxed_chars("red") };
@@ -76,9 +69,6 @@ fn error_block_gutter_width_tracks_icon_column_width() {
     }
 }
 
-/// The `stderr_tail` branch — the header line plus
-/// one line per captured entry — is part of the shipped renderer, and no
-/// colour test reached it while the suite asserted against a three-line copy.
 #[test]
 fn error_block_stderr_tail_branch_is_colored_and_indented() {
     let detail = ErrorDetail::new(
@@ -102,7 +92,6 @@ fn error_block_stderr_tail_branch_is_colored_and_indented() {
     }
     assert!(crate::style::strip_ansi(&lines[4]).ends_with("   kaboom"), "{:?}", lines[4]);
 
-    // With the gate off the same lines carry no SGR at all.
     let plain = render_error_block_gated(&detail, icon_column_width(), &chars, 0, false);
     for line in &plain {
         assert!(!line.contains('\x1b'), "gate off must be plain: {line}");

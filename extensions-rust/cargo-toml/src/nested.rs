@@ -1,20 +1,7 @@
 //! Discovery of the cargo workspaces nested inside a project.
 //!
-//! Cargo has no command that lists every workspace in a repository —
-//! `cargo metadata` only sees the one the current directory belongs to — but
-//! the manifests say enough. A `Cargo.toml` below the root is a workspace of
-//! its own when it declares a `[workspace]` table (cargo-fuzz's
-//! `fuzz/Cargo.toml` carries `[workspace] members = ["."]` for exactly this
-//! reason), or when it is a package that the nearest enclosing workspace —
-//! a nested one, else the root — names in its `[workspace].exclude`: cargo
-//! then treats it as a standalone root. Any other nested manifest is a member
-//! of an enclosing workspace or a fixture, not a workspace.
-//!
-//! The walk honours `.gitignore` and skips hidden directories, `target/`
-//! and `vendor/`, never follows symlinks, and stops at [`MAX_DEPTH`]. It runs
-//! from `ops init` and `ops init --rust --check` only, never on ordinary
-//! command dispatch: the resolved plan follows `[cargo] workspaces` in
-//! `.ops.toml`, not whatever directories exist today.
+//! A `Cargo.toml` below the root is a workspace when it declares `[workspace]`, or when
+//! it is a package its nearest enclosing workspace lists in `[workspace].exclude`.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +11,6 @@ use ops_core::text::read_capped_to_string;
 /// Deepest directory level searched for a nested `Cargo.toml`.
 pub const MAX_DEPTH: usize = 8;
 
-/// Directory names never descended into: build output and vendored crates.
 const SKIP_DIRS: &[&str] = &["target", "vendor"];
 
 /// A cargo workspace below the project root.
@@ -41,8 +27,7 @@ pub struct NestedWorkspace {
 }
 
 impl NestedWorkspace {
-    /// Why it counts as a workspace, for `ops init` comments and drift
-    /// messages.
+    /// Why it counts as a workspace, for `ops init` comments and drift messages.
     #[must_use]
     pub fn reason(&self) -> String {
         let excluded = self.excluded_from.as_deref().map(|from| match from {
@@ -58,7 +43,6 @@ impl NestedWorkspace {
     }
 }
 
-/// One nested manifest as the walk read it.
 struct Manifest {
     dir: String,
     own_workspace: bool,
@@ -66,8 +50,7 @@ struct Manifest {
     exclude: Vec<String>,
 }
 
-/// Normalize a manifest-relative directory for comparison: no leading `./`
-/// and no trailing `/`.
+/// Normalize a directory for comparison: no leading `./` and no trailing `/`.
 #[must_use]
 pub fn normalize_dir(dir: &str) -> &str {
     let mut dir = dir;
@@ -105,10 +88,6 @@ fn table_of(path: &Path) -> Option<toml::Table> {
 }
 
 /// The cargo workspaces below `root`, sorted by directory.
-///
-/// A root without a parseable `Cargo.toml` has no `exclude` list, so only
-/// manifests declaring `[workspace]` themselves are found. Unreadable or
-/// unparseable nested manifests are skipped.
 #[must_use]
 pub fn nested_workspaces(root: &Path) -> Vec<NestedWorkspace> {
     let root_exclude = table_of(&root.join("Cargo.toml")).map_or_default(|t| exclude_of(&t));
@@ -176,7 +155,6 @@ pub fn nested_workspaces(root: &Path) -> Vec<NestedWorkspace> {
     found
 }
 
-/// A manifest's `[workspace].exclude` entries.
 fn exclude_of(table: &toml::Table) -> Vec<String> {
     table
         .get("workspace")
@@ -237,8 +215,6 @@ mod tests {
         );
     }
 
-    /// A member of an excluded nested workspace belongs to that workspace,
-    /// not to a workspace of its own.
     #[test]
     fn members_of_a_nested_workspace_are_not_workspaces() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
@@ -256,7 +232,6 @@ mod tests {
         );
     }
 
-    /// A package the nested workspace itself excludes is a standalone root.
     #[test]
     fn a_package_a_nested_workspace_excludes_is_a_workspace() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");

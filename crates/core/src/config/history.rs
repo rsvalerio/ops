@@ -1,31 +1,15 @@
 //! The release each `.ops.toml` field arrived in, and the check built on it.
 //!
-//! CI installs the `ops` a project pins while a developer often runs a newer
-//! one, so a field newer than the pin passes every local gate and fails every
-//! `ops` step in CI. [`HISTORY`] records when each field became loadable, so
-//! `ops config check` can name what an older `ops` would reject without
-//! installing it.
+//! CI installs the pinned `ops` while developers often run a newer one, so
+//! [`HISTORY`] lets `ops config check` name what an older `ops` would reject.
+//! It reads the raw files: the loaded config merges defaults and clones.
 //!
-//! The check reads the raw `.ops.toml` and `.ops.d/*.toml`, not the loaded
-//! [`super::Config`]: the load merges in defaults and materializes every
-//! `clone`, which erases what the project itself wrote.
+//! **Adding a config field means adding it to [`HISTORY`]** under the next minor
+//! after the workspace version; a test fails until it is listed.
 //!
-//! **Adding a config field means adding it to [`HISTORY`]**, under the next
-//! unreleased version: the next minor after the workspace version, since
-//! `feat` is what cuts a minor release. A test reads the accepted fields from
-//! serde and fails until the new one is listed.
-//!
-//! Rows are keyed by where a field means something, not by its literal key
-//! path: `exec.args` is as old as `ops` and `clone.args` arrived in 0.86.0, so a field
-//! that gained a new context, or changes behaviour there, gets its own row.
-//! A value is tracked only where it arrived after its field ([`VALUES`]: a
-//! built-in theme name the release's own defaults lack, which resolves to a
-//! load error on a release without it); one that arrived with its field,
-//! such as `layout_kind = "boxed"`, is covered by the field's row.
-//! `[themes.<name>.error_block]` ignores unknown keys, so no release rejects
-//! a field inside it. A behaviour change that no field or value marks is
-//! deliberately not tracked: no enumerable record of one exists to read, so
-//! where behaviour matters, run the pinned `ops` itself.
+//! Rows are keyed by the context a field means something in (`exec.args` vs
+//! `clone.args`). `[themes.<name>.error_block]` ignores unknown keys, so it has
+//! no rows. Behaviour changes that no field or value marks are not tracked.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -36,15 +20,8 @@ use anyhow::Context;
 
 use super::loader::{read_capped_toml_file, read_conf_d_files};
 
-/// The mise files a project's own directory can pin `ops` in, lowest
-/// precedence first: mise applies them in this order, so the last file
-/// naming a pin is the one that installs. A name's dotfile spelling
-/// (`.mise.toml`) sits at the same level as its plain one.
-///
-/// Deliberately not read: `*.local.toml` (uncommitted, so CI never installs
-/// it), `conf.d` directories, parent directories, the user's global config
-/// and `.tool-versions` — the pin this check targets is the one a committed
-/// project file declares.
+/// Project mise files that can pin `ops`, lowest precedence first (the last pin
+/// wins). Local, parent and global mise configs are skipped: CI never installs them.
 const MISE_FILES: &[&str] = &[
     ".config/mise/config.toml",
     ".config/mise.toml",
@@ -106,11 +83,7 @@ impl FromStr for OpsVersion {
 }
 
 /// Every config field by the release that first accepted it, newest first.
-/// See the module docs for the row keys and for how to add a field.
-///
-/// `commands` entries are keyed by their shape (`exec`, `composite`,
-/// `clone`), `[themes.<name>]` under `theme`, `[extend.<name>]` under
-/// `extend`, and a `strategy` table under `strategy`.
+/// `commands` entries are keyed by shape (`exec`, `composite`, `clone`).
 const HISTORY: &[(OpsVersion, &[&str])] = &[
     (OpsVersion::new(0, 92, 0), &["cargo.lint_exemptions"]),
     (OpsVersion::new(0, 91, 0), &["exec.after", "exec.wrap", "clone.after", "clone.wrap"]),
@@ -243,13 +216,8 @@ const HISTORY: &[(OpsVersion, &[&str])] = &[
 /// The oldest release: what a config using nothing newer needs.
 const FIRST_RELEASE: OpsVersion = OpsVersion::new(0, 1, 0);
 
-/// Values that need a newer release than their field does, newest first: a
-/// string that parses wherever the field parses but resolves — or, for a
-/// built-in theme name, fails to resolve — only from the release named
-/// here. Only a value newer than its field's [`HISTORY`] row belongs here:
-/// one that arrived with its field, such as `layout_kind = "boxed"`, is
-/// that row. A theme name the project defines under `[themes]` is the
-/// project's own and is never a value row.
+/// Values that need a newer release than their field's [`HISTORY`] row, newest
+/// first. A theme the project defines under `[themes]` is never a value row.
 const VALUES: &[(OpsVersion, &str, &[&str])] =
     &[(OpsVersion::new(0, 17, 0), "output.theme", &["flux", "studio"])];
 
@@ -257,9 +225,7 @@ fn since(row: &str) -> Option<OpsVersion> {
     HISTORY.iter().find(|(_, rows)| rows.contains(&row)).map(|(version, _)| *version)
 }
 
-/// The release `text` needs as the value of `row`, if [`VALUES`] tracks
-/// it. A theme the project itself defines under `[themes]` resolves
-/// wherever `[themes]` does, so it names no release.
+/// The release `text` needs as the value of `row`, if [`VALUES`] tracks it.
 fn value_since(row: &str, text: &str, custom_themes: &[&str]) -> Option<OpsVersion> {
     if row == "output.theme" && custom_themes.contains(&text) {
         return None;
@@ -281,8 +247,7 @@ pub struct UsedField {
     pub since: OpsVersion,
 }
 
-/// The `ops` pin a project's mise configuration declares: the version, and
-/// the mise file it was read from.
+/// The `ops` pin a project's mise configuration declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MiseOpsPin {
     /// The pinned release.
@@ -291,14 +256,12 @@ pub struct MiseOpsPin {
     pub file: &'static str,
 }
 
-/// The fields set by the workspace's `.ops.toml` and `.ops.d/*.toml`, in
-/// those files' load order. A key `HISTORY` does not know is skipped: this
-/// binary's own load is what rejects it.
+/// The fields set by `.ops.toml` and `.ops.d/*.toml`, in load order; keys
+/// `HISTORY` does not know are skipped.
 ///
 /// # Errors
 ///
-/// A config file cannot be read or is not valid TOML. Symlinks are refused,
-/// as they are on the load path.
+/// A config file cannot be read or is not valid TOML. Symlinks are refused.
 pub fn fields_used(workspace_root: &Path) -> anyhow::Result<Vec<UsedField>> {
     let mut files = vec![workspace_root.join(".ops.toml")];
     files.extend(read_conf_d_files(&workspace_root.join(".ops.d"))?.unwrap_or_default());
@@ -313,9 +276,6 @@ pub fn fields_used(workspace_root: &Path) -> anyhow::Result<Vec<UsedField>> {
         let file = path.strip_prefix(workspace_root).unwrap_or(&path).display().to_string();
         tables.push((file, table));
     }
-    // A theme name the project defines under its own `[themes]`, in any
-    // file, is the project's: it resolves wherever `[themes]` does, so it
-    // is never a value row, however new the name looks.
     let custom_themes: Vec<&str> = tables
         .iter()
         .filter_map(|(_, table)| table.get("themes"))
@@ -326,10 +286,8 @@ pub fn fields_used(workspace_root: &Path) -> anyhow::Result<Vec<UsedField>> {
     for (file, table) in &tables {
         walk(table, "", "", &mut WalkCtx { file, custom_themes: &custom_themes, out: &mut out });
     }
-    // A value a later file replaces never reaches the loader — `.ops.d`
-    // fragments load above `.ops.toml`, so for each key only the last file
-    // that sets it is in effect. Keep only that file's rows for the key: a
-    // replaced value must not drive the minimum version or the pin check.
+    // `.ops.d` fragments replace `.ops.toml` values, so only the last file
+    // setting a key counts toward the minimum version and the pin check.
     let path_of = |field: &str| field.split_once(" = \"").map_or(field, |(p, _)| p).to_owned();
     let mut last_file: HashMap<String, String> = HashMap::with_capacity(out.len());
     for used in &out {
@@ -345,19 +303,13 @@ pub fn minimum_version(fields: &[UsedField]) -> OpsVersion {
     fields.iter().map(|used| used.since).max().unwrap_or(FIRST_RELEASE)
 }
 
-/// The `ops` pin a project's mise configuration declares, if it declares
-/// one.
+/// The `ops` pin a project's mise configuration declares, if any.
 ///
-/// `[tools]` is read in each of `MISE_FILES`, mise's precedence order,
-/// under `ops` or under the backend key `github:rsvalerio/ops` (within one
-/// file, `ops` wins). The last file naming a pin is the one that installs,
-/// as in mise.
+/// `[tools]` is read under `ops` or the backend key (`ops` wins within a file).
 ///
 /// # Errors
 ///
-/// A mise file cannot be read or parsed, or the winning pin names no exact
-/// release (`latest`, a partial `0.85`): there is no version to check
-/// against.
+/// A mise file cannot be read or parsed, or the winning pin names no exact release.
 pub fn mise_ops_pin(workspace_root: &Path) -> anyhow::Result<Option<MiseOpsPin>> {
     let mut found: Option<(&'static str, toml::Value)> = None;
     for file in MISE_FILES {
@@ -386,9 +338,7 @@ pub fn mise_ops_pin(workspace_root: &Path) -> anyhow::Result<Option<MiseOpsPin>>
         .with_context(|| format!("{file} pins ops to {pin}, not a release; pass --as <version>"))
 }
 
-/// What one [`fields_used`] pass carries through `walk`: the file being
-/// walked, the theme names the project's own `[themes]` defines (see
-/// [`value_since`]), and the rows collected so far.
+/// What one [`fields_used`] pass carries through `walk`.
 struct WalkCtx<'a> {
     file: &'a str,
     custom_themes: &'a [&'a str],
@@ -653,9 +603,6 @@ mod tests {
         assert_eq!(found.file, Path::new(".ops.d").join("x.toml").display().to_string());
     }
 
-    /// Only the value a later fragment leaves in effect counts: the loader
-    /// replaces an earlier file's `theme`, so `flux` must not drive the
-    /// minimum version even though `.ops.toml` still names it.
     #[test]
     fn a_value_a_later_fragment_replaces_does_not_count() {
         let dir = project("[output]\ntheme = \"flux\"\n");
@@ -704,7 +651,6 @@ mod tests {
         );
     }
 
-    /// Write a mise file, creating the directory it sits in.
     fn write_mise(dir: &Path, rel: &str, text: &str) {
         if let Some(parent) = Path::new(rel).parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir.join(parent)).expect("mkdir");

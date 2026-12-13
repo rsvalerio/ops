@@ -1,27 +1,8 @@
 //! Cargo.toml extension: parses manifest files and provides structured data to other extensions.
 //!
-//! This extension serves as the canonical example of a **data-source-only extension**:
-//! it registers no commands, only a data provider that other extensions can consume.
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────┐    register_data_providers()    ┌──────────────────┐
-//! │ CargoTomlExt    │ ─────────────────────────────▶  │ DataRegistry     │
-//! │ (Extension)     │                                 │ ("cargo_toml")   │
-//! └─────────────────┘                                 └──────────────────┘
-//!                                                              │
-//!                                                              │ provide()
-//!                                                              ▼
-//! ┌─────────────────┐    Context::get_or_provide()    ┌──────────────────┐
-//! │ Other Extension │ ◀─────────────────────────────  │ CargoTomlProvider│
-//! │ (Consumer)      │                                 │ (DataProvider)   │
-//! └─────────────────┘                                 └──────────────────┘
-//! ```
+//! A data-source-only extension: it registers no commands, only the `cargo_toml` data provider.
 //!
 //! # Usage
-//!
-//! ## As a Data Provider (from other extensions)
 //!
 //! ```ignore
 //! use ops_extension::{Context, DataRegistry};
@@ -39,21 +20,8 @@
 //! }
 //! ```
 //!
-//! ## Workspace Inheritance
-//!
-//! Dependencies with `workspace = true` are automatically resolved from
-//! `[workspace.dependencies]`. Enable this by calling [`CargoToml::resolve_inheritance`]
-//! after parsing, or use the resolved data from the provider.
-//!
-//! # Implementation Notes for New Data Providers
-//!
-//! When creating a new data-source-only extension, follow this pattern:
-//!
-//! 1. **Create types** in `types.rs` with `#[derive(Deserialize)]`
-//! 2. **Implement `DataProvider`** with a unique name (used as registry key)
-//! 3. **Implement `Extension`** that registers only data providers (no commands)
-//! 4. **Support configuration** via builder pattern if needed (e.g., custom paths)
-//! 5. **Document the data contract** clearly so consumers know what to expect
+//! Dependencies with `workspace = true` are resolved from `[workspace.dependencies]`
+//! by the provider, or by calling [`CargoToml::resolve_inheritance`] after parsing.
 
 #![cfg_attr(
     test,
@@ -74,26 +42,9 @@ mod workspace_root;
 
 pub use inheritance::InheritanceError;
 pub use nested::{nested_workspaces, normalize_dir, NestedWorkspace, MAX_DEPTH};
-// This block is the crate's whole public surface.
-//
-// `InheritableField` / `InheritableString` / `InheritableVec` are
-// re-exported because they are the declared types of eleven public
-// `Package` fields: without a re-export a consumer could read
-// `p.version.as_str()` but could not write the type in a signature or
-// match on `Value` vs `Inherited`. (Constructing a `Package` is not
-// possible for a downstream crate either way: the struct is
-// `#[non_exhaustive]`.) That is the `unnameable_types` shape, and it is
-// why `extensions-rust/about` expresses the Value/Inherited distinction
-// through accessors rather than a match.
-//
-// The inheritance resolvers (`resolve_string_field`, `resolve_vec_field`,
-// `resolve_optional_string`, `resolve_readme`, `resolve_publish`) and
-// `workspace_root`'s `content_declares_workspace`,
-// `strict_candidate_action` and `CandidateAction` are not part of the
-// public surface. They live in private modules, so `pub` there means
-// crate-internal, and `clippy::redundant_pub_crate` (nursery, enabled
-// workspace-wide) is what keeps them spelled `pub` rather than
-// `pub(crate)`.
+// `Inheritable*` are re-exported because they are the declared types of public
+// `Package` fields. Resolvers in private modules stay `pub` (not `pub(crate)`)
+// because `clippy::redundant_pub_crate` is enabled workspace-wide.
 pub use types::{
     CargoToml, DepSpec, DetailedDepSpec, InheritableField, InheritableString, InheritableVec,
     Package, ParseError, PublishSpec, ReadmeSpec, Workspace, WorkspacePackage,
@@ -108,25 +59,16 @@ use ops_core::text::read_capped_to_string;
 use ops_extension::{Context, DataProvider, DataProviderError, DataProviderSchema, ExtensionType};
 use std::path::{Path, PathBuf};
 
-/// Extension identifier used to register this crate in the engine's
-/// extension registry.
+/// Extension identifier in the engine's extension registry.
 pub const NAME: &str = "cargo-toml";
 /// One-line description shown by `ops about` for this extension.
 pub const DESCRIPTION: &str = "Cargo.toml manifest parser and workspace data provider";
 /// CLI-facing short name (`cargo`) used in commands and user-facing output.
 pub const SHORTNAME: &str = "cargo";
-/// Registry key of the `cargo_toml` data provider this crate registers.
-///
-/// Note the underscore spelling, unlike the hyphenated [`NAME`]: consumers
-/// such as ops-about-rust's manifest cache look the provider up by exactly
-/// this key.
+/// Registry key of the `cargo_toml` data provider; underscored, unlike [`NAME`].
 pub const DATA_PROVIDER_NAME: &str = ops_extension::provider_names::CARGO_TOML;
 
 /// Extension that provides Cargo.toml parsing capabilities.
-///
-/// This extension registers no commands—it only provides data.
-/// Use [`CargoTomlExtension::new`] for default behavior (auto-discover workspace root)
-/// or [`CargoTomlExtension::with_root`] to specify a custom path.
 ///
 /// # Example
 ///
@@ -187,13 +129,7 @@ ops_extension::impl_extension! {
 
 /// Data provider that parses Cargo.toml and returns structured JSON.
 ///
-/// This provider:
-/// - Discovers workspace root with the strict ancestor walk ([`find_workspace_root_strict`])
-/// - Parses Cargo.toml into [`CargoToml`] types
-/// - Resolves workspace inheritance (`workspace = true`)
-/// - Returns fresh data on each call (no internal caching)
-///
-/// Consumers should use `Context::get_or_provide()` for caching.
+/// Returns fresh data on each call; consumers cache via `Context::get_or_provide()`.
 #[derive(Debug)]
 pub struct CargoTomlProvider {
     root: Option<PathBuf>,
@@ -212,16 +148,8 @@ impl CargoTomlProvider {
         Self { root: Some(root) }
     }
 
-    /// The data-provider path resolves its root with the **strict** ancestor
-    /// walk — the same [`find_workspace_root_strict`] every in-repo
-    /// consumer that resolves a root itself calls (`about`'s manifest
-    /// loading and `create-review-tasks`' provider) — so a `cargo_toml`
-    /// query and those consumers target the same workspace root for the
-    /// identical working directory. The lenient [`find_workspace_root`]
-    /// differs exactly on attacker-plantable candidates: a `Cargo.toml`
-    /// that resolves outside its own directory is recorded as the lenient
-    /// walk's first-seen fallback instead of being skipped, and a chain
-    /// with no other manifest returns that fallback as the root.
+    /// Uses the strict [`find_workspace_root_strict`] walk, like every in-repo consumer
+    /// that resolves a root itself, so all agree on the root for a working directory.
     fn resolve_root(&self, working_dir: &Path) -> Result<PathBuf, anyhow::Error> {
         if let Some(root) = &self.root {
             return Ok(root.clone());
@@ -239,19 +167,12 @@ impl Default for CargoTomlProvider {
 }
 
 impl CargoTomlProvider {
-    /// Produce the typed `CargoToml` directly, skipping the
-    /// [`DataProvider::provide`] serialisation through `serde_json::Value`:
-    /// in-process consumers that hold a typed cache (e.g. about's
-    /// `typed_manifest_cache` via `load_workspace_manifest`) avoid the
-    /// TOML→typed → JSON-Value → typed round-trip on every cache miss. The
-    /// `provide()` JSON path remains for cross-extension consumers that
-    /// read via `Context::cached` / `query_data`.
+    /// Produce the typed `CargoToml`, skipping the JSON round-trip of [`DataProvider::provide`].
     ///
     /// # Errors
     ///
-    /// [`DataProviderError`] if the workspace root cannot be found, `Cargo.toml`
-    /// cannot be read (including exceeding the byte cap), or the manifest
-    /// fails to parse or resolve its workspace inheritance.
+    /// [`DataProviderError`] if the root cannot be found, or `Cargo.toml` cannot be
+    /// read (including the byte cap), parsed or inheritance-resolved.
     pub fn provide_typed(&self, ctx: &mut Context) -> Result<CargoToml, DataProviderError> {
         let root = self.resolve_root(ctx.working_directory())?;
         let cargo_toml = root.join("Cargo.toml");
@@ -282,11 +203,8 @@ impl DataProvider for CargoTomlProvider {
         Ok(serde_json::to_value(&manifest)?)
     }
 
-    /// Every name below is a key that actually appears in the JSON
-    /// [`DataProvider::provide`] returns — dotted names denote the path
-    /// into that JSON (`Package.version` → `["package"]["version"]`).
-    /// `provider_schema_names_match_serialized_manifest` holds the two
-    /// sides together.
+    /// Dotted names are paths into the JSON [`DataProvider::provide`] returns;
+    /// `provider_schema_names_match_serialized_manifest` holds the two together.
     fn schema(&self) -> DataProviderSchema {
         use ops_extension::data_field;
         DataProviderSchema::new(

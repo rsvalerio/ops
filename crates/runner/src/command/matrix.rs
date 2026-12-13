@@ -1,17 +1,10 @@
 //! Matrix commands: one exec step that runs once per cell.
 //!
-//! A command with `[commands.<name>.strategy]` is a single leaf to the plan
-//! around it — scheduling (`exclusive` stages, the plan's `fail_fast`) treats
-//! it as one step. This module runs that step: its cells under their own
-//! schedule (`strategy.max_parallel`, `strategy.fail_fast`), each as an
-//! ordinary exec with its own progress row, folded into one [`StepResult`]
-//! for the plan.
-//!
-//! Cell events carry the cell's id (`name [key=value]`) and use it as their
-//! display label, so every cell renders as its own row. The step itself
-//! emits no event: the plan learns the outcome from the aggregate result,
-//! which is also what trips a parallel plan's `fail_fast` — a failing cell
-//! under `strategy.fail_fast = false` must not stop its sibling cells.
+//! The plan treats a matrix as one leaf; its cells run under their own
+//! `strategy.max_parallel` / `strategy.fail_fast`, each with its own row
+//! (labelled `name [key=value]`), folded into one [`StepResult`]. The step
+//! emits no event itself: a failing cell under `strategy.fail_fast = false`
+//! must not trip a parallel plan's `fail_fast`.
 
 use super::abort::AbortSignal;
 use super::exec::{exec_command_raw, exec_standalone, ExecEnv, ExecTaskCtx};
@@ -44,9 +37,8 @@ impl MatrixRun {
     ///
     /// # Errors
     ///
-    /// The matrix error message, when the strategy is malformed. The loader
-    /// validates every matrix, so this only fires for a `Config` built
-    /// outside `load_config_at`.
+    /// The matrix error message for a malformed strategy (only possible for a
+    /// `Config` built outside `load_config_at`).
     pub(super) fn prepare(id: &str, spec: &ExecCommandSpec) -> Option<Result<Self, String>> {
         let strategy = spec.strategy.as_ref()?;
         let cells = match spec.matrix_cells(id) {
@@ -92,23 +84,17 @@ enum CellState {
 
 /// The parallel batch a matrix step runs in.
 pub(super) struct Enclosing {
-    /// The batch's abort: a matrix that starts after it tripped skips every
-    /// cell, like `exec_standalone` skips a plain step. Once running, the
-    /// batch stops the matrix by aborting its task, which drops the cells.
+    /// A matrix that starts after this tripped skips every cell; once running,
+    /// the batch stops the matrix by aborting its task.
     pub(super) abort: Arc<AbortSignal>,
-    /// The batch's `OPS_MAX_PARALLEL` semaphore. Every cell also takes a
-    /// permit from it, so several matrices in one batch share the runner-wide
-    /// process cap instead of each getting a full one. The matrix task gives
-    /// its own permit back before calling [`run_matrix`], or with a cap of 1
-    /// its cells would wait on it forever.
+    /// Every cell also takes a permit, so matrices in one batch share the
+    /// runner-wide cap. The matrix task returns its own permit first, or with a
+    /// cap of 1 its cells would wait forever.
     pub(super) budget: Arc<tokio::sync::Semaphore>,
 }
 
-/// Run every cell of `run`, forwarding their events to `tx`, and fold the
-/// outcome into one [`StepResult`] for the matrix step.
-///
-/// `enclosing` is set when the matrix runs as one task of a parallel batch
-/// (see [`Enclosing`]); a sequential or exclusive run has nothing beside it.
+/// Run every cell of `run`, forwarding events to `tx`, and fold the outcome
+/// into one [`StepResult`]. `enclosing` is set inside a parallel batch.
 pub(super) async fn run_matrix(
     run: MatrixRun,
     env: ExecEnv,
@@ -134,10 +120,8 @@ pub(super) async fn run_matrix(
     let index_by_id: HashMap<CommandId, usize> =
         cells.iter().enumerate().map(|(i, cell)| (cell.id.clone(), i)).collect();
     let mut index_by_task: HashMap<tokio::task::Id, usize> = HashMap::with_capacity(cells.len());
-    // Cells launch from this loop, in cell order, each once a permit is
-    // free: spawning them all up front would let the runtime's polling
-    // order decide which cell takes a permit first. The driver's sender is
-    // dropped once launching ends, so the channel closes with the last cell.
+    // Launch in cell order as permits free, so polling order cannot pick which
+    // cell goes first; dropping the launcher closes the channel with the last cell.
     let mut launcher = Some(cell_tx);
     let mut next = 0usize;
 
@@ -170,8 +154,7 @@ pub(super) async fn run_matrix(
                 let budget = budget.clone();
                 let handle = join_set.spawn(async move {
                     let _permit = permit;
-                    // The batch-wide cap (see `Enclosing::budget`). Never
-                    // closed; a closed one would only mean "no shared cap".
+                    // The batch-wide cap; never closed.
                     let _shared = match budget {
                         Some(budget) => budget.acquire_owned().await.ok(),
                         None => None,
@@ -195,8 +178,7 @@ pub(super) async fn run_matrix(
                         trip(&abort, &mut join_set);
                     }
                 }
-                // Awaited in the arm body, not raced in a branch, so an
-                // event is never dropped by losing the select (ASYNC-16).
+                // Awaited in the arm body so an event is never dropped by losing the select.
                 if tx.send(ev).await.is_err() {
                     tracing::debug!(matrix = ?id.as_str(), "outer event channel closed");
                 }

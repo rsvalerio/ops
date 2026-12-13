@@ -1,51 +1,12 @@
 //! Bounded-wait subprocess execution.
 //!
-//! [`run_with_timeout`] runs a `std::process::Command` and returns its
-//! captured [`Output`], killing the child and returning a distinct
-//! [`RunError::Timeout`] when the wall-clock deadline expires. Shared by the
-//! cargo-invoking data providers in `extensions-rust/*` so network-touching
-//! cargo subprocesses never hang indefinitely.
+//! [`run_with_timeout`] kills the child and returns [`RunError::Timeout`] when the
+//! deadline expires, so network-touching cargo subprocesses never hang. Override the
+//! default with `OPS_SUBPROCESS_TIMEOUT_SECS` (see [`default_timeout`]).
 //!
-//! Per-operation defaults can be overridden with the
-//! `OPS_SUBPROCESS_TIMEOUT_SECS` environment variable (see
-//! [`default_timeout`]).
-//!
-//! # Module layout
-//!
-//! - `cap` — env-knob parsers for the timeout and per-stream byte cap.
-//! - `drain` — bounded pipe-drain primitives and the post-timeout reaper.
-//! - `spawn` — the process-wide spawn lock every spawn takes.
-//! - this `mod.rs` — error types, the public `run_with_timeout` and
-//!   `run_cargo` shells, and the cargo/rustup binary resolvers.
-//!
-//! # Sync-only — async callers must offload
-//!
-//! [`run_with_timeout`] is a fully synchronous helper. It uses
-//! `wait_timeout::ChildExt::wait_timeout` so the wait is a
-//! single OS-level wait rather than a 100 ms `thread::sleep` poll loop —
-//! no battery-burning wakeups for a 30 s `cargo metadata`, and idle waits
-//! cooperate with macOS App Nap. The wait blocks the calling thread for
-//! the full duration; async callers MUST wrap the invocation in
-//! `tokio::task::spawn_blocking` (or introduce a dedicated
-//! `tokio::process`-based variant) rather than awaiting it on the runtime
-//! thread.
-//!
-//! ## SIGINT / Ctrl-C behaviour
-//!
-//! In typical interactive use the user's Ctrl-C lands on the foreground
-//! process group, which the spawned child belongs to by default
-//! (`std::process::Command` does not detach the child into a new pgrp).
-//! That means the child receives the same SIGINT and exits, then
-//! [`run_with_timeout`] observes the exit via `wait_timeout` and returns
-//! normally. No extra wiring is required for that case.
-//!
-//! When a non-interactive parent receives a signal that does **not**
-//! propagate to the child (e.g. a programmatic `kill(parent_pid, …)` or a
-//! supervisor that sends SIGTERM only to the leader), the child outlives
-//! the parent until the deadline. This helper is sync-only and does not
-//! install signal handlers — closing that gap would require a dedicated
-//! cancellation token threaded from the caller, which today's callers do
-//! not need.
+//! Sync-only: the wait blocks the calling thread, so async callers must use
+//! `tokio::task::spawn_blocking`. No signal handlers are installed; a signal that does
+//! not reach the child's process group leaves it running until the deadline.
 
 mod cap;
 mod drain;
@@ -69,9 +30,7 @@ use drain::{
     await_drain, collect_drain, drain_after_timeout, instant_after, spawn_drain, DRAIN_GRACE,
 };
 
-/// Returned when [`run_with_timeout`] has to kill the child because it
-/// outran the deadline. The label is the human-readable operation name
-/// passed in by the caller (e.g. `"cargo metadata"`).
+/// Returned when [`run_with_timeout`] kills a child that outran the deadline.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct TimeoutError {
@@ -87,15 +46,8 @@ impl std::fmt::Display for TimeoutError {
 
 impl std::error::Error for TimeoutError {}
 
-/// Returned when [`run_with_timeout`] cannot spawn the child process.
-///
-/// A bare `io::Error` from `Command::spawn` renders as
-/// `No such file or directory (os error 2)` with no indication of which
-/// subprocess failed. Wrapping the error with the caller-supplied label
-/// and the program name (e.g. `cargo`) makes the rendered message
-/// self-describing — `"cargo metadata: failed to spawn cargo: No such
-/// file or directory (os error 2)"` — while preserving `source()` to the
-/// original `io::Error` so structured callers can still inspect the kind.
+/// Returned when [`run_with_timeout`] cannot spawn the child process; names the
+/// label and program so a bare `os error 2` is self-describing.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct SpawnError {
@@ -116,14 +68,8 @@ impl std::error::Error for SpawnError {
     }
 }
 
-/// Error returned by [`run_with_timeout`]: either spawn failed, post-spawn
-/// IO failed, or the child outran the deadline.
-///
-/// `From` is implemented uniformly for all three
-/// underlying error types so `?` propagation works the same way at every
-/// variant. Without this, `From<io::Error>` alone leaves callers thinking
-/// `?` will propagate every `RunError`, when in practice it only works for
-/// `Io`.
+/// Error returned by [`run_with_timeout`]: spawn failed, post-spawn IO failed, or the
+/// child outran the deadline.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RunError {
@@ -170,57 +116,19 @@ impl From<TimeoutError> for RunError {
     }
 }
 
-/// Run `cmd` with stdout/stderr captured, returning its [`Output`]. Kills
-/// the child and returns [`RunError::Timeout`] when the deadline expires.
+/// Run `cmd` with stdout/stderr captured, returning its [`Output`]. Kills the child and
+/// returns [`RunError::Timeout`] when the deadline expires. Blocking; see the module docs.
 ///
-/// `label` is embedded in the timeout error message so callers don't need to
-/// wrap the error themselves.
-///
-/// # Blocking
-///
-/// Synchronous: a single `wait_timeout` call blocks the current thread
-/// until the child exits or the deadline expires. Async callers MUST run
-/// this inside `tokio::task::spawn_blocking` — see the module docs.
+/// An empty `stdout`/`stderr` always means the child wrote nothing: a drain that panics
+/// or fails before its first byte is an error, and a mid-read failure keeps the bytes read.
 ///
 /// # Errors
 ///
-/// - [`RunError::Spawn`] if the child cannot be spawned (a missing
-///   binary, say).
-/// - [`RunError::Io`] if waiting on the child fails, if a drain thread
-///   panics, or if a drain fails before capturing any byte (see below).
-/// - [`RunError::Timeout`] if the child outruns `timeout`, or if it exited
-///   in time but a surviving descendant kept its stdout/stderr pipe open
-///   past the drain bound, so the captured output is incomplete.
-///
-/// ## Bounded drain after exit
-///
-/// The pipes reach EOF only once every holder of their write ends has
-/// closed them, and a grandchild the child left running inherits them.
-/// After the child exits, the drain threads are therefore waited on until
-/// the original deadline, or for a short grace when less than that
-/// remains, never unboundedly. A drain still blocked at that point is
-/// abandoned with a `tracing::warn!` naming `label` and the stream, and the
-/// call returns [`RunError::Timeout`].
-///
-/// ## Panic-handling guarantees
-///
-/// - A panic inside a stdout/stderr drain thread is propagated as
-///   [`RunError::Io`] rather than silently substituting an empty
-///   `Vec<u8>`. The previous behaviour made a successful command appear
-///   to produce no output, indistinguishable from a clean empty stream
-///   — downstream cargo callers that drove decisions off `stdout`
-///   silently saw a wrong empty result.
-/// - A drain thread that fails its `read_to_end` mid-read still returns
-///   the bytes captured before the error, with a `tracing::warn!`
-///   breadcrumb.
-/// - A drain thread that fails *before any byte is captured* is propagated
-///   as [`RunError::Io`] rather than `Ok(Vec::new())`.
-///   This preserves the "empty means the child produced no output" half of
-///   the contract — a zero-byte EIO would otherwise round-trip as a clean
-///   empty stream.
-/// - `Output.stdout` / `Output.stderr` therefore mean exactly "what the
-///   child wrote and the kernel handed us"; an empty value here always
-///   means the child produced no output, never that we lost it.
+/// - [`RunError::Spawn`] if the child cannot be spawned.
+/// - [`RunError::Io`] if waiting fails, a drain thread panics, or a drain fails before
+///   capturing any byte.
+/// - [`RunError::Timeout`] if the child outruns `timeout`, or exited in time but a
+///   surviving descendant kept a pipe open past the drain bound.
 pub fn run_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -229,11 +137,8 @@ pub fn run_with_timeout(
     run_with_timeout_inner(cmd, timeout, label, output_byte_cap())
 }
 
-/// Render command words as one shell-quoted display line.
-///
-/// e.g. for dry-run output. `shlex::try_join` refuses words that are not
-/// valid UTF-8 (quoting cannot be correct for undecodable bytes); the
-/// space-joined fallback keeps the line printable rather than dropping it.
+/// Render command words as one shell-quoted display line, falling back to a plain
+/// space join for words `shlex` refuses (non-UTF-8), so the line is never dropped.
 #[must_use]
 pub fn shell_join(words: &[String]) -> String {
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
@@ -248,10 +153,6 @@ fn run_with_timeout_inner(
     let deadline = instant_after(timeout);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     let mut child = spawn_child_locked(cmd).map_err(|e| {
-        // Name the failing operation and program in
-        // the rendered error so a missing binary surfaces as
-        // "cargo metadata: failed to spawn cargo: …" instead of a bare
-        // OS error string.
         RunError::Spawn(SpawnError {
             label: label.to_string(),
             program: cmd.get_program().to_string_lossy().into_owned(),
@@ -259,47 +160,22 @@ fn run_with_timeout_inner(
         })
     })?;
 
-    // Drain threads return both the bytes read so far
-    // and any IO error encountered. We surface drain failures via
-    // `tracing::warn!` so callers parsing the captured output have a
-    // breadcrumb when a buffer is truncated, instead of seeing a silently
-    // empty stream that round-trips as "the command produced no output".
-    //
-    // Drain via `read_capped` so each buffer is bounded
-    // near `cap` regardless of how much the child writes. Bytes past the
-    // cap are still read off the pipe (so the child does not block on a
-    // full pipe and we don't false-positive into a timeout) but discarded;
-    // the count is reported by `collect_drain` via `tracing::warn!`.
+    // Each buffer is capped near `cap`; bytes past it are still read off the pipe so the
+    // child never blocks on a full pipe, and drain failures are logged by `collect_drain`.
     let stdout_handle = child.stdout.take().map(|p| spawn_drain(p, cap));
     let stderr_handle = child.stderr.take().map(|p| spawn_drain(p, cap));
 
-    // Single OS-level wait, no polling loop. Returns Ok(None)
-    // on timeout, Ok(Some(status)) on exit; the underlying syscall sleeps
-    // the thread cooperatively, so idle waits do not burn CPU/battery.
     let Some(status) = child.wait_timeout(timeout)? else {
-        // Kill first so the drain threads can see EOF and unblock; then
-        // collect their results before returning the timeout error.
-        // The kill only closes the pipe ends the child itself
-        // holds — a surviving grandchild keeps its inherited copies open
-        // — so `drain_after_timeout` bounds that wait rather than
-        // blocking here for as long as the grandchild lives.
+        // Kill so the drains see EOF; a grandchild may still hold inherited pipe ends, so
+        // `drain_after_timeout` bounds that wait.
         let _ = child.kill();
         let _ = child.wait();
-        // Swallowing the collect_drain result here (`let _ = ...`)
-        // would hide a panicking drain thread or mid-read EIO that the
-        // RunError::Io hardening exists to surface. Each error is tagged
-        // with a "during timeout cleanup" breadcrumb so operators see a
-        // signal that the captured bytes were unrecoverable alongside
-        // the Timeout — the Timeout error itself still wins (the child
-        // outran the deadline) but the drain situation stays visible.
         drain_after_timeout(stdout_handle, stderr_handle, label);
         return Err(RunError::Timeout(TimeoutError { label: label.to_string(), timeout }));
     };
 
-    // The child exited, but its pipes reach EOF only once every holder of
-    // the write ends closed them: a grandchild it left running keeps them
-    // open. Bound the drain by the remaining deadline, with a short grace
-    // floor so a child that exits right at the deadline can still flush.
+    // A grandchild left running keeps the pipes open after exit: bound the drain by the
+    // remaining deadline, with a short grace so a child exiting at the deadline can flush.
     let drain_until = deadline.max(instant_after(DRAIN_GRACE));
     let stdout_piped = stdout_handle.is_some();
     let stderr_piped = stderr_handle.is_some();
@@ -314,30 +190,13 @@ fn run_with_timeout_inner(
     Ok(Output { status, stdout, stderr })
 }
 
-/// Run `cargo <args...>` in `working_dir` under [`run_with_timeout`].
-///
-/// `op_default` is the operation-specific timeout; the caller can still
-/// override it via `OPS_SUBPROCESS_TIMEOUT_SECS` (handled by
-/// [`default_timeout`]). `label` flows through to [`TimeoutError`].
-///
-/// Centralises the build-Command + run + label pattern shared by
-/// `cargo update`, `cargo metadata`, `cargo upgrade`, `cargo deny`, and
-/// `cargo llvm-cov` callers in the Rust extensions.
-///
-/// The cargo binary is resolved via `$CARGO` first and
-/// only falls back to a `$PATH` lookup of the literal `"cargo"` when the
-/// variable is unset. Cargo subcommands inherit `$CARGO` from the parent
-/// process pointing at the exact toolchain binary that drove the
-/// invocation; honouring that variable keeps nested cargo calls on the same
-/// toolchain (matters under `cargo +nightly ops <cmd>` and vendored rustup
-/// layouts). Standard plugins like `clippy` and `cargo-llvm-cov` follow the
-/// same convention.
+/// Run `cargo <args...>` in `working_dir` under [`run_with_timeout`], with
+/// `op_default` overridable by `OPS_SUBPROCESS_TIMEOUT_SECS`.
 ///
 /// # Errors
 ///
-/// Returns [`RunError::Spawn`] if the subprocess fails to spawn (a missing
-/// `cargo`, say) and [`RunError::Timeout`] if it outruns the (possibly
-/// env-overridden) deadline.
+/// Returns [`RunError::Spawn`] if the subprocess fails to spawn and
+/// [`RunError::Timeout`] if it outruns the (possibly env-overridden) deadline.
 pub fn run_cargo(
     args: &[&str],
     working_dir: &Path,
@@ -347,18 +206,8 @@ pub fn run_cargo(
     run_cargo_bounded(args, working_dir, default_timeout(op_default), label)
 }
 
-/// [`run_cargo`] with the wait already resolved by the caller.
-///
-/// [`run_cargo`]'s `op_default` goes through
-/// [`default_timeout`], which lets `OPS_SUBPROCESS_TIMEOUT_SECS` *raise* the
-/// wait — fine for a fixed per-operation default, wrong for a caller that
-/// must not outlive a bound it was handed. `ops-test-coverage` sizes the
-/// `cargo llvm-cov` wait from the remaining provider deadline
-/// (`Context::deadline`), so its number is a ceiling, not a default, and has
-/// to reach [`run_with_timeout`] unmodified.
-///
-/// Callers with a plain per-operation default want [`run_cargo`]; this is for
-/// the ones that computed the ceiling themselves.
+/// [`run_cargo`] with a caller-computed ceiling: unlike `op_default`, `timeout` is not
+/// raised by `OPS_SUBPROCESS_TIMEOUT_SECS`.
 ///
 /// # Errors
 ///
@@ -378,18 +227,13 @@ pub fn run_cargo_bounded(
 }
 
 /// Resolve the cargo binary, honouring `$CARGO` so nested cargo calls stay
-/// on the parent toolchain. PORT-5.
+/// on the parent toolchain.
 #[must_use]
 pub fn resolve_cargo_bin() -> std::ffi::OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
-/// Resolve the rustup binary, honouring `$RUSTUP` for symmetry with
-/// [`resolve_cargo_bin`].
-///
-/// PORT: keeps direct rustup spawns in extensions on the same
-/// toolchain layout the parent process selected rather than forcing a
-/// fresh `$PATH` lookup.
+/// Resolve the rustup binary, honouring `$RUSTUP` like [`resolve_cargo_bin`].
 #[must_use]
 pub fn resolve_rustup_bin() -> std::ffi::OsString {
     std::env::var_os("RUSTUP").unwrap_or_else(|| "rustup".into())
@@ -399,9 +243,6 @@ pub fn resolve_rustup_bin() -> std::ffi::OsString {
 mod tests {
     use super::*;
 
-    /// PORT-5: cargo subcommands inherit `$CARGO` from the
-    /// parent cargo process; `run_cargo` must honour it instead of relying
-    /// on a fresh `$PATH` lookup that may resolve to a different toolchain.
     mod cargo_bin {
         use super::*;
         use serial_test::serial;
@@ -457,11 +298,7 @@ mod tests {
         assert_eq!(out.stdout, b"hello");
     }
 
-    /// a spawn failure (binary not on PATH) used to
-    /// surface as a bare `RunError::Io` carrying only `No such file or
-    /// directory (os error 2)`. The error must now be a `RunError::Spawn`
-    /// whose Display includes the caller-supplied label and the program
-    /// name, while preserving `source()` to the original `io::Error`.
+    /// A missing binary must surface as `RunError::Spawn` naming label and program.
     #[test]
     fn spawn_failure_includes_label_and_program() {
         let err = run_with_timeout(
@@ -484,8 +321,6 @@ mod tests {
                 assert_eq!(s.label, "cargo metadata");
                 assert_eq!(s.program, "ops-nonexistent-binary-task-0925");
                 assert_eq!(s.source.kind(), io::ErrorKind::NotFound);
-                // source() must still chain to the original io::Error so
-                // structured callers can inspect the kind.
                 let src = std::error::Error::source(&s)
                     .expect("SpawnError::source must expose the io::Error");
                 assert!(src.to_string().contains("No such file"));
@@ -494,18 +329,10 @@ mod tests {
         }
     }
 
-    /// a child that emits `> cap` bytes must be
-    /// truncated to `<= cap` so a runaway cargo subprocess cannot grow the
-    /// in-memory capture buffer without bound. The pre-fix behaviour
-    /// called `read_to_end` and would have buffered the full output.
     #[test]
     fn truncates_output_past_cap() {
-        // 64 KiB cap, child writes 256 KiB. Stays small enough that the
-        // test runs in milliseconds even on a cold sandbox.
         const CAP: usize = 64 * 1024;
         const TOTAL: usize = 256 * 1024;
-        // Use `head -c` to write exactly TOTAL bytes of /dev/zero. POSIX
-        // shells on macOS / Linux both support this.
         let script = format!("head -c {TOTAL} /dev/zero");
         let out = run_with_timeout_inner(
             Command::new("sh").args(["-c", &script]),
@@ -546,11 +373,8 @@ mod tests {
         }
     }
 
-    /// Killing the timed-out child does not close the pipe ends a
-    /// *grandchild* inherited, so the post-kill drain must be bounded. The
-    /// backgrounded `sleep` here outlives the shell we kill and keeps
-    /// stdout/stderr open; before the drain grace, the call blocked for the
-    /// grandchild's whole lifetime and blew past its own deadline.
+    /// Killing the timed-out child does not close pipe ends a grandchild inherited,
+    /// so the post-kill drain must be bounded.
     #[cfg(unix)]
     #[test]
     fn timeout_returns_promptly_when_a_grandchild_holds_the_pipes() {
@@ -570,9 +394,7 @@ mod tests {
         );
     }
 
-    /// A child that exits 0 but leaves a grandchild holding stdout open must
-    /// not hold the call past its deadline: the drain is bounded after exit
-    /// too, not only after a timeout kill.
+    /// The drain is bounded after a clean exit too, not only after a timeout kill.
     #[cfg(unix)]
     #[test]
     fn success_returns_within_timeout_when_a_grandchild_holds_the_pipes() {

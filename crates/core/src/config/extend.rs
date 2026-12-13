@@ -1,28 +1,22 @@
 //! `[extend.<name>]` sections: append commands to an existing composite, or
 //! args to an existing exec command, at load time.
 //!
-//! Lets a workspace add steps to a stack default (or its own composite)
-//! without copying the whole `commands = [...]` list into `.ops.toml`, where
-//! it would go stale whenever the default evolves:
+//! Lets a workspace add steps to a stack default without copying its list:
 //!
 //! ```toml
 //! [extend.verify]
 //! commands = ["my-new-command"]
 //! ```
 //!
-//! or one flag to an exec command without re-declaring its
-//! `program`/`args`:
+//! or args to an exec command:
 //!
 //! ```toml
 //! [extend.clippy]
 //! args = ["--locked"]
 //! ```
 //!
-//! An entry may also override the target's `help` (and
-//! `category`, for symmetry) — and when a composite's command list grows
-//! without a `help` override, the existing help is extended to name the
-//! appended commands, so `ops --help` can never silently understate what
-//! `ops --dry-run` runs:
+//! An entry may override `help`/`category`; without a `help` override, a grown
+//! composite's help is extended to name the appended commands:
 //!
 //! ```toml
 //! [extend.verify]
@@ -30,24 +24,9 @@
 //! help = "Run fmt, clippy, build, doc in parallel, then my-new-command"
 //! ```
 //!
-//! Overlay merging concatenates the per-target lists across layers (global →
-//! `.ops.toml` → `.ops.d`), while `help`/`category` replace (the last layer
-//! wins), and [`apply`] materializes the result into `Config::commands`
-//! after every layer has merged: a config-defined target is appended to in
-//! place (shadow semantics — a local `[commands.verify]` wins over the stack
-//! default and is then extended), a stack-default target is cloned,
-//! appended, and inserted into `Config::commands`. Every consumer (runner
-//! resolution, hooks, help) already consults `Config::commands` first, so no
-//! downstream changes are needed.
-//!
-//! Appended args land *before* the target's first `--` separator when one is
-//! present (see [`append_exec_args`]): a cargo invocation like
-//! `clippy ... -- -D warnings` treats everything after `--` as lint flags, so
-//! a naive append would silently turn `--locked` into a lint selector.
-//!
-//! Appended names are not resolved here — like any composite entry they are
-//! checked when the plan expands, so a stack default can be extended with a
-//! name that only exists at runtime (an extension-registered `deps`, `sec`).
+//! Lists concatenate across layers while `help`/`category` replace; [`apply`]
+//! materializes the result into `Config::commands`, cloning stack-default targets.
+//! Appended names resolve at plan expansion, so runtime-only names work.
 
 use std::path::Path;
 
@@ -55,53 +34,34 @@ use serde::{Deserialize, Serialize};
 
 use super::{CommandSpec, Config, ExecCommandSpec, Matrix};
 
-/// One `[extend.<target>]` entry: what to append to (or override on)
-/// `target`.
-///
-/// Exactly one list field applies per target kind — `commands` for
-/// composites, `args` for exec commands — and `apply` rejects the
-/// mismatched pair naming the target. `help` / `category` apply to either
-/// kind. All fields are serde-optional; an entry that sets none of them
-/// (typically a typo'd key) is rejected at apply time rather than silently
-/// extending nothing.
+/// One `[extend.<target>]` entry. An entry setting no field (likely a typo'd
+/// key) is rejected at apply time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendEntry {
     /// Command names appended to the target composite's `commands` list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
-    /// Args appended to the target exec command's `args` list — before its
-    /// first `--` separator when one is present (see `append_exec_args`).
+    /// Args appended to the target exec command's `args` list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Replaces the target's `help` (either kind). Without it, appending
-    /// `commands` to a composite that has help extends the help to name the
-    /// appended commands (see `apply_to_spec`).
+    /// Replaces the target's `help`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
     /// Replaces the target's `category` (either kind).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
-    /// Appended to the target exec command's `strategy.matrix`:
-    /// `matrix.<key> = [...]` extends an existing axis, `include` /
-    /// `exclude` entries extend those lists (see `append_matrix`).
+    /// Appended to the target exec command's `strategy.matrix`.
     #[serde(default, skip_serializing_if = "Matrix::is_empty")]
     pub matrix: Matrix,
 }
 
-/// Splice `extra` into `args` before the first `--` separator, or append at
-/// the end when there is none.
-///
-/// Cargo-style invocations (`clippy ... -- -D warnings`, `test -- --nocapture`)
-/// pass everything after `--` to the wrapped tool, so a plain append would
-/// silently reinterpret a cargo flag as a tool flag. Inserting before the
-/// separator keeps the extension a cargo flag; targets without a separator
-/// (build, fmt, plain programs) get a plain append.
+/// Splice `extra` into `args` before the first `--`, or append when there is
+/// none, so a cargo flag is not passed through to the wrapped tool.
 pub(super) fn append_exec_args(args: &mut Vec<String>, extra: &[String]) {
     match args.iter().position(|a| a == "--") {
-        // Reverse insertion at a fixed index: each insert pushes the
-        // previously-spliced elements up, leaving `extra` in order at `pos`
-        // without index arithmetic (workspace denies arithmetic_side_effects).
+        // Reverse insertion at a fixed index keeps `extra` in order without
+        // index arithmetic (denied workspace-wide).
         Some(pos) => {
             for arg in extra.iter().rev() {
                 args.insert(pos, arg.clone());
@@ -113,10 +73,7 @@ pub(super) fn append_exec_args(args: &mut Vec<String>, extra: &[String]) {
 
 /// Append an `[extend.<target>] matrix` entry to the target's strategy.
 ///
-/// Only existing axes can grow: a key the target's matrix does not declare
-/// would silently multiply every cell by a new dimension and is far more
-/// likely a typo (`matrix.crat`), so it is an error naming the key — as is
-/// extending a command that has no strategy.
+/// Only existing axes can grow: a new key is more likely a typo than a new axis.
 fn append_matrix(target: &str, spec: &mut ExecCommandSpec, extra: &Matrix) -> anyhow::Result<()> {
     let Some(strategy) = &mut spec.strategy else {
         anyhow::bail!(
@@ -135,21 +92,12 @@ fn append_matrix(target: &str, spec: &mut ExecCommandSpec, extra: &Matrix) -> an
     Ok(())
 }
 
-/// Apply one entry to a target spec of matching kind.
-///
-/// When a composite's `commands` list grows and the entry sets no
-/// `help` override, an existing help text is extended to name the appended
-/// commands (`"<old>; then <extras>"`); without it a growing composite
-/// would keep a stale help that understates the plan. A composite
-/// without help needs nothing: the help fallback already renders the
-/// materialized `commands` list.
+/// Apply one entry to a target spec of matching kind, extending an existing
+/// composite help to name appended commands unless `help` is overridden.
 ///
 /// # Errors
 ///
-/// If the entry sets `commands` on an exec target or `args` on a composite
-/// target, naming the target — both are near-certain copy-paste mistakes and
-/// a silent no-op would hide them behind a command that quietly skips the
-/// intended behaviour.
+/// If the entry sets `commands` on an exec target or `args` on a composite.
 fn apply_to_spec(target: &str, spec: &mut CommandSpec, entry: &ExtendEntry) -> anyhow::Result<()> {
     match spec {
         CommandSpec::Composite(c) => {
@@ -185,9 +133,7 @@ fn apply_to_spec(target: &str, spec: &mut CommandSpec, entry: &ExtendEntry) -> a
                 append_matrix(target, e, &entry.matrix)?;
             }
         }
-        // The load path materializes clones (`clone::apply`) before this
-        // runs; a Clone here means apply was called on a config that
-        // bypassed the loader. Refuse it rather than extending a placeholder.
+        // The loader materializes clones first; a Clone here bypassed it.
         CommandSpec::Clone(_) => {
             anyhow::bail!(
                 "[extend.{target}]: target is an unmaterialized `clone` declaration; \
@@ -199,11 +145,7 @@ fn apply_to_spec(target: &str, spec: &mut CommandSpec, entry: &ExtendEntry) -> a
     Ok(())
 }
 
-/// Replace the target's `help` / `category` when the entry sets them
-/// . Applies to both composites and exec commands — the fields
-/// exist on either kind, and an override-only entry (no `commands`/`args`)
-/// is the one way to fix a stack default's help without restating its
-/// command list.
+/// Replace the target's `help` / `category` when the entry sets them.
 fn apply_meta_overrides(spec: &mut CommandSpec, entry: &ExtendEntry) {
     let (help, category) = match spec {
         CommandSpec::Composite(c) => (&mut c.help, &mut c.category),
@@ -219,16 +161,8 @@ fn apply_meta_overrides(spec: &mut CommandSpec, entry: &ExtendEntry) {
     }
 }
 
-/// Apply every `[extend.<target>]` entry to `config`.
-///
-/// The target is looked up in `config.commands` first, then in the detected
-/// stack's default commands (resolved from `config.stack` + `workspace_root`).
-/// Extending a name that is defined nowhere — or with none of `commands`,
-/// `args`, `help`, `category` — is an error: both are near-certain typos, and
-/// a silent no-op would hide them behind a `verify` that quietly skips the
-/// intended step.
-///
-/// No-op (and free) when `config.extend` is empty.
+/// Apply every `[extend.<target>]` entry to `config`, looking targets up in
+/// `config.commands` then the detected stack's defaults.
 ///
 /// # Errors
 ///
@@ -333,9 +267,6 @@ mod tests {
         assert_eq!(verify.commands.last().map(String::as_str), Some("extra"));
     }
 
-    /// Extending a stack default records it in the provenance, so
-    /// a plan can name the default the materialized entry came from; a
-    /// config-defined target is not recorded (it was never a default).
     #[test]
     fn extending_a_stack_default_records_provenance() {
         let dir = rust_workspace();
@@ -352,10 +283,7 @@ mod tests {
         assert_eq!(config.provenance.extended_stack_defaults, vec!["verify".to_string()]);
     }
 
-    /// The stack defaults live in a process-wide memoized cache; extending
-    /// must clone-and-append, never mutate the cached spec. A mutation here
-    /// would leak the appended step into every other test and every `ops`
-    /// invocation in the same process.
+    /// Stack defaults are memoized process-wide; extending must clone, not mutate.
     #[test]
     fn extending_does_not_mutate_the_stack_default_cache() {
         let dir = rust_workspace();
@@ -412,9 +340,6 @@ mod tests {
         assert!(msg.contains("fmt"), "error must name the target: {msg}");
     }
 
-    /// The motivating hazard. A naive append to the rust
-    /// `clippy` default would land after the `--` separator and be read as a
-    /// lint flag, not a cargo flag — the extension must splice in before it.
     #[test]
     fn exec_args_insert_before_separator() {
         let dir = rust_workspace();
@@ -457,8 +382,6 @@ mod tests {
         );
     }
 
-    /// Shadow semantics for exec targets: a local `[commands.<name>]` wins
-    /// over the stack default and is then extended in place.
     #[test]
     fn config_defined_exec_wins_and_is_appended_in_place() {
         let dir = rust_workspace();
@@ -483,8 +406,6 @@ mod tests {
         );
     }
 
-    /// `args` on a composite is the exec/composite mismatch in
-    /// its other form — same copy-paste mistake, same named error.
     #[test]
     fn composite_target_with_args_errors() {
         let dir = rust_workspace();
@@ -495,9 +416,7 @@ mod tests {
         assert!(msg.contains("verify"), "error must name the target: {msg}");
     }
 
-    /// Both fields serde-default to empty, so a typo'd key (e.g.
-    /// `comands = [...]`) would deserialize fine and silently extend
-    /// nothing — the entry must be rejected at apply time instead.
+    /// Fields serde-default to empty, so a typo'd key would otherwise extend nothing.
     #[test]
     fn entry_with_neither_commands_nor_args_errors() {
         let dir = rust_workspace();
@@ -508,9 +427,7 @@ mod tests {
         assert!(msg.contains("none of"), "error must say the entry sets nothing: {msg}");
     }
 
-    /// `[extend.<name>] help = "..."` replaces the target's
-    /// help verbatim — no auto-suffix, because the override is the user's
-    /// statement of what the command now runs.
+    /// No auto-suffix: the override is the user's statement of what runs.
     #[test]
     fn help_override_replaces_the_targets_help() {
         let dir = rust_workspace();
@@ -535,10 +452,6 @@ mod tests {
         );
     }
 
-    /// Extending a composite's `commands` without a help
-    /// override extends the help to name the appended commands, so the
-    /// default rust `verify` help can never silently understate the plan
-    /// (`ops --help` and `ops verify --dry-run` agree on what runs).
     #[test]
     fn extended_composite_help_names_the_appended_commands() {
         let dir = rust_workspace();
@@ -560,9 +473,6 @@ mod tests {
         );
     }
 
-    /// a help-only entry overrides the text without appending
-    /// anything — the one way to fix a stack default's help short of
-    /// restating the composite (which `[extend]` exists to avoid).
     #[test]
     fn help_only_entry_overrides_without_appending() {
         let dir = rust_workspace();
@@ -595,8 +505,6 @@ mod tests {
         );
     }
 
-    /// `category` overrides for symmetry, on an exec target —
-    /// help/category apply to either kind.
     #[test]
     fn category_and_help_override_exec_target() {
         let dir = rust_workspace();
@@ -618,9 +526,6 @@ mod tests {
         assert_eq!(clippy.category.as_deref(), Some("Code Quality"));
     }
 
-    /// Extending a composite that has *no* help leaves help
-    /// unset — the help fallback already renders the materialized `commands`
-    /// list, so there is nothing to keep accurate.
     #[test]
     fn extending_helpless_composite_leaves_help_unset() {
         let dir = rust_workspace();
@@ -650,9 +555,6 @@ mod tests {
         assert!(config.commands.is_empty());
     }
 
-    /// The overlay merge concatenates per-target (merge.rs owns that rule);
-    /// this pins the composed result end to end: both layers' appends land
-    /// on the stack default, in layer order.
     #[test]
     fn entries_for_one_target_concatenate_in_order() {
         let dir = rust_workspace();
@@ -680,14 +582,8 @@ mod tests {
         assert_eq!(tail, vec!["first", "second"]);
     }
 
-    /// Regression (found in review of PR #63): an explicit `help`
-    /// earlier layer must not mask the auto-suffix for commands a *later*
-    /// layer appends without setting `help`. Before the merge-time suffix,
-    /// the merged entry carried the earlier override, `apply_to_spec` saw
-    /// `help` set and skipped its own suffix, and `ops --help` quietly
-    /// understated the plan — the exact staleness `[extend]` exists to
-    /// prevent. Each layer names only what it itself appended; the override
-    /// author stays responsible for their own text.
+    /// An earlier layer's `help` override must not suppress the suffix for
+    /// commands a later layer appends.
     #[test]
     fn command_only_layer_after_help_override_still_names_its_commands() {
         let dir = rust_workspace();

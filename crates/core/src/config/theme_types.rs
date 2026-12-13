@@ -1,7 +1,4 @@
-//! Theme configuration types (serializable).
-//!
-//! These are the data types for theme configuration stored in TOML.
-//! The rendering logic that uses these types lives in the theme crate.
+//! Serializable theme configuration types; the rendering lives in the theme crate.
 
 use crate::output::StepStatus;
 use crate::report::ReportStatus;
@@ -40,9 +37,7 @@ pub struct ErrorBlockChars {
     pub bottom: String,
     /// Rail character prepended to gutter (e.g., "│" for tree style, "" for plain)
     pub rail: String,
-    /// Optional ANSI color spec applied to the `top`/`mid`/`bottom` glyphs
-    /// (the inner error-block frame). Leaves `rail` unstyled so it keeps
-    /// matching the surrounding box border.
+    /// ANSI color for the `top`/`mid`/`bottom` glyphs; `rail` stays unstyled to match the border.
     #[serde(default)]
     pub color: String,
 }
@@ -59,14 +54,8 @@ impl Default for ErrorBlockChars {
     }
 }
 
-/// Per-status icons and colors for report-style command output (`ops deps`),
-/// rendered by `ConfigurableTheme::render_report`.
-///
-/// Defaulted in full so existing themes and `.ops.toml` files need no
-/// `[themes.*.report]` block — it is added with `#[serde(default)]` on
-/// [`ThemeConfig::report`], and `#[serde(default)]` here lets a user override
-/// only the keys they care about. The default glyphs/colors reproduce the
-/// long-standing hand-rolled `ops deps` output (`✓ ℹ ⚠ ✘`, green/dim/yellow/red).
+/// Per-status icons and colors for report-style output (`ops deps`), defaulted in full so a theme
+/// overrides only the keys it cares about.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ReportTheme {
@@ -130,10 +119,7 @@ impl ReportTheme {
     }
 }
 
-/// Serializable theme configuration for TOML.
-///
-/// All properties are customizable. Built-in themes (`classic`, `compact`)
-/// are provided as constructors.
+/// Serializable theme configuration; the built-in themes (`classic`, `compact`) are constructors.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThemeConfig {
@@ -170,15 +156,8 @@ pub struct ThemeConfig {
     /// Optional description for `theme list` output.
     #[serde(default)]
     pub description: Option<String>,
-    /// Number of spaces to prepend to all rendered output lines (left margin).
-    ///
-    /// Bounded by [`MAX_LEFT_PAD`] at the serde layer.
-    /// This value sizes an allocation directly (`" ".repeat(left_pad)` in
-    /// `theme::ConfigurableTheme::new`, `runner::display::style`), so an
-    /// unbounded `usize` from a repo-supplied `.ops.toml` was a ~400-byte
-    /// capacity-overflow panic / OOM-abort primitive. The bound is enforced
-    /// during deserialization so an out-of-range value can never be stored,
-    /// and again in [`Self::validate`] for programmatically-built configs.
+    /// Spaces prepended to every rendered line, bounded by [`MAX_LEFT_PAD`] at deserialization
+    /// and in [`Self::validate`]: the value sizes an allocation, and `.ops.toml` is repo-supplied.
     #[serde(default = "default_left_pad", deserialize_with = "deserialize_left_pad")]
     pub left_pad: usize,
     /// Optional prefix printed before "Running:" in plain plan headers (e.g. "🚀 ").
@@ -199,11 +178,10 @@ pub struct ThemeConfig {
     /// ANSI color spec for the final summary line ("Done N/N in …").
     #[serde(default)]
     pub summary_color: String,
-    /// Overall layout kind (flat or boxed). Defaults to flat for backward compatibility.
+    /// Overall layout kind (flat or boxed); defaults to flat.
     #[serde(default)]
     pub layout_kind: LayoutKind,
     /// Icons and colors for report-style command output (`ops deps`).
-    /// Defaulted so existing themes need no `[report]` block.
     #[serde(default)]
     pub report: ReportTheme,
 }
@@ -212,19 +190,11 @@ const fn default_left_pad() -> usize {
     1
 }
 
-/// Upper bound on [`ThemeConfig::left_pad`].
-///
-/// `left_pad` is a left margin measured in terminal columns. 1024 is already
-/// an order of magnitude past the widest realistic terminal, so the bound
-/// cannot reject a legitimate theme, while capping the allocation the value
-/// drives at one kibibyte of spaces.
+/// Upper bound on [`ThemeConfig::left_pad`]: far past any real terminal, capping the allocation
+/// at 1 KiB.
 pub const MAX_LEFT_PAD: usize = 1024;
 
-/// Reject an out-of-range `left_pad` during
-/// deserialization, before the value is ever stored on a [`ThemeConfig`].
-///
-/// serde reports the offending key path (`themes.<name>.left_pad`) around this
-/// error, so the operator sees which theme and field is at fault.
+/// Reject an out-of-range `left_pad` before it is stored; serde adds the key path to the error.
 fn deserialize_left_pad<'de, D>(deserializer: D) -> Result<usize, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -239,9 +209,7 @@ where
     Ok(value)
 }
 
-// The `{spinner}` / `{msg}` / `{elapsed}` tokens in `running_template` are
-// `indicatif` template placeholders, resolved at render time by the progress
-// bar — not Rust format arguments (docs/clippy.md layer 3).
+// `{spinner}` / `{msg}` / `{elapsed}` are indicatif template placeholders, not format arguments.
 #[allow(clippy::literal_string_with_formatting_args)]
 impl ThemeConfig {
     #[cfg(any(test, feature = "test-support"))]
@@ -313,27 +281,8 @@ impl ThemeConfig {
         }
     }
 
-    /// Screen the theme's numeric knobs at config-load
-    /// time. `Config::validate` — the one validation `load_config_at` runs —
-    /// calls this for every entry in `[themes]`.
-    ///
-    /// The serde layer (`deserialize_left_pad`) already rejects an
-    /// out-of-range `left_pad` before it can be stored, so for a TOML-sourced
-    /// theme this is defence in depth; it is the *only* screen for a
-    /// programmatically-built [`ThemeConfig`] (extensions, test-support
-    /// constructors), and it is what puts the theme name in the message.
-    ///
-    /// Audit of the remaining numeric fields, so the next reader does not have
-    /// to redo it:
-    ///
-    /// - `running_template_overhead: usize` — only ever `saturating_sub`ed
-    ///   from a `u16` column count; it shrinks a width, never sizes an
-    ///   allocation, so any value is inert.
-    /// - `OutputConfig::columns` is a `u16` and `stderr_tail_lines` caps a
-    ///   ring buffer; both live outside `ThemeConfig` and are bounded by their
-    ///   own types.
-    ///
-    /// `left_pad` is therefore the only allocation lever in this type.
+    /// Screen the theme's numeric knobs at config load; the only screen for a theme built in code.
+    /// `left_pad` is the only field that sizes an allocation.
     ///
     /// # Errors
     ///

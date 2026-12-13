@@ -1,10 +1,4 @@
-//! Report rendering.
-//!
-//! A [`Report`] is
-//! rendered through the same `render_slot` seam the runner's step line uses,
-//! so "command output" commands match the runner's themed look; this module
-//! holds only the report-specific mapping (icons and colours from the
-//! `[report]` block, the title/footer chrome, and the boxed variant).
+//! Report rendering through the runner's `render_slot` seam.
 
 use ops_core::config::theme_types::LayoutKind;
 use ops_core::report::{Report, ReportStatus};
@@ -29,25 +23,13 @@ impl ConfigurableTheme {
             ReportStatus::Info => self.report_info_prefix.as_deref(),
             ReportStatus::Warning => self.report_warning_prefix.as_deref(),
             ReportStatus::Error => self.report_error_prefix.as_deref(),
-            // `ReportStatus` is `#[non_exhaustive]`; an unknown future severity
-            // renders its result slot uncolored rather than failing to build.
+            // `ReportStatus` is `#[non_exhaustive]`: unknown severities render uncolored.
             _ => None,
         }
     }
 
-    /// Render a [`Report`] (title, status rows, footer) through the shared
-    /// step-line machinery so "command output" commands match the runner's
-    /// themed look. Each row becomes a [`SlotLine`] whose icon/color come from
-    /// the `[report]` block and whose trailing slot is the result string;
-    /// per-row `details` are emitted verbatim (no dotted separator).
-    ///
-    /// Honors the active layout: flat themes render a bare title + rows +
-    /// summary; boxed themes draw the same enclosing frame the runner uses,
-    /// with the report title in the top border and the footer in the bottom.
-    ///
-    /// Resolves the colour gate once for the whole
-    /// report — title, borders, every row and the footer — instead of once
-    /// per styled segment.
+    /// Render a [`Report`] (title, status rows, footer) in the runner's themed look,
+    /// flat or boxed per the active layout.
     #[must_use]
     pub fn render_report(&self, report: &Report, columns: u16) -> Vec<String> {
         let color = color_enabled();
@@ -58,8 +40,7 @@ impl ConfigurableTheme {
         let pad = self.left_pad_str();
         let mut out = Vec::with_capacity(report.rows.len().saturating_mul(2).saturating_add(4));
         out.push(String::new());
-        // SEC-21: the title is producer-supplied text on the same footing as
-        // the detail lines below — sanitise before it is styled or measured.
+        // Producer-supplied text: sanitise before it is styled or measured.
         let safe_title = sanitise(&report.title);
         let title =
             apply_with_prefix_gated(&safe_title, self.report_title_prefix.as_deref(), color);
@@ -73,26 +54,17 @@ impl ConfigurableTheme {
                 color,
             ));
             for detail in &row.details {
-                // Report details are producer-supplied
-                // text (often captured tool output) rendered verbatim.
-                // CL-3: carry the same left margin the title and rows use —
-                // an unpadded detail line hangs one column left of the row it
-                // belongs to under any theme with `left_pad > 0`.
                 out.push(format!("{pad}{}", sanitise(detail)));
             }
         }
-        // Blank line before the summary, matching the runner's flat layout
-        // (`✓ … 5.97s` ⏎ blank ⏎ ` Done …`).
+        // Blank line before the summary, matching the runner's flat layout.
         out.push(String::new());
         out.push(self.render_summary_text_gated(&report.footer_text(), color));
         out
     }
 
-    /// Boxed-layout report: top border with the title, each row wrapped in the
-    /// `│ … │` frame (reserving the box columns exactly as the runner's
-    /// `render_and_wrap_step` does — render at the reduced budget, then wrap),
-    /// detail lines wrapped as continuation content, and a bottom border
-    /// carrying the footer summary.
+    /// Boxed-layout report; reserves box columns as `render_and_wrap_step` does
+    /// (render at the reduced budget, then wrap).
     fn render_report_boxed(&self, report: &Report, columns: u16, color: bool) -> Vec<String> {
         let mut out = Vec::with_capacity(report.rows.len().saturating_mul(2).saturating_add(4));
         let reserve = self.step_column_reserve();
@@ -100,7 +72,6 @@ impl ConfigurableTheme {
 
         out.push(String::new());
         out.push(build_horizontal_border(BorderArgs {
-            // SEC-21: same untrusted-input class as the flat path.
             title: &format!(" {} ", sanitise(&report.title)),
             left_corner: "╭─",
             right_corner: "╮",
@@ -113,12 +84,9 @@ impl ConfigurableTheme {
             let (label, result) = sanitised_row_text(row);
             let inner =
                 self.render_slot_gated(&self.report_slot(row, &label, &result), effective, color);
-            // All report rows are terminal; use the runner's "done" cell so the
-            // left progress column reads as a solid bar.
+            // All report rows are terminal: use the runner's "done" cell.
             out.push(self.wrap_step_line(&inner, "█", columns));
             for detail in &row.details {
-                // Same untrusted-input class as the flat
-                // path above.
                 out.push(self.wrap_box_content(&sanitise(detail), columns));
             }
         }
@@ -134,13 +102,8 @@ impl ConfigurableTheme {
         out
     }
 
-    /// Build the [`SlotLine`] for a report row (icon/color from the `[report]`
-    /// block, trailing = the result string). Shared by the flat and boxed paths.
-    ///
-    /// `label` and `result` are passed in already sanitised (see
-    /// [`sanitised_row_text`]) rather than borrowed from `row`, because
-    /// `render_slot` both measures and truncates them — sanitising afterwards
-    /// would let the width math and the emitted text disagree.
+    /// `label` and `result` arrive already sanitised because `render_slot`
+    /// measures and truncates them; sanitising afterwards would break width math.
     fn report_slot<'a>(
         &'a self,
         row: &ops_core::report::ReportRow,
@@ -157,9 +120,7 @@ impl ConfigurableTheme {
     }
 }
 
-/// Report rows are producer-supplied text (often captured
-/// tool output). Neutralise control bytes and ESC in both slots *before* the
-/// width measurement and truncation in `render_slot`, so the two agree.
+/// Sanitise producer-supplied row text before `render_slot` measures it.
 fn sanitised_row_text(row: &ops_core::report::ReportRow) -> (String, String) {
     (sanitise(&row.label), sanitise(&row.result))
 }

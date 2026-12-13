@@ -1,32 +1,8 @@
-//! Integration tests for ops CLI.
-//!
-//! # Architecture (CQ-025)
-//!
-//! This file tests CLI behavior through `assert_cmd`, spawning actual processes.
-//! Tests are grouped by:
-//!
-//! - **Version/Help**: `cli_version`, `cli_help`
-//! - **Init Command**: `cli_init_*`
-//! - **Run Command**: `cli_run_*`, timeout, composite
-//! - **Theme Command**: `cli_theme_*`
-//!
-//! The helper functions (`with_ops_toml`, `temp_dir`, etc.) reduce boilerplate
-//! for the common pattern of creating a temp directory with a config file.
-//!
-//! These helpers could be extracted to a shared module, but are kept
-//! inline because:
-//! 1. Integration tests are in `tests/` and don't share code with `src/`
-//! 2. The helpers are 3-10 lines each
-//! 3. Each test file having its own helpers is idiomatic for Rust integration tests
+//! Integration tests for ops CLI, spawning the real binary.
 
-// docs/clippy.md layer 2: an integration-test target is its own crate, so the
-// library crate roots' `#![cfg_attr(test, allow(..))]` block does not reach it
-// and `allow-expect-in-tests` only covers `#[test]` bodies. The helpers below
-// are test scaffolding where a panic on a broken fixture is the desired
-// failure mode.
+// Test scaffolding: a panic on a broken fixture is the desired failure mode.
 #![allow(clippy::expect_used)]
-// The `{spinner}` / `{msg}` / `{elapsed}` tokens in the theme fixtures below are
-// `indicatif` template placeholders, not Rust format arguments.
+// `{spinner}` etc. in the theme fixtures are `indicatif` placeholders.
 #![allow(clippy::literal_string_with_formatting_args)]
 
 use assert_cmd::Command;
@@ -81,11 +57,8 @@ fn read_ops_toml(dir: &Path) -> String {
     std::fs::read_to_string(dir.join(".ops.toml")).expect("read .ops.toml")
 }
 
-// TEST-18 (TASK-0957): pin HOME / XDG_CONFIG_HOME to a process-wide empty
-// tempdir so a developer's `~/.ops.toml` or `~/.config/ops/...` cannot leak
-// into integration runs. The directory is held in a `OnceLock` so it lives
-// for the whole test binary; tests that depend on user-config absence rely
-// on this precondition (see TEST-18 AC#3 documentation note below).
+// HOME / XDG_CONFIG_HOME point at a process-wide empty dir so a developer's
+// user config cannot leak into tests.
 fn isolated_home() -> &'static Path {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
@@ -93,26 +66,19 @@ fn isolated_home() -> &'static Path {
             .prefix("ops-isolated-home-")
             .tempdir()
             .expect("isolated home tempdir");
-        // Intentionally leak the TempDir handle: directory lifetime equals
-        // the test binary's lifetime, and OS tmp cleanup reclaims it.
+        // Leaked on purpose: lives as long as the test binary.
         dir.keep()
     })
 }
 
-// TEST-18 (TASK-0957): every test that spawns `ops` must go through this
-// helper. Tests assuming "no user config" inherit isolation from `HOME` /
-// `XDG_CONFIG_HOME` being pinned to an empty dir and from `OPS_*` env vars
-// being cleared, so behaviour matches CI regardless of the developer's
-// machine state.
+// Every test that spawns `ops` goes through this, so results match CI
+// regardless of the developer's environment.
 #[allow(deprecated)]
 fn ops() -> Command {
     let mut cmd = Command::cargo_bin("ops").expect("ops binary");
     let home = isolated_home();
-    // AC#1: redirect user-config search roots to a known empty dir.
     cmd.env("HOME", home);
     cmd.env("XDG_CONFIG_HOME", home);
-    // AC#2: drop ambient OPS_* configuration so the outer shell cannot
-    // alter test behaviour.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("OPS_") {
             cmd.env_remove(key);
@@ -147,10 +113,8 @@ fn cli_init_creates_ops_toml() {
     assert!(dir.path().join(".ops.toml").exists());
 }
 
-/// Without `--force` the template is not rewritten, but the backlog
-/// bootstrap still runs: `[backlog]` is inserted into the existing file
-/// (which must be valid TOML — an unparseable one is a hard error, not
-/// something init edits through) and the tasks tree is created.
+/// Without `--force` the template is kept, but `[backlog]` is still inserted
+/// and the tasks tree created.
 #[test]
 fn cli_init_no_overwrite_without_force() {
     let dir = temp_dir();
@@ -167,11 +131,8 @@ fn cli_init_no_overwrite_without_force() {
     assert!(dir.path().join(".backlog/tasks").is_dir());
 }
 
-/// A malformed `.ops.toml` does not abort `ops init`: the diagnostic
-/// surfaces, the file is untouched (never edited through), and the tasks
-/// tree is still created from the yml-or-defaults config. Standalone
-/// `ops backlog init` keeps the hard error (pinned in `backlog_cmd`'s unit
-/// tests).
+/// A malformed `.ops.toml` is left untouched but does not abort `ops init`;
+/// the tasks tree is still created.
 #[test]
 fn cli_init_over_malformed_ops_toml_still_creates_the_backlog_tree() {
     let dir = temp_dir();
@@ -230,7 +191,6 @@ fn cli_init_default_writes_minimal_output_only() {
 
     let content = read_ops_toml(dir.path());
     assert!(content.contains("[output]"), "init must write base [output]");
-    // Default init (no flags) should not include themes or commands.
     assert!(
         !content.contains("[themes.classic]"),
         "default init should not include theme definitions"
@@ -251,9 +211,7 @@ fn cli_init_with_themes_flag_includes_themes() {
 
 #[test]
 fn cli_run_unknown_command_fails() {
-    // TEST-11 (TASK-0954): assert the specific failure mode (unknown
-    // command) so a regression that fails for an unrelated reason — e.g.
-    // missing .ops.toml or a panic — does not silently pass this test.
+    // Assert the specific failure so an unrelated failure cannot pass.
     with_ops_toml(
         r#"
 [commands.echo_test]
@@ -273,11 +231,8 @@ args = ["hello"]
 
 #[test]
 fn cli_run_echo_reports_resolved_command_and_timing_in_stderr() {
-    // The runner consumes the child's stdout, so we cannot observe the
-    // echoed payload here. Instead pin the user-visible status output:
-    // the resolved command line (program + arg) and the timing suffix
-    // appear on stderr, which is what would regress if the runner were
-    // wired to a no-op driver or the wrong program resolved.
+    // The runner consumes the child's stdout, so pin the command line and
+    // timing suffix on stderr instead.
     with_ops_toml(
         r#"
 [commands.echo_test]
@@ -356,18 +311,8 @@ commands = ["echo_a", "echo_b"]
     );
 }
 
-// -- TQ-017: Parallel composite commands --
-
-// TEST-25 (TASK-0955): verify parallel scheduling via a side-channel
-// rendezvous. The previous version asserted only `success()` + " in " —
-// identical to the sequential composite test — so a regression that
-// silently turned `parallel = true` into sequential execution still
-// passed. Each child writes its own marker file and then waits for the
-// other child's marker. Under sequential scheduling the first child
-// blocks waiting for a marker the second child has not yet had a chance
-// to create, the wait loop times out non-zero, and the composite fails.
-// Under parallel scheduling both markers appear quickly and both
-// children exit cleanly. Unix-only because the helper relies on `sh`.
+// Each child writes its marker then waits for the other's: sequential
+// scheduling deadlocks until the wait times out. Unix-only (`sh`).
 #[cfg(unix)]
 #[test]
 fn cli_run_parallel_composite_command_runs_concurrently() {
@@ -377,8 +322,7 @@ fn cli_run_parallel_composite_command_runs_concurrently() {
     let a = marker_dir.join("a");
     let b = marker_dir.join("b");
 
-    // ~5s upper bound on the wait loop (100 * 50ms). Sequential runs hit
-    // this bound and fail; parallel runs typically resolve in <100ms.
+    // ~5s bound (100 * 50ms); parallel runs resolve in <100ms.
     let waiter = |self_marker: &Path, peer_marker: &Path| {
         format!(
             "touch {self_q} && for _ in $(seq 1 100); do \
@@ -423,15 +367,13 @@ parallel = true
 
 #[cfg(unix)]
 fn shell_quote(p: &Path) -> String {
-    // Single-quote-wrap, escaping embedded single quotes as '\''.
     let s = p.to_string_lossy().replace('\'', r"'\''");
     format!("'{s}'")
 }
 
 #[cfg(unix)]
 fn toml_string(s: &str) -> String {
-    // Minimal basic-string escaper sufficient for the shell snippets
-    // above (no control chars, no unicode escapes needed).
+    // Enough for the snippets above: no control chars or unicode escapes.
     let mut out = String::with_capacity(s.len().saturating_add(2));
     out.push('"');
     for c in s.chars() {
@@ -445,14 +387,7 @@ fn toml_string(s: &str) -> String {
     out
 }
 
-// -- TQ-003/TQ-018: Timeout handling at CLI level --
-// TEST-15 (TASK-0953): use a process that never terminates on its own so
-// timeout firing is the only way the child can exit. The previous version
-// raced a 3s sleep against a 1s timeout — small ratio, sleep-based, prone
-// to flake on slow CI. `tail -f /dev/null` blocks indefinitely without
-// depending on stdin or the host scheduler. Windows still uses `ping`
-// with a large count (>>timeout): the ratio is so wide that timeout is
-// the only feasible termination cause.
+// The child never exits on its own, so only the timeout can end it.
 
 #[test]
 fn cli_run_command_with_timeout() {
@@ -483,13 +418,9 @@ timeout_secs = 1
         .stderr(predicate::str::contains(" in "));
 }
 
-// -- TQ-019: Malformed TOML config error handling --
-
 #[test]
 fn cli_run_with_malformed_toml() {
-    // TEST-11 (TASK-0954): assert the failure cites the .ops.toml parse
-    // error, not just any non-zero exit, so a regression that fails for
-    // an unrelated reason cannot pass this test.
+    // Must cite the parse error, not just any non-zero exit.
     with_ops_toml(
         r#"
 [commands.broken
@@ -505,8 +436,6 @@ program = "echo"
         },
     );
 }
-
-// -- TASK-0068: run-before-commit/push with malformed config surfaces error --
 
 #[test]
 fn cli_run_before_commit_with_malformed_toml_fails() {
@@ -525,8 +454,6 @@ program = "echo"
         },
     );
 }
-
-// -- TQ-017: Theme list command --
 
 #[test]
 fn cli_theme_list() {
@@ -582,8 +509,6 @@ summary_separator = ""
         .stdout(predicate::str::contains("my-custom"));
 }
 
-// -- TQ-002/003: Dry-run output verification --
-
 #[test]
 fn cli_dry_run_shows_program_and_args() {
     with_ops_toml(
@@ -626,8 +551,7 @@ NORMAL_VAR = "visible"
                 .success()
                 .stdout(predicate::str::contains("***REDACTED***"))
                 .stdout(predicate::str::contains("visible"))
-                // TEST-12 (TASK-1081): the raw secret must never reach
-                // stdout or stderr, even alongside the redacted line.
+                // The raw secret must never reach stdout or stderr.
                 .stdout(predicate::str::contains("super_secret_value").not())
                 .stderr(predicate::str::contains("super_secret_value").not());
         },
@@ -655,13 +579,9 @@ timeout_secs = 5
     );
 }
 
-// -- About smoke tests (require stack-rust; run with --features stack-rust) --
+// About smoke tests (require --features stack-rust).
 
-/// Pin a stable about-card marker rather than the
-/// near-tautological binary name "ops" (which also appears in help, errors,
-/// and version banners on any successful run). The `project` field label is
-/// part of the rendered about-card contract — a regression where the about
-/// header silently fails to render would no longer satisfy this assertion.
+/// `project` is a stable about-card marker; "ops" appears on any run.
 #[test]
 #[cfg_attr(
     not(feature = "stack-rust"),
@@ -697,13 +617,7 @@ edition = "2021"
         .stdout(predicate::str::contains("demo"));
 }
 
-/// Assert that `about --refresh` actually exercises the
-/// live about-render path (`project_identity` provider + card render). The
-/// previous assertion-only-on-`.success()` shape would have passed a
-/// regression that silently ignored `--refresh` and emitted nothing; pin
-/// the rendered card content via the same stable `project` marker that
-/// `cli_about_shows_header` uses, and seed `.ops.toml` with `[about].fields`
-/// so the field-filter does not erase the marker.
+/// `[about].fields` is seeded so the field filter keeps the `project` marker.
 #[test]
 #[cfg_attr(
     not(feature = "stack-rust"),
@@ -740,15 +654,8 @@ edition = "2021"
         .stdout(predicate::str::contains("demo"));
 }
 
-/// `ops about loc` is documented in docs/commands.md, so it is covered
-/// as a spawned command — the subpage only works if arg parsing, the
-/// `rust-loc` provider, the `DuckDB` ingest and the renderer all line up,
-/// and none of the unit tests exercise that chain end to end.
-///
-/// The provider walks the workspace, so the fixture carries a `#[cfg(test)]`
-/// block: the whole point of the page is that those lines are attributed to
-/// Test rather than Production, which is exactly what a line-based counter
-/// would get wrong.
+/// Spawned end to end: arg parsing, `rust-loc` provider, ingest and render.
+/// The `#[cfg(test)]` block in the fixture must count as Test, not Production.
 #[test]
 #[cfg(feature = "sqlite")]
 #[cfg_attr(not(feature = "stack-rust"), ignore)]
@@ -797,9 +704,7 @@ mod tests {
         .stdout(predicate::str::contains("code lines in"));
 }
 
-/// The page is Rust-only: on any other stack the `rust-loc` provider is
-/// never registered, and the command must say so and exit 0 rather than
-/// failing or printing an empty table.
+/// Non-Rust stacks: say so and exit 0, not fail or print an empty table.
 #[test]
 #[cfg(feature = "sqlite")]
 fn cli_about_loc_without_rust_reports_no_data() {
@@ -815,8 +720,6 @@ fn cli_about_loc_without_rust_reports_no_data() {
         .stdout(predicate::str::contains("No Rust LOC data available."));
 }
 
-// -- TQ-017: Malformed .ops.d/ handling --
-
 #[test]
 fn cli_with_invalid_ops_d_file() {
     let dir = temp_dir();
@@ -831,8 +734,6 @@ theme = "classic"
     std::fs::create_dir_all(&ops_d).expect("create .ops.d");
     std::fs::write(ops_d.join("invalid.toml"), "not valid toml [[[[").expect("write invalid");
 
-    // TEST-11 (TASK-0954): assert the failure cites the offending
-    // .ops.d/invalid.toml file, not just any non-zero exit.
     ops()
         .arg("build")
         .current_dir(dir.path())
@@ -841,17 +742,9 @@ theme = "classic"
         .stderr(predicate::str::contains("invalid.toml\": TOML parse error"));
 }
 
-// -- Pre-commit contract: fixers and checkers (TEST-31 / TASK-1737) --
-//
-// docs/commands.md states the contract explicitly: these commands exit non-zero when
-// they change (or reject) a file, so a git pre-commit hook fails the commit.
-// That mapping lives in `subcommands.rs::run_text_fixer` /
-// `run_config_checker` and had no test at any level: a regression that
-// inverted the branch would make every `ops tw` / `ops eof` / `ops check-json`
-// hook pass silently while files were rewritten under the committer.
+// Fixers and checkers exit non-zero when they change or reject a file, so a
+// pre-commit hook fails the commit.
 
-/// Run a fixer/checker as a spawned process in `dir` and return
-/// (success, stdout).
 fn ops_in(dir: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
     ops().args(args).current_dir(dir).assert()
 }
@@ -872,15 +765,12 @@ fn cli_trailing_whitespace_rewrites_and_exits_non_zero() {
         "the file must actually be rewritten"
     );
 
-    // Second run: nothing left to fix, so the pre-commit hook passes.
     ops_in(dir.path(), &["trailing-whitespace"])
         .success()
         .stdout(predicate::str::contains("0 changed"));
 }
 
-/// a builtin that cannot preview refuses the global
-/// `--dry-run` instead of silently running — the fixer must not rewrite
-/// the file and `init` must not write `.ops.toml`.
+/// A builtin that cannot preview refuses `--dry-run` rather than run.
 #[test]
 fn cli_dry_run_refuses_unpreviewable_builtins_and_writes_nothing() {
     let dir = temp_dir();
@@ -969,13 +859,10 @@ fn cli_check_yaml_fails_on_malformed_and_passes_on_valid() {
     ops_in(dir.path(), &["check-yaml"]).success().stdout(predicate::str::contains("0 failed"));
 }
 
-// -- `ops sec` (TEST-31 / TASK-1737) --
-
 #[test]
 fn cli_sec_dry_run_prints_the_plan_without_requiring_trivy() {
     let dir = temp_dir();
-    // An empty PATH makes the "is trivy installed" probe fail deterministically,
-    // so the preview is proven not to depend on Trivy being present.
+    // An empty PATH makes the Trivy probe fail deterministically.
     let empty = temp_dir();
     ops()
         .args(["sec", "--dry-run"])
@@ -987,17 +874,11 @@ fn cli_sec_dry_run_prints_the_plan_without_requiring_trivy() {
         .stdout(predicate::str::contains("[run ] secrets"))
         .stdout(predicate::str::contains("[skip] vulnerabilities"))
         .stdout(predicate::str::contains("[skip] misconfiguration"))
-        // TASK-2264: the preview also names the directories every scan will
-        // skip, in the `**/<dir>` form actually passed to Trivy; generated
-        // build/dist dirs appear as exact paths (TASK-2271).
         .stdout(predicate::str::contains("skipping dirs:"))
         .stdout(predicate::str::contains("**/target"))
-        // The heads-up keeps the preview honest about a live run.
         .stderr(predicate::str::contains("trivy not found on PATH"));
 }
 
-/// At the binary level, `--no-default-skips` swaps the
-/// default skip list for an explicit note that it is off.
 #[test]
 fn cli_sec_dry_run_no_default_skips_says_so() {
     let dir = temp_dir();
@@ -1014,9 +895,7 @@ fn cli_sec_dry_run_no_default_skips_says_so() {
 
 #[test]
 fn cli_sec_with_every_scan_skipped_fails_closed() {
-    // SEC-31: exiting 0 here would report a clean scan for a gate that never
-    // ran. Reaches the empty-selection branch before the Trivy probe, so an
-    // empty PATH must not change the outcome.
+    // Exit 0 would report a clean scan for a gate that never ran.
     let dir = temp_dir();
     let empty = temp_dir();
     ops()
@@ -1028,8 +907,6 @@ fn cli_sec_with_every_scan_skipped_fails_closed() {
         .stdout(predicate::str::contains("no scans ran"))
         .stdout(predicate::str::contains("skipped (--skip)"));
 }
-
-// -- `ops extension` (TEST-31 / TASK-1737) --
 
 #[test]
 fn cli_extension_list_renders_the_extension_table() {
@@ -1061,9 +938,7 @@ fn cli_extension_show_unknown_name_fails_and_lists_the_alternatives() {
         .stderr(predicate::str::contains("Available:"));
 }
 
-// -- Interactive commands refuse without a terminal (TEST-31 / TASK-1737) --
-//
-// A spawned process has piped stdio, so these exercise the real non-TTY gate.
+// Spawned processes have piped stdio, exercising the real non-TTY gate.
 
 #[test]
 fn cli_new_command_without_a_terminal_refuses() {
@@ -1084,26 +959,16 @@ fn cli_import_makefile_without_a_terminal_refuses() {
         .stderr(predicate::str::contains("requires an interactive terminal"));
 }
 
-// -- `ops backlog create-review-tasks` and `ops run-before-push` (TEST-31 / TASK-2021) --
-//
-// TASK-1737 covered the rest of the docs/commands.md command table as spawned processes
-// but left these two out of its acceptance criteria. `run-before-push` is the
-// gate-shaped one: a git pre-push hook execs it and its exit code decides
-// whether the push proceeds, so a regression collapsing a failing command to
-// exit 0 would silently disarm the hook.
+// `run-before-push` exit code decides whether a push proceeds.
 
-/// Minimal single-package Cargo manifest — enough for stack detection to
-/// resolve Rust and for the `review_targets` provider to answer with one
-/// target.
+/// Enough for Rust stack detection and one `review_targets` target.
 const SOLO_CARGO_TOML: &str = r#"[package]
 name = "demo"
 version = "0.1.0"
 edition = "2021"
 "#;
 
-/// `--dry-run` must render the plan the next real run would write, and write
-/// nothing: the report is the only observable effect. Rust-only because the
-/// `review_targets` provider ships with the rust stack.
+/// `--dry-run` writes nothing. Rust-only: `review_targets` ships with that stack.
 #[test]
 #[cfg_attr(
     not(feature = "stack-rust"),
@@ -1136,10 +1001,7 @@ fn cli_create_review_tasks_dry_run_reports_the_plan_without_writing() {
     assert!(written.is_empty(), "a dry run must not create task files, found: {written:?}");
 }
 
-/// The write form is the one that has an effect on disk, and the report is
-/// only printed once the whole task set exists — so "created" on stdout and
-/// the files under `.backlog/tasks` have to agree. The fixture's backlog tree
-/// is a tempdir, never the developer's.
+/// "created" on stdout and the files under `.backlog/tasks` must agree.
 #[test]
 #[cfg_attr(
     not(feature = "stack-rust"),
@@ -1177,9 +1039,6 @@ fn cli_create_review_tasks_writes_the_task_set() {
     );
 }
 
-/// Without a `.backlog/tasks` tree there is nothing to allocate ids against.
-/// The refusal has to name the missing directory, or the operator's only
-/// signal is a non-zero exit.
 #[test]
 fn cli_create_review_tasks_without_a_backlog_tree_fails() {
     let dir = temp_dir();
@@ -1193,12 +1052,8 @@ fn cli_create_review_tasks_without_a_backlog_tree_fails() {
         .stderr(predicate::str::contains(".backlog/tasks"));
 }
 
-// -- `ops backlog create-coderabbit-tasks` (TASK-2634) --
-
-/// A git repository holding one Rust package and an empty backlog tree, on
-/// `main` with a local identity, plus a `bin/` dir holding a stub
-/// `coderabbit` — the stub logs every call to `cr.log` and answers `review`
-/// with `CR_FIXTURE`, after recording what `git status` shows in its cwd.
+/// A git repo with one Rust package and an empty backlog, plus a stub
+/// `coderabbit` in `bin/` that logs calls to `cr.log` and answers with `CR_FIXTURE`.
 #[cfg(unix)]
 fn coderabbit_fixture(review_exit: u8) -> TempDir {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1251,7 +1106,6 @@ fn coderabbit_fixture(review_exit: u8) -> TempDir {
     dir
 }
 
-/// `git -C <dir> <args>`, asserting success; returns stdout.
 fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = ops_core::subprocess::output_locked(
         std::process::Command::new("git").arg("-C").arg(dir).args(args),
@@ -1261,7 +1115,6 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `ops` in the fixture repo with the stub `coderabbit` first on `PATH`.
 #[cfg(unix)]
 fn ops_with_stub(dir: &TempDir) -> Command {
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -1273,8 +1126,6 @@ fn ops_with_stub(dir: &TempDir) -> Command {
     cmd
 }
 
-/// The main checkout after a run: still on `main`, clean, one worktree, and
-/// no review branch left behind.
 #[cfg(unix)]
 fn assert_main_checkout_untouched(root: &Path) {
     assert_eq!(git_in(root, &["branch", "--show-current"]).trim(), "main");
@@ -1327,7 +1178,6 @@ fn cli_create_coderabbit_tasks_run_files_commits_and_cleans_up() {
     assert!(task.contains("dedup_key: 'coderabbit:demo:src/lib.rs:"), "{task}");
     assert_main_checkout_untouched(&root);
 
-    // A re-run finds the same finding already filed: no task, no commit.
     let head = git_in(&root, &["rev-parse", "HEAD"]);
     ops_with_stub(&dir)
         .args(["backlog", "create-coderabbit-tasks", "--run"])
@@ -1387,9 +1237,8 @@ fn cli_create_coderabbit_tasks_unauthenticated_fails_before_any_worktree() {
     assert_main_checkout_untouched(&root);
 }
 
-/// Ctrl-C mid-review: the terminal signals the whole foreground group, so
-/// the stub sends SIGINT to `ops` and exits like an interrupted child. The
-/// run must unwind through the worktree guard instead of dying in place.
+/// The stub SIGINTs `ops` like a terminal Ctrl-C; the run must unwind
+/// through the worktree guard.
 #[test]
 #[cfg(unix)]
 #[cfg_attr(
@@ -1417,8 +1266,6 @@ fn cli_create_coderabbit_tasks_interrupt_still_cleans_up() {
     assert_main_checkout_untouched(&root);
 }
 
-/// Both spellings of `--dry-run` preview the reviews without a worktree and
-/// without calling coderabbit at all.
 #[test]
 #[cfg(unix)]
 #[cfg_attr(
@@ -1440,8 +1287,6 @@ fn cli_create_coderabbit_tasks_run_dry_run_calls_nothing() {
     assert_main_checkout_untouched(&root);
 }
 
-/// Without `--run` the command files the request: a main task plus one
-/// subtask whose body carries the worktree / orphan-branch steps.
 #[test]
 #[cfg_attr(
     not(feature = "stack-rust"),
@@ -1481,9 +1326,8 @@ fn cli_create_coderabbit_tasks_files_the_review_request() {
         .stderr(predicate::str::contains("no review target named \"nope\"; known targets: demo"));
 }
 
-/// `ops` clears every `OPS_*` variable already; `SKIP_OPS_RUN_BEFORE_PUSH`
-/// does not match that prefix, so an ambient bypass in the developer's shell
-/// would turn both exit-code assertions below into vacuous successes.
+/// `SKIP_OPS_RUN_BEFORE_PUSH` is not an `OPS_*` var, so clear it here or an
+/// ambient bypass makes the assertions vacuous.
 fn ops_hook() -> Command {
     let mut cmd = ops();
     cmd.env_remove("SKIP_OPS_RUN_BEFORE_PUSH");
@@ -1513,9 +1357,7 @@ program = "{program}"
     }
 }
 
-/// A hook whose command is not configured must not exit 0: git reads success
-/// as "the hook passed" and would let the push through unchecked. Without a
-/// terminal there is nothing to prompt on, so the run bails immediately.
+/// An unconfigured hook must not exit 0, or git lets the push through.
 #[test]
 fn cli_run_before_push_without_a_configured_command_fails_closed() {
     let dir = temp_dir();
@@ -1534,10 +1376,7 @@ theme = "classic"
         .stderr(predicate::str::contains("no 'run-before-push' command configured"));
 }
 
-/// `install` picks the hook's commands from an `inquire` multi-select, so a
-/// spawned process (piped stdio) must refuse rather than render a picker
-/// nobody can answer. The `.git` directory is required first: the install
-/// path resolves the repository before it reaches the TTY gate.
+/// `.git` is required first: install resolves the repo before the TTY gate.
 #[test]
 fn cli_run_before_push_install_without_a_terminal_refuses() {
     let dir = temp_dir();
@@ -1554,31 +1393,17 @@ fn cli_run_before_push_install_without_a_terminal_refuses() {
         .stderr(predicate::str::contains("requires an interactive terminal"));
 }
 
-// -- `ops deps` (TEST-31 / TASK-2030) --
-//
-// TASK-1845 pinned `run_deps` / `ensure_tools` / `DepsProvider::provide`
-// in-process. Three things live only above that seam and were asserted
-// nowhere: the exit code `main` derives from the `dependency issues found`
-// error, the split of the report (stdout) from that error (stderr), and the
-// `--refresh` flag reaching `DepsOptions`.
-//
-// `ops deps` shells out to `cargo upgrade` and `cargo deny`. `run_cargo`
-// resolves the binary through `$CARGO`, so a shim on that variable stands in
-// for both cargo-edit and cargo-deny and keeps the test off the network. The
-// shim is `/bin/sh`, hence unix-only.
+// `ops deps` resolves cargo via `$CARGO`; a `/bin/sh` shim stands in for
+// cargo-edit and cargo-deny and keeps the test offline.
 
-/// A stand-in `cargo` that answers the two `--version` probes `ensure_tools`
-/// makes and the two collection commands `DepsProvider` spawns. `cargo
-/// upgrade --dry-run` prints nothing, which the upgrade parser reads as "no
-/// upgrades available"; `cargo deny` replays `deny_diagnostics` on stderr and
-/// exits `deny_exit`, cargo-deny's own contract for "issues found".
+/// Empty `cargo upgrade` output means no upgrades; `cargo deny` replays
+/// `deny_diagnostics` on stderr and exits `deny_exit`.
 #[cfg(all(unix, feature = "stack-rust"))]
 fn write_fake_cargo(dir: &Path, deny_exit: u8, deny_diagnostics: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     let path = dir.join("fake-cargo");
-    // The heredoc keeps the JSON diagnostics free of shell quoting; its
-    // delimiter is namespaced so no diagnostic line can close it early.
+    // Namespaced heredoc delimiter so no diagnostic line closes it early.
     std::fs::write(
         &path,
         format!(
@@ -1604,13 +1429,10 @@ exit 127
     path
 }
 
-/// One cargo-deny `error` advisory, in the newline-delimited JSON shape
-/// `--format json` emits on stderr.
+/// One cargo-deny `error` advisory in its `--format json` shape.
 #[cfg(all(unix, feature = "stack-rust"))]
 const DENY_ADVISORY_DIAGNOSTIC: &str = r#"{"type":"diagnostic","fields":{"severity":"error","code":"vulnerability","message":"fixture advisory","advisory":{"id":"RUSTSEC-0000-0000","package":"demo","title":"fixture advisory"}}}"#;
 
-/// A fixture project plus the `ops deps` invocation that runs against it,
-/// with `$CARGO` pointed at the shim.
 #[cfg(all(unix, feature = "stack-rust"))]
 fn deps_cmd(dir: &Path, deny_exit: u8, deny_diagnostics: &str) -> Command {
     std::fs::write(dir.join("Cargo.toml"), SOLO_CARGO_TOML).expect("write Cargo.toml");
@@ -1620,8 +1442,6 @@ fn deps_cmd(dir: &Path, deny_exit: u8, deny_diagnostics: &str) -> Command {
     cmd
 }
 
-/// A clean report is the "scores green" case: exit 0, and the rendered
-/// report — not a bare exit status — is what a pipeline reads off stdout.
 #[test]
 #[cfg(all(unix, feature = "stack-rust"))]
 fn cli_deps_exits_zero_and_renders_the_report_on_stdout_when_clean() {
@@ -1634,14 +1454,8 @@ fn cli_deps_exits_zero_and_renders_the_report_on_stdout_when_clean() {
         .stdout(predicate::str::contains("None"));
 }
 
-/// The product's contract: `ops deps` fails CI when the report carries
-/// actionable issues. The exit code is `main`'s translation of `run_deps`'
-/// `dependency issues found` error and was pinned nowhere above the library.
-///
-/// The stream split is asserted in the same run because it is the other half
-/// of what a consumer sees: a change routing the report to stderr (or the
-/// failure to stdout) would break every pipeline reading `ops deps` while
-/// leaving the whole suite green.
+/// Actionable issues fail CI; the report stays on stdout and the error on
+/// stderr, which pipelines rely on.
 #[test]
 #[cfg(all(unix, feature = "stack-rust"))]
 fn cli_deps_fails_and_splits_report_from_error_when_issues_are_found() {
@@ -1656,13 +1470,8 @@ fn cli_deps_fails_and_splits_report_from_error_when_issues_are_found() {
         .stderr(predicate::str::contains("dependency issues found"));
 }
 
-/// `--refresh` is plumbed `CoreSubcommand::Deps { refresh }` → `run_deps` →
-/// `DepsOptions::new(refresh)` → `Context::with_refresh`. The context's cache
-/// is per-process and `ops deps` queries the provider once, so refreshing has
-/// no *observable* effect on a single run — what a spawned test can pin is
-/// that the flag is accepted at this position and the deps path still runs to
-/// a rendered report. `deps_refresh_flag_reaches_deps_options` in
-/// `subcommands.rs` pins the value carried across the seam.
+/// The cache is per-process, so a spawned run can only pin that `--refresh`
+/// is accepted here and still renders.
 #[test]
 #[cfg(all(unix, feature = "stack-rust"))]
 fn cli_deps_accepts_refresh_and_still_renders_the_report() {
@@ -1685,11 +1494,8 @@ fn backlog_dir() -> TempDir {
     dir
 }
 
-/// The create → list → view → edit loop the skills drive, against a scratch
-/// backlog: the created file lands under `tasks/`, `list --plain` carries the
-/// row shape triage greps, `view --plain` leads with the `File:` line
-/// run-wave extracts with `sed -n '1s/^File: //p'`, and an edit flips the
-/// status the next list shows.
+/// The create/list/view/edit loop the skills drive, including the
+/// `File:` line run-wave extracts with sed.
 #[test]
 fn cli_backlog_create_list_view_edit_flow() {
     let dir = backlog_dir();
@@ -1737,7 +1543,6 @@ fn cli_backlog_create_list_view_edit_flow() {
         std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("md")),
         "path names the task file: {path}"
     );
-    // The sed extraction the run-wave skill performs.
     let extracted = ops_core::subprocess::spawn_child_locked(
         std::process::Command::new("sed")
             .arg("-n")
@@ -1767,16 +1572,13 @@ fn cli_backlog_create_list_view_edit_flow() {
         .stdout(predicate::str::contains("TASK-0001"));
 }
 
-/// `--plain` and `--json` are mutually exclusive, matching the backlog CLI.
 #[test]
 fn cli_backlog_view_plain_json_conflict_fails() {
     let dir = backlog_dir();
     ops_in(dir.path(), &["backlog", "task", "view", "TASK-0001", "--plain", "--json"]).failure();
 }
 
-/// No `.ops.toml`, no `backlog.config.yml`, no `.backlog/`: reading is an
-/// empty backlog (exit 0, the same output as an empty tree, nothing
-/// created) and `task view` keeps its not-found error.
+/// No config and no tree reads as an empty backlog and creates nothing.
 #[test]
 fn cli_backlog_read_without_a_tree_is_an_empty_backlog() {
     let dir = temp_dir();
@@ -1792,9 +1594,7 @@ fn cli_backlog_read_without_a_tree_is_an_empty_backlog() {
         .stderr(predicate::str::contains("TASK-1"));
 }
 
-/// No config and no tree: `task create` bootstraps `.backlog/tasks/` on
-/// first use, says so once, and the task is readable afterwards. No config
-/// file is written.
+/// No config and no tree: `task create` bootstraps `.backlog/tasks/` once.
 #[test]
 fn cli_backlog_task_create_without_init_bootstraps_the_tree() {
     let dir = temp_dir();
@@ -1815,8 +1615,6 @@ fn cli_backlog_task_create_without_init_bootstraps_the_tree() {
         .stdout(predicate::str::contains("first"));
 }
 
-/// `ops backlog init` by default writes only the tasks tree — no
-/// `.ops.toml` — and a rerun is a silent no-op.
 #[test]
 fn cli_backlog_init_default_writes_only_the_tree() {
     let dir = temp_dir();
@@ -1830,8 +1628,6 @@ fn cli_backlog_init_default_writes_only_the_tree() {
     ops_in(dir.path(), &["backlog", "init"]).success().stdout(predicate::str::is_empty());
 }
 
-/// `ops backlog init --ops-toml` also writes the `[backlog]` section into
-/// `.ops.toml`; afterwards `task create` works and a rerun changes nothing.
 #[test]
 fn cli_backlog_init_ops_toml_writes_the_section() {
     let dir = temp_dir();
@@ -1850,7 +1646,6 @@ fn cli_backlog_init_ops_toml_writes_the_section() {
         .success()
         .stdout(predicate::str::contains("Created TASK-0001"));
 
-    // Rerun: everything exists, nothing is rewritten.
     ops_in(dir.path(), &["backlog", "init", "--ops-toml"])
         .success()
         .stdout(predicate::str::contains(".ops.toml already configures [backlog], left unchanged"));
@@ -1861,16 +1656,12 @@ fn cli_backlog_init_ops_toml_writes_the_section() {
     );
 }
 
-/// The two config flags are exclusive.
 #[test]
 fn cli_backlog_init_rejects_both_config_flags() {
     let dir = temp_dir();
     ops_in(dir.path(), &["backlog", "init", "--ops-toml", "--backlog-md"]).failure();
 }
 
-/// `ops backlog init --backlog-md` writes `backlog.config.yml` (the
-/// five-key subset) instead of `.ops.toml` — for workspaces where the npm
-/// backlog CLI also reads the config.
 #[test]
 fn cli_backlog_init_backlog_md_writes_the_yml() {
     let dir = temp_dir();
@@ -1890,12 +1681,9 @@ fn cli_backlog_init_backlog_md_writes_the_yml() {
         .stdout(predicate::str::contains("Created TASK-0001"));
 }
 
-/// Precedence, observed end-to-end: a `[backlog]` section's
-/// `default_status` wins over a `backlog.config.yml` that says otherwise;
-/// with no section, the yml applies.
+/// A `[backlog]` section's `default_status` beats `backlog.config.yml`.
 #[test]
 fn cli_backlog_default_status_precedence() {
-    // .ops.toml section present → it wins over the yml.
     let toml_dir = temp_dir();
     std::fs::write(toml_dir.path().join("backlog.config.yml"), "default_status: \"To Do\"\n")
         .expect("yml");
@@ -1907,7 +1695,6 @@ fn cli_backlog_default_status_precedence() {
         .success()
         .stdout(predicate::str::contains("TASK-0001"));
 
-    // No section → the yml applies.
     let yml_dir = temp_dir();
     std::fs::write(yml_dir.path().join("backlog.config.yml"), "default_status: \"To Do\"\n")
         .expect("yml");
@@ -1919,8 +1706,6 @@ fn cli_backlog_default_status_precedence() {
         .stdout(predicate::str::contains("TASK-0001"));
 }
 
-/// `ops init` bootstraps the backlog too: the generated `.ops.toml` carries
-/// `[backlog]` and the tasks tree exists.
 #[test]
 fn cli_ops_init_includes_the_backlog_bootstrap() {
     let dir = temp_dir();
@@ -1934,8 +1719,6 @@ fn cli_ops_init_includes_the_backlog_bootstrap() {
         .stdout(predicate::str::contains("Created TASK-0001"));
 }
 
-/// Search finds a filed finding by its rule id and the `--modified-file`
-/// filter narrows to the touching task.
 #[test]
 fn cli_backlog_search_by_rule_id_and_modified_file() {
     let dir = backlog_dir();
@@ -1981,16 +1764,10 @@ fn cli_backlog_search_by_rule_id_and_modified_file() {
         .stdout(predicate::str::contains("(Triage)"));
 }
 
-/// Cleanup: `--dry-run` names the candidate without moving it and without
-/// asking, the real run prompts `Move N tasks … [y/N]` and relocates the aged
-/// terminal-status file to `completed/` on `y` (cancelling on `n`), and the
-/// moved task drops out of `task list` while a fresh Done task stays.
 #[test]
 fn cli_backlog_cleanup_moves_aged_done_tasks_to_completed() {
     let dir = backlog_dir();
-    // Aged seed: Done long before the default 30-day cutoff, so the test does
-    // not depend on the wall clock. The fresh task is created through the CLI
-    // (dated now) and flipped to Done.
+    // Seeded long before the 30-day cutoff so the test ignores the wall clock.
     std::fs::write(
         dir.path().join(".backlog/tasks/task-0001 - aged.md"),
         "---\nid: TASK-0001\ntitle: 'aged finding'\nstatus: Done\nassignee: []\ncreated_date: '2026-01-01 00:00'\nlabels: []\ndependencies: []\n---\n",
@@ -2012,7 +1789,6 @@ fn cli_backlog_cleanup_moves_aged_done_tasks_to_completed() {
         "dry run must not move the file"
     );
 
-    // Declined: the prompt names the count and nothing moves.
     ops()
         .args(["backlog", "cleanup"])
         .current_dir(dir.path())
@@ -2042,14 +1818,12 @@ fn cli_backlog_cleanup_moves_aged_done_tasks_to_completed() {
         "the aged task must leave tasks/"
     );
 
-    // Completed tasks never appear in listings; the fresh Done task stays.
     ops_in(dir.path(), &["backlog", "task", "list", "--plain"])
         .success()
         .stdout(predicate::str::contains("TASK-0002"))
         .stdout(predicate::str::contains("TASK-0001").not());
 }
 
-/// The JSON view parses and carries the envelope fields skills read.
 #[test]
 fn cli_backlog_view_json_envelope() {
     let dir = backlog_dir();
@@ -2068,9 +1842,6 @@ fn cli_backlog_view_json_envelope() {
     assert_eq!(value["task"]["path"], ".backlog/tasks/task-0001 - view-me.md");
 }
 
-/// The structural link primitives: `--parent`/`--clear-parent` edit
-/// `parent_task_id`, `-p` filters on it, and `--dependents` answers the
-/// reverse query off `dependencies:`.
 #[test]
 fn cli_backlog_structural_link_primitives() {
     let dir = backlog_dir();
@@ -2078,8 +1849,6 @@ fn cli_backlog_structural_link_primitives() {
         ops_in(dir.path(), &["backlog", "task", "create", title, "--plain"]).success();
     }
 
-    // Link both members to the parent: one via the structural field, one
-    // via a dependency (both directions of the relationship).
     ops_in(
         dir.path(),
         &["backlog", "task", "edit", "TASK-0002", "--parent", "TASK-0001", "--plain"],
@@ -2102,22 +1871,18 @@ fn cli_backlog_structural_link_primitives() {
     )
     .success();
 
-    // Membership from the parent side: -p filters parent_task_id.
     ops_in(dir.path(), &["backlog", "task", "list", "-p", "TASK-0001", "--plain"])
         .success()
         .stdout(predicate::str::contains("TASK-0002"))
         .stdout(predicate::str::contains("TASK-0003"))
         .stdout(predicate::str::contains("TASK-0001").not());
 
-    // The reverse query: only TASK-0003 carries the dependency.
     ops_in(dir.path(), &["backlog", "task", "list", "--dependents", "TASK-0001", "--plain"])
         .success()
         .stdout(predicate::str::contains("TASK-0003"))
         .stdout(predicate::str::contains("TASK-0002").not());
 }
 
-/// The surgical unlink side of the structural primitives: `--remove-dep`
-/// and `--clear-parent` detach without restating lists.
 #[test]
 fn cli_backlog_structural_unlink_primitives() {
     let dir = backlog_dir();
@@ -2145,7 +1910,6 @@ fn cli_backlog_structural_unlink_primitives() {
     )
     .success();
 
-    // Surgical unlink and parent clear.
     ops_in(
         dir.path(),
         &["backlog", "task", "edit", "TASK-0003", "--remove-dep", "TASK-0001", "--plain"],
@@ -2163,7 +1927,6 @@ fn cli_backlog_structural_unlink_primitives() {
         .stdout(predicate::str::is_empty());
 }
 
-/// Seed one task file into a backlog subdirectory.
 fn seed_backlog_task(dir: &TempDir, sub: &str, id: &str, status: &str) {
     let target = dir.path().join(".backlog").join(sub);
     std::fs::create_dir_all(&target).expect("subdir");
@@ -2178,8 +1941,6 @@ fn seed_backlog_task(dir: &TempDir, sub: &str, id: &str, status: &str) {
     .expect("seed task");
 }
 
-/// The overview counts every directory: a Done file in `completed/` and an
-/// archived Done still land in the matrix and the completion rate.
 #[test]
 fn cli_about_backlog_counts_completed_and_archived() {
     let dir = backlog_dir();
@@ -2197,8 +1958,6 @@ fn cli_about_backlog_counts_completed_and_archived() {
         .stdout(predicate::str::contains("Activity"));
 }
 
-/// An empty (but initialized) backlog tree is a worded empty state, not an
-/// error or a zeroed matrix.
 #[test]
 fn cli_about_backlog_empty_tree_is_the_notice() {
     let dir = backlog_dir();
@@ -2207,8 +1966,6 @@ fn cli_about_backlog_empty_tree_is_the_notice() {
         .stdout(predicate::str::contains("No backlog tasks found."));
 }
 
-/// A missing `.backlog/tasks` tree is an empty backlog, as for the
-/// backlog commands: the overview reports no tasks and creates nothing.
 #[test]
 fn cli_about_backlog_missing_tree_is_an_empty_backlog() {
     let dir = temp_dir();
@@ -2218,7 +1975,6 @@ fn cli_about_backlog_missing_tree_is_an_empty_backlog() {
     assert!(!dir.path().join(".backlog").exists());
 }
 
-/// `--refresh` parses and is a no-op for the backlog page (no cache).
 #[test]
 fn cli_about_backlog_refresh_flag_is_accepted() {
     let dir = backlog_dir();
@@ -2228,8 +1984,6 @@ fn cli_about_backlog_refresh_flag_is_accepted() {
         .stdout(predicate::str::contains("Backlog overview — 1 tasks"));
 }
 
-/// Per-task Definition of Done: `--dod` writes the section the backlog CLI
-/// writes, `--check-dod` ticks one item, and both renderers show it.
 #[test]
 fn cli_backlog_definition_of_done_round_trip() {
     let dir = backlog_dir();
@@ -2260,7 +2014,6 @@ fn cli_backlog_definition_of_done_round_trip() {
         .stdout(predicate::str::contains("Definition of Done:"))
         .stdout(predicate::str::contains("- [ ] #1 tests pass"))
         .stdout(predicate::str::contains("- [x] #2 docs updated"))
-        // The criteria are a separate list with its own numbering.
         .stdout(predicate::str::contains("- [ ] #1 criterion one"));
 
     let json = ops_in(dir.path(), &["backlog", "task", "view", "TASK-0001", "--json"])
@@ -2273,20 +2026,15 @@ fn cli_backlog_definition_of_done_round_trip() {
     assert_eq!(value["task"]["definitionOfDone"][1]["text"], "docs updated");
     assert_eq!(value["task"]["definitionOfDone"][1]["checked"], true);
 
-    // An index that does not exist names the section it belongs to.
     ops_in(dir.path(), &["backlog", "task", "edit", "TASK-0001", "--check-dod", "9", "--plain"])
         .failure()
         .stderr(predicate::str::contains("no definition-of-done item #9"));
 }
 
-/// The wave commands the code-review skills drive: `wave list` enumerates
-/// parents by marker, `wave members` answers from either link direction, and
-/// `wave migrate --dry-run` reports without writing.
 #[test]
 fn cli_backlog_wave_list_members_and_dry_run_migrate() {
     let dir = backlog_dir();
-    // A wave in the pre-migration shape: marker on the assignee, one member
-    // linked back the same way, plus a dependency-only member.
+    // Pre-migration shape: marker on the assignee.
     ops_in(
         dir.path(),
         &[
@@ -2330,16 +2078,14 @@ fn cli_backlog_wave_list_members_and_dry_run_migrate() {
         .stdout(predicate::str::contains("Found 1 waves to migrate:"))
         .stdout(predicate::str::contains("Dry run: no files changed."));
 
-    // Dry run wrote nothing: the marker is still on the assignee.
     ops_in(dir.path(), &["backlog", "task", "list", "-a", "code-review-wave", "--plain"])
         .success()
         .stdout(predicate::str::contains("TASK-0001"));
 }
 
-// -- TASK-2278 / TASK-2280: previews never execute --
+// Previews never execute.
 
-/// Every exec in this config touches `ran-marker`, so any spawn under a
-/// preview leaves evidence behind.
+/// Every exec touches `ran-marker`, so a spawn under a preview leaves evidence.
 const MARKER_HOOKS_CONFIG: &str = r#"
 [commands.touch-marker]
 program = "touch"

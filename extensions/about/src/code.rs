@@ -1,7 +1,4 @@
 //! Stack-agnostic `about code` subpage: language statistics table.
-//!
-//! Reads language LOC and file counts from the `tokei_files` `SQLite` view
-//! (populated by the tokei data provider) and renders a table.
 
 use std::io::Write;
 
@@ -13,9 +10,7 @@ use ops_extension::{Context, DataRegistry};
 
 use crate::providers::warm_providers;
 
-/// Fetch this project's per-language LOC statistics via the shared
-/// canonical query, so the `about code` page always matches every other
-/// consumer of the same data.
+/// This project's per-language LOC statistics, via the shared canonical query.
 pub fn query_language_stats(
     ctx: &mut Context,
     data_registry: &DataRegistry,
@@ -33,9 +28,7 @@ pub fn query_language_stats(
     }
 }
 
-/// Formats the per-language lines-of-code table for the `about code` subpage.
-///
-/// Returns an empty vector when `stats` is `None` or empty.
+/// Formats the per-language lines-of-code table; empty when `stats` is `None` or empty.
 #[must_use = "render the returned table lines; recomputing them re-reads the stats"]
 pub fn format_language_stats_section(stats: Option<&[LanguageStat]>) -> Vec<String> {
     let stats = match stats {
@@ -50,8 +43,7 @@ pub fn format_language_stats_section(stats: Option<&[LanguageStat]>) -> Vec<Stri
         let loc_str = format!("{} ({:.1}%)", format_number(stat.loc), stat.loc_pct);
         let files_str = format!("{} ({:.1}%)", format_number(stat.files), stat.files_pct);
         table.add_row(vec![
-            // Language names come from the tooling's
-            // output, so they go through the sanitising constructor.
+            // Language names come from tooling output, so they are sanitised.
             OpsTable::text_cell(&stat.name),
             Cell::new(&loc_str),
             Cell::new(&files_str),
@@ -95,12 +87,7 @@ pub fn run_about_code_with(
 mod tests {
     use super::*;
 
-    /// `run_about_code_with` is the one runner with no
-    /// worded empty state — with no `SQLite` handle `query_language_stats`
-    /// returns `None`, `format_language_stats_section` returns no lines, and
-    /// the runner emits a single bare newline. Pinned so the silence is a
-    /// deliberate contract rather than an accident, and so a future
-    /// "No language data available." message is a visible change.
+    /// No worded empty state: a single bare newline, pinned so a message is a visible change.
     #[test]
     fn run_about_code_with_emits_nothing_but_a_newline_for_an_empty_registry() {
         let registry = DataRegistry::new();
@@ -141,11 +128,6 @@ mod tests {
         assert!(output.contains("100.0%"));
     }
 
-    /// Regression: a poisoned `Sqlite` mutex must produce graceful
-    /// `None` (not a panic) and exercise the warn-and-continue path. We
-    /// verify behavior; tracing assertion would require pulling in
-    /// `tracing-subscriber` as a dev-dep, which we deliberately avoid for a
-    /// single test.
     #[test]
     fn query_language_stats_returns_none_when_db_lock_poisoned() {
         use ops_core::config::Config;
@@ -183,17 +165,10 @@ mod tests {
         assert!(output.contains("25.0%"));
     }
 
-    /// When the upstream `loc_pct` reflects a
-    /// full-project denominator that includes languages elided from the
-    /// rendered slice (e.g. sub-0.1% languages dropped before display), the
-    /// renderer must surface the stored `loc_pct` rather than re-deriving it
-    /// from the truncated subset. Likewise `files_pct` must be rendered.
     #[test]
     fn format_language_stats_section_uses_stored_pct_after_filter() {
-        // Upstream computed pcts against a denominator of 10_000 LOC / 100
-        // files, but only the top two languages are passed to the renderer.
-        // A naive recompute over the slice would yield 80%/20%; the stored
-        // values (60%/30%) must win.
+        // Pcts were computed over 10_000 LOC / 100 files; the stored 60%/30%
+        // must win over a recompute over the slice (80%/20%).
         let stats = vec![
             LanguageStat::new("Rust", 6000, 60, 60.0, 60.0),
             LanguageStat::new("TOML", 1500, 30, 15.0, 30.0),

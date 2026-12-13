@@ -1,37 +1,17 @@
-//! `[cargo] workspaces = [".", "fuzz"]`: run the workspace-wide Rust stack
-//! defaults over every listed cargo workspace.
-//!
-//! A repository can hold a second cargo workspace beside the root one —
-//! cargo-fuzz's `fuzz/` is its own `[workspace]` and sits in the root's
-//! `exclude` — and `cargo fmt --all` / `cargo clippy --workspace` never reach
-//! it. Without a setting every such repo re-declares a `--manifest-path`
-//! clone of each built-in and rewires the composites that name them. This is
-//! the one list instead:
+//! `[cargo] workspaces`: run the workspace-wide Rust stack defaults over every listed cargo
+//! workspace, reaching ones (such as cargo-fuzz's `fuzz/`) that `--workspace` never does:
 //!
 //! ```toml
 //! [cargo]
 //! workspaces = [".", "fuzz"]
 //! ```
 //!
-//! [`apply`] runs after `[extend]` and before `[cargo] locked`. Each Rust
-//! stack default in [`WORKSPACE_COMMANDS`] becomes a matrix over a
-//! `workspace` axis holding the list, with `--manifest-path
-//! ${matrix.workspace}/Cargo.toml` spliced in before any `--` separator, so
-//! `clippy` runs once per workspace as one plan step whose cells are
-//! labelled `clippy [workspace=fuzz]`. Stack defaults are materialized into
-//! `Config::commands` the way `[extend]` materializes them; a stack default
-//! `[extend]` already materialized is expanded in place, and so is a config
-//! command identical to the default — what `ops init --commands` writes. A
-//! command the config defines differently under one of these names is left
-//! alone: its args are the author's, and may already name a package or
-//! manifest. Test commands stay root-only. `ops deps` reads the same list
-//! itself.
+//! [`apply`] runs after `[extend]` and before `[cargo] locked`. Each default in
+//! [`WORKSPACE_COMMANDS`] becomes a matrix over a `workspace` axis, with `--manifest-path` spliced
+//! in before any `--`. A config command that differs from the default is left alone: its args are
+//! the author's.
 //!
-//! Every entry, and its `Cargo.toml`, must resolve inside the project: a
-//! symlink out of it is a load error, so neither cargo nor `ops deps`
-//! follows one.
-//!
-//! A list that is empty or names only `"."` changes nothing.
+//! Every entry and its `Cargo.toml` must resolve inside the project; a symlink out is a load error.
 
 use std::path::{Component, Path};
 
@@ -41,17 +21,13 @@ use indexmap::IndexMap;
 
 use super::{CommandSpec, Config, ExecCommandSpec, Matrix, Strategy};
 
-/// The Rust stack defaults that act on a whole workspace and so run once per
-/// configured workspace. Test commands are absent on purpose: a nested
-/// workspace such as `fuzz/` has no tests of its own to run.
+/// The Rust stack defaults run once per configured workspace; tests stay root-only, as a nested
+/// workspace such as `fuzz/` has none.
 pub const WORKSPACE_COMMANDS: &[&str] = &["fmt", "fmt-check", "check", "clippy", "build"];
 
-/// The matrix axis the workspace directories become.
 const AXIS: &str = "workspace";
 
-/// Reject an entry that is not a plain relative directory inside the
-/// project: an absolute path or a `..` component would point cargo (and
-/// `ops deps`) outside the workspace, the escape `cwd` validation refuses.
+/// Reject an absolute path or `..` component, which would point cargo outside the project.
 fn validate_entry(entry: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !entry.is_empty(),
@@ -67,9 +43,8 @@ fn validate_entry(entry: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse an entry whose directory or manifest resolves outside `root` (the
-/// canonical project root) through a symlink. A path that does not exist
-/// yet is left for cargo to report.
+/// Refuse an entry resolving outside the canonical `root` through a symlink; a missing path is
+/// left for cargo to report.
 fn validate_resolved(root: &Path, entry: &str) -> anyhow::Result<()> {
     let dir = root.join(entry);
     for path in [dir.join("Cargo.toml"), dir] {
@@ -91,10 +66,8 @@ fn validate_resolved(root: &Path, entry: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether a config command is a verbatim copy of the stack default, as
-/// `ops init --commands` writes it. Compared through the serialized form:
-/// the spec has no `PartialEq`, and the serialized fields are exactly what a
-/// config file can express.
+/// Whether a config command is a verbatim copy of the default (as `ops init --commands` writes
+/// it), compared serialized since the spec has no `PartialEq`.
 pub(super) fn is_default_copy<T: serde::Serialize>(spec: &T, default: &T) -> bool {
     match (toml::Value::try_from(spec), toml::Value::try_from(default)) {
         (Ok(a), Ok(b)) => a == b,
@@ -117,9 +90,7 @@ fn fan_out(spec: &mut ExecCommandSpec, workspaces: &[String]) {
 ///
 /// # Errors
 ///
-/// An entry is empty, absolute, climbs out of the project with `..`, or
-/// resolves outside it through a symlink; or resolving one fails for a
-/// reason other than its absence.
+/// An entry is empty, absolute or escapes the project, or resolving it fails.
 pub(super) fn apply(config: &mut Config, workspace_root: &Path) -> anyhow::Result<()> {
     let workspaces = config.cargo.workspaces().to_vec();
     let root =
@@ -250,8 +221,7 @@ mod tests {
         assert!(clippy.strategy.is_none());
     }
 
-    /// A stack default `[extend]` materialized keeps its extra args and is
-    /// expanded in place.
+    /// An `[extend]`-materialized default keeps its extra args.
     #[test]
     fn extended_stack_default_is_expanded_in_place() {
         let dir = rust_workspace();
@@ -274,8 +244,7 @@ mod tests {
         );
     }
 
-    /// `ops init --commands` writes each default verbatim; such a copy
-    /// fans out like the default it copies.
+    /// A verbatim `ops init --commands` copy fans out like the default.
     #[test]
     fn verbatim_copy_of_the_default_fans_out() {
         let dir = rust_workspace();

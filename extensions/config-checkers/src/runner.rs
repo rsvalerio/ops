@@ -16,12 +16,8 @@ use crate::{json, yaml};
 
 /// Validate every `*.json` file under `opts.root`.
 ///
-/// The returned [`CheckerReport`] is `#[must_use]` on the type, so a
-/// discarded report warns even after `?` unwraps the `Result`.
-///
 /// # Errors
-/// Propagates discovery failures and writer I/O errors with the checker
-/// label and root attached for diagnosis.
+/// Propagates discovery failures and writer I/O errors.
 pub fn run_check_json(
     opts: &CheckerOptions,
     writer: &mut dyn Write,
@@ -38,12 +34,8 @@ pub fn run_check_json(
 
 /// Validate every `*.yaml` / `*.yml` file under `opts.root`.
 ///
-/// The returned [`CheckerReport`] is `#[must_use]` on the type, so a
-/// discarded report warns even after `?` unwraps the `Result`.
-///
 /// # Errors
-/// Propagates discovery failures and writer I/O errors with the checker
-/// label and root attached for diagnosis.
+/// Propagates discovery failures and writer I/O errors.
 pub fn run_check_yaml(
     opts: &CheckerOptions,
     writer: &mut dyn Write,
@@ -63,21 +55,14 @@ fn matches_ext(ext: Option<&OsStr>, allowed: &[&str]) -> bool {
 
 /// What happened to one candidate file.
 enum Outcome {
-    /// Read in full and accepted by the parser.
     Passed,
-    /// Deliberately not examined.
     Skipped(SkipReason),
     /// The stat, open or read failed, so the parser never saw it.
     Unreadable(FailureKind, String),
-    /// Read in full and rejected by the parser, with the parser's message.
     Invalid(String),
 }
 
-/// Validate every candidate under `opts.root` whose extension `ext_ok`
-/// accepts, using `check` as the parser.
-///
-/// A per-file failure is rendered on `writer` and recorded in the report; it
-/// does not abort the run.
+/// A per-file failure is recorded in the report; it does not abort the run.
 ///
 /// # Errors
 ///
@@ -96,9 +81,6 @@ where
     let mut report = CheckerReport::default();
     let candidates = discover_candidates(opts, writer, label, &mut report)?;
 
-    // The counters below tally entries of `candidates`, an in-memory `Vec`
-    // produced by one discovery walk, so their totals are bounded by its
-    // length and the `saturating_add` guards can never actually saturate.
     for path in candidates {
         if !ext_ok(path.extension()) {
             continue;
@@ -128,9 +110,6 @@ where
     Ok(report)
 }
 
-/// Discover the candidate files under `opts.root`, reporting what the
-/// discovery itself has to say through the notice sequence shared with the
-/// fixers; see [`ops_text_fixers::discovery::Discovery::into_reported_files`].
 fn discover_candidates(
     opts: &CheckerOptions,
     writer: &mut dyn Write,
@@ -149,10 +128,6 @@ fn discover_candidates(
 }
 
 /// Read `path` under the byte cap and hand its bytes to `check`.
-///
-/// The read is [`read_candidate`], shared with the text fixers: a symlink is
-/// judged by itself, never by what it points at, and the cap is enforced by
-/// the read.
 fn check_one<C>(path: &Path, max_bytes: u64, check: &C) -> Outcome
 where
     C: Fn(&[u8]) -> Result<(), CheckError>,

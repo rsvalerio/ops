@@ -1,15 +1,8 @@
-//! UTC stamp for backlog task frontmatter.
+//! UTC stamp for backlog task frontmatter, with calendar math delegated to
+//! `jiff`.
 //!
-//! `created_date` needs only a UTC civil date plus minute resolution, but the
-//! epoch → civil-date reduction that produces it is exactly the arithmetic
-//! that must not be hand-rolled, so it is delegated to `jiff`.
-//!
-//! Reading the clock is fallible and says so. When the host clock reads
-//! before 1970-01-01 — a container started before NTP steps it, an RTC-less
-//! board that boots at 0, a VM restored from a bad snapshot — [`UtcStamp::now`]
-//! returns an error naming the clock instead of substituting the Unix epoch.
-//! A silent substitution would date every task file written from that point on
-//! `1970-01-01`, unrecoverably and without any signal.
+//! A clock reading before 1970-01-01 is an error rather than the epoch:
+//! a silent substitution would misdate every task file written after it.
 
 use anyhow::Context as _;
 
@@ -24,9 +17,7 @@ pub struct UtcStamp {
 
 impl UtcStamp {
     /// Convert Unix seconds (UTC) into a [`UtcStamp`], or `None` when the
-    /// instant lies outside the range `jiff` can represent (through year
-    /// 9999 — unreachable for any wall-clock value, but the conversion
-    /// refuses rather than clamping).
+    /// instant lies outside `jiff`'s range; it refuses rather than clamps.
     #[must_use = "converting without using the stamp discards the calendar arithmetic"]
     pub fn from_unix_secs(secs: u64) -> Option<Self> {
         let at = jiff::Timestamp::from_second(i64::try_from(secs).ok()?).ok()?;
@@ -46,8 +37,7 @@ impl UtcStamp {
         Self::at(std::time::SystemTime::now())
     }
 
-    /// [`UtcStamp::now`] against an explicit clock reading; the seam the
-    /// pre-epoch test drives.
+    /// [`UtcStamp::now`] against an explicit clock reading.
     ///
     /// # Errors
     ///
@@ -70,14 +60,11 @@ impl UtcStamp {
 mod tests {
     use super::*;
 
-    /// The formatted stamp for `secs`, which every case below expects to be
-    /// representable.
     fn stamp(secs: u64) -> UtcStamp {
         UtcStamp::from_unix_secs(secs).expect("timestamp must be representable")
     }
 
-    /// Pin the full formatted stamp, not just `is_some`-style
-    /// structural checks. Expected values verified against `date -u -d @…`.
+    /// Expected values verified against `date -u -d @…`.
     #[test]
     fn from_unix_secs_formats_known_timestamps() {
         let cases: &[(u64, &str, &str)] = &[
@@ -95,23 +82,19 @@ mod tests {
         }
     }
 
-    /// Leap-year boundary: the day after 2024-02-29 must roll the month, not
-    /// produce an impossible `2024-02-30`.
     #[test]
     fn day_after_leap_day_rolls_to_march() {
         assert_eq!(stamp(1_709_164_800 + 86_400).date, "2024-03-01");
     }
 
-    /// Non-leap century boundary: 2100-02-28 → 2100-03-01 (2100 is divisible
-    /// by 100 and not by 400, so it has no February 29).
+    /// 2100 is divisible by 100 and not by 400, so it has no February 29.
     #[test]
     fn non_leap_century_skips_feb_29() {
-        // 2100-02-28 00:00:00 UTC = 4_107_456_000 (verified against `date -u`).
+        // 2100-02-28 00:00:00 UTC.
         assert_eq!(stamp(4_107_456_000).date, "2100-02-28");
         assert_eq!(stamp(4_107_456_000 + 86_400).date, "2100-03-01");
     }
 
-    /// Year boundary rollover (December 31 → January 1, year increments).
     #[test]
     fn year_rolls_at_december_midnight() {
         let stamp = stamp(1_767_225_540 + 60);
@@ -119,15 +102,11 @@ mod tests {
         assert_eq!(stamp.minutes, "00:00");
     }
 
-    /// An instant past the representable calendar range is refused, not
-    /// clamped to some plausible-looking date.
     #[test]
     fn unrepresentable_timestamp_is_refused() {
         assert!(UtcStamp::from_unix_secs(u64::MAX).is_none());
     }
 
-    /// a clock reading before the epoch is an error naming the clock,
-    /// never a stamp dated 1970-01-01.
     #[test]
     fn pre_epoch_clock_is_an_error_naming_the_clock() {
         let reading = std::time::UNIX_EPOCH
@@ -141,7 +120,6 @@ mod tests {
         );
     }
 
-    /// The ordinary path still yields a stamp from the real clock.
     #[test]
     fn now_reads_the_host_clock() {
         let stamp = UtcStamp::now().expect("the host clock must be readable");

@@ -1,12 +1,4 @@
 //! Progress display: step-line rendering, progress bars, and CLI event handling.
-//!
-//! The module is split for cohesion:
-//! - `error_detail` — error block rendering
-//! - `render_config` — render config + constructor options
-//! - `style` — progress-bar style construction
-//! - `progress_state` — per-plan step bookkeeping (bars, steps, captured stderr)
-//! - `github` — GitHub Actions groups, annotations and step summary
-//! - `junit` — `--junit <file>` `JUnit` XML report of step results
 
 mod error_detail;
 mod finalize;
@@ -42,11 +34,7 @@ use style::{build_running_style, pending_style, SPINNER_TICK_INTERVAL_MS};
 #[cfg(test)]
 const DEFAULT_STDERR_TAIL_LINES: usize = 5;
 
-/// Write to stderr, logging at debug level on failure.
-///
-/// IO errors to stderr are typically terminal issues (broken pipe, no TTY)
-/// that the application cannot recover from. We log at debug level and continue,
-/// as crashing on stderr write failures would be unexpected behavior.
+/// Write to stderr, logging at debug level on failure (broken pipe, no TTY).
 #[inline]
 pub(super) fn write_stderr(line: Option<&str>) {
     let result =
@@ -56,80 +44,40 @@ pub(super) fn write_stderr(line: Option<&str>) {
     }
 }
 
-/// Encapsulates progress bar state and rendering for the CLI event loop.
-///
-/// Per-plan step bookkeeping lives in `ProgressState`;
-/// tap-file lifecycle lives in `tap::TapWriter`;
-/// error rendering lives in [`ErrorDetailRenderer`]. This struct retains the
-/// rendering config, the `MultiProgress` handle, the header/footer bars, and
-/// the run-scoped counters — i.e. only what depends on `RenderConfig` + the
-/// indicatif lifecycle.
+/// Progress bar state and rendering for the CLI event loop.
 pub struct ProgressDisplay {
     pub(super) render: RenderConfig,
     pub(super) multi: MultiProgress,
     pub(crate) state: ProgressState,
-    // PERF-3: `running_style` is cloned per progress bar because `indicatif::ProgressBar::with_style`
-    // takes ownership. Acceptable for typical step counts (<20 commands).
+    // Cloned per bar because `ProgressBar::with_style` takes ownership.
     running_style: ProgressStyle,
     footer_separator: Option<ProgressBar>,
     pub(super) footer_bar: Option<ProgressBar>,
     pub(super) header_bar: Option<ProgressBar>,
-    /// Counts every step that reached a terminal state —
-    /// succeeded, failed, or skipped. The legacy name "completed" is
-    /// retained for backwards compatibility with `BoxSnapshot.completed`,
-    /// but the semantics are *terminal-step count*, not success count.
-    /// `failed_steps` and `skipped_steps` carry the breakdown.
+    /// Steps that reached a terminal state (succeeded, failed or skipped), not
+    /// only successes; the name matches `BoxSnapshot.completed`.
     pub(crate) completed_steps: usize,
     pub(super) failed_steps: usize,
     pub(super) skipped_steps: usize,
     pub(super) total_steps: usize,
     run_started_at: Option<Instant>,
-    /// Tap-file lifecycle (open handle, original path
-    /// for re-opening on failure, captured truncation kind) extracted into
-    /// `tap::TapWriter`. `None` here means no tap was requested at all.
+    /// Tap-file writer; `None` when no tap was requested.
     pub(super) tap: Option<TapWriter>,
     /// GitHub Actions reporter, present only when running under
     /// `GITHUB_ACTIONS=true` without a TTY (the runner's log is plain text).
     github: Option<GithubActions>,
-    /// `JUnit` XML report, present only when `--junit <file>` was
-    /// given. Written once, at `RunFinished`.
+    /// `JUnit` XML report for `--junit <file>`, written at `RunFinished`.
     junit: Option<JunitReport>,
-    /// Structurally enforce the
-    /// sync-IO invariant on [`Self::handle_event`].
-    ///
-    /// **Why this is a free-standing marker, not tied to a field:** every
-    /// real field on `ProgressDisplay` is `Send + Sync` today (the tap
-    /// uses `std::fs::File`, the indicatif handles are `Send`, etc.).
-    /// The `!Send` constraint exists *only* to keep `handle_event` —
-    /// which performs blocking sync stderr / tap writes — off
-    /// multi-thread tokio worker threads. There is therefore no field to
-    /// "tie" the marker to; if someone routes the tap through an async
-    /// writer in the future, both the writer change and this marker
-    /// removal need to land together.
-    ///
-    /// The [`assert_progress_display_not_send`] module below pins the
-    /// invariant in *every* build (not gated on `#[cfg(test)]`), so a
-    /// regression cannot land silently in release builds.
+    /// `!Send` marker keeping [`Self::handle_event`], which does blocking stderr
+    /// and tap writes, off multi-thread tokio workers. No field needs it, so
+    /// remove it only together with a move to async writes.
     _not_send: PhantomData<*const ()>,
 }
 
-/// Pin the `!Send` invariant on
-/// [`ProgressDisplay`] in every compilation profile.
+/// Pins [`ProgressDisplay`] as `!Send` in every build profile.
 ///
-/// Stable Rust cannot directly express "T must not be Send", so this
-/// uses the autoref-specialization pattern: a `NotSend` blanket impl
-/// resolves the `assert_not_send` call only when `ProgressDisplay`
-/// stays `!Send`. If a future field renames or proc-macro derive
-/// silently makes the type `Send`, the `MustBeSend` shadow impl
-/// becomes applicable and the call site below fails to resolve
-/// (E0034) at compile time.
-///
-/// Previously this assertion lived under `#[cfg(test)]` so only
-/// `cargo test` (and only after rustdoc actually ran the doctest)
-/// caught a regression. Hosting it here, ungated, makes every
-/// `cargo build` enforce the constraint that load-bears for
-/// (no synchronous stderr writes on multi-thread
-/// tokio worker threads).
+/// Autoref specialization: if the type became `Send`, the `MustBeSend` impl
+/// would also apply and the call below fails to resolve (E0034).
 #[allow(dead_code)]
 mod assert_progress_display_not_send {
     use super::ProgressDisplay;
@@ -178,7 +126,7 @@ impl ProgressDisplay {
         let tap = tap.map(TapWriter::new);
         let junit = junit.map(JunitReport::new);
         let github = if is_tty { None } else { GithubActions::from_env() };
-        // TASK-0762: verbose → unbounded; otherwise use the user's config value.
+        // Verbose means unbounded; otherwise the configured value.
         let stderr_tail = if verbose {
             StderrTail::Unbounded
         } else {
@@ -242,10 +190,7 @@ impl ProgressDisplay {
         }
     }
 
-    /// Take an owned `String` instead of `&str` so the
-    /// indicatif `finish_with_message` move avoids an extra `to_string`
-    /// allocation. Every caller already constructs `line` as a `String`,
-    /// and the non-TTY mirror borrows back via `&line` before the move.
+    /// Takes `String` so indicatif's `finish_with_message` can move it.
     pub(super) fn finish_bar(&self, bar: &ProgressBar, line: String) {
         bar.set_style(pending_style());
         self.write_non_tty(&line);
@@ -254,15 +199,8 @@ impl ProgressDisplay {
 
     /// Dispatch a `RunnerEvent` to the appropriate handler method.
     ///
-    /// Async-safety invariant: this method performs
-    /// blocking I/O (synchronous `write(2)` on the tap file and stderr) and
-    /// must only be driven from a synchronous event-pump loop, never polled
-    /// inside a tokio task. The constraint is made structural:
-    /// [`ProgressDisplay`] holds a `PhantomData<*const ()>` marker, so it is
-    /// `!Send + !Sync`. Any future that borrows `&mut self` across an
-    /// `.await` is therefore non-`Send` and cannot be passed to
-    /// `tokio::spawn` on the multi-thread scheduler — the build fails
-    /// instead of silently regressing the invariant.
+    /// Performs blocking I/O, so it must only run from a synchronous event pump;
+    /// [`ProgressDisplay`] is `!Send` to make that structural.
     ///
     /// ```compile_fail
     /// fn assert_send<T: Send>() {}
@@ -286,10 +224,8 @@ impl ProgressDisplay {
                 self.on_run_finished(duration_secs, success);
             }
             RunnerEvent::StepOutputDropped { id, dropped_count } => {
-                // TASK-2437: always shown. Output lines are only dropped once
-                // the run is aborting, and then the failure box's "last
-                // lines" are not the step's real last lines, which the
-                // reader needs to know without enabling debug logging.
+                // Always shown: drops only happen while aborting, and the reader must know
+                // the failure box's last lines are not the step's real last lines.
                 let line = format!(
                     "[ops] {id}: {dropped_count} trailing output line(s) dropped: the run was aborted"
                 );
@@ -339,8 +275,7 @@ impl ProgressDisplay {
             }
         }
 
-        // For boxed layout, emit the top border as a live-updating header bar first,
-        // so subsequent step bars appear below it.
+        // Boxed layout: emit the top border bar first so step bars appear below it.
         if is_boxed {
             self.create_header_bar();
         }
@@ -360,9 +295,7 @@ impl ProgressDisplay {
         self.header_bar = Some(pb);
     }
 
-    /// Build a [`BoxSnapshot`] describing the plan's current live state.
-    /// Centralized so header/footer live-borders share one source of truth
-    /// for `completed_steps`, `failed_steps`, and `elapsed_secs`.
+    /// Build a [`BoxSnapshot`] of the plan's live state for header and footer.
     fn live_box_snapshot(&self) -> BoxSnapshot<'_> {
         let elapsed = self.run_started_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let success_so_far = self.failed_steps == 0;
@@ -382,19 +315,13 @@ impl ProgressDisplay {
         self.render.theme.box_top_border(self.live_box_snapshot()).unwrap_or_default()
     }
 
-    /// Compute the vertical-progress cell glyph for a step in `status`.
-    /// `█` = done (succeeded/failed/skipped), `▓` = running, `░` = pending.
-    ///
-    /// Driven by the step's own status rather than row vs. completed-count, so
-    /// parallel plans where steps finish out of order still show the right
-    /// glyph per row.
+    /// Progress cell glyph for a step: `█` done, `▓` running, `░` pending.
+    /// Driven by status, not row order, since parallel steps finish out of order.
     const fn progress_cell(status: StepStatus) -> &'static str {
         match status {
             StepStatus::Pending => "░",
             StepStatus::Running => "▓",
-            // Succeeded/Failed/Skipped all render as "done". API-9:
-            // StepStatus is #[non_exhaustive], so the wildcard also keeps
-            // future variants from breaking the build.
+            // Done; the wildcard also covers future `#[non_exhaustive]` variants.
             _ => "█",
         }
     }
@@ -434,9 +361,7 @@ impl ProgressDisplay {
     fn create_footer(&mut self) {
         let is_boxed = self.header_bar.is_some();
         if is_boxed {
-            // Boxed layout: footer bar carries a live bottom border that updates
-            // with completion count and elapsed as the plan runs; RunFinished
-            // locks it to the final `Done/Failed N/N in …` line.
+            // Boxed layout: the footer bar is a live bottom border, locked at RunFinished.
             let footer_pb = self.multi.add(
                 ProgressBar::new(0)
                     .with_style(pending_style())
@@ -464,8 +389,7 @@ impl ProgressDisplay {
     }
 
     fn render_footer_message(&self) -> String {
-        // Boxed layout: render a live bottom border so the frame stays closed
-        // while the plan is still running (mirrors the live top border).
+        // Boxed layout: a live bottom border keeps the frame closed while running.
         if self.header_bar.is_some() {
             if let Some(bottom) = self.render.theme.box_bottom_border(self.live_box_snapshot()) {
                 return bottom;
@@ -484,18 +408,14 @@ impl ProgressDisplay {
         let Some(i) = self.step_index(id) else {
             return;
         };
-        // `steps` and `bars` are filled in lock-step by `create_pending_bars`,
-        // so a valid `step_index` always addresses both. If that invariant
-        // ever broke we skip the row update instead of panicking mid-run.
+        // `steps` and `bars` are filled in lock-step, so a valid index addresses
+        // both; skip the update rather than panic if that ever breaks.
         let Some(display) = self.state.steps.get(i).map(|(_, d)| d.clone()) else {
             return;
         };
         let step = StepLine::new(StepStatus::Running, display, None);
-        // Running rows: the running_template owns the full line (left chrome,
-        // spinner, elapsed, right chrome). `running_template_overhead` already
-        // reserves width for every fixed part, so we pass the full terminal
-        // `columns` — subtracting `step_column_reserve` would double-count
-        // chrome that the template itself emits and make the row under-fill.
+        // The running template reserves its own chrome width, so pass the full
+        // `columns`; subtracting `step_column_reserve` would double-count it.
         let line = self.render.theme.render(&step, self.render.columns);
         if let Some(bar) = self.state.bars.get(i) {
             bar.set_style(self.running_style.clone());
@@ -513,8 +433,7 @@ impl ProgressDisplay {
     }
 
     fn refresh_footer_bar(&self) {
-        // Only refreshes for boxed layout — flat themes use the Done N/M… text
-        // set per step in finish_step.
+        // Boxed layout only; flat themes set Done N/M per step in finish_step.
         if self.header_bar.is_some() {
             if let Some(ref fb) = self.footer_bar {
                 fb.set_message(self.render_footer_message());
@@ -530,9 +449,7 @@ impl ProgressDisplay {
 
     fn on_step_output(&mut self, id: &str, line: &crate::command::OutputLine, stderr: bool) {
         if stderr {
-            // PERF-3 / TASK-1925: pass the borrowed text, not the
-            // `OutputLine` view — the ring must not retain a handle on the
-            // step's whole capture buffer.
+            // Pass the borrowed text so the ring does not retain the capture buffer.
             self.state.record_stderr(id, line.as_str(), self.render.stderr_tail.cap());
         }
         if let Some(ref mut github) = self.github {
@@ -551,28 +468,18 @@ impl ProgressDisplay {
         duration_secs: f64,
         display_cmd: Option<&str>,
     ) -> Option<usize> {
-        // PATTERN-1 (TASK-1109): terminal events consume the front of the
-        // per-id occurrence queue so a plan that repeats an id (legal in
-        // parallel composites — TASK-0997) routes its second
-        // `StepStarted`/`StepFinished` pair to the second bar instead of
-        // last-write-wins'ing onto the same row.
+        // Terminal events consume the front of the per-id occurrence queue, so a
+        // repeated id routes its second pair to the second bar.
         let i = self.state.consume_step_index(id)?;
-        // `bars` and `steps` are filled in lock-step by `create_pending_bars`,
-        // so a consumed index always addresses both. A missing bar means the
-        // row no longer exists: report "not finished" (None) rather than
-        // panicking, which also stops the caller anchoring error detail to it.
+        // A missing bar means the row is gone: return None rather than panic.
         let bar = self.state.bars.get(i)?;
         bar.disable_steady_tick();
-        // Same invariant for the label; the id is the same fallback
-        // `resolve_step_display` uses when no display override exists.
+        // Same fallback as `resolve_step_display` when no override exists.
         let fallback = self.state.steps.get(i).map_or(id, |step| step.1.as_str());
         let display = display_cmd.unwrap_or(fallback);
         let step = StepLine::new(status, display.to_string(), Some(duration_secs));
-        // Count the step as complete before rendering so its row's progress
-        // cell shows the "done" glyph (█) instead of the "current" glyph (▓).
-        // Each counter advances at most once per terminal event, and
-        // `consume_step_index` above only yields one index per queued
-        // occurrence of a plan step, so these are exactly equal to `+= 1`.
+        // Count before rendering so the row shows the done glyph; each counter
+        // advances once per terminal event.
         self.completed_steps = self.completed_steps.saturating_add(1);
         if matches!(status, StepStatus::Failed) {
             self.failed_steps = self.failed_steps.saturating_add(1);
@@ -598,10 +505,8 @@ impl ProgressDisplay {
         }
     }
 
-    /// Feed the step `finish_step` just finalized at row `i` to the
-    /// optional reporters: the GitHub Actions group (and, for a failure, the
-    /// `::error` annotation) and the `JUnit` testcase.
-    /// No-op when neither is active.
+    /// Feed the finished step at row `i` to the GitHub Actions and `JUnit`
+    /// reporters, if active.
     fn emit_step_reports(
         &mut self,
         i: usize,
@@ -624,9 +529,7 @@ impl ProgressDisplay {
     }
 
     fn on_step_skipped(&mut self, id: &str, display_cmd: Option<&str>) {
-        // READ-5 / TASK-0337: read the bar's own elapsed timer before
-        // `finish_step` disables its steady tick. Hard-coding 0.0 hid how
-        // much CPU actually went to a cancelled task.
+        // Read the bar's elapsed before `finish_step` disables its tick.
         let elapsed = self
             .step_index(id)
             .and_then(|i| self.state.bars.get(i))
@@ -643,9 +546,7 @@ impl ProgressDisplay {
     }
 
     fn render_error_details_tty(&self, bar_index: usize, detail_lines: &[String]) {
-        // `bar_index` comes from `finish_step`, which only returns an index it
-        // resolved against `bars`. Without an anchor row there is nothing to
-        // insert the detail lines after, so skip rather than panic.
+        // Without an anchor row there is nothing to insert after; skip.
         let Some(mut anchor) = self.state.bars.get(bar_index).cloned() else {
             return;
         };
@@ -698,9 +599,6 @@ impl ProgressDisplay {
     }
 
     fn on_run_finished(&mut self, duration_secs: f64, success: bool) {
-        // FN-1 (TASK-0582) + ARCH-1 (TASK-0581): each finishing concern lives
-        // in its own helper in the `finalize` submodule. This body is a flat
-        // dispatcher.
         self.finalize_orphan_bars();
         self.report_tap_truncation();
         if let Some(ref github) = self.github {

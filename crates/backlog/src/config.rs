@@ -1,9 +1,5 @@
 //! Backlog config: the `backlog.config.yml` subset the commands need.
-//!
-//! Everything else in that file (ports, git behaviour, board rendering) is
-//! skipped silently — this crate implements neither the features nor their
-//! failure modes. Discovery is cwd-based with no upward walk, matching the
-//! ops-core config precedent.
+//! Other keys are skipped silently; discovery is cwd-based, no upward walk.
 
 use std::path::Path;
 
@@ -16,7 +12,6 @@ pub struct BacklogConfig {
     pub default_status: String,
     /// Backlog directory relative to the workspace root.
     pub backlog_directory: String,
-    /// Task id prefix.
     pub task_prefix: String,
     /// Zero-padding width of the numeric id part.
     pub zero_padded_ids: usize,
@@ -40,18 +35,15 @@ impl Default for BacklogConfig {
 }
 
 impl BacklogConfig {
-    /// Load `<dir>/backlog.config.yml`, or the defaults when the file is
-    /// absent.
+    /// Load `<dir>/backlog.config.yml`, or the defaults when it is absent.
     ///
     /// # Errors
     ///
-    /// The file exists but a needed key carries a shape this parser cannot
-    /// read; the error names the file.
+    /// The file cannot be read, or a needed key has an unreadable shape.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let path = dir.join("backlog.config.yml");
-        // Absent means defaults; every other read failure (permissions,
-        // non-UTF-8) must surface rather than silently fall back to the
-        // defaults and write tasks with the wrong prefix and status.
+        // Only absence means defaults: any other read failure must surface rather
+        // than write tasks with the wrong prefix and status.
         let src = match std::fs::read_to_string(&path) {
             Ok(src) => src,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -63,17 +55,12 @@ impl BacklogConfig {
         Self::parse(&src).map_err(|e| anyhow::anyhow!("parsing {}: {e:#}", path.display()))
     }
 
-    /// Render the config as the `backlog.config.yml` subset this crate
-    /// reads — exactly the five honored keys, in the shape [`Self::parse`]
-    /// reads back (so `parse(to_yaml(cfg)) == cfg` for real-world values).
-    /// Everything the npm CLI carries that ops ignores is deliberately
-    /// absent: this writer owes no backlog.md parity.
+    /// Render the five honored keys in the shape [`Self::parse`] reads back.
     #[must_use = "rendering without writing the file discards the output"]
     pub fn to_yaml(&self) -> String {
         let statuses =
             self.statuses.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
-        // rustfmt::max_literal_line_width: the five-line yml document stays
-        // one literal so the byte shape is greppable.
+        // One literal so the byte shape is greppable.
         #[rustfmt::skip]
         let doc = format!(
             "default_status: \"{}\"\nstatuses: [{}]\nzero_padded_ids: {}\ntask_prefix: \"{}\"\nbacklog_directory: \"{}\"\n",
@@ -82,8 +69,7 @@ impl BacklogConfig {
         doc
     }
 
-    /// Parse config text. Line-oriented like the task frontmatter parser:
-    /// flat `key: value` entries plus one flow-list key (`statuses`).
+    /// Parse config text: flat `key: value` entries plus the `statuses` flow list.
     ///
     /// # Errors
     ///
@@ -120,8 +106,6 @@ impl BacklogConfig {
                         anyhow::anyhow!("line {line_no}: `zero_padded_ids` is not a number: {rest}")
                     })?;
                 }
-                // date_format and everything git/browser/board related are
-                // read by nothing here; skip.
                 _ => {}
             }
         }
@@ -129,23 +113,18 @@ impl BacklogConfig {
     }
 }
 
-/// Write `<dir>/backlog.config.yml` with `cfg`'s five keys.
-///
-/// Refuses to touch an existing file (the error names it) — the
-/// `ops backlog init --backlog-md` path. Never destructive, matching every
-/// other init step: the name is claimed with a no-clobber atomic link, so a
-/// concurrent creator can never be silently replaced by this write.
+/// Write `<dir>/backlog.config.yml` with `cfg`'s five keys, claiming the
+/// name with a no-clobber atomic link so an existing file is never replaced.
 ///
 /// # Errors
 ///
-/// The file already exists, or the atomic write failed — both name the path.
+/// The file already exists, or the atomic write failed.
 pub fn write_config_yml(dir: &Path, cfg: &BacklogConfig) -> anyhow::Result<()> {
     let path = dir.join("backlog.config.yml");
     crate::cmd::atomic_write_noclobber(&path, &cfg.to_yaml())
 }
 
-/// Split a YAML flow list `["a", "b"]` into its items; `None` when `src` is
-/// not a bracketed list.
+/// Split a YAML flow list `["a", "b"]`; `None` when not bracketed.
 fn parse_flow_list(src: &str) -> Option<Vec<String>> {
     let inner = src.strip_prefix('[')?.strip_suffix(']')?;
     if inner.trim().is_empty() {
@@ -162,7 +141,6 @@ fn parse_flow_list(src: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-/// Strip matching surrounding quotes from a scalar, if present.
 fn unquote(value: &str) -> String {
     value
         .strip_prefix('"')
@@ -196,8 +174,6 @@ task_prefix: \"TASK\"
 backlog_directory: \".backlog\"
 ";
 
-    /// The live repo's own config parses into the values the commands use,
-    /// skipping every key this crate does not implement.
     #[test]
     fn parses_the_real_repo_config() {
         let cfg = BacklogConfig::parse(REAL_CONFIG).expect("must parse");
@@ -222,15 +198,12 @@ backlog_directory: \".backlog\"
         assert!(rendered.contains("zero_padded_ids"), "error must name the key, got: {rendered}");
     }
 
-    /// What the writer emits, the parser reads back: init's yml round-trips.
     #[test]
     fn to_yaml_round_trips_through_parse() {
         let rendered = BacklogConfig::default().to_yaml();
         assert_eq!(BacklogConfig::parse(&rendered).expect("must parse"), BacklogConfig::default());
     }
 
-    /// Round-trip holds for non-default values too — the interop case where
-    /// the yml carries a workspace's real choices.
     #[test]
     fn to_yaml_round_trips_custom_values() {
         let cfg = BacklogConfig {
@@ -244,8 +217,6 @@ backlog_directory: \".backlog\"
         assert_eq!(parsed, cfg);
     }
 
-    /// The written file is exactly the five honored keys — no backlog.md
-    /// parity payload.
     #[test]
     fn to_yaml_is_the_five_key_subset() {
         let src = BacklogConfig::default().to_yaml();
@@ -259,7 +230,6 @@ backlog_directory: \".backlog\"
         );
     }
 
-    /// `write_config_yml` refuses an existing file instead of overwriting it.
     #[test]
     fn write_config_yml_refuses_an_existing_file() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -278,7 +248,6 @@ backlog_directory: \".backlog\"
         );
     }
 
-    /// The happy path writes a file the loader reads back as the same config.
     #[test]
     fn write_config_yml_writes_a_loadable_file() {
         let dir = tempfile::tempdir().expect("tempdir");

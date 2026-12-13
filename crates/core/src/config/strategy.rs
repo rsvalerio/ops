@@ -1,5 +1,5 @@
-//! `[commands.<name>.strategy]`: run one exec command once per matrix cell
-//! , modelled on GitHub Actions `strategy`.
+//! `[commands.<name>.strategy]`: run one exec command once per matrix cell, as GitHub Actions
+//! `strategy` does.
 //!
 //! ```toml
 //! [commands.doc-default]
@@ -12,21 +12,11 @@
 //! fail_fast = false
 //! ```
 //!
-//! A matrix command is **one step** to the enclosing plan: its `exclusive`
-//! covers the whole matrix and it succeeds only when every cell succeeds.
-//! `max_parallel` / `fail_fast` here govern only the cells, never the plan
-//! around them — the runner schedules the cells inside the step.
+//! A matrix command is one step to the enclosing plan: `exclusive` covers the whole matrix, it
+//! succeeds only when every cell does, and `max_parallel` / `fail_fast` govern only its cells.
 //!
-//! Cells follow GitHub Actions semantics: the axes form a Cartesian product
-//! (ordered by axis name), `exclude` drops every product cell matching all of
-//! an entry's pairs, then each `include` entry is merged into every product
-//! cell it does not contradict on an axis value — or, when it fits none,
-//! becomes a cell of its own.
-//!
-//! `${matrix.<key>}` is substituted into `args`, `env` values and `cwd` by
-//! [`substitute`], in its own pass before `${VAR}` expansion. It never falls
-//! back to the environment: an unknown key is an error, checked at load time
-//! by [`ExecCommandSpec::validate`](super::ExecCommandSpec::validate).
+//! `${matrix.<key>}` is substituted into `args`, `env` values and `cwd` by [`substitute`] before
+//! `${VAR}` expansion and never falls back to the environment: an unknown key fails the load.
 
 use std::borrow::Cow;
 
@@ -35,10 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::serde_defaults;
 
-/// Upper bound on the cells one matrix may produce.
-///
-/// A product of a few axes multiplies quickly, and every cell is a process spawn and a progress row:
-/// a typo'd axis should fail the load, not fork thousands of children.
+/// Upper bound on the cells one matrix may produce: a typo'd axis should fail the load, not fork
+/// thousands of children.
 pub const MAX_MATRIX_CELLS: usize = 256;
 
 /// One `include` / `exclude` entry: `key = value` pairs.
@@ -51,34 +39,24 @@ pub type MatrixEntry = IndexMap<String, String>;
 pub struct Strategy {
     /// The axes and their `include` / `exclude` adjustments.
     pub matrix: Matrix,
-    /// Cells running at once; `1` runs them one after another. `None` runs
-    /// every cell at once, up to the runner's `OPS_MAX_PARALLEL` cap.
+    /// Cells running at once; `None` means up to the runner's `OPS_MAX_PARALLEL` cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<usize>,
-    /// Stop the remaining cells after the first failing one (the default).
-    /// `false` runs every cell and reports each failure.
+    /// Stop the remaining cells after the first failure (the default).
     #[serde(default = "serde_defaults::default_true")]
     pub fail_fast: bool,
 }
 
 impl Strategy {
     /// A fail-fast strategy over `matrix` with no concurrency bound.
-    ///
-    /// Preferred over struct-literal syntax because [`Strategy`] is
-    /// `#[non_exhaustive]`; adjust `max_parallel` / `fail_fast` directly.
     #[must_use]
     pub const fn new(matrix: Matrix) -> Self {
         Self { matrix, max_parallel: None, fail_fast: true }
     }
 }
 
-/// `strategy.matrix`: named axes plus the GitHub Actions `include` /
-/// `exclude` lists, which live beside the axes (so neither name can be an
-/// axis).
-///
-/// Axis values are string lists. A table value (`crate = { from = ... }`) is
-/// rejected today by the type, which keeps that spelling free for values
-/// derived from the workspace.
+/// `strategy.matrix`: named axes plus the GitHub Actions `include` / `exclude` lists (so neither
+/// name can be an axis). Table axis values are rejected, keeping that spelling free for later.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Matrix {
@@ -88,8 +66,7 @@ pub struct Matrix {
     /// Entries whose pairs, all matching, drop a product cell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<MatrixEntry>,
-    /// The axes. Cells expand them in axis-name order whatever this map's
-    /// order (see `product`).
+    /// The axes; cells expand them in axis-name order whatever this map's order.
     #[serde(flatten)]
     pub axes: IndexMap<String, Vec<String>>,
 }
@@ -101,10 +78,8 @@ impl Matrix {
         self.axes.is_empty() && self.include.is_empty() && self.exclude.is_empty()
     }
 
-    /// Append `other` to `self`: each axis's values extend the axis of the
-    /// same name (a new name becomes a new axis), and `include` / `exclude`
-    /// entries extend the lists. Used to concatenate `[extend.<name>]`
-    /// matrix entries across config layers.
+    /// Append `other` axis by axis and entry by entry, concatenating `[extend.<name>]`
+    /// matrices across layers.
     pub fn append(&mut self, other: &Self) {
         for (key, values) in &other.axes {
             self.axes.entry(key.clone()).or_default().extend(values.iter().cloned());
@@ -113,18 +88,12 @@ impl Matrix {
         self.exclude.extend(other.exclude.iter().cloned());
     }
 
-    /// Expand the matrix into its cells, in a stable order: the product in
-    /// axis-name order, then include-only cells in entry order.
+    /// Expand into cells in a stable order: the product in axis-name order, then
+    /// include-only cells.
     ///
     /// # Errors
     ///
-    /// Returns a [`MatrixExpandError`] naming the offending part: the matrix
-    /// declares no axes and no `include` entries ([`NoAxes`](MatrixExpandError::NoAxes));
-    /// an axis has no values, lists a value twice, or its product exceeds
-    /// [`MAX_MATRIX_CELLS`]; a key or value fails validation, directly or
-    /// inside an `include` entry; an `exclude` entry is empty or names a key
-    /// that is not an axis; or every combination is excluded
-    /// ([`NoCells`](MatrixExpandError::NoCells)).
+    /// A [`MatrixExpandError`] naming the offending axis, key, value, entry or cell count.
     pub fn cells(&self) -> Result<Vec<MatrixCell>, MatrixExpandError> {
         let product = self.product()?;
         let mut cells: Vec<MatrixCell> = Vec::with_capacity(product.len());
@@ -165,8 +134,8 @@ impl Matrix {
         Ok(cells)
     }
 
-    /// The Cartesian product of the axes, with `exclude` entries checked for
-    /// keys that name no axis (a typo would otherwise exclude nothing).
+    /// The Cartesian product of the axes; an `exclude` key naming no axis is an error, as it would
+    /// exclude nothing.
     fn product(&self) -> Result<Vec<MatrixCell>, MatrixExpandError> {
         if self.axes.is_empty() {
             if self.include.is_empty() {
@@ -182,8 +151,6 @@ impl Matrix {
             }
             for (i, value) in values.iter().enumerate() {
                 check_value(key, value)?;
-                // Two equal values make two identical cells: one id, one
-                // label, two runs — never what the list meant.
                 if values.iter().take(i).any(|v| v == value) {
                     return Err(MatrixExpandError::DuplicateValue {
                         key: key.clone(),
@@ -193,8 +160,7 @@ impl Matrix {
             }
             total = match total.checked_mul(values.len()) {
                 Some(product) if product <= MAX_MATRIX_CELLS => product,
-                // `saturating_mul` names a lower bound when the product
-                // overflows `usize`; both cases are over the cap either way.
+                // On overflow `saturating_mul` gives a lower bound, still over the cap.
                 _ => {
                     return Err(MatrixExpandError::TooManyCells {
                         count: total.saturating_mul(values.len()),
@@ -212,10 +178,8 @@ impl Matrix {
                 }
             }
         }
-        // Sorted here rather than trusting the map's order: TOML tables
-        // happen to arrive sorted, but a matrix built in code, or a build
-        // with `toml/preserve_order` unified in, keeps insertion order — and
-        // the order is observable in every cell id and row label.
+        // Sorted explicitly: a matrix built in code or with `toml/preserve_order` keeps insertion
+        // order, and the order shows in every cell id and label.
         let mut axes: Vec<(&String, &Vec<String>)> = self.axes.iter().collect();
         axes.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let mut cells = vec![MatrixCell::default()];
@@ -243,8 +207,7 @@ impl Matrix {
     }
 }
 
-/// One matrix cell: its `key = value` pairs, axes first in axis-name
-/// order, then keys added by `include`.
+/// One matrix cell: `key = value` pairs, axes first in axis-name order, then include keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MatrixCell {
     pub values: Vec<(String, String)>,
@@ -269,8 +232,7 @@ impl MatrixCell {
         entry.iter().all(|(key, value)| self.get(key) == Some(value.as_str()))
     }
 
-    /// `key=value` pairs joined by `, ` — the cell's name in labels and
-    /// failure messages.
+    /// `key=value` pairs joined by `, `: the cell's name in labels and failure messages.
     #[must_use]
     pub fn describe(&self) -> String {
         self.values.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
@@ -326,12 +288,7 @@ impl std::fmt::Display for MatrixRefError {
     }
 }
 
-/// A matrix that could not be expanded into cells by [`Matrix::cells`]:
-/// an axis, key, value, `include` / `exclude` entry or the cell count
-/// violates the rules above.
-///
-/// Carries the offending key / value so callers can report (or match on)
-/// the exact defect instead of parsing the message.
+/// A matrix [`Matrix::cells`] could not expand, carrying the offending key / value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatrixExpandError {
     /// The matrix declares no axes and no `include` entries.
@@ -341,18 +298,16 @@ pub enum MatrixExpandError {
         /// The axis name.
         key: String,
     },
-    /// The axis `key` lists `value` twice; two equal values would make two
-    /// identical cells.
+    /// The axis `key` lists `value` twice.
     DuplicateValue {
         /// The axis name.
         key: String,
         /// The value appearing more than once.
         value: String,
     },
-    /// The matrix yields `count` cells, over [`MAX_MATRIX_CELLS`]. When the
-    /// product overflows `usize`, `count` saturates.
+    /// The matrix yields `count` cells, over [`MAX_MATRIX_CELLS`].
     TooManyCells {
-        /// The cell count (saturating when it overflows).
+        /// The cell count, saturating on overflow.
         count: usize,
     },
     /// An `exclude` entry is empty, which would exclude every cell.
@@ -364,8 +319,7 @@ pub enum MatrixExpandError {
     },
     /// Every product cell was excluded and no `include` entry added one back.
     NoCells,
-    /// A key is empty or holds a character outside ASCII letters, digits,
-    /// `_` and `-`.
+    /// A key is empty or holds a character outside ASCII letters, digits, `_` and `-`.
     InvalidKey {
         /// The offending key.
         key: String,
@@ -377,8 +331,7 @@ pub enum MatrixExpandError {
         /// The offending value.
         value: String,
     },
-    /// A key or value inside an `include` entry failed validation; the
-    /// cause names the defect.
+    /// A key or value inside an `include` entry failed validation.
     IncludeEntry {
         /// The validation failure.
         source: Box<Self>,
@@ -427,15 +380,12 @@ impl std::error::Error for MatrixExpandError {
 
 const REF_OPEN: &str = "${matrix.";
 
-/// Replace every `${matrix.<key>}` in `template` with `lookup(key)`.
-///
-/// Borrows when `template` holds no reference. Passing a lookup that always
-/// returns `None` turns this into a "does it reference the matrix?" check.
+/// Replace every `${matrix.<key>}` in `template` with `lookup(key)`, borrowing when there is none.
 ///
 /// # Errors
 ///
-/// [`MatrixRefError::Unknown`] for the first key `lookup` does not resolve,
-/// [`MatrixRefError::Unterminated`] for a reference missing its `}`.
+/// [`MatrixRefError::Unknown`] for the first unresolved key, [`MatrixRefError::Unterminated`]
+/// for a reference missing its `}`.
 pub fn substitute<'a, 'v>(
     template: &'a str,
     lookup: impl Fn(&str) -> Option<&'v str>,
@@ -503,11 +453,7 @@ exclude = [{ crat = "a" }]"#,
         );
     }
 
-    /// The GitHub Actions documentation example for `include`: entries
-    /// extend every product cell they do not contradict, later includes may
-    /// overwrite keys earlier includes added, and an entry that fits no
-    /// product cell becomes its own cell (and is never merged into another
-    /// include-created cell).
+    /// The GitHub Actions documentation example for `include`.
     #[test]
     fn include_follows_github_actions_semantics() {
         let m = matrix(
@@ -615,8 +561,7 @@ exclude = [{ crate = "a" }]"#
         assert_eq!(substitute("${matrix.crate", |_| Some("x")), Err(MatrixRefError::Unterminated));
     }
 
-    /// Axis-name order holds for a matrix built in code too, where the map
-    /// keeps insertion order.
+    /// Axis-name order holds for a map that keeps insertion order.
     #[test]
     fn cells_are_ordered_by_axis_name_whatever_the_insertion_order() {
         let mut m = Matrix::default();

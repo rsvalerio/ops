@@ -1,17 +1,7 @@
-//! `commit`: commit exactly the named tasks' files, and nothing else — even
-//! with other writers staging into the same index between the steps.
+//! `commit`: commit exactly the named tasks' files, and nothing else.
 //!
-//! 1. resolve each task id to its file;
-//! 2. refuse — touching nothing — when the index already holds any other
-//!    path;
-//! 3. keep only the task files that actually changed, and refuse an empty
-//!    commit;
-//! 4. `git add` those files and `git commit --only -- <files>`.
-//!
-//! `--only` is what makes step 4 safe against a concurrent writer: it
-//! commits exactly the named paths even if that writer stages something
-//! between step 2 and step 4, and leaves the writer's entries staged for
-//! its own commit.
+//! `git commit --only -- <files>` commits exactly those paths even if a
+//! concurrent writer stages something meanwhile, leaving its entries staged.
 
 use std::io::Write;
 use std::path::Path;
@@ -25,24 +15,17 @@ use crate::store::{same_task_id, Store};
 /// Arguments of `commit`.
 #[derive(Debug, Clone)]
 pub struct CommitOptions {
-    /// Task ids whose files may be committed.
     pub task_ids: Vec<String>,
-    /// The commit message.
     pub message: String,
 }
 
 /// Commit the listed tasks' changed files as one commit.
 ///
-/// `cwd` is any directory inside the git working tree that holds the
-/// backlog.
-///
 /// # Errors
 ///
-/// No task id or an empty message was given; a task id resolves to nothing;
-/// `cwd` is not in a git working tree; the index already holds a path that
-/// is not one of the tasks' files (nothing is touched); none of the tasks'
-/// files changed (no commit is made); or a git step failed — each error names
-/// what it refused or what failed.
+/// Missing ids or message; an id resolves to nothing; `cwd` is not in a git
+/// working tree; the index holds a foreign path (nothing is touched); no task
+/// file changed; or a git step failed.
 pub fn run_commit<W: Write>(
     store: &Store,
     cwd: &Path,
@@ -63,13 +46,8 @@ pub fn run_commit<W: Write>(
     print_commit_summary(&top, &changed, out)
 }
 
-/// Step 2: the index must hold nothing but our own files. Checked before
-/// any mutation, so a refusal leaves the index exactly as it was.
-///
-/// # Errors
-///
-/// The index already holds a path that is not one of `task_paths` —
-/// nothing is touched.
+/// The index must hold nothing but our own files; checked before any
+/// mutation so a refusal leaves the index untouched.
 fn ensure_index_pure(top: &Path, task_paths: &[String]) -> anyhow::Result<()> {
     let foreign: Vec<String> =
         git::staged_paths(top)?.into_iter().filter(|staged| !task_paths.contains(staged)).collect();
@@ -83,12 +61,7 @@ fn ensure_index_pure(top: &Path, task_paths: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Step 3: only the task files with a change (staged or not, including a
-/// brand-new untracked file) are committed.
-///
-/// # Errors
-///
-/// None of `task_paths` changed (no commit is made).
+/// Only the task files with a change, including an untracked new file.
 fn changed_task_paths(
     top: &Path,
     task_paths: &[String],
@@ -98,8 +71,7 @@ fn changed_task_paths(
         "status",
         "--porcelain=v1",
         "-z",
-        // A staged rename would print as `R  new\0old`; keep every path its
-        // own record so the old path reads as the deletion it is.
+        // Keep a staged rename as two records so the old path reads as a deletion.
         "--no-renames",
         "--untracked-files=all",
         "--",
@@ -121,18 +93,9 @@ fn changed_task_paths(
     Ok(changed)
 }
 
-/// Step 4: stage the still-present changed files and commit exactly them.
-///
-/// `git add` is what brings a new untracked file in; a deleted path is left
-/// to `commit --only`, which records the deletion whether or not it is
-/// staged (`git add` of an already-staged deletion fails). A failed commit
-/// puts the index back the way step 2 found it: none of our files were
-/// staged before `git add` above.
-///
-/// # Errors
-///
-/// A git step failed; on a failed commit the staged files are reset again
-/// before the error is returned.
+/// Stage the still-present changed files and commit exactly them. Deletions
+/// are left to `commit --only` (`git add` of a staged deletion fails); a
+/// failed commit resets our files so the index is as it was found.
 fn commit_changed_files(top: &Path, changed: &[String], message: &str) -> anyhow::Result<()> {
     let present: Vec<String> =
         changed.iter().filter(|path| top.join(path.as_str()).exists()).cloned().collect();
@@ -160,11 +123,6 @@ fn commit_changed_files(top: &Path, changed: &[String], message: &str) -> anyhow
     Ok(())
 }
 
-/// Print what landed: the short sha and one row per committed path.
-///
-/// # Errors
-///
-/// Writing `out` failed.
 fn print_commit_summary<W: Write>(
     top: &Path,
     changed: &[String],
@@ -179,12 +137,7 @@ fn print_commit_summary<W: Write>(
     Ok(())
 }
 
-/// Each task id's file, repo-relative with `/` separators — the form
-/// `git diff --name-only` and `git status` print.
-///
-/// # Errors
-///
-/// A task id resolves to nothing, or its file lies outside `top`.
+/// Each task id's file, repo-relative with `/` separators as git prints them.
 fn resolve_task_paths(store: &Store, top: &Path, ids: &[String]) -> anyhow::Result<Vec<String>> {
     let mut paths: Vec<String> = Vec::new();
     for id in ids {
@@ -213,18 +166,9 @@ fn resolve_task_paths(store: &Store, top: &Path, ids: &[String]) -> anyhow::Resu
     Ok(paths)
 }
 
-/// Tracked backlog files that are gone from the working tree (or whose
-/// deletion is already staged) and whose `HEAD` content carries one of
-/// `ids` — matched the same way [`Store::find`] resolves ids, so the bare
-/// and differently-padded forms see their old path too: the old path left
-/// behind when `task edit -t` renamed a task or
-/// `cleanup` moved it to `completed/`. Without them the commit would record
-/// the new path but leave `HEAD` holding the old one too — two files with
-/// one id.
-///
-/// # Errors
-///
-/// The backlog root lies outside `top`, or a git listing fails.
+/// Tracked backlog files gone from the working tree whose `HEAD` content
+/// carries one of `ids`: the old path a rename or `cleanup` move left behind.
+/// Without them `HEAD` would keep two files with one id.
 fn deleted_task_paths(store: &Store, top: &Path, ids: &[String]) -> anyhow::Result<Vec<String>> {
     let root = store
         .root()
@@ -240,8 +184,7 @@ fn deleted_task_paths(store: &Store, top: &Path, ids: &[String]) -> anyhow::Resu
         .collect::<Vec<_>>()
         .join("/");
     let pathspec = if root_rel.is_empty() { ".".to_string() } else { root_rel };
-    // Unstaged deletions are still in the index; staged ones are only in
-    // `HEAD`. Both are the task's own path.
+    // Unstaged deletions are still in the index; staged ones are only in `HEAD`.
     let mut candidates =
         git::nul_records(&git::run(top, ["ls-files", "--deleted", "-z", "--", pathspec.as_str()])?);
     candidates.extend(git::nul_records(&git::run(
@@ -257,12 +200,8 @@ fn deleted_task_paths(store: &Store, top: &Path, ids: &[String]) -> anyhow::Resu
             pathspec.as_str(),
         ],
     )?));
-    // Match a deleted file's stored id the same way `Store::find` resolves
-    // the live one ([`same_task_id`]): exact (case-insensitive) or by id key, so
-    // the bare/differently-padded forms (`12` for `TASK-0012`) also pick up
-    // the old path a rename left behind. Spellings only would drop it, and
-    // the commit would record the new path while `HEAD` keeps the old one —
-    // two files carrying one id.
+    // Match ids as `Store::find` does (bare or differently padded forms too), so
+    // the old path is found whatever spelling the caller used.
     let mut found: Vec<String> = Vec::new();
     for path in candidates {
         if found.contains(&path)
@@ -270,8 +209,7 @@ fn deleted_task_paths(store: &Store, top: &Path, ids: &[String]) -> anyhow::Resu
         {
             continue;
         }
-        // A path with no `HEAD` blob or unparseable content is not a task
-        // file of ours; skip it rather than fail the whole commit.
+        // No `HEAD` blob or unparseable content: not our task file, skip it.
         let Ok(src) = git::run(top, ["show", &format!("HEAD:{path}")]) else {
             continue;
         };
@@ -299,7 +237,6 @@ mod tests {
         )
     }
 
-    /// A git repo with three committed tasks; returns the dir and the store.
     fn repo() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
@@ -345,9 +282,6 @@ mod tests {
             .collect()
     }
 
-    /// AC #1: only the listed tasks' changed files land; another task's
-    /// unstaged edit stays in the working tree, and an unchanged listed task
-    /// contributes nothing.
     #[test]
     fn commits_only_the_listed_changed_task_files() {
         let (dir, store) = repo();
@@ -363,8 +297,6 @@ mod tests {
         );
     }
 
-    /// AC #2: a foreign staged path aborts before anything is touched — the
-    /// index is exactly as it was and no commit is made.
     #[test]
     fn a_foreign_staged_path_aborts_and_leaves_the_index_alone() {
         let (dir, store) = repo();
@@ -379,8 +311,6 @@ mod tests {
         assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), before_head);
     }
 
-    /// AC #3: no changed task files means no commit and an error that says
-    /// so.
     #[test]
     fn no_changes_is_an_error_and_no_commit() {
         let (dir, store) = repo();
@@ -390,8 +320,6 @@ mod tests {
         assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), before_head);
     }
 
-    /// A listed task file that is already staged is ours, not foreign, and a
-    /// brand-new untracked task file is committed too.
     #[test]
     fn own_staged_and_new_task_files_are_committed() {
         let (dir, store) = repo();
@@ -405,9 +333,6 @@ mod tests {
         assert_eq!(files, vec![".backlog/tasks/task-1 - t.md", ".backlog/tasks/task-4 - t.md"]);
     }
 
-    /// A renamed task (as `task edit -t` leaves it: old path deleted, new
-    /// path untracked) commits both sides, so `HEAD` holds one file per id;
-    /// an unlisted task's deletion stays out.
     #[test]
     fn a_renamed_task_commits_the_old_paths_deletion() {
         let (dir, store) = repo();
@@ -424,12 +349,6 @@ mod tests {
         assert!(tree.contains("task-3 - t.md"), "unlisted kept: {tree}");
     }
 
-    /// The old path's deletion is picked up through the same tolerant id
-    /// matching `find` uses, not the supplied spelling: after a rename,
-    /// the bare form (`commit 1`) and the unpadded full form must both
-    /// carry the old file's deletion into the commit — otherwise `HEAD`
-    /// keeps the old path alongside the new one, two files carrying one
-    /// id.
     #[test]
     fn a_renamed_tasks_deletion_resolves_from_bare_and_unpadded_ids() {
         for id in ["1", "TASK-1"] {
@@ -447,8 +366,6 @@ mod tests {
         }
     }
 
-    /// A deletion of the task's old path that is already staged (a
-    /// `git mv`) is the task's own path, not a foreign one.
     #[test]
     fn a_staged_rename_is_the_tasks_own_path() {
         let (dir, store) = repo();

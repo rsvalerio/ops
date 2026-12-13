@@ -1,48 +1,33 @@
 //! Bounded-wait `git diff --cached` probe shared by hook crates.
-//!
-//! Lives here rather than in a hook crate so any hook needing the same shape
-//! (pre-merge-commit, prepare-commit-msg) shares the bounded-wait,
-//! stderr-drain, and env-driven timeout logic.
 
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-/// Grace period to drain stderr after `git diff
-/// --cached` exits.
+/// Grace period to drain stderr after the child exits.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
-/// Most bytes of the child's stderr the drain keeps.
-///
-/// Only the opening lines of git's stderr are useful in a diagnostic, and
-/// the buffer is rendered verbatim into the hook's error output, so a chatty
-/// wrapper (or an orphaned grandchild holding the pipe) must not be able to
-/// grow it without limit. Bytes past the cap are read and discarded.
+/// Most bytes of the child's stderr kept; it is rendered verbatim into the
+/// hook's error output, so the excess is read and discarded.
 pub const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
-/// Marker appended to the captured stderr when the child wrote more than
-/// [`MAX_STDERR_BYTES`].
+/// Marker appended to captured stderr past [`MAX_STDERR_BYTES`].
 pub const STDERR_TRUNCATED_MARKER: &str = "[stderr truncated]";
 
 /// Typed failure for [`has_staged_files_with_timeout`].
-///
-/// Callers branch on the variant to decide whether a hook fails or skips,
-/// so each variant documents exactly when it is returned.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HasStagedFilesError {
-    /// The probe process could not be started at all: `program` is missing,
-    /// not executable, or the spawn itself failed.
+    /// The probe process could not be started.
     #[error("failed to run `{program} diff --cached`")]
     Spawn {
-        /// The program the probe tried to run, as the caller passed it.
+        /// The program the probe tried to run.
         program: String,
         /// The error the spawn returned.
         #[source]
         source: std::io::Error,
     },
-    /// The probe started but did not exit within `timeout`; it has been
-    /// killed and reaped.
+    /// The probe did not exit within `timeout`; it was killed and reaped.
     #[error("`{program} diff --cached` timed out after {timeout:?}")]
     Timeout {
         /// The program the probe ran.
@@ -56,13 +41,10 @@ pub enum HasStagedFilesError {
     NonZeroExit {
         /// The program the probe ran.
         program: String,
-        /// The exit code, or `None` when the child was terminated by a
-        /// signal and has no exit code.
+        /// The exit code; `None` when the child was killed by a signal.
         exit_code: Option<i32>,
-        /// The child's stderr, decoded as lossy UTF-8 and trimmed. At most
-        /// [`MAX_STDERR_BYTES`] of it are kept; longer output ends with
-        /// [`STDERR_TRUNCATED_MARKER`]. Empty when the child wrote nothing
-        /// within the drain grace period.
+        /// The child's stderr, lossy UTF-8 and trimmed, capped at
+        /// [`MAX_STDERR_BYTES`] and then ending with [`STDERR_TRUNCATED_MARKER`].
         stderr: String,
     },
     /// Waiting on the started probe failed, so its exit status is unknown.
@@ -76,24 +58,15 @@ pub enum HasStagedFilesError {
     },
 }
 
-/// Read the env var `env_var` as a u64 number of seconds, clamped to
-/// `max_secs`. Returns `None` for unset, zero, or unparseable values
-/// (callers fall back to their own default).
-///
-/// An env-driven effective disable (e.g. `u64::MAX`)
-/// would revert the bounded-wait contract, so values past `max_secs` clamp
-/// down with a `tracing::warn!` breadcrumb.
+/// Read `env_var` as seconds, clamped to `max_secs` (with a warn) so an env
+/// value cannot disable the bounded wait. `None` for unset, zero or unparseable.
 pub fn git_timeout_from_env(env_var: &str, max_secs: u64) -> Option<Duration> {
     let Ok(raw) = std::env::var(env_var) else {
         return None;
     };
     match raw.parse::<u64>() {
         Ok(0) | Err(_) => {
-            // `raw` is the most directly
-            // attacker-supplied string in the crate — it is logged precisely
-            // *because* it failed to parse, and this warn lands in the
-            // developer's terminal on every commit. Debug-format it so
-            // embedded newlines and ANSI escapes cannot forge log lines.
+            // Debug-format: the raw value must not forge log lines via newlines/ANSI.
             tracing::warn!(
                 env = env_var,
                 value = ?raw,
@@ -116,9 +89,7 @@ pub fn git_timeout_from_env(env_var: &str, max_secs: u64) -> Option<Duration> {
     }
 }
 
-/// Bounded wait on the stderr drain thread that
-/// distinguishes `Timeout` (drain still running past deadline) from
-/// `Disconnected` (drain thread crashed before sending).
+/// Wait up to `timeout` for the stderr drain; empty on timeout or a dead drain thread.
 pub fn read_stderr_bounded(
     stderr_rx: &Receiver<Vec<u8>>,
     timeout: Duration,
@@ -128,8 +99,6 @@ pub fn read_stderr_bounded(
         Ok(bytes) => bytes,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Vec::new(),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            // The program name is
-            // caller-supplied and reaches the same operator-facing stream.
             tracing::debug!(
                 program = ?program,
                 "stderr drain thread disconnected before sending; using empty stderr"
@@ -139,62 +108,17 @@ pub fn read_stderr_bounded(
     }
 }
 
-/// Returns `true` if `git diff --cached --quiet` reports staged changes
-/// in `dir`, with a hard upper bound on wall-clock time.
+/// Returns `true` if `git diff --cached --quiet` reports staged changes in
+/// `dir`, with a hard upper bound on wall-clock time.
 ///
-/// # Every staged change kind counts
-///
-/// The probe deliberately passes **no** `--diff-filter`, so additions,
-/// copies, modifications, renames, deletions (`D`), type changes (`T`) and
-/// unmerged paths (`U`) all report as staged work. A filter such as `ACMR`
-/// would make a delete-only or conflicted index read as "nothing staged":
-/// callers gate a pre-commit check suite on this predicate, so that
-/// combination would skip the whole gate with exit 0 on exactly the commits
-/// most likely to break a build (a removed module, a removed fixture, a
-/// half-resolved merge). A gate must fail closed; a caller that wants a
-/// narrower question needs a separate, explicitly named predicate.
-///
-/// # Bounded wait
-///
-/// Pre-commit hooks run on the developer's critical path, and an unbounded
-/// wait on a hung `git diff --cached` (FUSE-backed worktree, network-mounted
-/// `.git`, lock contention) would hang the commit indefinitely. The bounded
-/// wait surfaces a typed timeout error so the hook fails loudly instead of
-/// silently parking the user's shell.
-///
-/// Stdout is routed to `/dev/null` (via `--quiet`) and
-/// stderr is drained in a worker thread, sidestepping pipe-buffer
-/// deadlocks for chatty git wrappers.
+/// No `--diff-filter`: deletions, type changes and unmerged paths count too,
+/// or a delete-only index would skip the pre-commit gate with exit 0.
 ///
 /// # Single-shot-process only
 ///
-/// The stderr drain thread is fire-and-forget. It
-/// blocks on `read_to_end` until the kernel signals EOF on the pipe — i.e.
-/// until *every* descriptor inheriting the write end (the child and any
-/// orphan grandchild it forked) is closed. After this function returns,
-/// the thread, its accumulating `Vec<u8>`, and the pipe FD remain pinned
-/// for the lifetime of the longest-lived pipe holder.
-///
-/// The buffer itself is capped at [`MAX_STDERR_BYTES`]; the thread reads and
-/// discards anything past it.
-///
-/// In a one-shot CLI invocation the cost is bounded by process exit, so
-/// pre-commit and friends accept it. **Do not call this from a long-lived
-/// host (LSP-style daemon, `ops watch` mode, persistent runner): every
-/// hung subprocess pins one drain thread plus one pipe FD plus one
-/// capped buffer for the host's lifetime.** A future daemon caller
-/// must either close the pipe read end on `wait_timeout` return or move
-/// to a non-blocking drain that observes the parent's cancellation.
-///
-/// # Stderr pipe invariant
-///
-/// `.stderr(Stdio::piped())` guarantees `child.stderr` is
-/// `Some`. The impossible arm drops the sender rather than panicking (see
-/// the comment on `spawn_stderr_drain`), which also keeps
-/// `read_stderr_bounded` from waiting out its full grace period. This
-/// function has no panicking path; it reports every failure as a
-/// [`HasStagedFilesError`], per the crate's typed-error policy for hooks.
-/// Do not "restore" an `unwrap` here.
+/// The stderr drain thread is fire-and-forget and lives until every holder of
+/// the pipe (orphan grandchildren included) exits. Do not call this from a
+/// long-lived host: each hung child pins a thread, an FD and a buffer.
 ///
 /// # Errors
 ///
@@ -213,12 +137,7 @@ pub fn has_staged_files_with_timeout(
     classify_diff_exit(status, &stderr_bytes, program)
 }
 
-/// Spawn `git diff --cached --quiet` in `dir` with the probe's stdio
-/// wiring: stdin and stdout to `/dev/null`, stderr piped for the drain
-/// thread.
-///
-/// No `--diff-filter`: see "Every staged change kind counts" on
-/// [`has_staged_files_with_timeout`].
+/// Spawn `git diff --cached --quiet` in `dir`, stderr piped for the drain.
 fn spawn_diff_cached(
     program: &str,
     dir: &Path,
@@ -235,15 +154,11 @@ fn spawn_diff_cached(
         .map_err(|e| HasStagedFilesError::Spawn { program: program.to_string(), source: e })
 }
 
-/// Take the child's piped stderr and drain it concurrently, returning the
-/// receiver the wait side reads after exit.
+/// Drain the child's stderr on a thread, returning the receiver.
 ///
-/// A channel rather than a `JoinHandle` so an orphaned grandchild keeping
-/// the pipe open does not stall a blocking `join()`.
-///
-/// `.stderr(Stdio::piped())` at spawn guarantees `Some`. Dropping the
-/// sender in the impossible arm keeps `read_stderr_bounded` from waiting
-/// out its full grace period instead of panicking.
+/// A channel, not a `JoinHandle`, so an orphaned grandchild holding the pipe
+/// cannot stall a `join()`. The impossible `None` arm drops the sender rather
+/// than panicking.
 fn spawn_stderr_drain(child: &mut std::process::Child) -> Receiver<Vec<u8>> {
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     match child.stderr.take() {
@@ -257,12 +172,8 @@ fn spawn_stderr_drain(child: &mut std::process::Child) -> Receiver<Vec<u8>> {
     stderr_rx
 }
 
-/// Read `reader` to EOF, keeping at most `cap` bytes and discarding the rest.
-///
-/// Draining to EOF (rather than stopping at the cap) keeps the child from
-/// blocking on a full pipe. When anything was discarded the kept bytes end
-/// with [`STDERR_TRUNCATED_MARKER`] on its own line. Read errors end the
-/// drain with whatever was kept, as the uncapped drain did.
+/// Read `reader` to EOF, keeping at most `cap` bytes; draining past the cap
+/// keeps the child from blocking on a full pipe.
 fn drain_capped(mut reader: impl std::io::Read, cap: u64) -> Vec<u8> {
     use std::io::Read as _;
 
@@ -277,9 +188,6 @@ fn drain_capped(mut reader: impl std::io::Read, cap: u64) -> Vec<u8> {
 }
 
 /// Wait for the child with a hard deadline, killing it on timeout.
-///
-/// A single `wait_timeout` syscall returns immediately on a fast
-/// `git diff --cached` rather than paying a 50ms busy-poll floor.
 fn wait_bounded(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -298,9 +206,8 @@ fn wait_bounded(
     }
 }
 
-/// Classify `git diff --quiet`'s exit status: exit 0 = no staged diff,
-/// exit 1 = staged diff present (not an error), other codes = real
-/// failure (e.g. not a git repo, which exits 128).
+/// Exit 0 = nothing staged, 1 = staged; anything else (e.g. 128 outside a
+/// repo) is an error.
 fn classify_diff_exit(
     status: std::process::ExitStatus,
     stderr_bytes: &[u8],
@@ -397,13 +304,8 @@ mod tests {
         assert_eq!(git_timeout_from_env(TEST_ENV, 300), Some(Duration::from_mins(5)));
     }
 
-    /// The unparseable-value warn renders the
-    /// raw env value through the `?` formatter, so a value like
-    /// `$'10s\nWARN forged log line'` cannot inject a second log line or
-    /// rewrite the terminal around it with an ANSI escape. Mirrors
-    /// `git::tests::git_pointer_path_debug_escapes_control_characters`, but
-    /// asserts on the rendered event rather than the value alone so the
-    /// field's sigil itself is pinned.
+    /// The unparseable-value warn `?`-formats the raw value so it cannot forge
+    /// log lines.
     #[test]
     #[serial_test::serial]
     fn git_timeout_from_env_warn_escapes_control_characters() {

@@ -28,9 +28,7 @@ fn exec_spec_display_cmd_no_args() {
     assert_eq!(e.display_cmd(), "make");
 }
 
-/// `display_program` overrides only the rendered program name; args (and
-/// their quoting) are unaffected. Builtins rely on this to render
-/// `ops sec` while spawning the absolute `current_exe()` path.
+/// Builtins render `ops sec` while spawning the absolute `current_exe()` path.
 #[test]
 fn exec_spec_display_cmd_prefers_display_program() {
     let mut with_args = exec_spec("/home/me/.cargo/bin/ops", &["sec", "--skip", "vuln"]);
@@ -47,9 +45,7 @@ fn exec_spec_display_cmd_prefers_display_program() {
     assert_eq!(unsafe_display.display_cmd(), "'my ops' hi");
 }
 
-/// `display_program` is internal (builtins only). A `.ops.toml`
-/// supplying it must fail to load — a config-settable display name that
-/// diverges from the real program could disguise what actually runs.
+/// A config-settable display name could disguise what actually runs.
 #[test]
 fn exec_spec_display_program_is_not_config_settable() {
     let toml = r#"
@@ -62,10 +58,7 @@ display_program = "harmless-looking"
     assert!(err.to_string().contains("unknown field"), "expected unknown-field error, got: {err}");
 }
 
-/// an arg containing a space and a quote must round-trip
-/// through `display_cmd` in a form the user can disambiguate from two
-/// separate args. Without quoting, `["foo bar"]` and `["foo", "bar"]` would
-/// render identically.
+/// Without quoting, `["foo bar"]` and `["foo", "bar"]` would render identically.
 #[test]
 fn exec_spec_display_cmd_quotes_metacharacters() {
     let one_arg_with_space = exec_spec("cargo", &["foo bar"]);
@@ -75,15 +68,13 @@ fn exec_spec_display_cmd_quotes_metacharacters() {
         two_args.display_cmd(),
         "single arg containing a space must render differently from two separate args"
     );
-    // The single-arg form must be a single shell word (single-quoted).
     assert_eq!(one_arg_with_space.display_cmd(), "cargo 'foo bar'");
 
     // Embedded quote uses the POSIX close-escape-reopen sequence: '\''
     let with_quote = exec_spec("cargo", &["it's quoted"]);
     assert_eq!(with_quote.display_cmd(), "cargo 'it'\\''s quoted'");
 
-    // SEC-21 motivating example: a `;` would otherwise look like a shell
-    // separator. Quoting makes it visibly part of one argument.
+    // Quoting makes the `;` visibly part of one argument, not a shell separator.
     let injection_shape = exec_spec("cargo", &["build", "--config", "evil=\"; rm -rf /\""]);
     let rendered = injection_shape.display_cmd();
     assert!(
@@ -92,8 +83,6 @@ fn exec_spec_display_cmd_quotes_metacharacters() {
     );
 }
 
-/// `cwd` containing `..` must be rejected at load time so a
-/// hostile workspace config can't silently escape the workspace at exec.
 #[test]
 fn exec_spec_validate_rejects_cwd_with_parent_dir() {
     let mut e = exec_spec("echo", &["hi"]);
@@ -103,8 +92,6 @@ fn exec_spec_validate_rejects_cwd_with_parent_dir() {
     assert!(err.contains(".."), "expected '..' mention, got: {err}");
 }
 
-/// NUL or other C0 control characters in program/args/cwd
-/// must fail at validate-time with a named error rather than at spawn.
 #[test]
 fn exec_spec_validate_rejects_nul_in_program() {
     let e = exec_spec("ec\u{0}ho", &["hi"]);
@@ -128,16 +115,13 @@ fn exec_spec_validate_rejects_control_in_cwd() {
     assert!(err.contains("cwd"), "expected cwd error: {err}");
 }
 
-/// Tab is explicitly allowed (common in legitimate args).
 #[test]
 fn exec_spec_validate_allows_tab() {
     let e = exec_spec("echo", &["a\tb"]);
     assert!(e.validate("ok").is_ok());
 }
 
-/// a NUL in an `env` **value** reaches `Command::env`
-/// unscreened before the fix and surfaces as std's anonymous "nul byte found
-/// in provided data". Validation must name the command and the variable.
+/// Validation must name the command and the variable, not std's anonymous "nul byte" error.
 #[test]
 fn exec_spec_validate_rejects_nul_in_env_value() {
     let mut e = exec_spec("echo", &["hi"]);
@@ -148,8 +132,6 @@ fn exec_spec_validate_rejects_nul_in_env_value() {
     assert!(err.contains("control character"), "expected control char mention: {err}");
 }
 
-/// a control character in an env **key** is rejected too —
-/// the key is half of what `Command::env` receives.
 #[test]
 fn exec_spec_validate_rejects_control_char_in_env_key() {
     let mut e = exec_spec("echo", &["hi"]);
@@ -159,8 +141,7 @@ fn exec_spec_validate_rejects_control_char_in_env_key() {
     assert!(err.contains("env key"), "expected env-key mention: {err}");
 }
 
-/// an `=` in an env key produces an entry the child's
-/// `getenv` can never retrieve, so it fails at load naming the key.
+/// An `=` in a key makes an entry the child's `getenv` can never retrieve.
 #[test]
 fn exec_spec_validate_rejects_equals_in_env_key() {
     let mut e = exec_spec("echo", &["hi"]);
@@ -171,8 +152,6 @@ fn exec_spec_validate_rejects_equals_in_env_key() {
     assert!(err.contains('='), "expected the '=' rule, got: {err}");
 }
 
-/// an ordinary env map still validates — the new screen
-/// must not reject legitimate configs (tab stays allowed, as in `args`).
 #[test]
 fn exec_spec_validate_accepts_plain_env() {
     let mut e = exec_spec("echo", &["hi"]);
@@ -181,8 +160,7 @@ fn exec_spec_validate_accepts_plain_env() {
     e.validate("ok").expect("plain env must validate");
 }
 
-/// Typo of the `program` field reports the Exec error, not
-/// the misleading Composite "missing field `commands`".
+/// Must not report the misleading Composite "missing field `commands`".
 #[test]
 fn command_spec_typo_in_exec_reports_exec_error() {
     let toml_str = r#"
@@ -202,7 +180,6 @@ progam = "cargo"
     );
 }
 
-/// Typo on Composite side reports the Composite error.
 #[test]
 fn command_spec_typo_in_composite_reports_composite_error() {
     let toml_str = r#"
@@ -219,7 +196,6 @@ parralel = true
     );
 }
 
-/// `CommandId` is parseable via the standard `str::parse` path.
 #[test]
 fn command_id_from_str() {
     let id: crate::config::CommandId = "build".parse().expect("infallible");
@@ -273,9 +249,7 @@ fn read_config_file_missing_returns_ok_none() {
 fn global_config_path_uses_xdg_config_home() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let _guard = EnvGuard::set("XDG_CONFIG_HOME", temp_dir.path().to_string_lossy().as_ref());
-    // PERF-3 / TASK-1419: `global_config_path` is OnceLock-cached for
-    // process-lifetime perf; tests that drive the env-precedence matrix
-    // call the underlying resolver to bypass the cache.
+    // `global_config_path` is OnceLock-cached; call the resolver to bypass the cache.
     let path = resolve_global_config_path();
     assert!(path.is_some());
     let path = path.unwrap();
@@ -292,9 +266,7 @@ fn global_config_path_falls_back_to_home_config() {
     let _home_guard = EnvGuard::set("HOME", temp_dir.path().to_string_lossy().as_ref());
     let _userprofile_guard = EnvGuard::remove("USERPROFILE");
 
-    // PERF-3 / TASK-1419: `global_config_path` is OnceLock-cached for
-    // process-lifetime perf; tests that drive the env-precedence matrix
-    // call the underlying resolver to bypass the cache.
+    // Bypass the OnceLock cache.
     let path = resolve_global_config_path();
 
     assert!(path.is_some());
@@ -303,9 +275,7 @@ fn global_config_path_falls_back_to_home_config() {
     assert!(path.ends_with("ops/config"));
 }
 
-/// PORT-5: Windows must resolve the config base from `%APPDATA%`
-/// rather than appending `.config/ops/config` to USERPROFILE. Compiled only
-/// on Windows; the cross-platform XDG override remains covered above.
+/// Windows resolves the config base from `%APPDATA%`, not USERPROFILE.
 #[test]
 #[serial]
 #[cfg(windows)]
@@ -314,8 +284,7 @@ fn global_config_path_uses_appdata_on_windows() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let _appdata_guard = EnvGuard::set("APPDATA", temp_dir.path().to_string_lossy().as_ref());
 
-    // PERF-3 / TASK-1419: bypass the OnceLock so the env knob under test
-    // is actually observed (see XDG test above).
+    // Bypass the OnceLock cache.
     let path = resolve_global_config_path().expect("path resolves");
 
     assert!(
@@ -332,30 +301,14 @@ fn global_config_path_uses_appdata_on_windows() {
     );
 }
 
-/// TQ-EFF-001: Permission-denied error path tests.
-///
-/// These tests are Unix-only because Windows has different permission semantics
-/// (ACLs vs. Unix mode bits). On Windows, the behavior is verified at compile-time
-/// via conditional compilation, but runtime testing is skipped.
+/// Unix-only: Windows permissions are ACLs, not mode bits.
 mod read_config_file_error_paths {
     use super::*;
 
-    /// TQ-EFF-001: an unreadable config file must fail
-    /// **loud** — `Err`, not the `Ok(None)` that means "file absent". The two
-    /// outcomes are the fail-closed / fail-open fork of the config reader, and
-    /// the sibling `read_config_file_missing_returns_ok_none` pins the other
-    /// side of it. The name says `returns_err` because that is what the body
-    /// asserts; the previous name documented the opposite contract.
+    /// An unreadable config must fail loud (`Err`), not read as absent (`Ok(None)`).
     ///
-    /// This test is Unix-only because it uses `std::os::unix::fs::PermissionsExt`
-    /// to set file permissions. Windows file permissions work differently (ACLs)
-    /// and would require a different test approach.
-    ///
-    /// `chmod 0o000` is bypassed by `CAP_DAC_OVERRIDE`, so
-    /// under a privileged sandbox (CI as root, fakeroot) the read succeeds and
-    /// there is nothing to assert. Detect that case the way
-    /// `edit.rs::sync_parent_dir_warns_when_parent_open_fails` does — probe the
-    /// open first, and only assert the refusal when the OS actually denied it.
+    /// `CAP_DAC_OVERRIDE` bypasses `chmod 0o000` (CI as root, fakeroot), so the refusal is asserted
+    /// only when a probe open is actually denied.
     #[cfg(unix)]
     #[test]
     fn read_config_file_permission_denied_returns_err() {
@@ -373,8 +326,7 @@ mod read_config_file_error_paths {
             .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         let result = read_config_file(&path);
 
-        // Restore permissions before any assertion so a failure cannot leave a
-        // 0o000 file behind for the `TempDir` teardown.
+        // Restore permissions first so a failure cannot leave a 0o000 file for teardown.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).ok();
 
         if dac_enforced {
@@ -384,8 +336,7 @@ mod read_config_file_error_paths {
                 "error must name the offending file, got: {err:#}"
             );
         } else {
-            // Privileged sandbox: DAC was bypassed, so the read is expected to
-            // succeed. Pin that it is not silently swallowed as "absent".
+            // DAC was bypassed: the read must succeed, not be swallowed as "absent".
             let overlay = result.expect("privileged read must succeed");
             assert!(overlay.is_some(), "a readable file must never map to Ok(None)");
         }
@@ -411,7 +362,7 @@ fn validate_commands_accepts_unknown_ref_resolved_via_externals() {
         "run-before-commit".to_string(),
         CommandSpec::Composite(crate::config::CompositeCommandSpec::new(["verify"])),
     );
-    // `verify` is provided by stack defaults — pass it as external.
+    // `verify` comes from stack defaults.
     config.validate_commands(&["verify"]).expect("composite resolves via externals");
 }
 
@@ -453,7 +404,6 @@ fn validate_commands_rejects_depth_violation() {
             .commands
             .insert(format!("c{i}"), CommandSpec::Composite(CompositeCommandSpec::new([next])));
     }
-    // Final exec leaf so refs resolve.
     config.commands.insert(format!("c{n}"), CommandSpec::Exec(exec_spec("echo", &[])));
     let err = config.validate_commands(&[]).expect_err("depth must fail");
     assert!(format!("{err:#}").contains("depth"));
@@ -462,8 +412,7 @@ fn validate_commands_rejects_depth_violation() {
 #[test]
 fn validate_commands_accepts_diamond_dag() {
     use crate::config::CompositeCommandSpec;
-    // a -> [b, c]; b -> [d]; c -> [d]; d -> exec. Visiting `d` twice must
-    // not be flagged as a cycle (matches runner expand_inner semantics).
+    // a -> [b, c]; b -> [d]; c -> [d]: visiting `d` twice is not a cycle.
     let mut config = Config::default();
     config
         .commands
@@ -478,11 +427,7 @@ fn validate_commands_accepts_diamond_dag() {
     config.validate_commands(&[]).expect("diamond is not a cycle");
 }
 
-/// Two commands declaring the same alias are silently
-/// resolved by `Config::resolve_alias` to whichever appears first in the
-/// `IndexMap`, with no diagnostic. `validate_commands` must catch this up
-/// front so the misconfiguration fails loud at config load instead of as
-/// ghost behaviour at invocation time.
+/// `Config::resolve_alias` would silently pick whichever duplicate comes first.
 #[test]
 fn validate_commands_rejects_duplicate_alias_across_commands() {
     let mut config = Config::default();
@@ -499,11 +444,7 @@ fn validate_commands_rejects_duplicate_alias_across_commands() {
     assert!(msg.contains("alpha") && msg.contains("beta"), "must name both candidates; got: {msg}");
 }
 
-/// an alias that collides with an existing command name
-/// is silently dead because the External dispatcher matches the literal
-/// command name first. `validate_commands` must reject this so a config
-/// with `commands.build` and `commands.foo.aliases = ["build"]` fails at
-/// validate time and names both keys.
+/// Such an alias is dead: the dispatcher matches the literal command name first.
 #[test]
 fn validate_commands_rejects_alias_colliding_with_command_name() {
     let mut config = Config::default();
@@ -520,9 +461,6 @@ fn validate_commands_rejects_alias_colliding_with_command_name() {
     assert!(msg.contains("foo"), "must name the alias owner; got: {msg}");
 }
 
-/// An alias that collides with an external command name
-/// (stack default / extension command id) must also be rejected — that's
-/// the exact dispatcher precedence that makes the alias dead.
 #[test]
 fn validate_commands_rejects_alias_colliding_with_external_command() {
     let mut config = Config::default();
@@ -536,16 +474,12 @@ fn validate_commands_rejects_alias_colliding_with_external_command() {
     assert!(msg.contains("'test'"), "got: {msg}");
 }
 
-/// `walk_composite` must leave `visiting` empty on every
-/// exit path, including unknown-ref bail and child-error short-circuits.
-/// This test exercises the invariant directly — a future refactor that
-/// hoists `visiting` across sibling composite roots would otherwise silently
-/// produce false-positive cycle errors on re-validation.
+/// `walk_composite` must leave `visiting` empty on every exit path, or re-validation reports
+/// false cycles.
 #[test]
 fn walk_composite_clears_visiting_on_unknown_ref_error() {
     use crate::config::CompositeCommandSpec;
     let mut config = Config::default();
-    // Top-level composite with an unknown sub-ref so the inner loop bails.
     config
         .commands
         .insert("outer".to_string(), CommandSpec::Composite(CompositeCommandSpec::new(["nope"])));
@@ -562,8 +496,7 @@ fn walk_composite_clears_visiting_on_unknown_ref_error() {
 fn walk_composite_clears_visiting_on_recursive_error() {
     use crate::config::CompositeCommandSpec;
     let mut config = Config::default();
-    // outer -> mid -> nope (unknown). Error surfaces from a deeper frame; the
-    // outer frame must still clear its own entry on the way out.
+    // The error surfaces from a deeper frame; the outer frame must still clear its entry.
     config
         .commands
         .insert("outer".to_string(), CommandSpec::Composite(CompositeCommandSpec::new(["mid"])));
@@ -585,28 +518,19 @@ fn walk_composite_clears_visiting_on_recursive_error() {
 
 #[test]
 fn scale_columns_handles_huge_widths_without_wrapping() {
-    // SEC-15 / TASK-0344: a terminal width that would overflow `w*9` in u16
-    // must not wrap or panic. Promoted to u32, the result for any u16 input
-    // fits back in u16 (max ~58 981 for u16::MAX).
+    // Promoted to u32, any u16 width scales without wrapping.
     assert_eq!(scale_columns(80), 72);
     assert_eq!(scale_columns(100), 90);
-    // 8000 cols: in u16, 8000 * 9 wraps; the u32-promoted version returns 7200.
     assert_eq!(scale_columns(8000), 7200);
     assert_eq!(scale_columns(u16::MAX), 58_981);
 }
 
-/// The two alias-hygiene rules must run in the **shipped
-/// binary**. They lived only in `validate_commands`, which has no production
-/// caller, so a `.ops.toml` declaring the same alias twice loaded cleanly and
-/// then dispatched to whichever command happened to sit earlier in the
-/// `IndexMap` — silently running the wrong command. This test goes through the
-/// real load entry point, not a direct `validate_commands` call.
+/// Alias hygiene must hold on the real load path, not only in `validate_commands`.
 #[test]
 #[serial]
 fn load_config_rejects_duplicate_alias_across_commands() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Isolates XDG and clears the resolver cache both on entry and on drop,
-    // so the cached tempdir path cannot outlive this test.
+    // Isolates XDG and clears the resolver cache on entry and drop.
     let _xdg = crate::test_utils::isolate_global_config(&crate::test_utils::canonical_root(&dir));
     let _env = EnvGuard::remove("OPS__OUTPUT__THEME");
     std::fs::write(
@@ -634,15 +558,11 @@ aliases = ["b"]
     );
 }
 
-/// The symmetric rule — an alias shadowing an existing
-/// command name is silently dead at dispatch, and must fail the real load
-/// path rather than at invocation time.
 #[test]
 #[serial]
 fn load_config_rejects_alias_shadowing_a_command_name() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Isolates XDG and clears the resolver cache both on entry and on drop,
-    // so the cached tempdir path cannot outlive this test.
+    // Isolates XDG and clears the resolver cache on entry and drop.
     let _xdg = crate::test_utils::isolate_global_config(&crate::test_utils::canonical_root(&dir));
     let _env = EnvGuard::remove("OPS__OUTPUT__THEME");
     std::fs::write(
@@ -669,17 +589,8 @@ aliases = ["build"]
     assert!(msg.contains("build"), "error must name the alias: {msg}");
 }
 
-/// `walk_composite` kept no memory of subtrees it had
-/// already validated, so every extra incoming edge re-walked the whole
-/// subtree. A 31-command `.ops.toml` where each composite lists the next one
-/// twice therefore cost 2^30 visits and hung `ops <anything>` — an
-/// unauthenticated local `DoS` from repo-supplied config, well inside every size
-/// cap. With the `validated` memo the walk is O(V+E) and returns instantly.
-///
-/// The budget is deliberately enormous (five seconds against a walk
-/// that now takes microseconds) so the test cannot flake on a loaded CI box
-/// while still failing decisively if the memo is dropped — 2^30 visits do not
-/// complete in five seconds on any machine.
+/// Without the `validated` memo, each composite listing the next twice cost 2^30 visits (a `DoS`
+/// from repo config). The 5 s budget cannot flake yet fails decisively without the memo.
 #[test]
 fn validate_commands_doubling_chain_is_not_exponential() {
     use crate::config::CompositeCommandSpec;
@@ -689,8 +600,6 @@ fn validate_commands_doubling_chain_is_not_exponential() {
         let next = format!("c{}", i + 1);
         config.commands.insert(
             format!("c{i}"),
-            // Each composite lists its successor *twice*: without memoisation
-            // this doubles the visit count at every level.
             CommandSpec::Composite(CompositeCommandSpec::new([next.clone(), next])),
         );
     }
@@ -706,18 +615,13 @@ fn validate_commands_doubling_chain_is_not_exponential() {
     );
 }
 
-/// Memoisation must not weaken the depth limit. A node
-/// validated at a shallow depth can still blow `MAX_COMPOSITE_DEPTH` when
-/// reached again from a deeper root, so the memo stores each subtree's height
-/// and re-checks `depth + height` on every hit. A bare "seen" flag would fail
-/// open here.
+/// The memo stores each subtree's height and re-checks `depth + height` on a hit; a bare "seen"
+/// flag would fail open against the depth limit.
 #[test]
 fn validate_commands_memo_still_enforces_depth_limit() {
     use crate::config::CompositeCommandSpec;
     let mut config = Config::default();
-    // A straight chain c0 -> c1 -> ... -> cN with N > MAX_COMPOSITE_DEPTH.
-    // `validate_commands` walks every composite as a root, so the deepest
-    // suffixes memoise first and the full-length root then hits the memo.
+    // `validate_commands` walks every composite as a root, so the deepest suffixes memoise first.
     let n = MAX_COMPOSITE_DEPTH + 5;
     for i in 0..n {
         config.commands.insert(
@@ -731,21 +635,14 @@ fn validate_commands_memo_still_enforces_depth_limit() {
     assert!(format!("{err:#}").contains("depth"), "expected a depth-limit error, got: {err:#}");
 }
 
-/// Direct form: the sibling test above drives
-/// `validate_commands`, which only reaches the memo *incidentally* — a change
-/// to root ordering could make it stop exercising the memo-hit branch at all
-/// while still passing. This one calls [`Config::walk_composite`] itself:
-/// walk `mid` once at depth 0 so its height memoises, then re-enter the very
-/// same node at [`MAX_COMPOSITE_DEPTH`] with the same [`CompositeWalk`]. Only
-/// the `depth + height` re-check on the memo hit can reject that; a bare
-/// "seen" flag returns `Ok` and fails open.
+/// Hits the memo directly: re-entering `mid` at [`MAX_COMPOSITE_DEPTH`] with the same
+/// [`CompositeWalk`] must be rejected by the `depth + height` re-check.
 #[test]
 fn walk_composite_memo_hit_rechecks_depth() {
     use crate::config::root::CompositeWalk;
     use crate::config::CompositeCommandSpec;
     let mut config = Config::default();
-    // mid -> leaf, so `mid` memoises with height 1 rather than 0 and the
-    // re-check has something to add to the entry depth.
+    // `mid` memoises with height 1, so the re-check has something to add.
     config
         .commands
         .insert("mid".to_string(), CommandSpec::Composite(CompositeCommandSpec::new(["leaf"])));
@@ -768,10 +665,7 @@ fn walk_composite_memo_hit_rechecks_depth() {
     assert!(format!("{err:#}").contains("depth"), "expected a depth-limit error, got: {err:#}");
 }
 
-/// `left_pad` sizes `" ".repeat(n)` in three renderers,
-/// and nothing validated `[themes]`, so a ~400-byte `.ops.toml` could panic
-/// the process with a capacity overflow. It must now be a clean `Err` from the
-/// real load path.
+/// An oversized `left_pad` must be a clean load `Err`, not a capacity-overflow panic.
 #[test]
 #[serial]
 fn load_config_rejects_usize_max_left_pad() {
@@ -779,8 +673,7 @@ fn load_config_rejects_usize_max_left_pad() {
     assert!(err.contains("left_pad"), "error must name the field, got: {err}");
 }
 
-/// The allocation-failure shape (`memory allocation of
-/// 50000000000 bytes failed`, an abort) is rejected the same way.
+/// The allocation-failure (abort) shape is rejected the same way.
 #[test]
 #[serial]
 fn load_config_rejects_huge_left_pad() {
@@ -788,14 +681,11 @@ fn load_config_rejects_huge_left_pad() {
     assert!(err.contains("left_pad"), "error must name the field, got: {err}");
 }
 
-/// a realistic margin still loads — the bound must not
-/// reject legitimate themes.
 #[test]
 #[serial]
 fn load_config_accepts_ordinary_left_pad() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Isolates XDG and clears the resolver cache both on entry and on drop,
-    // so the cached tempdir path cannot outlive this test.
+    // Isolates XDG and clears the resolver cache on entry and drop.
     let _xdg = crate::test_utils::isolate_global_config(&crate::test_utils::canonical_root(&dir));
     let _env = EnvGuard::remove("OPS__OUTPUT__THEME");
     std::fs::write(crate::test_utils::canonical_root(&dir).join(".ops.toml"), theme_toml("4"))
@@ -806,9 +696,7 @@ fn load_config_accepts_ordinary_left_pad() {
     assert_eq!(config.themes["wide"].left_pad, 4);
 }
 
-/// `ThemeConfig::validate` is the screen for a
-/// programmatically-built theme, which never passes through serde. Its message
-/// names the theme so an operator can find it.
+/// A programmatically-built theme never passes through serde; the message names the theme.
 #[test]
 fn theme_validate_rejects_out_of_range_left_pad_and_names_the_theme() {
     use crate::config::theme_types::MAX_LEFT_PAD;
@@ -852,8 +740,7 @@ left_pad = {left_pad}
 /// Load a `.ops.toml` carrying `left_pad` and return the rendered error chain.
 fn load_config_with_left_pad(left_pad: &str) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Isolates XDG and clears the resolver cache both on entry and on drop,
-    // so the cached tempdir path cannot outlive this test.
+    // Isolates XDG and clears the resolver cache on entry and drop.
     let _xdg = crate::test_utils::isolate_global_config(&crate::test_utils::canonical_root(&dir));
     let _env = EnvGuard::remove("OPS__OUTPUT__THEME");
     std::fs::write(crate::test_utils::canonical_root(&dir).join(".ops.toml"), theme_toml(left_pad))
@@ -878,7 +765,6 @@ fn config_of(commands: Vec<(&str, CommandSpec)>) -> Config {
     config
 }
 
-/// a cycle fails the load naming the commands on it.
 #[test]
 fn validate_rejects_after_cycles_naming_the_commands() {
     let config = config_of(vec![
@@ -909,8 +795,7 @@ fn validate_rejects_after_cycle_through_an_alias() {
     assert!(config.validate().is_err());
 }
 
-/// Names outside the config may be stack or extension commands, and a
-/// diamond is an ordering, not a cycle.
+/// Names outside the config may be stack or extension commands; a diamond is not a cycle.
 #[test]
 fn validate_accepts_after_diamonds_and_external_names() {
     let config = config_of(vec![

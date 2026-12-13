@@ -1,27 +1,8 @@
 //! External binaries a resolved step needs on `PATH`, for the `tools` list
-//! of `ops explain --json`.
-//!
-//! Derived statically from each step's expanded program and args — nothing
-//! is spawned or probed, so the list says what a plan *needs*, not what is
-//! installed:
-//!
-//! - an `ops` subcommand reports the tools that subcommand spawns (`sec` →
-//!   Trivy, `deps` → cargo-edit / cargo-deny / cargo-machete, `msrv` →
-//!   rustup, `semver` → cargo-semver-checks, `feature-matrix` → cargo-hack),
-//!   never `ops` itself;
-//! - any other bare program name is a tool; a program given as a path
-//!   (`./gradlew`, `/usr/bin/env`) lives in the repo or at a fixed location
-//!   and is not reported;
-//! - `cargo <sub>` also reports `cargo-<sub>` unless `<sub>` ships with
-//!   cargo. A cargo alias from `.cargo/config.toml` reads as a plugin, and a
-//!   global flag before the subcommand (`cargo -q nextest`) hides it.
-//!
-//! What a shell script runs (`sh -c "…"`) is opaque: only `sh` is reported.
-//!
-//! Versions: ops pins no minimum version for any of these tools,
-//! so none is declared. `ops explain --json --tool-versions` opts in to
-//! [`installed_version`], which runs each tool's `--version` — the only path
-//! here that spawns anything, and never taken by plain `ops explain`.
+//! of `ops explain --json`. Derived statically from each step's expanded
+//! program and args; only the opt-in [`installed_version`] spawns anything.
+//! A program given as a path is not reported, and a shell script is opaque:
+//! only `sh` is.
 
 use std::process::Command;
 use std::time::Duration;
@@ -45,9 +26,8 @@ impl Tool {
     }
 }
 
-/// Cargo's own subcommands (and their one-letter aliases): these need no
-/// `cargo-<sub>` binary. `clippy` and `fmt` are absent on purpose — they are
-/// the `cargo-clippy` / `cargo-fmt` binaries of rustup components.
+/// Cargo's own subcommands and aliases, which need no `cargo-<sub>` binary.
+/// `clippy` and `fmt` are absent: they are binaries of rustup components.
 const CARGO_BUILTINS: &[&str] = &[
     "add",
     "b",
@@ -95,8 +75,7 @@ const CARGO_BUILTINS: &[&str] = &[
     "yank",
 ];
 
-/// The tools one exec spec needs, given its already-expanded program and
-/// args (see the module docs for the rules).
+/// The tools one exec spec needs, given its expanded program and args.
 pub fn exec_tools(spec: &ExecCommandSpec, program: &str, args: &[String]) -> Vec<Tool> {
     if spec.display_program.as_deref() == Some("ops") || program == "ops" {
         return args.first().map_or_else(Vec::new, |sub| ops_subcommand_tools(sub));
@@ -131,8 +110,7 @@ fn cargo_plugin(args: &[String]) -> Option<Tool> {
     Some(Tool::required(format!("cargo-{sub}"), install))
 }
 
-/// Tools an `ops` subcommand spawns. Subcommands that spawn nothing report
-/// nothing.
+/// Tools an `ops` subcommand spawns.
 fn ops_subcommand_tools(sub: &str) -> Vec<Tool> {
     match sub {
         "sec" => vec![Tool::required("trivy", Some(crate::sec_cmd::TRIVY_INSTALL))],
@@ -149,8 +127,6 @@ fn ops_subcommand_tools(sub: &str) -> Vec<Tool> {
     }
 }
 
-/// `cargo` and the plugin a [`CargoCheck`](crate::cargo_check_cmd::CargoCheck)
-/// dispatches to.
 fn cargo_check_tools(check: &crate::cargo_check_cmd::CargoCheck) -> Vec<Tool> {
     vec![
         Tool::required("cargo", None),
@@ -158,25 +134,16 @@ fn cargo_check_tools(check: &crate::cargo_check_cmd::CargoCheck) -> Vec<Tool> {
     ]
 }
 
-/// Budget for one `--version` probe. A version flag answers instantly; the
-/// bound only stops a wedged tool (or a cargo waiting on a lock) from
-/// hanging `explain`. `OPS_SUBPROCESS_TIMEOUT_SECS` overrides it.
+/// Bounds a wedged tool (or cargo waiting on a lock) so it cannot hang
+/// `explain`. `OPS_SUBPROCESS_TIMEOUT_SECS` overrides it.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Longest version string reported: the first output line of a tool is its
-/// version banner, and a tool that prints something else is not echoed
-/// wholesale into the JSON.
+/// Caps a first line that is not a version banner.
 const MAX_VERSION_LEN: usize = 200;
 
-/// The installed version of `tool`, from the first line its `--version`
-/// prints, or `None` when it is not on `PATH`, exits non-zero, times out,
-/// or prints nothing.
-///
-/// A `cargo-<sub>` plugin is probed as `cargo <sub> --version`, the way the
-/// plan invokes it (and the way `cargo-machete` needs to be called; see
-/// `ops_deps`'s probe, whose `CARGO_PKG_NAME` stripping this mirrors). The
-/// program is resolved through `PATH` on purpose: the question is which
-/// binary the plan's steps would find there.
+/// The installed version of `tool`, from the first line of its `--version`, or
+/// `None` when absent, failing, timed out or silent. A `cargo-<sub>` plugin is
+/// probed as `cargo <sub> --version`, the way the plan invokes it.
 pub fn installed_version(tool: &Tool) -> Option<String> {
     let mut cmd = tool.name.strip_prefix("cargo-").map_or_else(
         || {
@@ -204,8 +171,6 @@ pub fn installed_version(tool: &Tool) -> Option<String> {
     first_line(&output.stdout).or_else(|| first_line(&output.stderr))
 }
 
-/// The first non-blank line of `bytes`, trimmed and capped at
-/// [`MAX_VERSION_LEN`] characters.
 fn first_line(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -282,10 +247,8 @@ mod tests {
         assert!(tools("ops", &[]).is_empty(), "expected empty: {:?}", tools("ops", &[]));
     }
 
-    /// The opt-in probe reports the first line `--version`
-    /// prints, and `None` for a tool that is not installed. Serial: other
-    /// tests in this binary swap the process cwd into temp dirs they then
-    /// delete, and cargo fails to start from a vanished cwd.
+    /// Serial: other tests swap the process cwd into temp dirs they then delete,
+    /// and cargo fails to start from a vanished cwd.
     #[test]
     #[serial_test::serial]
     fn installed_version_reads_the_version_banner() {
@@ -307,8 +270,6 @@ mod tests {
     #[cfg(feature = "stack-rust")]
     #[test]
     fn deps_reports_its_cargo_plugins_with_machete_optional() {
-        // The spec the deps extension registers: an absolute
-        // program recognised through its `ops` display name.
         let spec = ExecCommandSpec::ops_subcommand("deps");
         let got = exec_tools(&spec, &spec.program, &spec.args);
         let machete = got.iter().find(|t| t.name == "cargo-machete").expect("machete listed");

@@ -1,55 +1,20 @@
 //! Shared SQL utilities for `SQLite` extensions.
 //!
-//! # Security
-//!
-//! Ingest data reaches the engine as **bound parameters**: the staged JSON
-//! bytes are read through the verified [`IngestDir`] anchor in Rust and
-//! bound as `?1`, so no file path (and no JSON content) is ever
-//! interpolated into a statement. The remaining interpolation surface is
-//! SQL *identifiers* (table, column, view, alias names), which are gated
-//! behind validated newtypes before they reach a statement:
-//!
-//! 1. **[`TableName`]** / **[`JsonColumn`]**: const-validated at construction
-//!    (build-time for statics), the ingest side's currency.
-//! 2. **`ColumnAlias` / `ColumnName`**: the same const validation for the
-//!    per-crate query scaffolding's aliases and columns.
-//! 3. **`quoted_ident`**: validate-and-quote in one step for the remaining
-//!    dynamic-identifier sites.
+//! Ingest data is bound as `?1` after reading through [`IngestDir`]; only SQL
+//! identifiers are interpolated, and they pass [`TableName`], [`JsonColumn`] or
+//! `quoted_ident` validation first.
 
 pub mod ingest;
 pub mod query;
-// Crate-private: a `pub mod` would make the granular
-// validators reachable as `ops_sqlite::sql::validation::*` regardless of the
-// curated re-export list below, handing downstream callers a shortcut past
-// the `TableName` / `quoted_ident` gates.
+// Crate-private so downstream callers cannot bypass the `TableName` / `quoted_ident` gates.
 pub(crate) mod validation;
 
 /// Run `query_fn` and return its `Ok` value, or log the error and return
 /// `fallback`.
 ///
-/// Consolidates the seven near-identical
-/// `match query_X(db) { Ok(v) => v, Err(e) => { tracing::warn!(...); fallback } }`
-/// blocks scattered across `extensions-rust/about`. Callers pass the query
-/// label and a brief description of the degraded outcome so the log line
-/// stays diagnostic.
-///
-/// Severity routing:
-/// - [`DbError::MutexPoisoned`] and [`DbError::Timeout`] log at `error!`
-///   level. A poisoned `SQLite` connection reflects partially-applied state
-///   the connection module explicitly chose not to trust (see
-///   `connection.rs`'s rationale); a query timeout signals a real
-///   concurrency / liveness problem rather than a transient miss. Both
-///   would otherwise be indistinguishable from a benign cache-miss-style
-///   `DbError::Io` in the operator's logs.
-/// - All other errors stay at `warn!` level (the historical default) so
-///   the noisy provider-fallback path doesn't drown out the real signal.
-///
-/// The function still returns `fallback` in every error case — escalating
-/// to error-log severity is about visibility, not propagation. A future
-/// refactor could surface `MutexPoisoned` to the caller via `Result`.
-///
-/// [`DbError::MutexPoisoned`]: crate::error::DbError::MutexPoisoned
-/// [`DbError::Timeout`]: crate::error::DbError::Timeout
+/// `MutexPoisoned` and `Timeout` (even nested in the error chain) log at `error!`:
+/// they mean untrusted state or a liveness problem. Everything else logs at `warn!`.
+/// Every error still returns `fallback`.
 pub fn query_or_warn<T, F>(label: &'static str, degraded: &str, fallback: T, query_fn: F) -> T
 where
     F: FnOnce() -> anyhow::Result<T>,
@@ -77,21 +42,9 @@ where
     }
 }
 
-/// Walk the anyhow error chain looking for a
-/// [`DbError`] variant that signals trust-broken state (`MutexPoisoned`)
-/// or a liveness failure (Timeout). Returns true → log at `error!` rather
-/// than `warn!`.
+/// Whether the chain holds a `MutexPoisoned` or `Timeout` [`DbError`](crate::error::DbError).
 ///
-/// The walk does **not** stop at the first `DbError` it
-/// downcasts. [`DbError::External`] exists precisely to carry an arbitrary
-/// cause graph — it is how `collect_tokei`, `collect_coverage` and
-/// `check_metadata_output` funnel an `anyhow::Error` into `DbError` — so a
-/// hard variant routinely sits *below* a soft one. Returning on the first
-/// downcast silently reclassified every nested `MutexPoisoned` / `Timeout`
-/// as a benign `warn!`.
-///
-/// [`DbError`]: crate::error::DbError
-/// [`DbError::External`]: crate::error::DbError::External
+/// Walks the whole chain: `DbError::External` can wrap a hard variant below a soft one.
 fn is_hard_failure(err: &anyhow::Error) -> bool {
     use crate::error::DbError;
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
@@ -107,18 +60,10 @@ fn is_hard_failure(err: &anyhow::Error) -> bool {
 }
 
 /// Render `path` as a workspace-relative UTF-8 string for a JSON-sidecar
-/// column. This is the single path-relativization policy for every
-/// extension that feeds a `SQLite` view from a JSON sidecar.
+/// column.
 ///
-/// Intentionally lossy. The sidecar-backed views
-/// (`tokei_files`, `rust_loc_files`) are read-only at the value level —
-/// they never round-trip the path back to disk — so corrupting an invalid
-/// UTF-8 byte to `U+FFFD` only affects display and join-by-string-prefix
-/// attribution. The strict `DbError::NonUtf8Path` policy used by
-/// `upsert_data_source` applies to **paths interpolated into SQL**; these
-/// columns are populated from a JSON sidecar, not a SQL string literal, so
-/// the risks differ. The trade-off is recorded here so future refactors
-/// stop at this comment instead of "fixing" the lossy call.
+/// Lossy on purpose: these views never round-trip the path to disk, and the values
+/// are bound from JSON, not interpolated into SQL.
 #[must_use]
 pub fn relativize_path(path: &std::path::Path, workspace_root: &std::path::Path) -> String {
     path.strip_prefix(workspace_root).unwrap_or(path).to_string_lossy().into_owned()
@@ -138,13 +83,7 @@ pub use query::{
     query_project_languages, query_project_loc, query_rust_loc_file_count, query_rust_loc_files,
     query_rust_loc_summary, CrateCoverage, RustLocStat,
 };
-// These three are the crate's entire public validation surface: the module
-// itself is `pub(crate)`, so the granular helpers
-// (`validate_identifier`, `validate_path_chars`, `validate_no_traversal`)
-// are reachable inside this crate only. `quoted_ident` is the
-// defense-in-depth wrapper and is needed at every site that interpolates an
-// identifier into a hand-written SQL string (e.g.
-// `extensions/tokei/src/views::tokei_languages_view_sql`).
+// The whole public validation surface; the granular validators stay crate-private.
 pub use validation::{quoted_ident, SqlError, TableName};
 
 #[cfg(test)]
@@ -152,11 +91,7 @@ mod tests {
     use super::*;
     use crate::error::DbError;
 
-    /// Moved from the `tokei` extension.
-    /// Pin the lossy contract — non-UTF-8 bytes in a relative
-    /// path round-trip as `U+FFFD`. Avoids silent regressions if the
-    /// `to_string_lossy` is later "fixed" to a strict path policy without
-    /// updating the surrounding caller chain.
+    /// Non-UTF-8 bytes become `U+FFFD`.
     #[cfg(unix)]
     #[test]
     fn relativize_path_replaces_invalid_utf8_with_replacement_char() {
@@ -199,9 +134,7 @@ mod tests {
         assert!(!is_hard_failure(&qf));
     }
 
-    /// Detection must walk through anyhow context
-    /// layers — a caller that wrapped `DbError::MutexPoisoned` with
-    /// `.context("...")` still triggers the hard-failure path.
+    /// A `.context(...)` layer does not hide a hard failure.
     #[test]
     fn is_hard_failure_walks_anyhow_context_chain() {
         use anyhow::Context as _;
@@ -211,10 +144,7 @@ mod tests {
         assert!(is_hard_failure(&err));
     }
 
-    /// a `MutexPoisoned` nested under
-    /// `DbError::External` (the shape every `external_err` caller produces)
-    /// must still classify as hard — the walk continues past the soft
-    /// `External` it downcasts first.
+    /// A hard variant nested under `DbError::External` is still found.
     #[test]
     fn is_hard_failure_sees_mutex_poisoned_nested_under_external() {
         let nested: anyhow::Error = DbError::MutexPoisoned("p".into()).into();
@@ -231,8 +161,7 @@ mod tests {
         assert!(is_hard_failure(&err));
     }
 
-    /// Continuing the walk must not turn every nested
-    /// chain hard — a fully-soft chain still returns false.
+    /// A fully-soft nested chain stays soft.
     #[test]
     fn is_hard_failure_stays_false_for_a_fully_soft_nested_chain() {
         use anyhow::Context as _;
@@ -244,10 +173,7 @@ mod tests {
         assert!(!is_hard_failure(&err));
     }
 
-    /// `query_or_warn` still falls back on hard
-    /// failures — the elevation is about log severity, not propagation.
-    /// (Verifying the actual log level emitted requires a tracing
-    /// subscriber and is covered indirectly via `is_hard_failure` above.)
+    /// Hard failures still fall back; only log severity changes.
     #[test]
     fn query_or_warn_returns_fallback_on_mutex_poisoned() {
         let v = query_or_warn("test", "fallback used", 42i32, || {

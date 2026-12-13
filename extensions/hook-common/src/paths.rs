@@ -1,8 +1,4 @@
 //! Path canonicalization and validation for hook installation.
-//!
-//! Centralises the symlink-defense and `.git`-shape checks so security-relevant
-//! invariants live in one place rather than mixed with write logic in
-//! `install.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -53,21 +49,12 @@ fn has_accepted_filename(path: &Path) -> bool {
         && grandparent.is_some_and(|g| g.file_name().is_some_and(|n| n == ".git"))
 }
 
-/// Substance check: a real git dir always has a `HEAD` regular file. We
-/// require it as a sanity check so a directory merely *named* `.git` (e.g. an
-/// attacker-controlled `/tmp/.git`) is not accepted by the filename heuristic
-/// alone.
+/// Substance check: a real git dir has a `HEAD` regular file, so a directory
+/// merely *named* `.git` is not accepted.
 ///
-/// SAFETY (TOCTOU): `canonical_git_dir` returns the canonicalized path, and
-/// installation later opens `<git_dir>/hooks/<filename>` with
-/// `OpenOptions::create_new`. Between this HEAD probe and that open, an
-/// attacker who can write to an ancestor of `<git_dir>` could swap the entry
-/// — the precondition is non-trivial (already requires write access to a path
-/// the user owns), but it is not zero. We close the symlink-substitution sub-
-/// case here by rejecting a symlinked HEAD, and `canonical_subdir` separately
-/// rejects a symlinked `hooks/` directory. The remaining ancestor-rename
-/// window is not closed by std-only APIs (would need `openat`-style handle
-/// operations); accepting it is a deliberate trade-off.
+/// SAFETY (TOCTOU): a symlinked HEAD is rejected here and `canonical_subdir`
+/// rejects a symlinked `hooks/`; the remaining ancestor-rename window before
+/// the `create_new` open would need `openat`-style APIs and is accepted.
 fn looks_like_git_dir(path: &Path) -> bool {
     let head = path.join("HEAD");
     std::fs::symlink_metadata(&head).is_ok_and(|meta| meta.file_type().is_file())

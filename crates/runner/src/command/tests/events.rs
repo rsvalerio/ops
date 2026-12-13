@@ -23,7 +23,7 @@ fn emit_output_events_emits_stdout_and_stderr() {
     assert_eq!(stderr_events, 1);
 }
 
-/// TQ-018: Tests for `emit_output_events` edge cases.
+/// Tests for `emit_output_events` edge cases.
 mod emit_output_edge_tests {
     use super::*;
 

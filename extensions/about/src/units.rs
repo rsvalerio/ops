@@ -1,7 +1,4 @@
 //! Stack-agnostic `about units` subpage: grid of project unit cards.
-//!
-//! Calls the `project_units` data provider registered by the active stack and
-//! renders each returned [`ProjectUnit`] as a card.
 
 use std::io::{IsTerminal, Write};
 
@@ -13,45 +10,27 @@ use crate::cards::{layout_cards_in_grid_with_width, render_card};
 use crate::providers::{load_or_default, warm_providers};
 use crate::text_util::get_terminal_width;
 
-/// Registry key of the `project_units` provider that supplies the
-/// [`ProjectUnit`] cards rendered on this subpage.
-///
-/// When no stack registers it, the page falls back to "No units provider is
-/// registered for this stack."
+/// Registry key of the `project_units` provider whose [`ProjectUnit`]s this page renders.
 pub const PROJECT_UNITS_PROVIDER: &str = "project_units";
 
 /// Render `ops about units`: the project unit cards, to stdout.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a required data provider
-/// fails, or writing the rendered output fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_units(data_registry: &DataRegistry) -> anyhow::Result<()> {
     let is_tty = std::io::stdout().is_terminal();
-    // Only the direct-stdout entry point probes the terminal/`COLUMNS`.
-    // Buffer-writing call sites must hand in an explicit width via
-    // `run_about_units_with` so the 120-column fallback never sneaks into
-    // output destined for a `Vec<u8>` or pipe.
+    // Only this stdout entry point probes the terminal; buffer writers pass an
+    // explicit width so the 120-column fallback never reaches a `Vec<u8>`.
     run_about_units_with(data_registry, &mut std::io::stdout(), is_tty, get_terminal_width())
 }
 
-/// Render the unit cards to `writer` at `term_width` columns.
-///
-/// `is_tty` is supplied by the caller and reflects the `writer` they hand
-/// in, not stdout.
-///
-/// Passing a `Vec<u8>` writer with `is_tty = false` guarantees no ANSI
-/// escapes regardless of stdout state.
-///
-/// `term_width` is also caller-supplied — buffer-writing call sites pick a
-/// width matching their destination instead of inheriting the stdout
-/// TTY/`COLUMNS` probe, which falls back to 120 columns only when the
-/// output is not a TTY and `COLUMNS` is unset or unparseable.
+/// Render the unit cards to `writer` at `term_width` columns; `is_tty` and
+/// `term_width` describe `writer`, not stdout.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a required data provider
-/// fails, or writing the rendered output fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_units_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -60,16 +39,11 @@ pub fn run_about_units_with(
 ) -> anyhow::Result<()> {
     let mut ctx = crate::providers::subpage_context("units")?;
 
-    // Warm sqlite + tokei so the stack provider can enrich Rust-specific
-    // fields (e.g. dep_count) and so we can fill loc/file_count below.
+    // Warm sqlite + tokei for the loc/file_count enrichment below.
     warm_providers(&mut ctx, data_registry, &[SQLITE, TOKEI], "units");
 
-    // "This stack was never wired up" and "the stack's provider ran and
-    // found nothing" are different facts; `load_or_default` collapses them
-    // to the same empty vec. Probe the registry first so an unregistered
-    // stack says so, and an empty answer from a registered one (a Maven
-    // POM with no `<modules>`, a Gradle settings file with no `include`)
-    // remains the honest "No project units found."
+    // `load_or_default` collapses "no provider registered" and "registered but
+    // empty" to the same empty vec; probe first so each gets its own message.
     if data_registry.get(PROJECT_UNITS_PROVIDER).is_none() {
         writeln!(writer, "No units provider is registered for this stack.")?;
         return Ok(());
@@ -93,31 +67,22 @@ pub fn run_about_units_with(
     Ok(())
 }
 
-/// Version of the `ops about crates --json` document shape. Bump it when a
-/// field is renamed or removed; adding a field is compatible.
+/// Version of the `ops about crates --json` shape; bump on a field rename or removal.
 pub const UNITS_JSON_SCHEMA_VERSION: u32 = 1;
 
-/// One member of the `ops about crates --json` document.
-///
-/// Field order is the serialized order (`serde` writes struct fields in
-/// declaration order), so the document is stable byte for byte.
+/// One member of the `ops about crates --json` document; field order is serialized order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnitRecord {
-    /// The unit's package name when the stack knows it, else its display
-    /// name.
+    /// Package name when known, else display name.
     pub name: String,
     /// Version string, when the unit declares one.
     pub version: Option<String>,
-    /// Manifest directory relative to the project root, `/`-separated;
-    /// `"."` for a root unit. Never absolute, so it does not depend on
-    /// where the checkout lives.
+    /// Root-relative, `/`-separated manifest dir (`"."` for the root); never absolute.
     pub manifest_dir: String,
-    /// `false` when the unit lives outside the project root (a `..` or
-    /// absolute member path).
+    /// `false` when the unit lives outside the project root.
     pub in_tree: bool,
-    /// Build targets (kind + name, no paths), when the stack reports them;
-    /// empty otherwise.
+    /// Build targets (kind + name, no paths); empty when the stack reports none.
     pub targets: Vec<UnitTarget>,
 }
 
@@ -136,12 +101,8 @@ impl UnitRecord {
     }
 }
 
-/// Normalise a unit path to a `/`-separated, root-relative form and say
-/// whether it stays inside the project root.
-///
-/// An out-of-tree path (absolute, or escaping through `..`) is reported
-/// as its final component only: echoing it verbatim would leak a
-/// checkout-specific absolute path into the document.
+/// Normalise a unit path to `/`-separated root-relative form, plus whether it is
+/// in tree. Out-of-tree paths keep only their final component so no absolute path leaks.
 fn normalize_unit_path(path: &str) -> (String, bool) {
     use std::path::Component;
 
@@ -181,8 +142,7 @@ pub struct UnitsDocument {
     pub crates: Vec<UnitRecord>,
 }
 
-/// Build the `ops about crates --json` document for `units`, ordered by
-/// manifest dir then name so the output is deterministic.
+/// Build the `ops about crates --json` document, sorted by manifest dir then name.
 #[must_use]
 pub fn units_json(units: &[ProjectUnit]) -> UnitsDocument {
     let mut crates: Vec<UnitRecord> = units.iter().map(UnitRecord::from_unit).collect();
@@ -190,29 +150,21 @@ pub fn units_json(units: &[ProjectUnit]) -> UnitsDocument {
     UnitsDocument { schema_version: UNITS_JSON_SCHEMA_VERSION, kind: "about-crates", crates }
 }
 
-/// `ops about crates --json`: the project units as a versioned JSON
-/// document on stdout.
+/// `ops about crates --json`: the project units as a versioned JSON document.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, the provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, the provider fails, or writing fails.
 pub fn run_about_units_json(data_registry: &DataRegistry) -> anyhow::Result<()> {
     run_about_units_json_with(data_registry, &mut std::io::stdout())
 }
 
-/// [`run_about_units_json`] against an explicit writer.
-///
-/// Unlike the card view it warms no `SQLite`/tokei providers: the document
-/// carries identity, location and build targets. The manifest-backed
-/// provider answers the first two on its own; targets need the stack's
-/// `metadata` document (auto-discovered targets are not in the manifest), so
-/// that provider is warmed first — a stack without it leaves `targets` empty.
+/// [`run_about_units_json`] against an explicit writer. Warms only the metadata
+/// provider: auto-discovered targets are not in the manifest.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, the provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, the provider fails, or writing fails.
 pub fn run_about_units_json_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -223,16 +175,8 @@ pub fn run_about_units_json_with(
     crate::write_json_document(writer, &units_json(&units))
 }
 
-/// Enrich `units` with LOC and file-count data sampled from the sqlite
-/// `tokei_files` table.
-///
-/// The four underlying queries each acquire `db.lock()`
-/// independently, so a concurrent ingestion that runs between samples can
-/// leave per-crate sums inconsistent with the project totals shown in the
-/// same render. This is accepted as a render-time visual artefact: the
-/// alternative — holding one lock across all four queries — would require
-/// reshaping the helper layer to take an already-held `&Connection`. About
-/// pages re-render on every invocation, so a stale frame is self-correcting.
+/// Enrich `units` with LOC and file counts from sqlite `tokei_files`. The queries
+/// lock independently, so a concurrent ingest can skew one frame; accepted.
 #[cfg(feature = "sqlite")]
 fn enrich_from_db(ctx: &Context, units: &mut [ProjectUnit]) {
     let Some(db) = ops_sqlite::get_db(ctx) else {
@@ -244,14 +188,7 @@ fn enrich_from_db(ctx: &Context, units: &mut [ProjectUnit]) {
         units.iter().map(|u| u.path.as_str()).filter(|p| !p.is_empty() && *p != ".").collect();
 
     let unit_count = units.len();
-    // A query failure must NOT silently overwrite provider-supplied unit
-    // fields with None. Track each query's outcome separately and only
-    // enrich units when we actually have data.
-    //
-    // Collect per-query failures into a single
-    // consolidated warn so an operator scanning logs sees one line that
-    // names every field left stale, instead of four scattered messages
-    // from which the partial-frame nature has to be reconstructed.
+    // A failed query must not overwrite provider-supplied fields with None.
     let mut partial_failures: Vec<(&'static str, String)> = Vec::new();
     let locs = try_query(
         &mut partial_failures,
@@ -306,13 +243,7 @@ fn enrich_from_db(ctx: &Context, units: &mut [ProjectUnit]) {
     }
 }
 
-/// Run one enrichment query, recording `field` in `partial_failures` on
-/// error.
-///
-/// A query failure must not silently overwrite provider-supplied unit
-/// fields, so the error arm returns `None` and the caller leaves the
-/// untouched fields in place; `partial_failures` feeds the consolidated
-/// partial-frame warn in [`enrich_from_db`].
+/// Run one enrichment query, recording `field` in `partial_failures` on error.
 #[cfg(feature = "sqlite")]
 fn try_query<T>(
     partial_failures: &mut Vec<(&'static str, String)>,
@@ -337,8 +268,7 @@ const fn enrich_from_db(_ctx: &Context, _units: &mut [ProjectUnit]) {}
 mod tests {
     use super::*;
 
-    /// A `project_units` provider under test control, so
-    /// the runner can be driven past its empty branch and into the grid.
+    /// A `project_units` provider under test control.
     struct StubUnitsProvider(Vec<ProjectUnit>);
 
     impl ops_extension::DataProvider for StubUnitsProvider {
@@ -362,14 +292,7 @@ mod tests {
         registry
     }
 
-    /// The `writer` / `is_tty` / `term_width` seams exist so this runner
-    /// can be driven from a test; this pins the exact user-facing message
-    /// for the empty-registry branch.
-    ///
-    /// An empty registry (no `project_units` provider registered) says so
-    /// — distinct from a registered provider that found nothing (below) —
-    /// keeping "this stack was never wired up" distinguishable from "this
-    /// project genuinely has no units".
+    /// An unregistered provider is reported distinctly from a registered empty one.
     #[test]
     fn run_about_units_with_reports_no_units_for_an_empty_registry() {
         let registry = DataRegistry::new();
@@ -381,10 +304,6 @@ mod tests {
         );
     }
 
-    /// A registered provider whose list is empty (a Maven POM with no
-    /// `<modules>`, a Gradle settings file with no `include`) gets the
-    /// honest "No project units found." — a different fact from the
-    /// unregistered case above.
     #[test]
     fn run_about_units_with_reports_no_units_for_a_registered_empty_provider() {
         let registry = registry_with_units(0);
@@ -393,10 +312,7 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "No project units found.\n");
     }
 
-    /// The caller-supplied `term_width` must decide the grid layout — a
-    /// refactor re-probing `get_terminal_width()` inside the runner must
-    /// fail this test. A narrow width fits fewer cards per row than a wide
-    /// one, so it needs more rows to render the same units.
+    /// A narrow caller-supplied width must need more rows than a wide one.
     #[test]
     fn run_about_units_with_honours_the_caller_supplied_term_width() {
         let registry = registry_with_units(6);
@@ -419,9 +335,6 @@ mod tests {
         );
     }
 
-    /// The contract the `is_tty` parameter exists for — a non-TTY writer
-    /// receives zero ANSI escapes — asserted end to end through the runner
-    /// rather than through a section formatter.
     #[test]
     fn run_about_units_with_emits_no_ansi_escapes_for_a_non_tty_writer() {
         let registry = registry_with_units(3);
@@ -438,9 +351,6 @@ mod tests {
         );
     }
 
-    /// Pins the `ops about crates --json` shape — envelope,
-    /// field names and order, the package-name preference, root and
-    /// out-of-tree path handling.
     #[test]
     fn units_json_pins_the_document_shape() {
         let mut member = ProjectUnit::new("Cli", "crates/cli");
@@ -481,11 +391,6 @@ mod tests {
         assert_eq!(value["crates"], serde_json::json!([]));
     }
 
-    /// When no `SQLite` is wired up, `enrich_from_db` is a no-op and
-    /// leaves caller-supplied unit fields untouched. Pins the
-    /// "independent samples are acceptable" contract — the function never
-    /// fails the render pipeline even if the underlying data is
-    /// inconsistent or absent.
     #[test]
     fn enrich_from_db_without_db_is_noop() {
         let cwd = std::env::current_dir().expect("cwd");

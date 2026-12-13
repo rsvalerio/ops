@@ -1,9 +1,5 @@
-// This crate parses untrusted terraform plan JSON and hardens
-// secret-bearing artifacts; it holds no `unsafe` and must stay that way.
-// `forbid` (not the workspace `deny`) so a later scoped
-// `#[allow(unsafe_code)]` cannot lift it — this crate invokes no
-// `impl_extension!`-style macro, so the crate-root attribute the workspace
-// lint policy documents is reachable without an escape hatch.
+// `forbid` (not the workspace `deny`): this crate parses untrusted plan JSON and
+// must never admit a scoped `#[allow(unsafe_code)]`.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     test,
@@ -15,17 +11,13 @@
     )
 )]
 
-/// Human-readable target/kind/changed descriptions of resource changes.
 mod describe;
-/// Plan model: the deserialization contract with terraform's JSON plan
-/// format and the classification types derived from it.
+/// Plan model deserialized from terraform's JSON plan format.
 pub mod model;
 /// Rendering of classified plans as summary, resource and output tables.
 pub mod render;
 
-// The modules above are the canonical public paths: the crate root
-// deliberately re-exports nothing from them, so every item has exactly one
-// public path.
+// The crate root re-exports nothing, so every item has exactly one public path.
 use crate::model::{Action, ClassifiedChange, Plan};
 use crate::render::render_outputs_table;
 use crate::render::render_resource_table;
@@ -111,10 +103,6 @@ pub fn has_changes(classified: &[ClassifiedChange]) -> bool {
 
 /// Runs the plan pipeline against the process's own stdout.
 ///
-/// Locks `io::stdout()` and delegates to [`run_plan_pipeline_to_with_tty`].
-/// Real TTY-ness is detected on `stdout` here (via `IsTerminal`) and passed
-/// through explicitly, rather than being derived from `--no-color`.
-///
 /// # Errors
 ///
 /// If the plan JSON cannot be read (stdin, file, or a `terraform` invocation
@@ -130,17 +118,10 @@ pub fn run_plan_pipeline(opts: &PlanOptions) -> anyhow::Result<ExitCode> {
     run_plan_pipeline_to_with_tty(opts, &mut handle, width)
 }
 
-/// Runs the plan pipeline, writing the rendered summary / resource / outputs
-/// tables to `out` instead of global stdout.
+/// Runs the plan pipeline, writing the tables to `out` instead of global stdout.
 ///
-/// Library callers (LSP plugin, web UI, dry-run) and tests can supply their
-/// own `Vec<u8>` / file / pipe sink without spawning a subprocess.
-///
-/// The width knob defaults to [`TableWidth::Fixed`] because an arbitrary
-/// `&mut dyn Write` (a `Vec<u8>`, file, pipe) is not a terminal; width probing
-/// therefore stays disabled and snapshot output stays environment-independent. Callers that
-/// *do* hand in a real TTY-backed writer should call
-/// [`run_plan_pipeline_to_with_tty`] explicitly.
+/// Width probing stays off ([`TableWidth::Fixed`]) since an arbitrary writer is
+/// not a terminal; TTY-backed writers should call [`run_plan_pipeline_to_with_tty`].
 ///
 /// # Errors
 ///
@@ -156,12 +137,8 @@ pub fn run_plan_pipeline_to(
     run_plan_pipeline_to_with_tty(opts, out, TableWidth::Fixed)
 }
 
-/// Runs the plan pipeline, taking the writer's TTY-ness as a separate
-/// argument from the user's colour preference (`opts.no_color`).
-///
-/// `width` ([`TableWidth`]) drives terminal-width probing in
-/// `render_resource_table`; `opts.no_color` decides the [`TableColor`] applied
-/// to cells.
+/// Runs the plan pipeline with the writer's TTY-ness (`width`) kept separate
+/// from the colour preference (`opts.no_color`).
 ///
 /// # Errors
 ///
@@ -178,15 +155,8 @@ pub fn run_plan_pipeline_to_with_tty(
     run_plan_pipeline_code(opts, out, width).map(ExitCode::from)
 }
 
-/// Runs the whole pipeline and returns the process exit code as a plain `u8`.
-///
-/// The code stays a `u8` here and is only widened to `ExitCode` at the public
-/// boundary, because `ExitCode` is opaque and does not implement `PartialEq` —
-/// keeping the `u8` form lets tests assert the exit status CI gates branch on.
-///
-/// The environment is resolved once at this entry point and threaded down as
-/// [`PipelineEnv`] values, so nothing below re-reads the process environment
-/// mid-run.
+/// Kept as `u8` because `ExitCode` has no `PartialEq`. The environment is
+/// resolved once here and threaded down as [`PipelineEnv`].
 fn run_plan_pipeline_code(
     opts: &PlanOptions,
     out: &mut dyn std::io::Write,
@@ -195,20 +165,13 @@ fn run_plan_pipeline_code(
     run_plan_pipeline_code_with(opts, out, width, &PipelineEnv::from_env()?)
 }
 
-/// The injectable twin of [`run_plan_pipeline_code`]: same pipeline,
-/// caller-supplied environment.
-///
-/// Production calls resolve [`PipelineEnv::from_env`]; tests pass explicit
-/// values so they never mutate the process environment (a `setenv` racing a
-/// sibling test's `environ` read is a data race, not flakiness).
 fn run_plan_pipeline_code_with(
     opts: &PlanOptions,
     out: &mut dyn std::io::Write,
     width: TableWidth,
     env: &PipelineEnv,
 ) -> anyhow::Result<u8> {
-    // Artifacts are recorded as this run creates them
-    // so cleanup can run on *every* exit path below, not only on success.
+    // Recorded as created so cleanup runs on every exit path, not only success.
     let mut created: Vec<PathBuf> = Vec::new();
     let result = plan_pipeline_body(opts, out, width, &mut created, env);
     with_artifact_cleanup(opts, &created, result)
@@ -257,14 +220,8 @@ fn plan_pipeline_body(
     Ok(code)
 }
 
-/// Runs artifact cleanup on both the `Ok` and the `Err` arm, under the same
-/// `!keep_plan && json_file.is_none()` condition.
-///
-/// Both arms matter because every early exit after `terraform plan` has
-/// written `.ops/tfplan.binary` — an empty-JSON bail, a parse failure, a
-/// closed stdout pipe (`ops plans | head`) — would otherwise leave the binary
-/// plan on disk. That file is the full planned state: provider blocks with
-/// embedded credentials, generated passwords and sensitive outputs.
+/// Cleans up on both `Ok` and `Err`: any early exit after `terraform plan` would
+/// otherwise leave the secret-bearing binary plan on disk.
 fn with_artifact_cleanup<T>(
     opts: &PlanOptions,
     created: &[PathBuf],
@@ -276,21 +233,14 @@ fn with_artifact_cleanup<T>(
     result
 }
 
-/// Classifies every resource change in `plan`, one row per entry.
-///
-/// No entry is ever dropped: a `resource_changes` entry whose `actions` list
-/// is empty classifies as [`Action::Unknown`] with a `tracing::warn!`, the
-/// same fail-closed degradation the outputs table applies. Dropping it would
-/// hide the row from every table and from [`has_changes`], so the
-/// `--detailed-exitcode` gate could report "no changes" for a plan this
-/// build could not read.
+/// Classifies every resource change; an empty `actions` list fails closed as
+/// [`Action::Unknown`] so `--detailed-exitcode` cannot hide it.
 fn classify_plan(plan: &Plan) -> Vec<ClassifiedChange> {
     plan.resource_changes.as_ref().map_or_default(|rcs| {
         rcs.iter()
             .map(|rc| {
                 let action = Action::classify(&rc.change.actions).unwrap_or_else(|| {
-                    // The address is untrusted plan text and this event
-                    // may land on a terminal, so it is sanitized first.
+                    // Untrusted plan text that may reach a terminal.
                     tracing::warn!(
                         address = %sanitize_terminal_text(&rc.address),
                         "terraform resource change reports an empty `actions` list; \
@@ -298,10 +248,7 @@ fn classify_plan(plan: &Plan) -> Vec<ClassifiedChange> {
                     );
                     Action::Unknown
                 });
-                // Sanitize at ingress as well as at
-                // the render sink, so the control characters never enter
-                // the public `ClassifiedChange` a library caller may print
-                // itself. `mode` is carried but not rendered by this crate.
+                // Sanitized at ingress too: library callers may print it themselves.
                 ClassifiedChange {
                     action,
                     address: sanitize_terminal_text(&rc.address),
@@ -328,40 +275,20 @@ fn read_stdin(cap: u64) -> anyhow::Result<String> {
     read_capped(&mut std::io::stdin().lock(), "on stdin", cap)
 }
 
-/// The single capped reader behind every plan-JSON ingress point: the
-/// `--json-file` path, the `-` stdin form, and the `terraform show -json`
-/// stdout of the default path.
-///
-/// The threat model (a process piping unbounded bytes, a symlink to
-/// `/dev/zero`, an adversarially large plan, or a wrapped `terraform` on
-/// `PATH`) is the same for all three and they feed the same
-/// `parse_and_classify` pipeline, so one reader keeps the cap uniform — drift
-/// in a security control is a security bug.
-///
-/// `source` supplies the "on stdin" / "at {path}" fragment of the messages.
-/// Reads up to `cap + 1` bytes so overage is detectable.
-///
-/// `cap` is a parameter rather than an env read: the caller (the pipeline
-/// entry point, or a test injecting a value) resolves [`plan_json_max_bytes`]
-/// exactly once, so steering the cap never requires mutating the process
-/// environment mid-run.
+/// The single capped reader for every plan-JSON ingress (file, stdin, `terraform
+/// show -json`), so the cap cannot drift between them. Reads `cap + 1` bytes so
+/// overage is detectable.
 fn read_capped<R: std::io::Read>(reader: &mut R, source: &str, cap: u64) -> anyhow::Result<String> {
     use std::io::Read as _;
     let limit = cap.saturating_add(1);
-    // Read **bytes** and decide the cap before any UTF-8 validation.
-    // Validating the truncated window first would report "stream did not
-    // contain valid UTF-8" whenever byte `cap + 1` splits a multi-byte
-    // character — routine in a plan carrying non-ASCII resource names, tags
-    // or provider diagnostics — hiding the cap and the override env var it
-    // exists for.
+    // Decide the cap on bytes before UTF-8 validation, or a multi-byte character
+    // split at `cap + 1` reports bad UTF-8 instead of the cap.
     let mut bytes = Vec::new();
     reader
         .take(limit)
         .read_to_end(&mut bytes)
         .with_context(|| format!("failed to read plan JSON {source}"))?;
-    // `usize` is at most 64 bits on every supported target, so this widening
-    // never actually saturates; the `u64::MAX` fallback would compare as
-    // over-cap, which is the safe direction if that ever changed.
+    // The `u64::MAX` fallback compares as over-cap: the safe direction.
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
         anyhow::bail!(
             "plan JSON {source} exceeds {cap} bytes (override via {PLAN_JSON_MAX_BYTES_ENV})"
@@ -371,40 +298,23 @@ fn read_capped<R: std::io::Read>(reader: &mut R, source: &str, cap: u64) -> anyh
         .map_err(|error| anyhow::anyhow!("plan JSON {source} is not valid UTF-8: {error}"))
 }
 
-/// Default cap on plan-JSON reads. Real-world
-/// terraform plans for large stacks routinely exceed 100 MB, so the
-/// default sits well above that. Operators expecting larger plans can
-/// raise the cap via `OPS_PLAN_JSON_MAX_BYTES`.
+/// Default plan-JSON cap; plans for large stacks routinely exceed 100 MB.
 const DEFAULT_PLAN_JSON_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const PLAN_JSON_MAX_BYTES_ENV: &str = "OPS_PLAN_JSON_MAX_BYTES";
 
-/// Fixed budget for captured
-/// `terraform show -json` stderr. Anything beyond it is drained and
-/// dropped rather than buffered, so a chatty or hostile `terraform` on
-/// `PATH` cannot grow an unbounded `Vec<u8>` inside this process.
+/// Bound on captured `terraform show -json` stderr; the rest is drained, not buffered.
 const TERRAFORM_STDERR_MAX_BYTES: u64 = 8 * 1024;
 
-/// Default wall-clock bound, in seconds, on each terraform child (`plan` and
-/// `show -json`).
-///
-/// Every byte-valued resource in this pipeline is capped; wall-clock is the
-/// one an unresponsive provider, a blocked credential-helper prompt, or a
-/// wrapped `terraform` on `PATH` actually exhausts, since a child that opens
-/// its pipes and never writes would otherwise wedge `ops plans` indefinitely
-/// with no diagnostic and no artifact cleanup. The default is generous enough
-/// for a real plan on a large stack; operators can override it via
-/// `OPS_TERRAFORM_TIMEOUT_SECS`.
+/// Default wall-clock bound, in seconds, on each terraform child, so a hung
+/// provider or credential prompt cannot wedge `ops plans` indefinitely.
 const DEFAULT_TERRAFORM_TIMEOUT_SECS: u64 = 600;
 const TERRAFORM_TIMEOUT_SECS_ENV: &str = "OPS_TERRAFORM_TIMEOUT_SECS";
 
-/// The configured wall-clock bound, in the same shape
-/// as [`plan_json_max_bytes`] — a positive integer through the documented
-/// env var, otherwise the documented default.
+/// The configured wall-clock bound (`OPS_TERRAFORM_TIMEOUT_SECS`).
 ///
 /// # Errors
 ///
-/// If the variable is set to anything but a positive integer
-/// ([`parse_positive_override`]).
+/// If the variable is set to anything but a positive integer.
 fn terraform_timeout() -> anyhow::Result<std::time::Duration> {
     let secs = parse_positive_override(
         TERRAFORM_TIMEOUT_SECS_ENV,
@@ -413,19 +323,10 @@ fn terraform_timeout() -> anyhow::Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(secs.unwrap_or(DEFAULT_TERRAFORM_TIMEOUT_SECS)))
 }
 
-/// Parses a positive-integer override from the raw value of the
-/// environment variable `var`.
+/// Parses a positive-integer override from the raw value of env var `var`.
 ///
-/// Unset, or set to the empty string (the `VAR= cmd` idiom for "unset"), is
-/// `Ok(None)`, so the caller applies its documented default. Anything else
-/// must be a plain positive decimal integer: a value such as `512MB`, `1e9`,
-/// ` 600`, `0` or a non-UTF-8 string is an error naming the variable and the
-/// rejected value. Falling back to the default instead would discard the
-/// operator's explicit setting without a word, and the cap's own error would
-/// then point at the very variable that was ignored.
-///
-/// The raw value is a parameter rather than an env read so the parsing is
-/// testable on injected strings without mutating the process environment.
+/// Unset or empty is `Ok(None)`; anything else invalid is an error, not a silent
+/// fallback that would ignore the operator's setting.
 ///
 /// # Errors
 ///
@@ -447,15 +348,8 @@ fn parse_positive_override(
     })
 }
 
-/// Waits for a terraform child under the wall-clock bound.
-///
-/// On expiry the child is killed and reaped — an unreaped child keeps its
-/// pipes open — and the error names the invocation and the limit that fired,
-/// so a hang surfaces as an actionable error instead of consuming a CI runner
-/// slot until the job-level timeout fires.
-///
-/// The bound arrives as a value resolved once at the pipeline entry
-/// ([`PipelineEnv::from_env`]), not as an env read here.
+/// Waits for a terraform child under the wall-clock bound, killing and reaping
+/// it on expiry (an unreaped child keeps its pipes open).
 fn wait_for_child(
     child: &mut std::process::Child,
     invocation: &str,
@@ -476,13 +370,11 @@ fn wait_for_child(
     }
 }
 
-/// The configured plan-JSON byte cap: a positive integer through
-/// `OPS_PLAN_JSON_MAX_BYTES`, otherwise [`DEFAULT_PLAN_JSON_MAX_BYTES`].
+/// The configured plan-JSON byte cap (`OPS_PLAN_JSON_MAX_BYTES`).
 ///
 /// # Errors
 ///
-/// If the variable is set to anything but a positive integer
-/// ([`parse_positive_override`]).
+/// If the variable is set to anything but a positive integer.
 fn plan_json_max_bytes() -> anyhow::Result<u64> {
     let bytes = parse_positive_override(
         PLAN_JSON_MAX_BYTES_ENV,
@@ -491,35 +383,22 @@ fn plan_json_max_bytes() -> anyhow::Result<u64> {
     Ok(bytes.unwrap_or(DEFAULT_PLAN_JSON_MAX_BYTES))
 }
 
-/// Everything this pipeline reads from the process environment, resolved
-/// **once** at the pipeline entry point and threaded down as plain values.
-///
-/// Production builds use [`PipelineEnv::from_env`]; tests construct one
-/// directly, so steering the byte cap, the wall-clock bound, or which
-/// `terraform` binary runs never requires mutating the process environment — a
-/// `setenv` racing a sibling test's `environ` read during spawn is a data
-/// race, not flakiness.
+/// Everything the pipeline reads from the environment, resolved once at entry.
+/// Tests build it directly: a `setenv` racing a sibling's spawn is a data race.
 #[derive(Debug, Clone)]
 struct PipelineEnv {
-    /// The plan-JSON byte cap ([`plan_json_max_bytes`]).
     json_cap: u64,
-    /// The per-child wall-clock bound ([`terraform_timeout`]).
     timeout: std::time::Duration,
-    /// The terraform binary to invoke. Production uses `"terraform"`
-    /// (resolved through `PATH` by `Command::new`); tests point at a stub
-    /// script directly, which is why it lives here and not as a `PATH`
-    /// mutation.
+    /// Tests point this at a stub script instead of mutating `PATH`.
     terraform_program: String,
 }
 
 impl PipelineEnv {
-    /// The production resolution: documented env overrides where set,
-    /// documented defaults otherwise.
+    /// Resolves documented env overrides, else defaults.
     ///
     /// # Errors
     ///
-    /// If either override is set to anything but a positive integer, so a
-    /// mistyped setting fails the run up front instead of being ignored.
+    /// If either override is set to anything but a positive integer.
     fn from_env() -> anyhow::Result<Self> {
         Ok(Self {
             json_cap: plan_json_max_bytes()?,
@@ -536,23 +415,13 @@ fn read_json_file(path: &str, cap: u64) -> anyhow::Result<String> {
     read_capped(&mut file, &format!("at {path}"), cap)
 }
 
-/// The artifact paths for one run, expanded exactly once and carried from the
-/// write to the delete.
-///
-/// Re-deriving them from the flags at cleanup time would let any environment
-/// change between the two point them at different files.
+/// Artifact paths expanded once, so cleanup deletes exactly what was written.
 #[derive(Debug)]
 struct ArtifactPaths {
     binary: PathBuf,
     json: PathBuf,
 }
 
-/// Expands the binary- and JSON-plan paths and creates their parent
-/// directories.
-///
-/// Each filesystem failure names the path involved, and the two directory
-/// creations carry distinct wording so a "Permission denied" is attributable
-/// to one of them.
 fn prepare_artifact_paths(opts: &PlanOptions) -> anyhow::Result<ArtifactPaths> {
     let binary = expand_path(opts.out.as_deref().unwrap_or(DEFAULT_BINARY_PLAN))?;
     let json = expand_path(opts.json_out.as_deref().unwrap_or(DEFAULT_JSON_PLAN))?;
@@ -568,13 +437,7 @@ fn prepare_artifact_paths(opts: &PlanOptions) -> anyhow::Result<ArtifactPaths> {
     Ok(ArtifactPaths { binary, json })
 }
 
-/// Constructs the shared symlink-refusal error.
-///
-/// Every symlink defence in this crate — the artifact-directory checks and
-/// the plan-JSON write — reports through this one construction, so neither
-/// the wording nor `ErrorKind::InvalidInput` can drift between copies.
-/// `what` names what stands at the path ("artifact directory", "plan
-/// JSON"); `refusing` is the refusal verb phrase.
+/// The one symlink-refusal error, so wording and `ErrorKind` cannot drift.
 fn symlink_refusal_error(path: &Path, what: &str, refusing: &str) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -582,13 +445,7 @@ fn symlink_refusal_error(path: &Path, what: &str, refusing: &str) -> std::io::Er
     )
 }
 
-/// Probes `path` for a symlink/reparse point and returns the shared refusal
-/// error if one is found.
-///
-/// The rejection half for the non-unix arms, where std exposes no portable
-/// `O_NOFOLLOW` to make the open itself the check: `None` means the path is
-/// absent or not a link. The unix arms reject atomically instead —
-/// `O_NOFOLLOW` on the open, or an `lstat` this run already needed.
+/// Non-unix symlink/reparse-point probe; std has no portable `O_NOFOLLOW` there.
 #[cfg(not(unix))]
 fn symlink_probe_error(path: &Path, what: &str, refusing: &str) -> Option<std::io::Error> {
     let meta = std::fs::symlink_metadata(path).ok()?;
@@ -598,14 +455,8 @@ fn symlink_probe_error(path: &Path, what: &str, refusing: &str) -> Option<std::i
     None
 }
 
-/// Creates the artifact directory at 0700 and — when it already existed —
-/// verifies that what is actually there deserves the artifacts.
-///
-/// Terraform plan artifacts are among
-/// the most secret-dense files a stack produces — provider configuration,
-/// generated passwords and keys, sensitive output values — so no other local
-/// account on a shared build host or multi-tenant runner may list, read, or
-/// plant names in it.
+/// Creates the artifact directory at 0700 and verifies a pre-existing one: plan
+/// artifacts are among the most secret-dense files a stack produces.
 fn create_artifact_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -616,9 +467,7 @@ fn create_artifact_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(dir)?;
-        // No portable mode to inspect: the rejection half only, as the
-        // ingest-dir checks in `ops-sqlite` do — a pre-existing symlink or
-        // reparse point at the directory path is refused.
+        // No portable mode to inspect: refuse a symlink/reparse point only.
         if let Some(e) = symlink_probe_error(
             dir,
             "artifact directory",
@@ -630,15 +479,8 @@ fn create_artifact_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Checks that a pre-existing artifact directory is safe to write into.
-///
-/// `DirBuilder::mode` only applies to directories the builder *creates*, and
-/// `.ops/` normally already exists, created by other tooling under the user's
-/// umask. So before a secret-bearing artifact lands there, what is on disk is
-/// verified: a symlink at the directory path, or group/other *write*
-/// permission — which would let any local account plant or swap artifact
-/// names and retarget terraform's own `-out` write — is a hard error naming
-/// the path and the mode found.
+/// Refuses a pre-existing artifact directory that is a symlink or group/other
+/// writable: `DirBuilder::mode` only applies to directories it creates.
 #[cfg(unix)]
 fn verify_artifact_dir(dir: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
@@ -673,14 +515,8 @@ fn verify_artifact_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Tightens an artifact terraform wrote, narrowing it to 0600.
-///
-/// The 0700 directory already keeps other local accounts out of the default
-/// `.ops/`, but `--out` may point into a directory that already existed (whose
-/// mode is deliberately *not* changed — it could be `$HOME`), and terraform
-/// writes the binary plan with its own umask. The binary plan is the full
-/// planned state, so it is narrowed here. Best-effort: a plan that cannot be
-/// chmodded is not worth failing the run for.
+/// Narrows an artifact terraform wrote under its own umask to 0600.
+/// Best-effort: not worth failing the run for.
 fn harden_artifact_permissions(path: &Path) {
     #[cfg(unix)]
     {
@@ -701,31 +537,11 @@ fn harden_artifact_permissions(path: &Path) {
     }
 }
 
-/// Creates the plan JSON at 0600 without ever following a pre-existing
-/// symlink at the destination.
+/// Creates the plan JSON at 0600 without following a pre-existing symlink.
 ///
-/// The document carries the `after` values of generated passwords and keys
-/// plus full provider configuration, so it must not be world-readable — and
-/// must not be delivered, with the operator's credentials, to whatever a
-/// planted link points at. `O_NOFOLLOW` makes a symlink at the path a hard
-/// `ELOOP` error
-/// (mapped below to a message naming the path) instead of a write-through;
-/// the subsequent `set_permissions` runs on the descriptor this run opened,
-/// so it can only ever chmod this run's own file. The mode is applied after
-/// opening, because `OpenOptions::mode` only takes effect when the file is
-/// created and this path may already exist.
-///
-/// # Platform limitation (non-unix)
-///
-/// On unix the symlink rejection is atomic: the open itself fails with
-/// `ELOOP`. The non-unix fallback instead probes with `symlink_metadata`
-/// and only then opens — two resolutions of the same path, because std
-/// exposes no portable `O_NOFOLLOW` to combine check and act into one
-/// operation. The residual window between the probe and the open is an
-/// accepted limitation of this crate's non-primary platforms: no local
-/// attacker is in the default threat model there, and closing it would
-/// take a win32 reparse-point open (`FILE_FLAG_OPEN_REPARSE_POINT`) that
-/// this repository's unix-only CI can neither compile nor test.
+/// `O_NOFOLLOW` turns a planted link into `ELOOP`, and the chmod runs on the
+/// opened descriptor; the mode is set after opening since the file may exist.
+/// The non-unix fallback probes then opens, an accepted check-then-act window.
 fn write_plan_json(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut open_opts = std::fs::OpenOptions::new();
@@ -737,9 +553,7 @@ fn write_plan_json(path: &Path, contents: &str) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        // No portable O_NOFOLLOW: the rejection half only — the residual
-        // check-then-act window this leaves is documented on
-        // `write_plan_json` as an accepted platform limitation.
+        // No portable O_NOFOLLOW: see the platform note on `write_plan_json`.
         if let Some(e) = symlink_probe_error(path, "plan JSON", "refusing to write through it") {
             return Err(e);
         }
@@ -760,9 +574,7 @@ fn write_plan_json(path: &Path, contents: &str) -> std::io::Result<()> {
     file.write_all(contents.as_bytes())
 }
 
-/// Flags this pipeline sets itself and whose values its surrounding logic
-/// depends on, each paired with the hint naming the `ops plans` flag to use
-/// instead.
+/// Flags this pipeline sets itself, each with the `ops plans` flag to use instead.
 const RESERVED_PASSTHROUGH_FLAGS: [(&str, &str); 4] = [
     ("out", "use the `--out` flag so the pipeline reads back the plan it just wrote"),
     ("input", "the pipeline always runs terraform with -input=false and a null stdout"),
@@ -770,17 +582,10 @@ const RESERVED_PASSTHROUGH_FLAGS: [(&str, &str); 4] = [
     ("json", "use `--json-file` to supply plan JSON directly"),
 ];
 
-/// Rejects passthrough arguments that would override a flag this pipeline
-/// owns.
+/// Rejects passthrough arguments overriding a flag this pipeline owns.
 ///
-/// Terraform honours the *last* occurrence of a repeated flag and passthrough
-/// arguments are appended after this pipeline's own, so without this check a
-/// passthrough `-out=elsewhere.tfplan` would redirect the binary plan while
-/// `terraform show -json` still read the pipeline's path — showing the
-/// operator a *stale* plan rendered as the current one, on the screen they
-/// approve an apply from. A passthrough `-detailed-exitcode` would likewise
-/// make a successful plan with changes report "terraform plan failed with exit
-/// code 2".
+/// Terraform honours the last occurrence, so a passthrough `-out` would make
+/// `show -json` render a stale plan as the current one.
 fn reject_reserved_passthrough(passthrough: &[String]) -> anyhow::Result<()> {
     for arg in passthrough {
         let Some(rest) = arg.strip_prefix('-') else {
@@ -800,9 +605,6 @@ fn reject_reserved_passthrough(passthrough: &[String]) -> anyhow::Result<()> {
 }
 
 /// Runs the default (non-`--json-file`) path and returns the plan JSON.
-///
-/// Orchestration only: path preparation, the `terraform plan` invocation and
-/// the JSON capture each live in their own named helper.
 fn run_terraform_pipeline(
     opts: &PlanOptions,
     created: &mut Vec<PathBuf>,
@@ -810,9 +612,6 @@ fn run_terraform_pipeline(
 ) -> anyhow::Result<String> {
     reject_reserved_passthrough(&opts.passthrough)?;
     let paths = prepare_artifact_paths(opts)?;
-    // `run_terraform_plan` hardens the binary plan itself, immediately after
-    // recording the path and before it interprets terraform's exit status, so
-    // a partial artifact from a failed run is covered too.
     run_terraform_plan(opts, &paths.binary, created, env)?;
     let json_str = capture_plan_json(&paths.binary, env)?;
 
@@ -853,54 +652,35 @@ fn run_terraform_plan(
                  install it from https://developer.hashicorp.com/terraform/install"
             )
         } else {
-            // Keep the io::Error as source() instead of flattening it into
-            // the message string.
             anyhow::Error::new(e).context("failed to run terraform plan")
         }
     })?;
 
-    // Terraform owns `-out` from the moment it
-    // starts and may have written a partial artifact even on a failing exit
-    // — or on a timeout kill in `wait_for_child` below — so record the path
-    // once the process actually exists. Nothing is recorded when the spawn
-    // itself failed, which is what keeps a run that never invoked terraform
-    // from deleting a pre-existing file at `--out`.
+    // Recorded once the process exists: terraform may leave a partial `-out` even
+    // on failure, but a failed spawn must not delete a pre-existing `--out` file.
     created.push(binary_path.to_path_buf());
 
     let status = match wait_for_child(&mut child, "terraform plan", env.timeout) {
         Ok(status) => status,
         Err(error) => {
-            // The run is over without a usable exit status (timeout
-            // kill, or the wait itself failed), and a partial artifact is as
-            // secret-dense as a complete one. Cleanup deletes it on the
-            // `!keep_plan` paths; `--keep-plan` keeps it covered.
+            // No usable exit status, but a partial artifact is as secret-dense.
             harden_artifact_permissions(binary_path);
             return Err(error);
         }
     };
 
-    // Harden the artifact *before* the exit status is interpreted. A failing
-    // `terraform plan` can still have written a partial `-out` file, and that
-    // partial file is just as secret-dense as a complete one — hardening only
-    // on the success path would leave it at terraform's umask for as long as
-    // it survived on disk (and `--keep-plan` keeps it forever).
+    // Harden before interpreting the exit status: a failed plan can leave a
+    // partial artifact behind.
     harden_artifact_permissions(binary_path);
 
     plan_status_result(opts.detailed_exitcode, ChildExit::from_status(status))
 }
 
 /// How a terraform child ended: with an exit code, or killed by a signal.
-///
-/// `ExitStatus::code()` is `None` exactly when the child did not exit on its
-/// own (on unix, a signal: the OOM killer, a CI runner's `SIGTERM`, a
-/// `SIGKILL`). Carrying that case as its own variant keeps the error from
-/// inventing an exit code terraform never returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildExit {
-    /// The child exited with this code.
     Code(i32),
-    /// The child was terminated by a signal; the number, where the platform
-    /// reports one.
+    /// The signal number, where the platform reports one.
     Signal(Option<i32>),
 }
 
@@ -909,7 +689,6 @@ impl ChildExit {
         status.code().map_or_else(|| Self::Signal(exit_signal(status)), Self::Code)
     }
 
-    /// The failure message for `invocation` ending this way.
     fn failure_message(self, invocation: &str) -> String {
         match self {
             Self::Code(c) => format!("{invocation} failed with exit code {c}"),
@@ -919,26 +698,19 @@ impl ChildExit {
     }
 }
 
-/// The signal that terminated the child, on platforms that report one.
 #[cfg(unix)]
 fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt as _;
     status.signal()
 }
 
-/// The signal that terminated the child, on platforms that report one.
 #[cfg(not(unix))]
 const fn exit_signal(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// Interprets `terraform plan`'s exit status, with one failure constructor
-/// shared by both interpretations.
-///
-/// The two branches differ only in which codes count as success: with
-/// `-detailed-exitcode`, terraform uses 2 for "succeeded, changes present";
-/// without it, only 0 is success. A child terminated by a signal is a failure
-/// either way, reported as such rather than as an exit code.
+/// Interprets `terraform plan`'s exit status: with `-detailed-exitcode`, 2 also
+/// means success (changes present).
 fn plan_status_result(detailed_exitcode: bool, exit: ChildExit) -> anyhow::Result<()> {
     let ok = match exit {
         ChildExit::Code(0) => true,
@@ -952,17 +724,10 @@ fn plan_status_result(detailed_exitcode: bool, exit: ChildExit) -> anyhow::Resul
     }
 }
 
-/// Captures the plan document by running `terraform show -json`.
+/// Captures the plan document via `terraform show -json`.
 ///
-/// stdout is streamed through [`read_capped`], the same helper the file and
-/// stdin branches use, rather than `Command::output()`'s unbounded buffer, so
-/// `OPS_PLAN_JSON_MAX_BYTES` governs this ingress point like the other two.
-/// stderr is read on its own thread so a full stderr pipe can never wedge the
-/// child mid-stdout, and is bounded by [`TERRAFORM_STDERR_MAX_BYTES`]. stdout
-/// is read on its own thread too, so the child's wall-clock bound in
-/// [`wait_for_child`] governs the whole capture: a child that opens its pipes
-/// and never writes cannot wedge the read itself, and an over-cap read
-/// closing the pipe makes the child's next write fail instead of blocking.
+/// stdout goes through [`read_capped`] and stderr is bounded; both are read on
+/// their own threads so the wall-clock bound covers a child that never writes.
 fn capture_plan_json(binary_path: &Path, env: &PipelineEnv) -> anyhow::Result<String> {
     let mut cmd = std::process::Command::new(&env.terraform_program);
     cmd.args(["show", "-json"]).arg(binary_path).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -999,16 +764,8 @@ fn capture_plan_json(binary_path: &Path, env: &PipelineEnv) -> anyhow::Result<St
     }
 }
 
-/// Builds the `terraform show -json` failure error, keeping raw provider
-/// stderr out of the user-facing message.
-///
-/// Terraform diagnostics routinely echo the offending value back to the
-/// operator — invalid provider credentials, `-var` values, backend
-/// connection strings, sensitive attributes named in a validation
-/// failure. Splicing that into an `anyhow::Error` sends it wherever
-/// errors flow, including any caller's log. The message keeps the exit
-/// status; the diagnostics go to `tracing::debug!`, the same routing
-/// `cleanup_artifacts` uses for operator-only detail.
+/// Builds the `terraform show -json` failure error; raw stderr, which can echo
+/// credentials and `-var` values, goes only to `tracing::debug!`.
 fn show_failure_error(exit: ChildExit, stderr: &[u8]) -> anyhow::Error {
     if !stderr.is_empty() {
         tracing::debug!(
@@ -1022,38 +779,23 @@ fn show_failure_error(exit: ChildExit, stderr: &[u8]) -> anyhow::Error {
     )
 }
 
-/// Shell-expands an artifact path, propagating an expansion failure rather
-/// than swallowing it.
-///
-/// Falling back to the literal string would make `--out '$UNSET/plan.binary'`
-/// create a directory literally named `$UNSET` and write a secret-bearing
-/// artifact into it, while `--json-file '$UNSET/plan.json'` reported "invalid
-/// path" for the identical input. The context wording matches
-/// `read_json_file`, so the two flag families behave alike.
+/// Shell-expands an artifact path, propagating failure: a literal fallback
+/// would create a directory named `$UNSET` holding secrets.
 fn expand_path(path: &str) -> anyhow::Result<PathBuf> {
     let expanded = shellexpand::full(path).with_context(|| format!("invalid path: {path}"))?;
     Ok(PathBuf::from(expanded.as_ref()))
 }
 
-/// Deletes only the artifacts *this* invocation created.
-///
-/// The list is the one recorded as the run wrote each file, never re-derived
-/// from the flags: a default run never writes the JSON at all, so re-deriving
-/// would make `ops plans --json-out ~/notes.json` silently delete a
-/// pre-existing `~/notes.json`.
+/// Deletes only the artifacts this invocation created, never paths re-derived
+/// from the flags (`--json-out` may name a pre-existing file).
 fn cleanup_artifacts(created: &[PathBuf]) {
     for path in created {
-        // No `exists()` probe first: that is check-then-act, it races
-        // anything touching the path between the two syscalls, and it adds
-        // nothing — `remove_file` already reports `NotFound`.
+        // No `exists()` probe: `remove_file` already reports `NotFound`, race-free.
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                // Best-effort cleanup failures go through `tracing::warn!`
-                // rather than the user-facing `ui::note`: cleanup is not
-                // actionable for the user, but the operator wants it in
-                // their log capture.
+                // Operator-only detail: log it rather than `ui::note` it.
                 tracing::warn!(
                     path = %path.display(),
                     error = %e,
@@ -1068,8 +810,6 @@ fn cleanup_artifacts(created: &[PathBuf]) {
 mod tests {
     use super::*;
 
-    /// Baseline options: every flag off, no artifact paths. Tests that
-    /// care about a flag set it explicitly.
     fn test_opts() -> PlanOptions {
         PlanOptions {
             json_file: None,
@@ -1093,7 +833,6 @@ mod tests {
         path
     }
 
-    /// Parses `args` the way the CLI does, through the clap-derived flags.
     fn parse_cli(args: &[&str]) -> Result<PlanOptions, clap::Error> {
         #[derive(clap::Parser, Debug)]
         struct Cli {
@@ -1104,8 +843,6 @@ mod tests {
             .map(|cli| cli.opts)
     }
 
-    /// Every terraform-mode flag is rejected beside `--json-file` with a
-    /// clap conflict naming both flags, instead of being silently dropped.
     #[test]
     fn json_file_rejects_terraform_mode_flags() {
         for (extra, named) in [
@@ -1124,8 +861,6 @@ mod tests {
         }
     }
 
-    /// The flags that apply in both modes still combine with `--json-file`,
-    /// and the terraform-mode flags still parse without it.
     #[test]
     fn json_file_accepts_mode_independent_flags() {
         let opts = parse_cli(&["--json-file", "plan.json", "--no-color", "--detailed-exitcode"])
@@ -1164,9 +899,7 @@ mod tests {
 
     #[test]
     fn parse_unknown_fixture_surfaces_unknown_action() {
-        // Unrecognized actions (`forget`,
-        // `["import", "update"]`) must surface as `Action::Unknown`,
-        // not be silently filtered out of the resource table.
+        // Unrecognized actions must surface as `Action::Unknown`, not be filtered out.
         let json = include_str!("../tests/fixtures/unknown.json");
         let (_plan, changes) = parse_and_classify(json).expect("parse should succeed");
         let actions: Vec<Action> = changes.iter().map(|c| c.action).collect();
@@ -1200,9 +933,6 @@ mod tests {
         assert!(has_changes(&changes));
     }
 
-    /// Control characters in the plan document must
-    /// not survive into `ClassifiedChange`, which library callers may
-    /// print without going through this crate's renderer.
     #[test]
     fn classify_plan_strips_control_characters_from_change_fields() {
         let json = r#"{
@@ -1237,8 +967,6 @@ mod tests {
         assert_eq!(change.mode, "managed");
     }
 
-    /// Terraform reports the module under `module_address`; the describe
-    /// fields must reach `ClassifiedChange` from real-shaped plan JSON.
     #[test]
     fn classify_plan_reads_module_address_and_describes_changes() {
         let json = r#"{
@@ -1265,9 +993,6 @@ mod tests {
         assert_eq!(c.changed, vec!["source_details.image_id"]);
     }
 
-    /// A resource change whose `actions` list is empty fails closed: it is
-    /// kept as an `unknown` row under the warning banner, counts as a change,
-    /// and drives `--detailed-exitcode` to 2 instead of vanishing.
     #[test]
     fn classify_plan_surfaces_empty_actions_as_unknown() {
         let json = r#"{
@@ -1297,30 +1022,18 @@ mod tests {
         assert!(rendered.contains("unknown"), "unknown row missing: {rendered}");
     }
 
-    /// A plan JSON larger than the cap must be
-    /// rejected without being slurped into memory. Override the cap to
-    /// 64 bytes via `OPS_PLAN_JSON_MAX_BYTES` so the test stays fast.
     #[test]
     fn read_json_file_rejects_oversized_payload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.json");
-        // Payload well over the 64-byte cap below.
         std::fs::write(&path, "x".repeat(1024)).unwrap();
 
-        // The cap is injected as a value — no
-        // process-env mutation, no serialisation needed.
         let result = read_json_file(path.to_string_lossy().as_ref(), 64);
         let err = result.expect_err("oversized plan JSON must error");
         let msg = format!("{err}");
         assert!(msg.contains("exceeds 64 bytes"), "error must name the cap, got: {msg}");
     }
 
-    /// Every ingress point (the `-` stdin form, `--json-file`, and the
-    /// `terraform show -json` stdout of the default path) shares the capped
-    /// reader, so an over-cap payload is rejected the same way whatever the
-    /// source: the error names the source, the cap, and the
-    /// `OPS_PLAN_JSON_MAX_BYTES` override. Without the cap
-    /// `cat /dev/zero | ops plans --json-file=-` would OOM the renderer.
     #[test]
     fn read_capped_rejects_over_cap_payload_from_every_source() {
         for source in ["on stdin", "at plan.json", "from `terraform show -json`"] {
@@ -1336,17 +1049,10 @@ mod tests {
         }
     }
 
-    /// Over-cap is a cap error regardless of encoding. Deciding the size
-    /// before decoding is what makes a payload whose byte at `cap + 1` splits
-    /// a multi-byte character still report the cap and
-    /// `OPS_PLAN_JSON_MAX_BYTES`, rather than "stream did not contain valid
-    /// UTF-8". Non-ASCII content is routine in real plan output, which the
-    /// ASCII-only cap tests above cannot see.
     #[test]
     fn read_capped_reports_the_cap_when_the_cut_splits_a_multibyte_character() {
-        // 62 ASCII bytes, then `€` (3 bytes each): byte 65 — the first byte
-        // read past the 64-byte cap below — is the *first* byte of the
-        // second `€`, so the truncated window ends mid-sequence.
+        // 62 ASCII bytes then `€`s: byte 65, the first past the cap, starts a
+        // multi-byte sequence.
         let payload = format!("{}{}", "x".repeat(62), "€".repeat(8));
         let mut reader = std::io::Cursor::new(payload.into_bytes());
         let result = read_capped(&mut reader, "from `terraform show -json`", 64);
@@ -1365,9 +1071,6 @@ mod tests {
         );
     }
 
-    /// The other side of size-before-decode: a payload
-    /// that is under the cap but genuinely not UTF-8 keeps its own distinct
-    /// error, naming the source, instead of being conflated with the cap.
     #[test]
     fn read_capped_gives_non_utf8_under_the_cap_its_own_error() {
         let mut reader = std::io::Cursor::new(vec![0xff, 0xfe, 0x01]);
@@ -1385,10 +1088,6 @@ mod tests {
         );
     }
 
-    /// A pre-existing symlink at the plan-JSON path is a hard error. An open
-    /// that resolved through it would write the stack's secrets to the link's
-    /// target and chmod that target to 0600, making the exfiltrated copy look
-    /// deliberately protected.
     #[cfg(unix)]
     #[test]
     fn write_plan_json_refuses_a_symlink_at_the_destination() {
@@ -1418,12 +1117,6 @@ mod tests {
         assert_eq!(mode, 0o644, "the link target must keep its mode, not be chmod-ed to 0600");
     }
 
-    /// `DirBuilder::mode(0o700)` only stamps directories
-    /// it creates; `.ops/` normally already exists under the user's umask.
-    /// A pre-existing artifact directory that is writable by other local
-    /// principals is refused before any secret-bearing artifact is written
-    /// into it — anyone with write access could plant or swap artifact
-    /// names, retargeting even terraform's own `-out` write.
     #[cfg(unix)]
     #[test]
     fn a_shared_writable_artifact_directory_is_refused() {
@@ -1451,9 +1144,6 @@ mod tests {
         );
     }
 
-    /// The artifact directory itself may not be a
-    /// symlink either — every artifact path below it would resolve through
-    /// the link.
     #[cfg(unix)]
     #[test]
     fn a_symlinked_artifact_directory_is_refused() {
@@ -1475,15 +1165,8 @@ mod tests {
         );
     }
 
-    /// Write an executable stub without this process ever holding it open
-    /// for writing.
-    ///
-    /// `std::fs::write` + exec is racy under the parallel test harness: a
-    /// sibling test that forks while the write fd is open hands its child a
-    /// copy of it until that child execs, and `execve` on a file open for
-    /// writing fails with `ETXTBSY`. A short-lived `sh` does the write
-    /// instead, so the only writable descriptor lives in a process that has
-    /// exited before the stub is run.
+    /// Writes the stub via `sh` so no fd open for writing leaks into a forked
+    /// sibling test, which would make `execve` fail with `ETXTBSY`.
     #[cfg(unix)]
     fn write_stub(path: &std::path::Path, script: &str) {
         use std::io::Write as _;
@@ -1514,18 +1197,11 @@ mod tests {
         assert_eq!(out.stdout, b"hi\n");
     }
 
-    /// A `terraform plan` that never exits is killed at
-    /// the wall-clock bound. The error names the invocation and the limit,
-    /// and artifact cleanup still runs — the partial artifact the hang
-    /// stranded is removed instead of sitting secret-dense on disk for as
-    /// long as the hang lasted.
     #[cfg(unix)]
     #[test]
     fn a_hung_terraform_plan_is_killed_cleaned_up_and_reported() {
         let dir = tempfile::tempdir().unwrap();
-        // The artifact sits directly in the tempdir, and a shared-writable
-        // artifact parent is refused (some hosts create tempdirs 775), so
-        // make this one private first.
+        // Some hosts create tempdirs 775, which the shared-writable check refuses.
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1537,9 +1213,6 @@ mod tests {
         let binary = dir.path().join("tfplan.binary");
         let opts = PlanOptions { out: Some(binary.display().to_string()), ..test_opts() };
 
-        // The stub is injected as the terraform
-        // program and the bound as a value — no PATH or timeout env
-        // mutation, so no serialisation against sibling tests is needed.
         let mut out = Vec::new();
         let result = run_plan_pipeline_code_with(
             &opts,
@@ -1567,9 +1240,6 @@ mod tests {
         );
     }
 
-    /// The `show -json` half of the wall-clock bound. The stub satisfies the
-    /// plan step, then hangs with its pipes open — the shape no byte cap can
-    /// bound, since a child that writes nothing never trips one.
     #[cfg(unix)]
     #[test]
     fn a_hung_terraform_show_is_killed_cleaned_up_and_reported() {
@@ -1587,7 +1257,6 @@ mod tests {
         let binary = dir.path().join("tfplan.binary");
         let opts = PlanOptions { out: Some(binary.display().to_string()), ..test_opts() };
 
-        // Stub program and timeout injected as values.
         let mut out = Vec::new();
         let result = run_plan_pipeline_code_with(
             &opts,
@@ -1608,8 +1277,6 @@ mod tests {
         assert!(!binary.exists(), "artifact cleanup must still remove the plan artifact");
     }
 
-    /// A payload exactly at the cap reads through unchanged: the cap is
-    /// inclusive.
     #[test]
     fn read_capped_at_cap_returns_payload_unchanged() {
         let mut reader = std::io::Cursor::new(b"12345678".to_vec());
@@ -1617,13 +1284,8 @@ mod tests {
         assert_eq!(result.expect("at-cap payload reads ok"), "12345678");
     }
 
-    /// `run_plan_pipeline_to` writes its rendered tables
-    /// to the provided sink instead of global stdout, and the pipeline
-    /// returns `ExitCode` based on `detailed_exitcode` + `changes_present`.
     #[test]
     fn run_plan_pipeline_to_writes_to_supplied_buffer() {
-        // Stage the minimal fixture as a file and feed it via opts.json_file
-        // so we don't depend on a `terraform` binary on PATH.
         let dir = tempfile::tempdir().unwrap();
         let path = stage_fixture(dir.path(), include_str!("../tests/fixtures/minimal.json"));
         let opts = opts_for_fixture(&path);
@@ -1632,8 +1294,6 @@ mod tests {
         let _code = run_plan_pipeline_to(&opts, &mut buf).expect("pipeline ok");
 
         let out = String::from_utf8(buf).expect("utf-8");
-        // Summary table (always emitted) + resource table (changes
-        // present in fixture).
         assert!(out.contains("Plan:"), "must contain summary line: {out}");
         assert!(out.contains("create"), "must contain create row: {out}");
         assert!(out.contains("delete"), "must contain delete row: {out}");
@@ -1641,9 +1301,6 @@ mod tests {
         assert!(!out.contains("aws_s3_bucket"), "no-op must be filtered: {out}");
     }
 
-    /// `--detailed-exitcode` with changes present is
-    /// the exit code CI gates branch on. A silent flip of 2 to 0 would
-    /// let a gate report "no changes" for a plan that has them.
     #[test]
     fn detailed_exitcode_yields_two_when_changes_present() {
         let dir = tempfile::tempdir().unwrap();
@@ -1655,7 +1312,6 @@ mod tests {
         assert_eq!(code, 2, "changes present under --detailed-exitcode is 2");
     }
 
-    /// The other two corners of the same exit-code contract.
     #[test]
     fn exit_code_is_zero_without_changes_or_without_detailed_exitcode() {
         let dir = tempfile::tempdir().unwrap();
@@ -1681,7 +1337,6 @@ mod tests {
         );
     }
 
-    /// `--show-outputs` renders the outputs table through the full pipeline.
     #[test]
     fn show_outputs_renders_the_outputs_table() {
         let dir = tempfile::tempdir().unwrap();
@@ -1705,7 +1360,6 @@ mod tests {
         );
     }
 
-    /// The empty-plan-JSON guard.
     #[test]
     fn empty_plan_json_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -1720,20 +1374,13 @@ mod tests {
         );
     }
 
-    /// Piped output (a `Vec<u8>` sink) produces byte-identical bytes
-    /// regardless of the host terminal width, even when the caller has *not*
-    /// requested `--no-color`. Colour and TTY detection are separate knobs, so
-    /// `run_plan_pipeline_to` defaults to `TableWidth::Fixed` for buffered sinks and
-    /// never probes `terminal_size::terminal_size()` for the Changes column.
     #[test]
     fn run_plan_pipeline_to_buffered_sink_is_terminal_width_independent() {
         let dir = tempfile::tempdir().unwrap();
         let path = stage_fixture(dir.path(), include_str!("../tests/fixtures/minimal.json"));
 
         let make_opts = || PlanOptions {
-            // Crucially: colour is *enabled* (no_color=false). Under the
-            // old conflated `is_tty=!opts.no_color`, this would trigger
-            // terminal_size probing and make the output width-dependent.
+            // Colour enabled: width must still not be probed.
             no_color: false,
             ..opts_for_fixture(&path)
         };
@@ -1748,9 +1395,6 @@ mod tests {
             "byte-identical output is required across runs for a buffered sink"
         );
 
-        // And explicitly: passing `TableWidth::Fixed` through the
-        // `_with_tty` form must match the default `_to` behaviour, so
-        // there is one canonical "buffered sink" rendering.
         let mut buf_c: Vec<u8> = Vec::new();
         let _code = run_plan_pipeline_to_with_tty(&make_opts(), &mut buf_c, TableWidth::Fixed)
             .expect("pipeline ok");
@@ -1778,11 +1422,6 @@ mod tests {
         assert!(!has_changes(&[]));
     }
 
-    /// An artifact produced before a later failure
-    /// must not outlive the run. The binary plan is the full planned
-    /// state — provider credentials, generated passwords, sensitive
-    /// outputs — and the tool deletes it on the happy path, so nobody
-    /// looks for the residue an error path leaves behind.
     #[test]
     fn artifacts_are_cleaned_up_on_the_error_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -1798,7 +1437,6 @@ mod tests {
         assert!(!artifact.exists(), "artifact must be removed on the error path");
     }
 
-    /// `--keep-plan` still wins on the error path.
     #[test]
     fn artifacts_survive_the_error_path_under_keep_plan() {
         let dir = tempfile::tempdir().unwrap();
@@ -1814,9 +1452,6 @@ mod tests {
         assert!(artifact.exists(), "--keep-plan must retain the artifact even when the run failed");
     }
 
-    /// A default run never writes the `--json-out` path, so cleanup must not
-    /// unlink whatever happens to sit there — `ops plans --json-out
-    /// ~/notes.json` must leave `~/notes.json` alone.
     #[test]
     fn pre_existing_json_out_survives_a_run_that_never_wrote_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1836,8 +1471,6 @@ mod tests {
         assert_eq!(std::fs::read(&notes).unwrap(), b"the user's own file");
     }
 
-    /// `remove_file`'s `NotFound` counts as success, so cleanup needs no
-    /// `exists()` probe and a missing artifact is silent.
     #[test]
     fn cleanup_of_a_missing_artifact_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1846,9 +1479,6 @@ mod tests {
         assert!(!missing.exists());
     }
 
-    /// The artifact directory is 0700 and the plan
-    /// JSON is 0600, so no other local account on a shared build host
-    /// can read the plan's credentials and generated secrets.
     #[cfg(unix)]
     #[test]
     fn unix_artifacts_are_created_with_owner_only_permissions() {
@@ -1879,10 +1509,6 @@ mod tests {
         harden_artifact_permissions(&artifact_dir.join("absent.binary"));
     }
 
-    /// An unwritable artifact path must name itself,
-    /// and the two directory creations must be distinguishable from each
-    /// other — "Permission denied (os error 13)" twice over is not
-    /// actionable.
     #[test]
     fn artifact_directory_errors_name_the_path_and_the_role() {
         let dir = tempfile::tempdir().unwrap();
@@ -1920,9 +1546,6 @@ mod tests {
         );
     }
 
-    /// An unexpandable `--out` errors instead of silently creating a
-    /// directory literally named `$UNSET`, and reports the same "invalid
-    /// path" wording `--json-file` uses for the identical input.
     #[test]
     fn unexpandable_paths_error_identically_for_out_and_json_file() {
         let unexpandable = "$OPS_TFPLAN_DEFINITELY_UNSET_1948/plan.binary";
@@ -1955,8 +1578,6 @@ mod tests {
         assert!(!Path::new("$OPS_TFPLAN_DEFINITELY_UNSET_1948").exists());
     }
 
-    /// Raw provider stderr never reaches the
-    /// user-facing error string.
     #[test]
     fn show_failure_error_omits_the_captured_stderr_body() {
         let stderr = b"Error: invalid provider credentials: AKIAIOSFODNN7EXAMPLE / wJalrXUtnFEMI";
@@ -1978,9 +1599,6 @@ mod tests {
         );
     }
 
-    /// Every reserved flag is rejected before
-    /// terraform is invoked, in both the `-flag=value` and bare forms,
-    /// and the error names the `ops plans` flag to use instead.
     #[test]
     fn reserved_passthrough_flags_are_rejected() {
         for (arg, expected) in [
@@ -2001,7 +1619,6 @@ mod tests {
         }
     }
 
-    /// Ordinary passthrough arguments still pass.
     #[test]
     fn ordinary_passthrough_flags_are_allowed() {
         let args = [
@@ -2014,8 +1631,6 @@ mod tests {
         reject_reserved_passthrough(&args).expect("non-reserved passthrough must be allowed");
     }
 
-    /// The rejection happens before any subprocess
-    /// runs, so it holds on a host with no `terraform` on `PATH`.
     #[test]
     fn reserved_passthrough_is_rejected_before_terraform_runs() {
         let dir = tempfile::tempdir().unwrap();
@@ -2037,8 +1652,6 @@ mod tests {
         assert!(created.is_empty(), "nothing may be recorded as created before terraform runs");
     }
 
-    /// The two exit-status interpretations share one failure constructor;
-    /// this pins the success and failure codes of each.
     #[test]
     fn plan_status_interpretation_matches_terraform_exit_codes() {
         plan_status_result(true, ChildExit::Code(0)).expect("detailed 0 is success");
@@ -2066,8 +1679,6 @@ mod tests {
         assert!(format!("{err}").contains("terminated by a signal"));
     }
 
-    /// A real child killed by a signal is classified as `Signal`, carrying
-    /// the signal number.
     #[cfg(unix)]
     #[test]
     fn child_exit_reads_the_terminating_signal() {
@@ -2080,8 +1691,6 @@ mod tests {
         assert_eq!(ChildExit::from_status(status), ChildExit::Code(1));
     }
 
-    /// Unset and empty overrides fall through to the caller's default, and
-    /// a plain positive integer is taken as given.
     #[test]
     fn parse_positive_override_accepts_unset_empty_and_positive_values() {
         let var = PLAN_JSON_MAX_BYTES_ENV;
@@ -2090,8 +1699,6 @@ mod tests {
         assert_eq!(parse_positive_override(var, Some("600".into())).unwrap(), Some(600));
     }
 
-    /// A set-but-invalid override is an error naming the variable and the
-    /// rejected value, never a silent fallback to the default.
     #[test]
     fn parse_positive_override_rejects_invalid_values_naming_variable_and_value() {
         let var = TERRAFORM_TIMEOUT_SECS_ENV;
@@ -2104,7 +1711,6 @@ mod tests {
         }
     }
 
-    /// A non-UTF-8 value is rejected too, not read as unset.
     #[cfg(unix)]
     #[test]
     fn parse_positive_override_rejects_non_utf8_value() {

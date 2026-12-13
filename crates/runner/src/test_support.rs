@@ -1,6 +1,4 @@
-//! Shared test utilities for runner-based tests.
-//!
-//! Gated behind the `test-support` feature so downstream crates can opt in.
+//! Shared test utilities for runner-based tests (`test-support` feature).
 
 use crate::command::CommandRunner;
 use crate::command::RunnerEvent;

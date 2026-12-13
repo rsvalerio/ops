@@ -1,11 +1,4 @@
 //! Public-API tests for the pre-push ref-update classifier.
-//!
-//! These exercise only the crate's public surface
-//! ([`classify_ref_updates`], [`push_refs`], [`skip_reason`],
-//! [`should_skip`]) and therefore live outside `src/` per the
-//! integration-test convention; the hook-script and config-pinning tests
-//! that need private constants stay in `#[cfg(test)]` modules in the
-//! crate.
 
 use ops_hook_common::test_helpers::EnvGuard;
 use ops_run_before_push::{
@@ -19,8 +12,6 @@ const ZERO: &str = "0000000000000000000000000000000000000000";
 const SHA256_A: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const SHA256_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-// -- classify_ref_updates --
 
 #[test]
 fn classify_runs_when_stream_is_absent() {
@@ -66,9 +57,7 @@ fn classify_reports_delete_only_for_a_sha256_deletion() {
     assert_eq!(classify_ref_updates(Some(&line)), PushRefs::DeleteOnly);
 }
 
-/// git pairs the `(delete)` local ref with an all-zero local oid. A zero
-/// oid under any other local ref is not a deletion git would send, so it
-/// must not count toward a delete-only skip.
+/// A zero local oid without `(delete)` is not a deletion git sends.
 #[test]
 fn classify_runs_for_a_zero_local_oid_without_the_delete_marker() {
     let line = format!("refs/heads/old {ZERO} refs/heads/old {SHA1_A}\n");
@@ -141,9 +130,7 @@ fn skip_reason_reads_the_forwarded_env_var() {
     }
 }
 
-/// The truncation marker short-circuits to `Run` before classification —
-/// a truncated stream is a prefix, and a prefix of a delete-heavy
-/// mirror push could otherwise read as delete-only and skip the checks.
+/// A truncated stream is a prefix that could read as delete-only.
 #[test]
 #[serial_test::serial]
 fn push_refs_runs_when_the_truncation_marker_is_set() {
@@ -167,8 +154,6 @@ fn push_refs_runs_when_the_truncation_marker_is_set() {
     let _marker = EnvGuard::set(REFS_TRUNCATED_ENV_VAR, "");
     assert_eq!(push_refs(), PushRefs::DeleteOnly, "an empty marker must not force Run");
 }
-
-// -- should_skip --
 
 #[test]
 #[serial_test::serial]

@@ -115,8 +115,6 @@ fn query_crate_loc_with_data() {
     assert_eq!(result["crates/my-cli"], 1892);
 }
 
-/// A file under a nested member counts only toward the innermost member, so
-/// the per-crate LOC and file counts sum to the project totals.
 #[test]
 fn query_crate_loc_and_file_count_attribute_nested_members_once() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -165,8 +163,6 @@ fn query_crate_loc_empty_table() {
     assert_eq!(result["crates/my-cli"], 0);
 }
 
-/// Member paths are bound parameters, so a directory name holding
-/// parentheses, `+`, `@` or non-ASCII text must be queried, not rejected.
 #[test]
 fn query_crate_loc_accepts_member_paths_with_punctuation_and_non_ascii() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -214,9 +210,6 @@ fn query_crate_deps_with_data() {
 
     let conn = db.lock().expect("lock");
     conn.execute_batch(
-        // SQLite has no `FROM (VALUES ...) AS t(cols)`; the seed view is a
-        // UNION ALL of aliased single-row SELECTs (is_optional is INTEGER
-        // 0/1, the ported boolean shape).
         "CREATE VIEW crate_dependencies AS \
          SELECT 'ops-core' AS crate_name, 'anyhow' AS dependency_name, \
                 '^1.0' AS version_req, 'normal' AS dependency_kind, 0 AS is_optional \
@@ -255,8 +248,6 @@ fn query_crate_dep_counts_with_data() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
     init_schema(&db).expect("init_schema");
 
-    // ERR-2 / TASK-1253: dep counts now key by `crate_manifest_path`, so
-    // the synthetic view also surfaces that column.
     let conn = db.lock().expect("lock");
     conn.execute_batch(
         "CREATE VIEW crate_dependencies AS \
@@ -276,10 +267,6 @@ fn query_crate_dep_counts_with_data() {
     assert_eq!(result["/ws/cli/Cargo.toml"], 1);
 }
 
-/// When two workspace members share the same
-/// `crate_name` (legal in cargo for renamed packages), keying by manifest
-/// path keeps both rows distinct rather than collapsing into a single map
-/// entry that silently mis-attributes counts.
 #[test]
 fn query_crate_dep_counts_distinguishes_duplicate_named_members() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -332,7 +319,6 @@ fn query_project_coverage_with_data() {
     let cov = query_project_coverage(&db).expect("query should work");
     assert_eq!(cov.lines_count, 300);
     assert_eq!(cov.lines_covered, 230);
-    // 230/300 * 100 = 76.67
     assert!((cov.lines_percent - 76.67).abs() < 0.01);
 }
 
@@ -469,10 +455,6 @@ fn query_project_languages_omits_tiny_percentages() {
 
 #[test]
 fn query_project_languages_returns_empty_when_all_below_threshold() {
-    // READ-5 / TASK-0362: when every language is below the 0.1% threshold
-    // the function must honour its documented "omit < 0.1%" contract and
-    // return an empty Vec. Previously a fallback returned the top entry,
-    // hiding "all tiny" behind "single dominant language".
     let db = Sqlite::open_in_memory().expect("open in-memory db");
     init_schema(&db).expect("init_schema");
 
@@ -482,10 +464,7 @@ fn query_project_languages_returns_empty_when_all_below_threshold() {
          comments BIGINT, blanks BIGINT, lines BIGINT);",
     )
     .expect("create");
-    // 5000 unique languages, each contributing 1 line → each ~0.02% < 0.1%.
     conn.execute_batch(
-        // `generate_series` is a loadable extension SQLite does not bundle;
-        // a recursive CTE produces the same 5000-row counter.
         "INSERT INTO tokei_files \
          WITH RECURSIVE gs(i) AS ( \
              SELECT 0 UNION ALL SELECT i + 1 FROM gs WHERE i < 4999 \
@@ -505,12 +484,7 @@ fn query_project_languages_returns_empty_when_all_below_threshold() {
 
 #[test]
 fn query_project_languages_returns_empty_when_total_loc_is_zero() {
-    // ERR-1 / TASK-1116: when tokei_files exists but every code value is 0,
-    // total_loc is 0 and the SQL division returns NULL via NULLIF. The row
-    // mapper used to error on row.get::<_, f64>(3)? for the NULL loc_pct,
-    // surfacing as a misleading "language stats failed" log. The fix wraps
-    // loc_pct in COALESCE(..., 0) so the >= 0.1 filter naturally drops the
-    // row and the documented empty-result signal is preserved.
+    // Zero total LOC makes loc_pct NULL via NULLIF; it must decode as 0.
     let db = Sqlite::open_in_memory().expect("open in-memory db");
     init_schema(&db).expect("init_schema");
 
@@ -558,9 +532,6 @@ fn query_crate_coverage_with_absolute_paths() {
     assert_eq!(result["crates/cli"].lines_covered, 100);
 }
 
-/// Create a `rust_loc_files` table shaped like the one the `rust-loc`
-/// ingestor loads, so the summary query runs against realistic column
-/// types. The view on top is created by each test that needs one.
 fn rust_loc_files_fixture(db: &Sqlite) {
     let conn = db.lock().expect("lock");
     conn.execute_batch(
@@ -583,10 +554,6 @@ fn query_rust_loc_summary_no_view() {
     assert!(stats.is_empty(), "missing view must read as no data: {stats:?}");
 }
 
-/// The aggregate columns come back as `SQLite` `SUM(BIGINT)` (a 128-bit
-/// HUGEINT), so this pins that they still decode into the `i64` fields of
-/// [`RustLocStat`] — a silent type mismatch here would surface as an
-/// unreadable "invalid column type" at the about page instead.
 #[test]
 fn query_rust_loc_summary_aggregates_per_region() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -622,9 +589,7 @@ fn query_rust_loc_summary_aggregates_per_region() {
     assert_eq!(example.code, 30);
 }
 
-/// A `rust_loc_files` table with no rows produces an empty summary rather
-/// than a row of zeros, so the renderer's "no data" branch is reachable
-/// even after a successful ingest of an empty workspace.
+/// An empty table yields no rows, not a row of zeros.
 #[test]
 fn query_rust_loc_summary_empty_table_yields_no_rows() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -646,10 +611,6 @@ fn query_rust_loc_summary_empty_table_yields_no_rows() {
     assert!(stats.is_empty(), "no source rows means no regions: {stats:?}");
 }
 
-/// The distinct-file count must not double-count a file that carries both
-/// production code and a `#[cfg(test)]` block — the fixture's `src/lib.rs`
-/// contributes a `main` row and a `test` row, so summing the summary
-/// view's per-region `files` column would report 4 files for 3.
 #[test]
 fn query_rust_loc_file_count_counts_each_file_once() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -669,8 +630,6 @@ fn query_rust_loc_file_count_no_table() {
     assert_eq!(files, 0);
 }
 
-/// `query_rust_loc_files` returns one row per (file, region),
-/// ordered, with `files` fixed at 1 so a caller's sum is a file count.
 #[test]
 fn query_rust_loc_files_returns_every_row() {
     let db = Sqlite::open_in_memory().expect("open in-memory db");

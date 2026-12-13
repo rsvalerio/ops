@@ -1,16 +1,13 @@
 //! `query_metadata_raw` payload-cap and singleton invariant tests.
 //!
-//! `metadata_raw` is a one-row `(json TEXT NOT NULL)` blob table. The
-//! fixtures below seed it directly, bypassing the ingestor,
-//! so the reader-side invariants (singleton, cap) are pinned independently of
-//! the ingest path.
+//! Fixtures seed `metadata_raw` directly, pinning the reader-side invariants
+//! independently of the ingest path.
 
 use crate::{
     query_metadata_raw, query_metadata_raw_with_cap, METADATA_MAX_BYTES_DEFAULT,
     METADATA_MAX_BYTES_ENV,
 };
 
-/// Seed `metadata_raw` with verbatim JSON blob rows.
 fn seed_raw(db: &ops_sqlite::Sqlite, rows: &[&str]) {
     let conn = db.lock().expect("lock");
     conn.execute_batch("CREATE TABLE metadata_raw (json TEXT NOT NULL)").expect("create");
@@ -20,11 +17,6 @@ fn seed_raw(db: &ops_sqlite::Sqlite, rows: &[&str]) {
     drop(conn);
 }
 
-/// `metadata_raw` is a singleton invariant. If a
-/// future ingest path (re-collect without truncate, schema-version row)
-/// inserts more than one row, `query_metadata_raw` must surface a
-/// clear error rather than silently picking an arbitrary row via
-/// `LIMIT 1`.
 #[test]
 fn query_metadata_raw_errors_on_multiple_rows() {
     let db = ops_sqlite::Sqlite::open_in_memory().expect("open in-memory");
@@ -34,8 +26,6 @@ fn query_metadata_raw_errors_on_multiple_rows() {
     assert!(msg.contains("exactly one row") || msg.contains("found 2"), "got: {msg}");
 }
 
-/// Companion to the multi-row test — single-row
-/// `metadata_raw` flows through unchanged.
 #[test]
 fn query_metadata_raw_succeeds_on_single_row() {
     let db = ops_sqlite::Sqlite::open_in_memory().expect("open in-memory");
@@ -44,10 +34,7 @@ fn query_metadata_raw_succeeds_on_single_row() {
     assert_eq!(v["workspace_root"], "/a");
 }
 
-/// Oversized payloads must fail fast with a
-/// clear error rather than risking an OOM in `ops about`. The cap
-/// is configurable via `OPS_METADATA_MAX_BYTES`; this test drives
-/// the cap directly to avoid mutating process-global env.
+/// Drives the cap directly to avoid mutating process-global env.
 #[test]
 fn query_metadata_raw_errors_when_payload_exceeds_cap() {
     let db = ops_sqlite::Sqlite::open_in_memory().expect("open in-memory");
@@ -61,17 +48,8 @@ fn query_metadata_raw_errors_when_payload_exceeds_cap() {
     assert!(msg.contains(METADATA_MAX_BYTES_ENV), "got: {msg}");
 }
 
-/// The cap must fire **inside the SQL**, before the payload is materialised
-/// into a Rust `String`. The mechanism — and the property that
-/// distinguishes this implementation from a materialise-then-check shape —
-/// is `CAP_GUARD_SQL`'s `CASE`: an over-cap row crosses the FFI boundary
-/// with `payload = NULL`, so the oversized text never becomes a Rust
-/// allocation.
-///
-/// This test asserts the guard's observable behaviour with a small fixture:
-/// over cap → `payload` is NULL and `bytes` is the exact payload length;
-/// under cap → the payload arrives intact. A small fixture is enough: the
-/// NULL shape does not depend on the payload's size, only on the CASE branch.
+/// An over-cap row must cross FFI with `payload = NULL`, so the oversized text
+/// never becomes a Rust allocation.
 #[test]
 fn cap_guard_sql_nulls_the_payload_over_cap_before_it_crosses_ffi() {
     let db = ops_sqlite::Sqlite::open_in_memory().expect("open in-memory");
@@ -90,9 +68,7 @@ fn cap_guard_sql_nulls_the_payload_over_cap_before_it_crosses_ffi() {
     };
     drop(conn);
 
-    // Over-cap row: the payload must be NULL — a materialise-then-check
-    // implementation cannot produce this shape, and the error it renders is
-    // byte-identical (see doc comment).
+    // A materialise-then-check implementation cannot produce this shape.
     let over_row = rows.iter().find(|(len, _)| *len > 40).expect("over-cap row present");
     assert!(
         over_row.1.is_none(),
@@ -106,7 +82,6 @@ fn cap_guard_sql_nulls_the_payload_over_cap_before_it_crosses_ffi() {
         "bytes must be the payload's exact byte length"
     );
 
-    // Under-cap row: the payload arrives intact (the CASE's ELSE branch).
     let under_row = rows.iter().find(|(len, _)| *len <= 40).expect("under-cap row present");
     let text = under_row.1.as_deref().expect("under-cap payload must not be nulled");
     assert!(
@@ -115,7 +90,6 @@ fn cap_guard_sql_nulls_the_payload_over_cap_before_it_crosses_ffi() {
     );
 }
 
-/// Payloads at or under the cap parse normally.
 #[test]
 fn query_metadata_raw_succeeds_when_payload_within_cap() {
     let db = ops_sqlite::Sqlite::open_in_memory().expect("open in-memory");
@@ -125,11 +99,7 @@ fn query_metadata_raw_succeeds_when_payload_within_cap() {
     assert_eq!(v["workspace_root"], "/workspace");
 }
 
-/// `OPS_METADATA_MAX_BYTES` validation and clamping.
-/// Driven through the injectable [`crate::resolve_metadata_max_bytes`] seam
-/// rather than by mutating process-global env, which the `OnceLock` snapshot
-/// in `metadata_max_bytes` makes untestable anyway (one initialisation per
-/// process).
+/// `OPS_METADATA_MAX_BYTES` validation and clamping, via the injectable resolver.
 mod max_bytes_env {
     use crate::{
         resolve_metadata_max_bytes, METADATA_MAX_BYTES_CEILING, METADATA_MAX_BYTES_DEFAULT,
@@ -137,8 +107,6 @@ mod max_bytes_env {
     };
     use ops_core::test_utils::capture_tracing;
 
-    /// Resolve `raw` while capturing WARN-level output, so each rejected
-    /// value can be checked for its diagnostic.
     fn resolve_capturing_warns(raw: Option<&str>) -> (u64, String) {
         let (logs, resolved) =
             capture_tracing(tracing::Level::WARN, || resolve_metadata_max_bytes(raw));
@@ -202,10 +170,5 @@ mod max_bytes_env {
     }
 }
 
-// The `OnceLock` memoisation in `metadata_max_bytes` has no test on purpose:
-// a deterministic parse of a process-global env var returns the same value
-// with or without the cache, so asserting that two calls agree is a
-// tautology, and the snapshot property is unobservable without mutating
-// process-global env. Everything worth asserting about the cap lives in
-// `max_bytes_env` above, which drives the same resolver through an
-// injectable seam.
+// The `OnceLock` memoisation is untested on purpose: it is unobservable
+// without mutating process-global env.

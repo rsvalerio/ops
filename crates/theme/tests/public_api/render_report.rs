@@ -1,17 +1,13 @@
 //! Report rendering: the `render_slot` seam shared with the runner step line,
-//! `render_report`, and the `render_summary_text` split. These pin the
-//! "command output" path (`ops deps`) onto the same theme machinery the runner
-//! commands use.
+//! `render_report`, and the `render_summary_text` split.
 
 use super::*;
 use ops_core::config::theme_types::LayoutKind;
 use ops_core::report::{Report, ReportRow, ReportStatus};
 use ops_theme::SlotLine;
 
-/// The dotted separator width is a function of the trailing slot's *display
-/// width* only — not its contents. Two trailings of equal width must produce
-/// byte-identical lines, and a wider trailing must eat into the dots. This is
-/// what lets a report result string ("None") reuse the runner's duration slot.
+/// Separator width depends only on the trailing slot's display width, which lets a
+/// report result string reuse the runner's duration slot.
 #[test]
 fn render_slot_separator_depends_only_on_trailing_width() {
     let theme = ConfigurableTheme::new(ThemeConfig::compact());
@@ -28,8 +24,6 @@ fn render_slot_separator_depends_only_on_trailing_width() {
         )
     };
 
-    // Equal-width trailings → identical separator (only the trailing text
-    // itself differs).
     assert_eq!(slot("None").matches('.').count(), slot("abcd").matches('.').count());
     assert_eq!(
         slot("None").replace("None", "abcd"),
@@ -37,7 +31,6 @@ fn render_slot_separator_depends_only_on_trailing_width() {
         "lines must be identical apart from the trailing text"
     );
 
-    // A wider trailing consumes separator dots.
     let narrow_dots = slot("None").matches('.').count();
     let wide_dots = slot("1 error, 1 warning").matches('.').count();
     assert!(
@@ -46,9 +39,7 @@ fn render_slot_separator_depends_only_on_trailing_width() {
     );
 }
 
-/// `render_report` emits: blank, title, blank, one slot line per row (with the
-/// row's result in the trailing slot), each row's details verbatim, then the
-/// footer. Detail lines are passed through untouched (no dotted separator).
+/// Detail lines pass through verbatim, without a dotted separator.
 #[test]
 fn render_report_emits_title_rows_details_and_footer() {
     let theme = ConfigurableTheme::new(ThemeConfig::compact());
@@ -66,15 +57,11 @@ fn render_report_emits_title_rows_details_and_footer() {
     assert!(lines[1].contains("Health Report"));
     assert_eq!(lines[2], "");
 
-    // Ok row: icon + label + result in the slot.
     assert!(joined.contains("\u{2713}"));
     assert!(joined.contains("Clean Section"));
     assert!(joined.contains("None"));
 
-    // Warning row + verbatim detail line. CL-3: the detail text itself is
-    // verbatim (no dotted separator, no reflow), but it carries the same left
-    // margin as the title and the rows — otherwise it hangs a column left of
-    // the row it belongs to.
+    // The detail shares the rows' left margin, or it hangs a column left of its row.
     assert!(joined.contains("\u{26a0}"));
     assert!(joined.contains("1 warning"));
     let expected_detail = format!("{}      note line", theme.left_pad_str());
@@ -83,13 +70,10 @@ fn render_report_emits_title_rows_details_and_footer() {
         "detail line must be emitted verbatim behind the theme's left pad: {lines:?}"
     );
 
-    // Footer: 2 checks, 1 warning.
     assert!(joined.contains("Done 2 checks \u{b7} 1 warning"));
 }
 
-/// Report icons and colors are theme-defined: overriding the `[report]` block
-/// changes the glyph in the output. This is the headline behavior — a custom
-/// theme restyles `ops deps` the same way it restyles `ops verify`.
+/// Overriding the `[report]` block changes the glyph in the output.
 #[test]
 fn report_icons_come_from_theme_block() {
     let mut cfg = ThemeConfig::compact();
@@ -104,9 +88,6 @@ fn report_icons_come_from_theme_block() {
     assert!(!joined.contains("\u{2713}"), "default glyph must be replaced");
 }
 
-/// A boxed theme draws a full frame around the report: top border with the
-/// title, every content line wrapped to the same width with `│ … │`, and a
-/// bottom border carrying the footer. Mirrors the runner's boxed layout.
 #[test]
 fn boxed_theme_frames_the_report() {
     let theme = ConfigurableTheme::new(ThemeConfig {
@@ -137,8 +118,6 @@ fn boxed_theme_frames_the_report() {
     assert!(bottom.ends_with('╯'), "bottom corner end: {bottom}");
     assert!(bottom.contains("Done 2 checks \u{b7} 1 warning"));
 
-    // Every framed line spans exactly `cols` columns and ends in the right bar,
-    // so the frame's right edge is straight.
     for line in body {
         let plain = strip_ansi(line);
         assert_eq!(
@@ -160,9 +139,6 @@ fn boxed_theme_frames_the_report() {
     }
 }
 
-/// `render_summary_text` must reproduce the chrome of
-/// `render_summary` for the "Done in …" body — the split that lets reports
-/// reuse the runner's footer styling cannot drift.
 #[test]
 fn render_summary_text_matches_render_summary_done_case() {
     for theme in [
@@ -175,11 +151,8 @@ fn render_summary_text_matches_render_summary_done_case() {
     }
 }
 
-/// A report row label that already carries an SGR
-/// sequence must not change the geometry: the label prefix and the
-/// assembled line must be measured with the same ANSI-aware
-/// `visible_width`, or the two halves of the same line disagree by the
-/// escape's byte length and the frame bends.
+/// An SGR in a row label must not bend the frame: prefix and line are both measured
+/// with ANSI-aware `visible_width`.
 #[test]
 fn boxed_report_row_with_sgr_label_matches_border_width() {
     use ops_theme::style::visible_width;
@@ -205,17 +178,12 @@ fn boxed_report_row_with_sgr_label_matches_border_width() {
             "an SGR-carrying label must not change the geometry: {p:?} vs {s:?}"
         );
     }
-    // And the framed lines are still exactly the border width.
     for line in styled_lines.iter().skip(1) {
         assert_eq!(visible_width(line), usize::from(cols), "{line:?}");
     }
 }
 
-/// The report title and each row's label and
-/// result are producer-supplied text on the same footing as the detail lines,
-/// so a captured tool output carrying ESC or a control byte must not reach the
-/// terminal raw. Sanitisation happens *before* `render_slot` measures and
-/// truncates, so the layout math sees the same string that is emitted.
+/// Sanitisation runs before `render_slot` measures, so layout sees the emitted string.
 #[test]
 fn report_title_label_and_result_are_sanitised() {
     for layout in [LayoutKind::Flat, LayoutKind::Boxed] {
@@ -229,11 +197,8 @@ fn report_title_label_and_result_are_sanitised() {
 
         let lines = theme.render_report(&report, 200);
         let joined = lines.join("\n");
-        // Assert the exact raw payloads are gone rather than that no ESC
-        // appears anywhere: sanitising renders the title escape as the
-        // literal text `\x1b[2J`, so an "any ESC" check collapses to "the
-        // theme emitted no SGR of its own" and would fail whenever this
-        // process renders with colour on — a reason unrelated to sanitising.
+        // Check the exact payloads are gone, not "no ESC": sanitising leaves `\x1b[2J` as text
+        // and colour-on rendering emits SGR of its own.
         assert!(
             !joined.contains("\u{1b}[2J"),
             "raw ESC from the title must not survive: {joined:?}"

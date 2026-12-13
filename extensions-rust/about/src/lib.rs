@@ -1,22 +1,7 @@
 //! Rust stack implementation for the about system.
 //!
-//! Provides Rust-specific data providers (identity, units, coverage,
-//! dependencies). All about subpages (units, coverage, dependencies, code)
-//! are rendered by the generic `ops_about` crate — this crate only supplies
-//! data.
-//!
-//! Split into submodules by responsibility:
-//! - `identity`: `project_identity` data provider
-//! - `units`: `project_units` data provider (workspace members)
-//! - `coverage_provider`: `project_coverage` data provider
-//! - `deps_provider`: `project_dependencies` data provider
-//! - `manifest`: loading the workspace `Cargo.toml` into a `LoadedManifest`
-//! - `manifest_cache`: the bounded, freshness-checked cache behind that loader
-//! - `members`: `[workspace].members` glob resolution and path safety
-//! - `workspace_root_cache`: the per-cwd memo of the resolved workspace root
-//!
-//! Shared rendering for about subpages (units, coverage, dependencies, code)
-//! lives in the generic `ops_about` crate.
+//! Supplies Rust-specific data providers (identity, units, coverage,
+//! dependencies); the generic `ops_about` crate renders the pages.
 
 #![cfg_attr(
     test,
@@ -28,12 +13,8 @@
     )
 )]
 
-// The modules below are `pub(crate)`, so the `pub`
-// items inside them (e.g. `units::resolve_crate_display_name`,
-// `members::expand_member_glob`) are crate-internal already and reach no
-// external caller. Re-spelling them `pub(crate)` is what
-// `clippy::redundant_pub_crate` denies workspace-wide; the crate's
-// exported surface is the re-export block below plus `AboutRustExtension`.
+// Modules are `pub(crate)`, so their `pub` items are already crate-internal;
+// `clippy::redundant_pub_crate` denies re-spelling them `pub(crate)`.
 pub(crate) mod coverage_provider;
 pub(crate) mod deps_provider;
 pub(crate) mod identity;
@@ -43,44 +24,28 @@ pub(crate) mod members;
 pub(crate) mod units;
 pub(crate) mod workspace_root_cache;
 
-/// Extension identifier used to register this crate in the engine's
-/// extension registry.
+/// Extension identifier in the engine's extension registry.
 pub const NAME: &str = "about-rust";
 /// One-line description shown by `ops about` for this extension.
 pub const DESCRIPTION: &str = "Rust project identity and about pages";
-/// CLI-facing short name (`about-rs`) used in commands and user-facing
-/// output.
+/// CLI-facing short name.
 pub const SHORTNAME: &str = "about-rs";
-/// Registry key of the `project_identity` data provider this crate
-/// registers — the provider the generic `ops about` identity page reads.
+/// Registry key of the `project_identity` data provider.
 pub const DATA_PROVIDER_NAME: &str = "project_identity";
 
-/// Re-exported for sibling Rust-stack extension crates: the resolved
-/// `[workspace].members` view (glob-expanded, excluded, sorted, deduped)
-/// shared by the about providers. See [`resolved_workspace_members`].
+/// The resolved `[workspace].members` view shared by the about providers.
 pub use members::resolved_workspace_members;
 
-/// Re-exported for sibling Rust-stack extension crates: the one spelling
-/// [`resolved_workspace_members`] emits for a member naming the workspace
-/// root. See [`ROOT_MEMBER`].
+/// The spelling [`resolved_workspace_members`] emits for the workspace root.
 pub use members::ROOT_MEMBER;
 
-/// Re-exported for sibling Rust-stack extension crates: the shared
-/// crate-manifest reader and the member-path guard that protects it, so no
-/// sibling maintains a second copy of the read/parse/log policy or of the
-/// absolute-and-`..` rejection. See
-/// [`read_crate_metadata`] and [`member_path_is_workspace_safe`].
+/// Guard rejecting absolute and `..` member paths.
 pub use members::member_path_is_workspace_safe;
-/// Re-exported for sibling Rust-stack extension crates: the shared
-/// reject-and-warn wrapper around [`member_path_is_workspace_safe`],
-/// so every surface that drops an unsafe member emits the same breadcrumb
-/// shape (`site` field, Debug-formatted member) instead of its own warn.
+/// Reject-and-warn wrapper, so every surface logs the same breadcrumb shape.
 pub use members::member_path_is_workspace_safe_or_warn;
 pub use units::{read_crate_metadata, CrateMetadata};
 
-/// Datasource extension supplying the Rust stack's about providers
-/// (identity, units, coverage, dependencies) to the generic
-/// `ops_about` renderers.
+/// Datasource extension supplying the Rust stack's about providers.
 pub struct AboutRustExtension;
 
 ops_extension::impl_extension! {

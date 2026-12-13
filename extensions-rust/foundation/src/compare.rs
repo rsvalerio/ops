@@ -1,10 +1,5 @@
-//! Semantic comparison of a repo's TOML against a foundation template.
-//!
-//! The template is a baseline, not a copy: every key it sets must be present
-//! with the same value, and keys the repo adds are its own business. Comments
-//! and formatting never count. Arrays compare as sets, so reordering a list is
-//! not drift but adding to or removing from it is — a widened license allow
-//! list is exactly the divergence the check exists to surface.
+//! Semantic comparison of a repo's TOML against a foundation template: keys
+//! the repo adds are its own, and arrays compare as sets.
 
 use toml::Value;
 
@@ -13,11 +8,9 @@ use toml::Value;
 pub enum Rule {
     /// Scalars must be equal and arrays must hold the same items.
     Exact,
-    /// Lint tables: a leaf is a lint spec (`"warn"` or `{ level = "warn", .. }`)
-    /// and passes when the repo sets it at least as strictly.
+    /// Lint tables: passes when the repo sets the lint at least as strictly.
     LintLevel,
-    /// Scalars must be equal and arrays must hold at least the template's
-    /// items: the release targets and installers a repo adds are its own.
+    /// Arrays must hold at least the template's items; a repo may add more.
     Includes,
 }
 
@@ -37,8 +30,7 @@ impl Drift {
     }
 }
 
-/// Compare `actual` against the baseline `expected`, appending every
-/// divergence under `location` to `out`.
+/// Append every divergence of `actual` from the baseline `expected` to `out`.
 pub fn compare(
     expected: &Value,
     actual: Option<&Value>,
@@ -47,9 +39,8 @@ pub fn compare(
     out: &mut Vec<Drift>,
 ) {
     let Some(actual) = actual else {
-        // An `allow` baseline is the weakest level there is: a repo that
-        // leaves the lint out (so its group's level applies) is at least as
-        // strict.
+        // An `allow` baseline is the weakest level, so a repo leaving the lint out
+        // is at least as strict.
         if rule == Rule::LintLevel && lint_level(expected) == Some(Level::Allow) {
             return;
         }
@@ -128,7 +119,6 @@ impl Level {
     }
 }
 
-/// The level of a Cargo lint spec: `"warn"` or `{ level = "warn", priority = -1 }`.
 fn lint_level(spec: &Value) -> Option<Level> {
     let name = match spec {
         Value::String(s) => s.as_str(),
@@ -153,10 +143,8 @@ fn join(location: &str, key: &str) -> String {
     }
 }
 
-/// One key-path segment, double-quoted when it holds a `.`, `"` or `\\` so
-/// none of them can be read as a segment boundary. Inside the quotes, `"` and
-/// `\\` are backslash-escaped, so a name's own quote cannot end the segment
-/// early (see [`key_segments`]).
+/// One key-path segment, double-quoted with `"` and `\` escaped when it
+/// holds a `.`, `"` or `\`, so none reads as a segment boundary.
 pub fn key_segment(key: &str) -> std::borrow::Cow<'_, str> {
     if !key.contains(['.', '"', '\\']) {
         return std::borrow::Cow::Borrowed(key);
@@ -173,10 +161,8 @@ pub fn key_segment(key: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(quoted)
 }
 
-/// Split a dotted key path into its segments, treating dots inside a
-/// double-quoted segment as part of the name. Inside quotes a backslash
-/// escapes the next character, so an escaped `"` does not close the quote.
-/// Segments are returned in their written (quoted, escaped) form.
+/// Split a dotted key path into its written segments; dots and escaped `"`
+/// inside a quoted segment are part of the name.
 pub fn key_segments(path: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut rest = path;
@@ -205,8 +191,7 @@ pub fn key_segments(path: &str) -> Vec<&str> {
     }
 }
 
-/// Inline TOML rendering for messages. `Value`'s `Display` renders inline, so
-/// a table prints as `{ level = "warn" }` rather than a multi-line document.
+/// Inline TOML for messages: a table prints as `{ level = "warn" }`.
 fn render(value: &Value) -> String {
     value.to_string()
 }

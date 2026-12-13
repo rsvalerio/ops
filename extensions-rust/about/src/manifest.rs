@@ -17,50 +17,23 @@ use crate::manifest_cache;
 use crate::members::resolved_workspace_members;
 use crate::workspace_root_cache;
 
-/// Pairs the cached parsed manifest with its resolved
-/// `[workspace].members` list.
+/// A parsed manifest paired with its resolved `[workspace].members`.
 ///
-/// The resolved list lives in a sibling field, so `workspace.members` on the
-/// cached `CargoToml` stays the literal glob spec (`["crates/*"]`) exactly as
-/// the manifest wrote it, while the resolved members survive across calls
-/// without re-walking the filesystem.
-///
-/// This is an aggregate, not a smart pointer, so it does **not**
-/// implement `Deref<Target = CargoToml>`: the expanded list and the raw spec
-/// must not be reachable from the same receiver, where picking the wrong one
-/// is a silent wrong answer rather than a compile error. Consumers go through
-/// the named accessors below; the unexpanded spec is reachable only via
-/// `unexpanded_workspace_members_spec`, whose name says what it hands back.
-///
-/// C-DEBUG: derives `Debug` so a provider can `tracing::debug!(?manifest)` and
-/// so `Result<LoadedManifest, _>` works with the `expect_err` family in tests.
+/// Not `Deref<Target = CargoToml>`: the cached `workspace.members` stays the
+/// literal glob spec, and the expanded list must not share a receiver with it.
 #[derive(Clone, Debug)]
 pub struct LoadedManifest {
     manifest: Arc<CargoToml>,
-    /// The resolved workspace root the manifest was loaded
-    /// from. `ctx.working_directory` is the live process cwd, which may sit
-    /// anywhere below this; every member join must use this root.
+    /// Resolved workspace root; member joins use this, never the cwd.
     workspace_root: Arc<PathBuf>,
     resolved_members: Arc<Vec<String>>,
-    /// Lazy map from workspace member (as listed in
-    /// `resolved_members`) to its canonical `Cargo.toml` path. Computed
-    /// once per `LoadedManifest` instance — itself cached per workspace
-    /// — so `RustUnitsProvider::provide` pays the N `std::fs::canonicalize`
-    /// syscalls once rather than on every invocation. Held behind
-    /// `Arc<OnceLock<_>>` because `LoadedManifest` is cloned freely
-    /// across providers and the canonicalize work must happen once even
-    /// when both `units` and a sibling consumer hit the same cache
-    /// entry.
+    /// Member → canonical `Cargo.toml`, computed once and shared across clones.
     canonical_member_manifests: Arc<OnceLock<HashMap<String, PathBuf>>>,
 }
 
 impl LoadedManifest {
     fn new(manifest: CargoToml, workspace_root: Arc<PathBuf>) -> Self {
-        // Resolve workspace members into a sibling field
-        // instead of mutating `manifest.workspace.members` in place:
-        // overwriting the spec with the expanded list on the cached Arc would
-        // hide the original glob spec from any future consumer (linter, doc
-        // generator) and silently no-op any re-expansion attempt.
+        // A sibling field keeps the cached glob spec intact for other consumers.
         let resolved_members =
             Arc::new(resolved_workspace_members(&manifest, workspace_root.as_path()));
         Self {
@@ -71,12 +44,8 @@ impl LoadedManifest {
         }
     }
 
-    /// The resolved workspace root this manifest was loaded from.
-    ///
-    /// Providers must join member paths onto *this*, never
-    /// onto `ctx.working_directory` — running `ops about` from a member crate
-    /// otherwise resolves every member against the wrong directory and reports
-    /// a plausible-looking empty project.
+    /// The resolved workspace root. Join member paths onto this, never onto
+    /// `ctx.working_directory`, or a run from a member crate finds no members.
     pub(crate) fn workspace_root(&self) -> &Path {
         self.workspace_root.as_path()
     }
@@ -96,41 +65,20 @@ impl LoadedManifest {
         self.manifest.workspace.is_some()
     }
 
-    /// The **unexpanded** `[workspace].members` spec exactly as written in the
-    /// manifest — e.g. `["crates/*"]`.
-    ///
-    /// Every production consumer wants
-    /// [`Self::resolved_members`] instead, and none currently needs the literal
-    /// spec — so the accessor is test-gated rather than left standing as an
-    /// unused public affordance. Its name is the point: the spelling at a call
-    /// site cannot be mistaken for the expanded list.
+    /// The literal `[workspace].members` spec, e.g. `["crates/*"]`.
     #[cfg(test)]
     pub(crate) fn unexpanded_workspace_members_spec(&self) -> &[String] {
         self.manifest.workspace.as_ref().map_or(&[][..], |w| w.members.as_slice())
     }
 
-    /// Resolved workspace members (post glob expansion, deduped, sorted).
-    /// Returns an empty slice when the manifest has no `[workspace]` table.
-    ///
-    /// # Ordering invariant
-    ///
-    /// This slice is produced by
-    /// [`resolved_workspace_members`], which sorts and dedups the result
-    /// before returning. Consumers (about, identity,
-    /// units, coverage providers) MUST consume this view directly and MUST
-    /// NOT re-sort it — re-sorting allocates a fresh `Vec<&str>` on every
-    /// call and adds no semantic value.
+    /// Resolved workspace members, deduped and sorted; empty without `[workspace]`.
+    /// Consumers must not re-sort.
     pub(crate) fn resolved_members(&self) -> &[String] {
         self.resolved_members.as_slice()
     }
 
-    /// Build (or return the cached) member → canonical
-    /// `Cargo.toml` path map. Each member is resolved against the workspace
-    /// root and then canonicalised; a failed canonicalize falls back to the
-    /// unresolved path so the lookup still has a chance on platforms / paths
-    /// where canonicalize errors are normal (broken symlinks). The map is
-    /// keyed by member string so per-call lookups can use a `&str` borrow
-    /// without allocation.
+    /// Member → canonical `Cargo.toml` path, built once. A failed canonicalize
+    /// falls back to the joined path (e.g. broken symlinks).
     pub(crate) fn canonical_member_manifests(&self) -> &HashMap<String, PathBuf> {
         self.canonical_member_manifests.get_or_init(|| {
             self.resolved_members()
@@ -144,19 +92,14 @@ impl LoadedManifest {
         })
     }
 
-    /// Whether two handles point at the same parsed `Arc<CargoToml>`
-    /// allocation — the observable signal that a load was served from the
-    /// typed-manifest cache rather than reparsed. Test-facing;
-    /// `Arc::ptr_eq` on a private field is not reachable from sibling modules.
+    /// Whether both handles share one parsed manifest, i.e. a cache hit.
     #[cfg(test)]
     pub(crate) fn shares_manifest_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.manifest, &other.manifest)
     }
 }
 
-/// Log a `load_workspace_manifest` failure differentiating "no manifest /
-/// not a Rust project" (silent debug) from a real read/parse error (warn),
-/// mirroring `read_crate_metadata`.
+/// Log a load failure: debug for a missing manifest, warn for a real error.
 pub fn log_manifest_load_failure(err: &DataProviderError) {
     if is_manifest_missing(err) {
         tracing::debug!(
@@ -172,11 +115,8 @@ pub fn log_manifest_load_failure(err: &DataProviderError) {
 }
 
 fn is_manifest_missing(err: &(dyn std::error::Error + 'static)) -> bool {
-    // Prefer the typed `FindWorkspaceRootError::NotFound`
-    // marker so wrapping context layers added by future callers don't silently
-    // mask the "missing manifest" signal. The `io::ErrorKind::NotFound`
-    // chain-walk below is the fallback for IO errors raised outside the
-    // workspace-root walk (e.g. direct `read_to_string` failures).
+    // The typed marker survives added context layers; the io `NotFound` check
+    // covers IO errors raised outside the root walk.
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = current {
         if let Some(typed) = e.downcast_ref::<FindWorkspaceRootError>() {
@@ -190,27 +130,16 @@ fn is_manifest_missing(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Load and parse `Cargo.toml` for the current context, then resolve any
-/// `[workspace].members` globs into a sibling field on [`LoadedManifest`].
-/// Reuses any value already cached at the `cargo_toml` key; otherwise reads
-/// via [`CargoTomlProvider`]. Centralises the parse + glob-resolve step that
-/// identity / units / coverage providers all need.
-///
-/// The body is orchestration only — resolve the root, probe
-/// the cache, load, insert. The cache probe and insert each own their lock
-/// scope in [`crate::manifest_cache`], so the "never hold the lock
-/// across IO or parsing" contract is checkable without reading this function.
+/// Load `Cargo.toml` for the current context and resolve its member globs,
+/// reusing the typed-manifest cache. The cache owns its lock scopes, so no
+/// lock is held across IO or parsing.
 ///
 /// # Errors
 ///
-/// [`DataProviderError`] when the workspace root cannot be resolved (no
-/// `Cargo.toml` in the ancestor chain, or a symlink-planting rejection) or the
+/// [`DataProviderError`] when the workspace root cannot be resolved or the
 /// manifest cannot be read or parsed.
 pub fn load_workspace_manifest(ctx: &mut Context) -> Result<LoadedManifest, DataProviderError> {
-    // Resolve the workspace root ONCE and thread it through
-    // freshness, cache key, glob expansion and every downstream member join.
-    // `ctx.working_directory` is the live process cwd and may sit below the
-    // root; the ancestor walk here is the proof the code already knows that.
+    // Resolve the root once; the cache key and every member join use it.
     let root = resolve_workspace_root(ctx)?;
     let freshness = manifest_cache::cargo_toml_freshness(&root);
 
@@ -225,23 +154,9 @@ pub fn load_workspace_manifest(ctx: &mut Context) -> Result<LoadedManifest, Data
     Ok(loaded)
 }
 
-/// Route through the strict workspace-root finder so a
-/// hostile `Cargo.toml` planted at the symlink target of an ancestor is
-/// rejected before it can redirect the about/units/coverage stack. The lenient
-/// `find_workspace_root` walk reaches each ancestor via `Path::parent` on the
-/// lexical canonical-start path and never re-canonicalises at each step; the
-/// strict variant adds a per-candidate canonicalize so a redirected ancestor
-/// surfaces a tracing breadcrumb instead of becoming the discovered root.
-///
-/// The returned path is canonical, which is also what makes it a stable cache
-/// key: two cwds inside one workspace resolve to the same root.
-///
-/// The walk is memoized per cwd in [`crate::workspace_root_cache`]: the
-/// resolved root cannot change between providers within one run, so one
-/// walk serves them all. `ctx.refresh` bypasses the memo and replaces the
-/// entry, which is the only in-process event that can legitimately move a
-/// cwd's root. Failures are never memoized: a missing `Cargo.toml` must
-/// stay re-checkable.
+/// Resolve the canonical workspace root via the strict finder, which rejects a
+/// `Cargo.toml` planted at a symlinked ancestor's target. Memoized per cwd;
+/// `ctx.refresh` re-resolves, and failures are never memoized.
 fn resolve_workspace_root(ctx: &Context) -> Result<Arc<PathBuf>, DataProviderError> {
     let cwd = ctx.working_directory();
     if !ctx.is_refreshing() {
@@ -262,24 +177,15 @@ fn resolve_workspace_root(ctx: &Context) -> Result<Arc<PathBuf>, DataProviderErr
     Ok(root)
 }
 
-/// The cache-miss path goes through
-/// `CargoTomlProvider::provide_typed` so the typed `CargoToml` arrives here
-/// directly, with no `serde_json::Value` round-trip. The `ctx.cached` fast
-/// path serves cross-extension consumers that may have populated the JSON
-/// cache via `Context::get_or_provide`; that arm pays one
-/// `serde_json::from_value`, the dominant typed cache miss does not.
+/// The `ctx.cached` arm serves consumers that filled the JSON cache; the
+/// typed miss path skips the `serde_json::Value` round-trip.
 fn parse_manifest(ctx: &mut Context, root: &Path) -> Result<CargoToml, DataProviderError> {
     if let Some(cached) = ctx.cached(ops_cargo_toml::DATA_PROVIDER_NAME) {
-        // Deserialize against a borrowed `&serde_json::Value` rather than
-        // deep-cloning the cached tree:
-        // `serde::Deserialize::deserialize` takes the value by reference via
-        // its `IntoDeserializer` impl, so the cached Arc stays shared and
-        // only the typed fields are produced.
+        // Deserialize from the borrowed value, avoiding a deep clone.
         return CargoToml::deserialize(cached.as_ref())
             .map_err(DataProviderError::computation_error);
     }
-    // Hand the already-resolved root to the inner provider so it does not redo
-    // discovery.
+    // Pass the resolved root so the provider skips discovery.
     CargoTomlProvider::with_root(root.to_path_buf()).provide_typed(ctx)
 }
 
@@ -292,19 +198,8 @@ mod tests {
         std::fs::canonicalize(path).expect("canonicalize tempdir")
     }
 
-    /// The resolved-members list (post glob expansion)
-    /// must survive across `load_workspace_manifest` calls without
-    /// re-walking the filesystem. The resolved view is
-    /// stored in a sibling field on `LoadedManifest` (the cached
-    /// `Arc<CargoToml>` keeps the original glob spec verbatim), so
-    /// subsequent providers grab the resolved members from the cached
-    /// `LoadedManifest::resolved_members` snapshot — verified here by
-    /// mutating a member directory between two cached loads and asserting
-    /// the cached view does NOT pick up the change (proving no re-walk).
-    /// That freeze is the documented cache contract, not an
-    /// accident this test happens to observe — see the **Member-set freeze**
-    /// bullet in `manifest_cache.rs`; a host that must observe member-set
-    /// changes calls `ctx.refresh`.
+    /// The cached view freezes the member set (the cache's documented contract):
+    /// a crate added after the first load must not appear.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn resolved_workspace_members_are_amortised_via_typed_manifest_cache() {
@@ -324,10 +219,7 @@ mod tests {
         let resolved_first = first.resolved_members().to_vec();
         assert_eq!(resolved_first, vec!["crates/foo".to_string()]);
 
-        // Add a sibling crate AFTER the first cache fill. If the second call
-        // re-walked the filesystem the resolved list would now include
-        // `crates/bar`; the cache must amortise this and keep returning the
-        // same Arc with the same resolved members.
+        // A re-walk would now include `crates/bar`.
         let bar = crates.join("bar");
         std::fs::create_dir(&bar).unwrap();
         std::fs::write(bar.join("Cargo.toml"), "[package]\nname=\"bar\"\nversion=\"0.1.0\"\n")
@@ -347,12 +239,6 @@ mod tests {
         manifest_cache::evict(&canonical(root));
     }
 
-    /// `load_workspace_manifest` must NOT mutate the
-    /// cached `manifest.workspace.members` to the resolved list. The
-    /// original spec (e.g. `["crates/*"]`) must survive on the cached Arc
-    /// across repeated calls so future consumers (linters, doc generators)
-    /// that want the literal spec can read it. The expanded list is exposed
-    /// separately via `LoadedManifest::resolved_members()`.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn cached_manifest_preserves_original_glob_spec_across_calls() {
@@ -371,21 +257,14 @@ mod tests {
         let first = load_workspace_manifest(&mut ctx).expect("first load");
         let second = load_workspace_manifest(&mut ctx).expect("second load");
 
-        // Same Arc — proves we are inspecting the cached manifest.
         assert!(first.shares_manifest_with(&second), "second call must serve the cached Arc");
 
-        // The cached manifest's literal `[workspace].members` must still be
-        // the glob spec, NOT the expanded `["crates/foo"]`: the loader stores
-        // the resolved list in a sibling field precisely so the spec survives
-        // on the cached Arc.
         assert_eq!(
             first.unexpanded_workspace_members_spec(),
             &["crates/*".to_string()][..],
             "cached manifest must preserve the original glob spec, not the expanded list"
         );
 
-        // Repeated calls yield consistent inputs: same glob spec on the
-        // cached manifest AND the same resolved view.
         assert_eq!(
             first.resolved_members(),
             second.resolved_members(),
@@ -400,10 +279,7 @@ mod tests {
         manifest_cache::evict(&canonical(root));
     }
 
-    /// A cwd below the workspace root must still resolve the
-    /// root's own glob members — glob expansion must `read_dir` the root's
-    /// `crates/` directory, never `<cwd>/crates`, so a subdirectory cwd does
-    /// not silently yield an empty member list.
+    /// Globs must expand under the root, not `<cwd>/crates`.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn members_resolve_against_the_root_not_the_cwd() {
@@ -438,9 +314,6 @@ mod tests {
         manifest_cache::evict(&canonical(root));
     }
 
-    /// The canonical member-manifest map must be built from
-    /// the workspace root, so a subdirectory cwd still finds each member's
-    /// `Cargo.toml`.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn canonical_member_manifests_resolve_against_the_root() {
@@ -469,11 +342,8 @@ mod tests {
         manifest_cache::evict(&canonical(root));
     }
 
-    /// The canonicalizing ancestor walk runs once per cwd,
-    /// not once per `load_workspace_manifest` call. Proved by making a *nearer*
-    /// ancestor declare its own `[workspace]` after the first load: a second
-    /// walk would stop there, so the loader still reporting the original root
-    /// is the observable evidence that no second walk happened.
+    /// A nearer `[workspace]` added after the first load would stop a second
+    /// walk, so the unchanged root proves the walk was memoized.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn workspace_root_resolution_is_memoized_per_cwd() {
@@ -506,8 +376,7 @@ mod tests {
             "the memoized root must be reused instead of re-walking the ancestors"
         );
 
-        // The memo is per cwd, so the same directory reached by a fresh
-        // resolution (here: `ctx.refresh`) picks up the new nearer root.
+        // `ctx.refresh` bypasses the memo and finds the nearer root.
         let mut refreshing = Context::test_context(cwd.clone()).with_refresh();
         let refreshed = load_workspace_manifest(&mut refreshing).expect("refreshed load");
         assert_eq!(
@@ -521,9 +390,6 @@ mod tests {
         workspace_root_cache::evict(&cwd);
     }
 
-    /// A missing `Cargo.toml` anywhere in the ancestor chain is an error, not
-    /// an empty manifest: `resolve_workspace_root` surfaces the typed
-    /// `FindWorkspaceRootError::NotFound` rather than defaulting to the cwd.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn missing_manifest_surfaces_the_typed_not_found_error() {
@@ -536,11 +402,7 @@ mod tests {
         );
     }
 
-    /// A directory that is simply not a Rust project must
-    /// be classified as "missing", not reported as a failure. This requires
-    /// `is_manifest_missing`'s chain walk to actually reach the typed
-    /// `FindWorkspaceRootError` marker through `SharedError`'s source chain;
-    /// this test pins that classification end to end, at the debug log level.
+    /// The typed marker must be reachable through `SharedError`'s source chain.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn a_missing_manifest_is_classified_as_not_found_and_logged_at_debug() {
@@ -572,8 +434,6 @@ mod tests {
         workspace_root_cache::evict(&cwd);
     }
 
-    /// The other half of the classification must still hold: a manifest that
-    /// exists but does not parse is a real failure and keeps its warn.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn an_unparseable_manifest_is_not_classified_as_missing() {

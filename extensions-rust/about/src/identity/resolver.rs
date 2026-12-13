@@ -147,12 +147,7 @@ version = "2.0.0"
         assert!(result.is_none());
     }
 
-    /// A `[package]` that *exists* but omits the field falls through to
-    /// `[workspace.package]`: an omitted key presents as `None`, not as an
-    /// empty string, so the `.or_else(...)` workspace fallback fires. The
-    /// `authors` arm in `resolve_identity_fields` applies the collection form
-    /// of the same rule — the workspace list must be non-empty to be
-    /// inherited.
+    /// An omitted `[package]` key is `None`, not empty, so the workspace value is inherited.
     #[test]
     fn resolve_field_falls_back_to_workspace_when_package_omits_the_key() {
         let manifest = parse_pkg(
@@ -190,8 +185,7 @@ description = "ws desc"
         );
     }
 
-    /// The inverse of the test above: a member that *declares* an empty
-    /// string keeps it, rather than inheriting the workspace value.
+    /// A member declaring an empty string keeps it rather than inheriting.
     #[test]
     fn resolve_field_declared_empty_string_beats_workspace() {
         let manifest = parse_pkg(

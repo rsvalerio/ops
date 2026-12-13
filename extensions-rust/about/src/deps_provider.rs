@@ -1,6 +1,4 @@
 //! Rust `project_dependencies` data provider.
-//!
-//! Queries `SQLite` for per-crate direct dependencies via cargo metadata.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -33,8 +31,6 @@ impl DataProvider for RustDepsProvider {
             return Ok(serde_json::to_value(ProjectDependencies::default())?);
         };
 
-        // `query_or_warn` routes a SQLite schema/migration failure through
-        // tracing::warn before falling back to an empty deps list.
         let per_crate = query_or_warn(
             "query_crate_deps",
             "project_dependencies will be empty",
@@ -49,23 +45,15 @@ impl DataProvider for RustDepsProvider {
     }
 }
 
-/// Registry key of the duplicates provider (re-exported from `ops_about`
-/// so the renderer and this provider cannot drift).
+/// Registry key of the duplicates provider.
 pub const DUPLICATES_PROVIDER_NAME: &str = ops_about::deps::PROJECT_DUPLICATES_PROVIDER;
 
-/// Registry key of the dev-inclusive duplicates provider
-/// (`--duplicates --include-dev`).
+/// Registry key of the dev-inclusive duplicates provider (`--include-dev`).
 pub const DUPLICATES_WITH_DEV_PROVIDER_NAME: &str =
     ops_about::deps::PROJECT_DUPLICATES_WITH_DEV_PROVIDER;
 
-/// Answers `ops about dependencies --duplicates` from the cached `cargo
-/// metadata` document (warmed by the runner) plus one `cargo update
-/// --dry-run -p <dep>@<version>` per pulling dependency. `--dry-run` never
-/// writes `Cargo.lock`.
-///
-/// Registered twice: `include_dev: false` under [`DUPLICATES_PROVIDER_NAME`]
-/// (dev-only duplicates excluded) and `include_dev: true` under
-/// [`DUPLICATES_WITH_DEV_PROVIDER_NAME`].
+/// Answers `ops about dependencies --duplicates` from cached `cargo metadata`
+/// plus one `cargo update --dry-run -p <dep>@<version>` per pulling dependency.
 pub struct RustDuplicatesProvider {
     /// Follow dev-dependency edges too.
     pub include_dev: bool,
@@ -85,9 +73,7 @@ impl DataProvider for RustDuplicatesProvider {
             return Ok(serde_json::to_value(DuplicateReport::default())?);
         };
         let working_dir = ctx.working_directory().to_path_buf();
-        // The process-environment boundary: `$RUSTC` is read once here and
-        // the probe handed to `platform_filter`, so tests drive every probe
-        // outcome without touching process env.
+        // Read `$RUSTC` once here so tests drive every probe outcome without process env.
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let platforms = platform_filter(ctx.arg(DUPLICATES_TARGET_ARG), &|args: &[&str]| {
             rustc_stdout(&rustc, args, &working_dir)
@@ -115,8 +101,6 @@ pub struct TargetPlatform {
 }
 
 impl TargetPlatform {
-    /// Whether an edge gated on `gate` (a triple or a `cfg(..)`
-    /// expression) is active on this platform.
     fn admits(&self, gate: &str) -> bool {
         if gate.trim_start().starts_with("cfg(") {
             cfg_matches(gate, &self.cfg)
@@ -126,9 +110,8 @@ impl TargetPlatform {
     }
 }
 
-/// Which platform a crate is compiled for. Build scripts' dependencies,
-/// proc-macros and everything beneath either run on the host, whatever
-/// `--target` says.
+/// Which platform a crate is compiled for. Build-script dependencies,
+/// proc-macros and everything beneath them run on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Side {
     Target,
@@ -148,9 +131,7 @@ pub enum PlatformFilter {
 }
 
 impl PlatformFilter {
-    /// Whether an edge gated on `target` (a `dep_kinds[].target` from
-    /// `cargo metadata`: a triple, a `cfg(..)` expression, or absent)
-    /// is active under this filter for a crate compiled on `side`.
+    /// Whether an edge gated on `target` is active for a crate compiled on `side`.
     fn admits(&self, target: Option<&str>, side: Side) -> bool {
         match (self, target) {
             (Self::All, _) | (Self::Targets { .. }, None) => true,
@@ -162,20 +143,14 @@ impl PlatformFilter {
     }
 }
 
-/// Resolve the `--target` context argument: absent → the host triple
-/// (`rustc -vV`), any `all` → [`PlatformFilter::All`], otherwise each
-/// comma-separated triple with its `rustc --print cfg --target` atoms. The
-/// host is always probed too: host-compiled edges are matched against it.
-///
-/// `rustc` runs `rustc <args>` and returns its stdout; in production it is
-/// [`rustc_stdout`] over `$RUSTC` (or `rustc` on PATH) in the working
-/// directory, so a `rust-toolchain.toml` there picks the project's toolchain.
+/// Resolve the `--target` context argument: absent → the host triple, any `all`
+/// → [`PlatformFilter::All`], otherwise each triple with its cfg atoms. The host
+/// is always probed: host-compiled edges are matched against it.
 ///
 /// # Errors
 ///
-/// [`DataProviderError::ComputationMessage`] when a rustc probe fails —
-/// including an unknown triple — or `rustc -vV` names no host triple, rather
-/// than silently widening the report to every platform.
+/// [`DataProviderError::ComputationMessage`] when a rustc probe fails or names no
+/// host triple, rather than silently widening the report to every platform.
 fn platform_filter(
     arg: Option<&str>,
     rustc: &dyn Fn(&[&str]) -> Result<String, DataProviderError>,
@@ -258,7 +233,6 @@ fn dry_run_update(working_dir: &Path, name: &str, version: &str) -> Option<Vec<U
     }
 }
 
-/// `(name, version)` of each package id in `cargo metadata`'s `packages`.
 fn package_index(metadata: &serde_json::Value) -> HashMap<&str, (&str, &str)> {
     metadata
         .get("packages")
@@ -332,8 +306,7 @@ fn edge_sides(
         .collect()
 }
 
-/// Edges of the resolve graph that count under [`edge_sides`], from each
-/// package on each side.
+/// Edges of the resolve graph that count under [`edge_sides`].
 fn resolve_edges<'a>(
     metadata: &'a serde_json::Value,
     include_dev: bool,
@@ -364,7 +337,6 @@ fn resolve_edges<'a>(
     edges
 }
 
-/// Package ids reachable from `start`, on whichever side.
 fn closure<'a>(start: &[Unit<'a>], edges: &HashMap<Unit<'a>, Vec<Unit<'a>>>) -> BTreeSet<&'a str> {
     let mut seen: BTreeSet<Unit<'a>> = BTreeSet::new();
     let mut stack: Vec<Unit<'a>> = start.to_vec();
@@ -385,19 +357,12 @@ fn version_key(version: &str) -> (Vec<u64>, bool, String) {
     (nums, pre.is_empty(), pre.to_string())
 }
 
-/// Find crates reachable at two or more distinct versions through
-/// non-dev edges (every edge when `include_dev`) active under `platforms`
-/// from the workspace members, name the direct dependencies pulling each
-/// older version, and ask `updater` whether updating each puller drops it.
+/// Find crates reachable at two or more versions from the workspace members
+/// under `platforms`, name the direct dependencies pulling each older version,
+/// and ask `updater` whether updating each puller drops it.
 ///
-/// Reachability and pullers are computed over the same edge set, so every
-/// listed older version has at least one puller — including one reached
-/// only through a target-gated edge. Edges beneath a build-dependency or a
-/// proc-macro are gated against the host, as `cargo tree --target` does.
-///
-/// `updater(name, version)` returns the dry-run's lockfile changes, or
-/// `None` when the check could not run; it is called once per distinct
-/// puller.
+/// Reachability and pullers use the same edge set, so every listed older version
+/// has a puller. `updater` is called once per distinct puller.
 pub fn find_duplicates(
     metadata: &serde_json::Value,
     include_dev: bool,
@@ -424,10 +389,8 @@ pub fn find_duplicates(
     DuplicateReport { crates }
 }
 
-/// `(name, version)` of a package.
 type Package<'a> = (&'a str, &'a str);
 
-/// Package ids of the workspace members.
 fn workspace_member_ids(metadata: &serde_json::Value) -> BTreeSet<&str> {
     metadata
         .get("workspace_members")
@@ -487,8 +450,7 @@ struct Pullers<'a, 'u> {
     direct_closures: Vec<(&'a str, BTreeSet<Package<'a>>)>,
     packages: &'u HashMap<&'a str, Package<'a>>,
     updater: &'u dyn Fn(&str, &str) -> Option<Vec<UpdateEntry>>,
-    /// Dry-run result per puller package id; `None` when the check could not
-    /// run.
+    /// Dry-run result per puller; `None` when the check could not run.
     dry_runs: HashMap<&'a str, Option<Vec<UpdateEntry>>>,
 }
 
@@ -566,7 +528,6 @@ mod tests {
     use ops_sqlite::Sqlite;
     use std::sync::Arc;
 
-    /// The provider name matches the registered constant.
     #[test]
     fn provider_name_matches_the_registered_constant() {
         assert_eq!(RustDepsProvider.name(), PROVIDER_NAME);
@@ -585,8 +546,6 @@ mod tests {
         (value, logs)
     }
 
-    /// No `SQLite` in the context serialises a
-    /// default (empty but well-formed) `ProjectDependencies`, not an error.
     #[test]
     fn provide_without_sqlite_yields_empty_dependencies() {
         let (value, logs) = provide_with(None);
@@ -601,12 +560,7 @@ mod tests {
         );
     }
 
-    /// A `SQLite`
-    /// schema/migration error must warn before falling back, not surface as a
-    /// silently empty deps list. The seeded `crate_dependencies` table is
-    /// missing the `dependency_name`, `version_req` and `dependency_kind`
-    /// columns the query selects, so the prepare fails while `table_exists`
-    /// still passes.
+    /// A schema error must warn before falling back to an empty list.
     #[test]
     fn provide_warns_and_falls_back_when_the_query_fails() {
         let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -630,8 +584,6 @@ mod tests {
         );
     }
 
-    /// A successful multi-crate result is mapped
-    /// into one `UnitDeps` per crate, carrying `(name, version_req)` pairs.
     /// Only `dependency_kind = 'normal'` rows are included.
     #[test]
     fn provide_maps_multi_crate_rows_into_unit_deps() {
@@ -712,9 +664,6 @@ mod tests {
         })
     }
 
-    /// Only distinct-version, non-dev duplicates are
-    /// listed; the older version names its pulling direct dependency and
-    /// the dry-run verdict.
     #[test]
     fn find_duplicates_lists_real_duplicates_with_puller_and_verdict() {
         use ops_cargo_update::parse_update_output;
@@ -764,8 +713,6 @@ mod tests {
         assert_eq!(report.crates[0].older[0].pulled_by[0].update_removes_duplicate, None);
     }
 
-    /// With `include_dev` the dev-only `old` duplicate
-    /// (pulled by the dev-dependency `mock`) is listed next to `term`.
     #[test]
     fn find_duplicates_include_dev_lists_dev_only_duplicates() {
         let no_change = |_: &str, _: &str| Some(Vec::new());
@@ -907,23 +854,18 @@ mod tests {
         assert_eq!(names_in(&metadata, &windows_on_linux()), ["jobs", "term"]);
     }
 
-    /// With the host as the only target the host-side walk changes nothing.
     #[test]
     fn host_target_filter_matches_the_host_side() {
         let linux = only(platform("x86_64-unknown-linux-gnu", &["unix", "target_os=\"linux\""]));
         assert_eq!(names_in(&host_metadata("build"), &linux), ["jobs", "term"]);
     }
 
-    /// A Linux target leaves out crates reachable only
-    /// through other targets' `cfg(..)` / triple edges.
     #[test]
     fn find_duplicates_drops_crates_gated_on_other_targets() {
         let linux = only(platform("x86_64-unknown-linux-gnu", &["unix", "target_os=\"linux\""]));
         assert_eq!(duplicate_names(&linux), ["term"]);
     }
 
-    /// A Windows target and `all` both keep the
-    /// target-gated duplicate, and its older version names the gated puller.
     #[test]
     fn find_duplicates_keeps_gated_crates_for_their_target_and_for_all() {
         let windows =
@@ -949,8 +891,6 @@ mod tests {
         }
     }
 
-    /// An edge counts when any listed target admits it, and a
-    /// cfg the target does not set never matches.
     #[test]
     fn platform_filter_admits_ungated_matching_cfg_and_matching_triple() {
         let linux = platform("x86_64-unknown-linux-gnu", &["unix"]);
@@ -971,8 +911,6 @@ mod tests {
         assert!(!filter.admits(Some("wasm32-wasip1"), super::Side::Host));
     }
 
-    /// `all` (alone or among triples) disables the filter
-    /// without probing rustc.
     #[test]
     fn platform_filter_all_needs_no_rustc() {
         let no_rustc = |args: &[&str]| -> Result<String, ops_extension::DataProviderError> {
@@ -1009,9 +947,7 @@ mod tests {
         }
     }
 
-    /// A failing probe (an unknown triple) is an error naming the
-    /// command — never a silent `PlatformFilter::All` that would widen the
-    /// report to every platform.
+    /// A failing probe is an error, never a silent `PlatformFilter::All`.
     #[test]
     fn platform_filter_failing_probe_is_an_error_not_all() {
         let calls = std::cell::RefCell::new(Vec::new());
@@ -1026,7 +962,6 @@ mod tests {
         assert!(super::platform_filter(None, &failing).is_err(), "a failed host probe errors");
     }
 
-    /// `rustc -vV` with no `host:` line is an error, not a guess.
     #[test]
     fn platform_filter_missing_host_triple_is_an_error() {
         let calls = std::cell::RefCell::new(Vec::new());
@@ -1035,8 +970,6 @@ mod tests {
         assert!(err.to_string().contains("no host triple"), "got: {err}");
     }
 
-    /// A requested triple equal to the host reuses the host probe instead
-    /// of running `rustc --print cfg` for it a second time.
     #[test]
     fn platform_filter_requested_host_triple_reuses_the_host_probe() {
         let calls = std::cell::RefCell::new(Vec::new());

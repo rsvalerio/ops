@@ -1,12 +1,9 @@
-//! Tests for the individual row builders and the severity rollup, driven
-//! directly rather than through `build_report`.
+//! Tests for the row builders and severity rollup, driven directly.
 
 use super::*;
 use crate::{AdvisoryEntry, DenyEntry};
 
-/// Advisories carry an id column in their detail rows;
-/// licenses/sources do not. Pin both shapes through `build_report`'s row
-/// builder so a future extractor change cannot silently regress one layout.
+/// Advisories carry an id column in their detail rows; licenses/sources do not.
 #[test]
 fn advisory_row_renders_id_column_in_details() {
     let advisories = vec![AdvisoryEntry {
@@ -99,10 +96,8 @@ fn unknown_severity_classifies_to_error_status() {
     assert_eq!(class.report_status(), ReportStatus::Error);
 }
 
-/// A bans entry whose severity is the cargo-deny schema-drift sentinel, or
-/// an unknown future value like `critical`, must NOT be folded into the
-/// `info` counter. The rollup has to surface those in the
-/// `unknown` bucket so the result slot agrees with the fail-closed gate.
+/// Unknown and sentinel ban severities count as unknown, not info, so the result slot
+/// agrees with the fail-closed gate.
 #[test]
 fn bans_rollup_keeps_unknown_distinct_from_info() {
     let bans = vec![
@@ -124,8 +119,6 @@ fn bans_rollup_keeps_unknown_distinct_from_info() {
     ];
 
     let row = bans_row(&bans);
-    // Two unknown-severity entries land in the unknown bucket, one genuine
-    // info entry in the info bucket. Any unknown forces an Error status.
     assert_eq!(row.status, ReportStatus::Error);
     assert!(
         row.result.contains("2 unknown severities"),
@@ -144,9 +137,7 @@ fn bans_rollup_keeps_unknown_distinct_from_info() {
     );
 }
 
-/// An unrecognised severity on a ban entry emits the same one-per-section
-/// drift warn the other three deny sections emit, so schema drift on bans
-/// leaves the same breadcrumb in the logs.
+/// An unknown ban severity emits the same one-per-section drift warn as other sections.
 #[test]
 fn bans_row_warns_once_on_unknown_severity() {
     let bans = vec![

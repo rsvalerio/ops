@@ -4,17 +4,13 @@
 //! status + label + result slot + optional detail lines), and a derived footer.
 //! Rendering lives in the theme crate (`ConfigurableTheme::render_report`), which
 //! maps each [`ReportStatus`] to the theme's configured icon and color via the
-//! `[report]` theme block. This type is intentionally theme-agnostic so report
-//! producers (`extensions-rust/deps`, `crates/cli/src/sec_cmd.rs`) build reports
-//! without depending on the theme crate — the same separation [`crate::output::StepLine`]
-//! (`crate::output`) keeps between the runner's step data and its rendering.
+//! `[report]` theme block. Theme-agnostic so producers need not depend on the
+//! theme crate.
 
 /// Severity of a single report row.
 ///
-/// Purely semantic — the theme owns the glyph and color via its `[report]`
-/// config block (see `ThemeConfig::report`). `#[non_exhaustive]` so a future
-/// severity (e.g. `Critical`) is additive; out-of-crate `match` sites need a
-/// wildcard arm.
+/// Purely semantic: the theme owns glyph and color via its `[report]` block.
+/// `#[non_exhaustive]`: out-of-crate matches need a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReportStatus {
@@ -31,9 +27,7 @@ pub enum ReportStatus {
 /// One row of a report: a status, a label, a right-aligned result slot
 /// (`"None"`, `"28 warnings"`), and optional pre-formatted detail lines.
 ///
-/// `details` are rendered verbatim beneath the row (tables, advice) and never
-/// receive the dotted-separator treatment — they carry their own indentation
-/// and coloring. `#[non_exhaustive]`: construct via [`ReportRow::new`].
+/// `details` are rendered verbatim beneath the row, with their own indentation.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ReportRow {
@@ -59,8 +53,6 @@ impl ReportRow {
 }
 
 /// A full report: a title plus a sequence of rows.
-///
-/// `#[non_exhaustive]`: construct via [`Report::new`] and [`Report::push`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Report {

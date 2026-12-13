@@ -7,8 +7,7 @@ use std::path::Path;
 use super::cfg_expr::cfg_matches;
 use super::layers::{ConfigLayer, WorkspaceRoot};
 
-/// An effective setting and where it came from: `env:NAME`, a config file
-/// path, or `default`.
+/// An effective setting and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Setting {
     /// The effective value, rendered as a string.
@@ -33,24 +32,16 @@ pub struct CargoSettings {
     pub linker: Option<Setting>,
     /// Extra `rustc` flags (`RUSTFLAGS` and friends), when set.
     pub rustflags: Option<Setting>,
-    /// Incremental compilation: `CARGO_INCREMENTAL`, then
-    /// `CARGO_BUILD_INCREMENTAL` / `build.incremental`, each overriding every
-    /// profile. When none is set the value is `profile` with source
-    /// `default`: each profile's own `incremental` applies (cargo's
-    /// defaults: on for `dev`, off for `release`).
+    /// Incremental compilation: `CARGO_INCREMENTAL`, then `CARGO_BUILD_INCREMENTAL` /
+    /// `build.incremental`; `profile` (source `default`) leaves each profile's own setting.
     pub incremental: Setting,
-    /// The `dev` and `release` profiles' own `incremental`, when no global
-    /// override applies (`None` otherwise): see [`IncrementalProfiles`].
+    /// Per-profile `incremental`, reported only when no global override applies.
     pub incremental_profiles: Option<IncrementalProfiles>,
     /// Every config file consulted, highest precedence first.
     pub config_files: Vec<String>,
 }
 
 /// Each built-in profile's effective `incremental`.
-///
-/// Cargo resolves it from `CARGO_PROFILE_<NAME>_INCREMENTAL`, then `[profile.<name>] incremental`
-/// in the nearest config file, then in the workspace `Cargo.toml`, else
-/// cargo's default (`true` for `dev`, `false` for `release`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct IncrementalProfiles {
     /// The `dev` profile's effective `incremental`.
@@ -59,7 +50,6 @@ pub struct IncrementalProfiles {
     pub release: Setting,
 }
 
-/// The value at the dotted `keys` in one table.
 fn get_path<'a>(table: &'a toml::Table, keys: &[&str]) -> Option<&'a toml::Value> {
     let (first, rest) = keys.split_first()?;
     let mut value = table.get(*first)?;
@@ -69,7 +59,6 @@ fn get_path<'a>(table: &'a toml::Table, keys: &[&str]) -> Option<&'a toml::Value
     Some(value)
 }
 
-/// The first layer holding the dotted `keys`, with its value.
 fn lookup<'a>(
     layers: &'a [ConfigLayer],
     keys: &[&str],
@@ -77,15 +66,12 @@ fn lookup<'a>(
     layers.iter().find_map(|layer| Some((get_path(&layer.table, keys)?, layer)))
 }
 
-/// Cargo's merge of a list-valued key (rustflags) across layers, given
-/// highest precedence first: arrays concatenate with lower-precedence items
-/// first, while a string replaces whatever lower layers contributed.
-/// Every contributing source is named, in value order.
+/// Cargo's merge of a list-valued key across layers (highest precedence first):
+/// arrays concatenate lower-precedence first; a string replaces lower layers.
 ///
 /// # Errors
 ///
-/// A string in one layer and an array in another: cargo refuses to merge
-/// them and fails the build, so there is no effective value to report.
+/// A string in one layer and an array in another: cargo refuses that merge.
 fn merge_list(entries: Vec<(&toml::Value, String)>) -> Result<Option<Setting>, String> {
     if let [(first, first_source), rest @ ..] = entries.as_slice() {
         if let Some((_, source)) = rest.iter().find(|(v, _)| v.is_array() != first.is_array()) {
@@ -104,8 +90,7 @@ fn merge_list(entries: Vec<(&toml::Value, String)>) -> Result<Option<Setting>, S
     Ok(join_settings(&parts))
 }
 
-/// Space-join the values and comma-join the sources of `parts`, skipping
-/// empty values (an empty array contributes nothing).
+/// Space-join values and comma-join sources, skipping empty values.
 fn join_settings(parts: &[Setting]) -> Option<Setting> {
     let parts: Vec<&Setting> = parts.iter().filter(|p| !p.value.is_empty()).collect();
     (!parts.is_empty()).then(|| Setting {
@@ -114,7 +99,6 @@ fn join_settings(parts: &[Setting]) -> Option<Setting> {
     })
 }
 
-/// A list-valued key merged across every layer that sets it.
 fn from_config_list(layers: &[ConfigLayer], keys: &[&str]) -> Result<Option<Setting>, String> {
     merge_list(
         layers
@@ -126,8 +110,7 @@ fn from_config_list(layers: &[ConfigLayer], keys: &[&str]) -> Result<Option<Sett
     )
 }
 
-/// Render a config value the way it would be passed on: strings as-is,
-/// arrays space-joined, anything else in TOML notation.
+/// Strings as-is, arrays space-joined, anything else in TOML notation.
 fn render_value(value: &toml::Value) -> String {
     match value {
         toml::Value::String(s) => s.clone(),
@@ -151,8 +134,7 @@ fn from_config(layers: &[ConfigLayer], keys: &[&str]) -> Option<Setting> {
     })
 }
 
-/// `x86_64-unknown-linux-gnu` → `X86_64_UNKNOWN_LINUX_GNU`, cargo's env
-/// spelling of a target triple.
+/// Cargo's env spelling of a target triple: `x86_64-unknown-linux-gnu` → `X86_64_UNKNOWN_LINUX_GNU`.
 fn triple_env_key(triple: &str) -> String {
     triple
         .chars()
@@ -160,8 +142,7 @@ fn triple_env_key(triple: &str) -> String {
         .collect()
 }
 
-/// `target.'cfg(..)'` tables matching the host, across every layer in
-/// precedence order, as `(table, layer, key)`.
+/// Host-matching `target.'cfg(..)'` tables across layers, as `(table, layer, key)`.
 fn matching_cfg_tables<'a>(
     layers: &'a [ConfigLayer],
     host_cfg: &[String],
@@ -194,22 +175,8 @@ pub struct HostTarget {
     pub cfg: Vec<String>,
 }
 
-/// Resolve the effective cargo settings from env and config layers.
-///
-/// Follows cargo's precedence (env over config for the same key;
-/// `CARGO_ENCODED_RUSTFLAGS` > `RUSTFLAGS` > target-table rustflags >
-/// `build.rustflags` for rustflags). Target tables are `target.<host>` and
-/// every `target.'cfg(..)'` table matching `host.cfg`: the triple's linker
-/// wins over a cfg table's, and target rustflags from all matching tables
-/// are joined, as cargo does. Array-valued rustflags keys are concatenated
-/// across config layers (lower precedence first), not taken from the
-/// nearest layer alone.
-///
-/// The default target dir is `<workspace_root>/target` — cargo anchors it
-/// at the workspace root, not the cwd — falling back to `cwd` when the root
-/// is unknown.
-///
-/// The workspace `Cargo.toml` is consulted only for profile settings.
+/// Resolve the effective cargo settings from env and config layers, following
+/// cargo's precedence; the workspace `Cargo.toml` is consulted only for profiles.
 #[must_use]
 pub fn resolve_cargo_settings(
     layers: &[ConfigLayer],
@@ -252,11 +219,7 @@ pub fn resolve_cargo_settings(
     }
 }
 
-/// The effective target dir: `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR`
-/// resolved against `cwd`, then `build.target-dir` resolved against the
-/// layer's base, then `<workspace_root>/target` — cargo anchors the default
-/// at the workspace root, not the cwd — falling back to `cwd` when the root
-/// is unknown.
+/// Cargo anchors the default target dir at the workspace root, not the cwd.
 fn resolve_target_dir(
     layers: &[ConfigLayer],
     env: &dyn Fn(&str) -> Option<String>,
@@ -277,11 +240,8 @@ fn resolve_target_dir(
         })
 }
 
-/// The effective rustflags: `CARGO_ENCODED_RUSTFLAGS` > `RUSTFLAGS` >
-/// target-table rustflags > `CARGO_BUILD_RUSTFLAGS` > `build.rustflags`.
-///
-/// Cargo merges config files at load, so a rejected merge fails every
-/// build whatever env overrides are set: report no rustflags at all.
+/// Cargo merges config files at load, so a rejected merge fails every build
+/// whatever env overrides are set: report no rustflags at all.
 fn resolve_rustflags(
     env: &dyn Fn(&str) -> Option<String>,
     target_rustflags: Result<Option<Setting>, String>,
@@ -305,8 +265,7 @@ fn resolve_rustflags(
     }
 }
 
-/// One profile's `incremental`: env, then config files, then the workspace
-/// `Cargo.toml`, then cargo's `default`.
+/// Env, then config files, then the workspace `Cargo.toml`, then cargo's default.
 fn profile_incremental(
     layers: &[ConfigLayer],
     env: &dyn Fn(&str) -> Option<String>,
@@ -321,11 +280,8 @@ fn profile_incremental(
         .unwrap_or_else(|| Setting { value: default.to_string(), source: "default".to_string() })
 }
 
-/// Linker and rustflags from the host's target tables: env
-/// `CARGO_TARGET_<TRIPLE>_*` first, then `target.<triple>`, then matching
-/// `target.'cfg(..)'` tables. Rustflags are merged across layers per key,
-/// then the triple's are followed by each matching cfg key's, sorted by key.
-/// Rustflags are `Err` when a merge is one cargo rejects (see [`merge_list`]).
+/// Env `CARGO_TARGET_<TRIPLE>_*`, then `target.<triple>`, then matching cfg tables;
+/// cfg rustflags follow the triple's, sorted by key.
 fn resolve_target_tables(
     layers: &[ConfigLayer],
     env: &dyn Fn(&str) -> Option<String>,
@@ -391,9 +347,6 @@ mod tests {
         None
     }
 
-    /// `CARGO_INCREMENTAL` beats `CARGO_BUILD_INCREMENTAL`,
-    /// which beats `build.incremental` in the nearest config layer; with
-    /// none set the profile decides (`profile` / `default`).
     #[test]
     fn incremental_precedence_is_env_then_config_then_default() {
         let layers = [
@@ -421,10 +374,6 @@ mod tests {
         assert_eq!(resolve(&[], &no_env), setting("profile", "default"));
     }
 
-    /// With no global override each profile resolves
-    /// `CARGO_PROFILE_<NAME>_INCREMENTAL`, then the nearest config file,
-    /// then the workspace `Cargo.toml`, then cargo's default; any global
-    /// override leaves the profiles unreported.
     #[test]
     fn incremental_profiles_resolve_env_then_config_then_manifest_then_default() {
         let setting = |value: &str, source: &str| Setting {
@@ -530,9 +479,6 @@ mod tests {
         assert_eq!(s.target_dir.value, "/w/target");
     }
 
-    /// A matching `target.'cfg(..)'` table supplies the
-    /// linker (the triple table still wins) and its rustflags join the
-    /// triple's, each naming its table as the source.
     #[test]
     fn cfg_target_tables_supply_linker_and_rustflags_with_source() {
         let layers = [layer(
@@ -569,9 +515,6 @@ mod tests {
         );
     }
 
-    /// Array-valued rustflags keys concatenate across layers,
-    /// lower precedence first, naming every contributing file; a string
-    /// value replaces what lower layers contributed.
     #[test]
     fn rustflags_arrays_merge_across_config_layers() {
         let host =
@@ -638,8 +581,7 @@ mod tests {
             ("-Ctarget-cpu=native", "/w/.cargo/config.toml")
         );
 
-        // Cargo rejects a string merged with an array, in either order and
-        // whatever env overrides are set: no effective rustflags.
+        // Cargo rejects a string merged with an array, in either order.
         let env = |name: &str| (name == "RUSTFLAGS").then(|| "-Copt-level=1".to_string());
         for (near, far) in [
             ("\"-Ctarget-cpu=native\"", "[\"-Clink-arg=-fuse-ld=mold\"]"),
@@ -664,8 +606,6 @@ mod tests {
         }
     }
 
-    /// The default target dir is anchored at the workspace
-    /// root, not the cwd of a member subdirectory.
     #[test]
     fn default_target_dir_resolves_against_the_workspace_root() {
         let s = resolve_cargo_settings(

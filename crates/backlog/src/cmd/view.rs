@@ -15,8 +15,7 @@ use crate::store::Store;
 #[derive(Debug, Clone, Default)]
 pub struct ViewOptions {
     pub task_id: String,
-    /// Which renderer to use; the CLI rejects `--plain --json` at parse
-    /// time, so exactly one mode always reaches here.
+    /// Which renderer to use.
     pub format: OutputFormat,
 }
 
@@ -161,8 +160,6 @@ the body
         serde_json::from_slice(&out).expect("json")
     }
 
-    /// A dependency written in lowercase resolves to its live task, and a
-    /// lowercase `done` status counts as complete: the task is ready.
     #[test]
     fn readiness_resolves_lowercase_ids_and_statuses() {
         let (dir, store) = scratch_with(TASK);
@@ -182,8 +179,6 @@ the body
         );
     }
 
-    /// The terminal status is the configured last column, not a literal
-    /// `Done`.
     #[test]
     fn readiness_uses_the_configured_terminal_status() {
         let (dir, store) = scratch_with(TASK);

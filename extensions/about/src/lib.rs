@@ -1,8 +1,6 @@
 //! Generic about command: displays project identity card for any stack.
 //!
-//! Stack-specific extensions provide a `"project_identity"` data provider
-//! returning [`ops_core::project_identity::ProjectIdentity`] as JSON.
-//! When no provider is available, a minimal identity is built from the filesystem.
+//! Uses the stack's `"project_identity"` provider, else a filesystem-derived identity.
 
 #![cfg_attr(
     test,
@@ -43,9 +41,7 @@ use ops_core::text::{capitalize, dir_name};
 use ops_extension::provider_names::{COVERAGE, RUST_LOC, SQLITE, TOKEI};
 use ops_extension::{DataProviderError, ExtensionType};
 
-/// Write one machine-readable `--json` document: pretty-printed, newline
-/// terminated. Every `ops about … --json` subpage funnels through here so
-/// they share one formatting contract.
+/// Write one pretty-printed, newline-terminated `--json` document (shared by every subpage).
 ///
 /// # Errors
 ///
@@ -76,12 +72,8 @@ ops_extension::impl_extension! {
     command_names: &["about"],
     data_provider_name: None,
     register_commands: |_self, registry| {
-        // A bare "ops" would resolve through the invoking environment's
-        // PATH, where a shim earlier on PATH silently becomes the binary
-        // that renders the card. `ops_subcommand` spawns the absolute
-        // current_exe()-resolved binary and renders as `ops about`. The
-        // command only reads (providers, manifests, the db), so it opts out
-        // of exclusivity.
+        // `ops_subcommand` spawns the absolute current_exe() binary so a PATH shim
+        // cannot stand in for it; the command only reads, so it is not exclusive.
         let mut spec = ops_core::config::ExecCommandSpec::ops_subcommand("about");
         spec.exclusive = false;
         registry.insert(
@@ -102,18 +94,12 @@ pub struct AboutOptions {
     pub refresh: bool,
     /// Card fields to render; `None` renders every field.
     pub visible_fields: Option<Vec<String>>,
-    /// Whether the `writer` handed to [`run_about`] is a real terminal.
-    ///
-    /// Set `true` when writing to a terminal, `false` for buffers/files,
-    /// regardless of whether `stdout` happens to be a TTY.
+    /// Whether the `writer` handed to [`run_about`] is a real terminal (not stdout).
     pub is_tty: bool,
 }
 
 impl AboutOptions {
     /// Build options that render `visible_fields` from cached data to a non-terminal writer.
-    ///
-    /// Set the remaining flags by name with [`Self::with_refresh`] and
-    /// [`Self::with_tty`].
     #[must_use = "pass the options to `run_about`; a discarded one renders nothing"]
     pub const fn new(visible_fields: Option<Vec<String>>) -> Self {
         Self { refresh: false, visible_fields, is_tty: false }
@@ -136,14 +122,10 @@ impl AboutOptions {
 
 /// Run the generic about command.
 ///
-/// Tries the `"project_identity"` data provider first. If no stack-specific
-/// provider is registered, builds a minimal identity from the filesystem.
-///
 /// # Errors
 ///
-/// If the `"project_identity"` provider fails with anything other than
-/// `NotFound` (which falls back to a filesystem-derived identity), or if
-/// writing the rendered card fails.
+/// If the `"project_identity"` provider fails with anything but `NotFound`
+/// (which falls back to a filesystem identity), or writing the card fails.
 pub fn run_about(
     data_registry: &ops_extension::DataRegistry,
     opts: &AboutOptions,
@@ -151,9 +133,7 @@ pub fn run_about(
     writer: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let config = std::sync::Arc::new(ops_core::config::Config::empty());
-    // `refresh` is fixed at construction time. It changes cache semantics
-    // for every provider that runs on this context, so it is not something
-    // a provider mid-traversal may reassign.
+    // `refresh` is fixed at construction so no provider can change cache semantics mid-run.
     let mut ctx = ops_extension::Context::new(config, cwd.to_path_buf());
     if opts.refresh {
         ctx = ctx.with_refresh();
@@ -181,9 +161,7 @@ fn warm_generic_providers(
     data_registry: &ops_extension::DataRegistry,
     refresh: bool,
 ) {
-    // Sqlite/tokei warm-up failures are warn-logged, like the coverage
-    // branch below, so a real provider error (permissions, disk full) is
-    // not silently rendered as zeros.
+    // Warm-up failures are warn-logged so a real error is not rendered as zeros.
     crate::providers::warm_providers(ctx, data_registry, &[SQLITE, TOKEI, RUST_LOC], "main");
     if refresh {
         match ctx.get_or_provide(COVERAGE, data_registry) {
@@ -199,29 +177,15 @@ fn resolve_identity(
     cwd: &Path,
 ) -> anyhow::Result<ProjectIdentity> {
     match ctx.get_or_provide("project_identity", data_registry) {
-        // Share the diagnosable deserialization path with `load_or_default`
-        // so a failure names the `project_identity` provider, the target
-        // type, and the failing field path — rather than a bare
-        // `invalid type: ...` that could have come from any of
-        // ProjectIdentity's fields or its nested `languages`. The helper
-        // borrows the Arc payload rather than deep-cloning the JSON tree.
+        // Shared with `load_or_default` so a failure names the provider, type and field path.
         Ok(value) => crate::providers::deserialize_payload("project_identity", value.as_ref()),
         Err(DataProviderError::NotFound(_)) => Ok(build_fallback_identity(cwd)?),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Enrich identity with LOC/file count from `SQLite` if available.
-///
-/// Each of the six underlying queries acquires `db.lock()` independently,
-/// so a concurrent ingestion that runs between samples can produce an
-/// identity whose `loc`, `file_count`, `dependency_count`,
-/// `coverage_percent`, and `regions` describe different snapshots. This is
-/// accepted as a render-time visual artefact, as in
-/// `units::enrich_from_db`: holding a single lock across all six queries
-/// would require the helper layer to take an already-held `&Connection`,
-/// and the about card re-renders on every invocation, so a stale frame is
-/// self-correcting.
+/// Enrich identity with LOC/file count from `SQLite` if available. The queries lock
+/// independently, so a concurrent ingest can mix snapshots in one card; accepted.
 #[cfg(feature = "sqlite")]
 fn enrich_from_db(ctx: &ops_extension::Context, identity: &mut ProjectIdentity) {
     let Some(db) = ops_sqlite::get_db(ctx) else {
@@ -254,21 +218,11 @@ fn enrich_from_db(ctx: &ops_extension::Context, identity: &mut ProjectIdentity) 
         )
         .map(|c| c.lines_percent);
     }
-    // `languages` is deliberately not enriched: the card no longer renders
-    // a language mix, and the `about code` page reads
-    // `query_project_languages` itself.
+    // `languages` is not enriched: the card no longer renders it.
 }
 
-/// Fill `regions`, and the `loc`/`file_count` totals, from the Rust region split.
-///
-/// The Rust region split is the card's codebase breakdown, and when it
-/// exists it also supplies the totals: tokei counts every language while
-/// the split counts only `.rs` code, so an all-language total must not
-/// sit above a `.rs`-only split. Region-derived `loc`/`file_count`
-/// therefore override whatever the provider set, and [`enrich_from_db`]
-/// runs this first so its `is_none()` guards skip the tokei fills. The file count is the distinct-file figure —
-/// per-region `files` overlap, so summing them would double-count a file
-/// holding both production code and a `#[cfg(test)]` block.
+/// Fill `regions` and the `loc`/`file_count` totals from the Rust region split. They
+/// override tokei's all-language totals, so this runs before the `is_none()` fills.
 #[cfg(feature = "sqlite")]
 fn fill_rust_regions(db: &ops_sqlite::Sqlite, identity: &mut ProjectIdentity) {
     use ops_sqlite::sql;
@@ -292,10 +246,6 @@ fn fill_rust_regions(db: &ops_sqlite::Sqlite, identity: &mut ProjectIdentity) {
 }
 
 /// Run one enrichment `query`, keeping its value only when `keep` accepts it.
-///
-/// A failed query logs at `tracing::warn!` with the query name and error
-/// and yields `None`, so the identity field it would have filled stays as
-/// the provider left it.
 #[cfg(feature = "sqlite")]
 fn query_kept<T>(
     query_name: &'static str,
@@ -319,9 +269,6 @@ const fn enrich_from_db(_ctx: &ops_extension::Context, _identity: &mut ProjectId
 
 /// Build a minimal identity from the filesystem when no stack provider exists.
 ///
-/// `project_root` follows the same non-UTF-8 policy as the provider path
-/// ([`identity::build_identity_value`]): a non-UTF-8 `cwd` is rejected.
-///
 /// # Errors
 ///
 /// [`DataProviderError`] when `cwd` is not valid UTF-8.
@@ -341,10 +288,6 @@ fn build_fallback_identity(cwd: &std::path::Path) -> Result<ProjectIdentity, Dat
 mod tests {
     use super::*;
 
-    /// The registered command spawns an absolute
-    /// `current_exe()`-derived program, never a bare PATH-resolved `"ops"`,
-    /// and renders as `ops about`. It only reads (providers, manifests, the
-    /// db), so it may overlap other steps in a parallel plan.
     #[test]
     fn registered_about_spawns_absolute_ops_and_displays_as_ops() {
         use ops_core::config::CommandSpec;
@@ -356,9 +299,7 @@ mod tests {
         let Some(CommandSpec::Exec(exec)) = registry.get("about") else {
             panic!("about must be registered as an Exec spec");
         };
-        // `current_exe()` succeeds under the test harness, so the program
-        // must resolve absolute here; the literal "ops" is only the
-        // fallback for when that lookup fails.
+        // The literal "ops" is only the fallback when current_exe() fails.
         assert!(
             std::path::Path::new(&exec.program).is_absolute(),
             "about must spawn an absolute current_exe()-derived program, got {:?}",
@@ -369,12 +310,7 @@ mod tests {
         assert!(!exec.exclusive, "about only reads, so it may overlap other steps");
     }
 
-    /// `run_about` composes `resolve_identity`, the
-    /// `NotFound` fallback, the four-condition `enrich_from_db` guard and the
-    /// card render, and no test drove it. With an empty registry
-    /// `project_identity` is `NotFound`, so the rendered card must reflect
-    /// `build_fallback_identity(cwd)` — the directory name and path — rather
-    /// than erroring or rendering blank.
+    /// With an empty registry the card must render `build_fallback_identity(cwd)`.
     #[test]
     fn run_about_falls_back_to_the_filesystem_identity_when_no_provider_is_registered() {
         let dir = tempfile::tempdir().unwrap();
@@ -394,8 +330,6 @@ mod tests {
             expected.name
         );
         assert_eq!(expected.name, "my-fallback-project");
-        // Is_tty = false must mean no ANSI escapes,
-        // asserted through the runner rather than the card formatter.
         assert!(
             !rendered.contains('\u{1b}'),
             "a non-TTY writer must receive no ESC bytes; got {rendered:?}"
@@ -412,8 +346,6 @@ mod tests {
         assert!(id.module_count.is_none());
     }
 
-    /// The fallback path applies the provider path's non-UTF-8 policy: a
-    /// non-UTF-8 `cwd` is rejected rather than rendered with `U+FFFD`.
     #[test]
     #[cfg(unix)]
     fn fallback_identity_rejects_non_utf8_cwd() {
@@ -527,8 +459,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn enrich_from_db_logs_and_defaults_when_tables_missing() {
-        // No tokei/coverage/metadata tables exist — every query returns 0 / empty
-        // and per-query failures are warned (we exercise the fallible branches).
+        // No tokei/coverage/metadata tables: every query fails or returns empty.
         let db = ops_sqlite::Sqlite::open_in_memory().expect("open in-memory db");
         ops_sqlite::init_schema(&db).expect("init_schema");
 
@@ -539,7 +470,6 @@ mod tests {
         let mut identity = ProjectIdentity::default();
         enrich_from_db(&ctx, &mut identity);
 
-        // Defaults preserved when underlying tables are absent
         assert!(identity.loc.is_none());
         assert!(identity.file_count.is_none());
         assert!(identity.dependency_count.is_none());
@@ -597,10 +527,7 @@ mod tests {
         assert_eq!(identity.regions.len(), region_count_before);
     }
 
-    /// A populated `rust_loc_summary` view supplies the region split and
-    /// overrides `loc`/`file_count` — tokei's all-language totals must not
-    /// sit above a `.rs`-only split. The file count is the distinct-file
-    /// figure (3 files), not the sum of per-region rows (4).
+    /// The file count is distinct files (3), not the per-region sum (4).
     #[cfg(feature = "sqlite")]
     #[test]
     fn enrich_from_db_regions_override_loc_and_file_count() {
@@ -646,7 +573,6 @@ mod tests {
         let ctx = ops_extension::Context::new(config, std::path::PathBuf::from("/tmp"));
         let mut identity = ProjectIdentity::default();
         enrich_from_db(&ctx, &mut identity);
-        // Should be a no-op — all fields remain default
         assert!(identity.loc.is_none());
         assert!(identity.file_count.is_none());
         assert!(identity.dependency_count.is_none());

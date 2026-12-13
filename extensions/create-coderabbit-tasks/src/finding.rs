@@ -1,13 +1,8 @@
 //! Parsing `coderabbit review --agent` output and turning each finding into
 //! the `task create` options of one Triage task.
 //!
-//! `--agent` writes newline-delimited JSON, one event per line, discriminated
-//! by `type`: `finding` events carry the review results, `error` events a
-//! failed review, and `complete` closes a finished one. `review_context`,
-//! `status` and `heartbeat` events carry nothing a task needs. Finding fields
-//! are decoded leniently — unknown keys are ignored — because the stream is
-//! another tool's output contract, not ours; a missing `complete` event is
-//! what marks a stream as truncated.
+//! The NDJSON stream is another tool's contract, so unknown keys are ignored;
+//! a missing `complete` event marks it truncated.
 
 use std::fmt::Write as _;
 use std::path::{Component, Path};
@@ -24,13 +19,12 @@ pub struct Finding {
     /// `critical`, `major`, `minor`, `trivial`, `info` or `none`.
     #[serde(default)]
     pub severity: Option<String>,
-    /// The reviewed file the finding is about.
+    /// The reviewed file.
     pub file_name: String,
-    /// Fix instructions aimed at coding agents (the review's prompt).
+    /// Fix instructions aimed at coding agents.
     #[serde(default)]
     pub codegen_instructions: Option<String>,
-    /// Suggested fix commands or snippets; their shape is not documented, so
-    /// they are carried as raw JSON and rendered as-is.
+    /// Suggested fixes; their shape is undocumented, so kept as raw JSON.
     #[serde(default)]
     pub suggestions: Option<serde_json::Value>,
     /// Human-readable comment.
@@ -42,8 +36,7 @@ pub struct Finding {
 ///
 /// # Errors
 ///
-/// The stream carries an `error` event (the error quotes its message), or it
-/// ends without a `complete` event, or a `finding` event lacks `fileName`.
+/// An `error` event, no `complete` event, or a finding without `fileName`.
 pub fn parse_agent_output(stdout: &str) -> anyhow::Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let mut complete = false;
@@ -52,8 +45,7 @@ pub fn parse_agent_output(stdout: &str) -> anyhow::Result<Vec<Finding>> {
         if line.is_empty() {
             continue;
         }
-        // Anything that is not a JSON object is not an event: a banner or a
-        // progress line the CLI printed to stdout. Skipped, not fatal.
+        // Banners and progress lines are skipped, not fatal.
         let Ok(serde_json::Value::Object(event)) = serde_json::from_str(line) else {
             tracing::debug!(line = index.saturating_add(1), "skipping a non-event line");
             continue;
@@ -84,20 +76,13 @@ pub fn parse_agent_output(stdout: &str) -> anyhow::Result<Vec<Finding>> {
     Ok(findings)
 }
 
-/// Longest task title, in characters, before the summary is cut.
 const MAX_TITLE_CHARS: usize = 120;
 
 /// The finding's file as a repo-relative `/` path.
 ///
-/// It is stripped of the worktree root, component by component, when
-/// CodeRabbit printed it absolute, and refused when it would point outside
-/// the repository or carries a character that cannot sit in a frontmatter
-/// list or a report line.
-///
 /// # Errors
 ///
-/// The path is empty, absolute but not under `worktree_root`, has a `..`,
-/// root or prefix component after stripping, or holds an unsafe display
+/// The path is empty, escapes `worktree_root`, or holds an unsafe display
 /// character.
 pub fn repo_relative_file(file_name: &str, worktree_root: &Path) -> anyhow::Result<String> {
     let refuse =
@@ -106,8 +91,7 @@ pub fn repo_relative_file(file_name: &str, worktree_root: &Path) -> anyhow::Resu
         return Err(refuse());
     }
     let path = Path::new(file_name);
-    // `Path::strip_prefix` matches whole components, so `/tmp/wt2/x` is not
-    // under `/tmp/wt`; an absolute path anywhere else is refused outright.
+    // `strip_prefix` matches whole components, so `/tmp/wt2/x` is refused.
     let relative = if path.is_absolute() {
         path.strip_prefix(worktree_root).map_err(|_| refuse())?
     } else {
@@ -129,15 +113,12 @@ pub fn repo_relative_file(file_name: &str, worktree_root: &Path) -> anyhow::Resu
     Ok(parts.join("/"))
 }
 
-/// Characters a title, label or path must not carry: controls, Unicode
-/// format characters and the line and paragraph separators.
 const fn is_unsafe_char(ch: char) -> bool {
     ops_core::text::is_unsafe_display_char(ch)
 }
 
 /// The dedup key of a finding: crate, file, and a hash of what it says.
-/// Whitespace is collapsed before hashing so a re-run that rewraps the same
-/// text still matches.
+/// Whitespace is collapsed so rewrapped text still matches.
 pub fn dedup_key(crate_name: &str, file: &str, finding: &Finding) -> String {
     let mut hasher = Sha256::new();
     for part in [&finding.comment, &finding.codegen_instructions] {
@@ -150,7 +131,6 @@ pub fn dedup_key(crate_name: &str, file: &str, finding: &Finding) -> String {
     format!("coderabbit:{crate_name}:{file}:{short}")
 }
 
-/// Normalized severity: lowercase, `none` when absent or blank.
 fn severity(finding: &Finding) -> String {
     finding
         .severity
@@ -160,7 +140,6 @@ fn severity(finding: &Finding) -> String {
         .map_or_else(|| "none".to_string(), str::to_ascii_lowercase)
 }
 
-/// Backlog priority for a CodeRabbit severity.
 fn priority(severity: &str) -> &'static str {
     match severity {
         "critical" | "major" => "high",
@@ -169,9 +148,6 @@ fn priority(severity: &str) -> &'static str {
     }
 }
 
-/// The one-line summary a title carries: the first non-blank line of the
-/// comment (or, without one, the instructions), with markdown emphasis
-/// markers and unsafe characters dropped, cut at [`MAX_TITLE_CHARS`].
 fn summary(finding: &Finding) -> String {
     let source = finding
         .comment
@@ -192,8 +168,7 @@ fn summary(finding: &Finding) -> String {
     cut
 }
 
-/// Body text with control characters (other than newlines and tabs)
-/// removed and HTML comment openers defused, so finding text cannot close a
+/// HTML comment openers are defused so finding text cannot close a
 /// `<!-- SECTION:… -->` marker the task file's parser relies on.
 fn body_text(text: &str) -> String {
     text.chars()
@@ -204,8 +179,6 @@ fn body_text(text: &str) -> String {
         .to_string()
 }
 
-/// The suggestions block: each string as a fenced block, anything else as
-/// pretty-printed JSON.
 fn render_suggestions(suggestions: &serde_json::Value, out: &mut String) {
     let items: Vec<&serde_json::Value> = match suggestions {
         serde_json::Value::Array(items) => items.iter().collect(),
@@ -218,14 +191,11 @@ fn render_suggestions(suggestions: &serde_json::Value, out: &mut String) {
             .map_or_else(|| serde_json::to_string_pretty(item).unwrap_or_default(), str::to_string);
         let text = body_text(&text);
         if !text.is_empty() {
-            // Writing into a `String` cannot fail.
             let _ = write!(out, "\n\n```\n{text}\n```");
         }
     }
 }
 
-/// The task description: File / What / Why it matters / Suggested fix, the
-/// layout of the code-review-rust finding tasks.
 fn description(finding: &Finding, file: &str, severity: &str) -> String {
     let comment = finding.comment.as_deref().map_or_default(body_text);
     let instructions = finding.codegen_instructions.as_deref().map_or_default(body_text);
@@ -247,8 +217,7 @@ fn description(finding: &Finding, file: &str, severity: &str) -> String {
     out
 }
 
-/// The `task create` options filing `finding` as a Triage task, keyed so a
-/// re-run on the same crate files no duplicate.
+/// The `task create` options filing `finding` as a keyed Triage task.
 pub fn task_options(crate_name: &str, file: &str, finding: &Finding) -> CreateOptions {
     let severity = severity(finding);
     CreateOptions {
@@ -271,7 +240,6 @@ pub fn task_options(crate_name: &str, file: &str, finding: &Finding) -> CreateOp
 mod tests {
     use super::*;
 
-    /// The documented `--agent` stream, pinned in a fixture.
     const FIXTURE: &str = include_str!("../tests/fixtures/agent-output.ndjson");
 
     fn finding(comment: Option<&str>, instructions: Option<&str>) -> Finding {

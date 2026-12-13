@@ -2,30 +2,13 @@
 //! (backlog.md CLI v1.51.0) reads and writes, parsed and rendered by one
 //! hand-rolled line scanner.
 //!
-//! Why hand-rolled: a census of every task file in this repository (~2073
-//! across `tasks/`, `completed/`, `archive/tasks/`) shows a closed set of
-//! shapes — bare, single-quoted (with `''` escapes), and folded `>-` scalar
-//! titles; 2-space block lists and flow `[]`; free-form `status`; optional
-//! `updated_date`/`priority`/`modified_files`; occasional unknown keys
-//! (`type`, `parent_task_id`). A parser whose entire input language is
-//! visible in this one file keeps unknown keys and key order (the census
-//! shows both vary), needs no new dependency, and is testable against golden
-//! fixtures — the same posture the extension's SEC-11-hardened scalar codec
-//! (moved here) already proved.
+//! Hand-rolled because the corpus uses a closed set of YAML shapes, and a
+//! parser whose whole input language is visible here preserves unknown keys
+//! and key order without a new dependency.
 
-/// Filename slug matching the backlog CLI's observed behaviour: runs of
-/// characters outside `[A-Za-z0-9._-]` collapse to a single `-`, and
-/// leading/trailing `-` are trimmed. Case is preserved.
-///
-/// Observed CLI samples this pins:
-/// - `"Main task"` → `Main-task`
-/// - `"REVIEW: Run skill code-review-rust against ops-core"`
-///   → `REVIEW-Run-skill-code-review-rust-against-ops-core`
-///
-/// Non-ASCII letters are outside the alphabet and collapse like any other
-/// run: `"naïve-crate"` → `"na-ve-crate"`, and a wholly non-ASCII title slugs
-/// to the empty string. Filenames therefore go through [`file_slug`], which
-/// substitutes a placeholder rather than emitting `task-0042 - .md`.
+/// Filename slug matching the backlog CLI: runs of characters outside
+/// `[A-Za-z0-9._-]` collapse to one `-`, outer `-` trimmed, case kept.
+/// A wholly non-ASCII title slugs to the empty string; see [`file_slug`].
 #[must_use = "slugify is pure; discarding it means the title was formatted for nothing"]
 pub fn slugify(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
@@ -42,12 +25,10 @@ pub fn slugify(title: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// Slug substituted when a title carries no character the slug alphabet
-/// keeps, so a filename always has a non-empty slug component.
+/// Slug substituted when a title keeps no slug-alphabet character.
 const EMPTY_SLUG: &str = "untitled";
 
-/// [`slugify`] for the filename position, where an empty slug would produce
-/// the unusable `task-0042 - .md`.
+/// [`slugify`] for filenames, where an empty slug would yield `task-0042 - .md`.
 #[must_use = "the caller needs the placeholder guarantee, not the raw slug"]
 pub fn file_slug(title: &str) -> String {
     let slug = slugify(title);
@@ -60,14 +41,8 @@ pub fn file_slug(title: &str) -> String {
 
 /// YAML scalar for a frontmatter value.
 ///
-/// A single-quoted scalar cannot encode a control character —
-/// a newline in the value would split the scalar across lines and desynchronise
-/// the document, so the `---` terminator is read as a second document and the
-/// file the crate just wrote no longer parses. The encoder therefore does
-/// not rely on callers validating scalars: anything the single-quoted form
-/// cannot represent is emitted as a double-quoted scalar with escapes
-/// instead. List items and `priority` are written bare and are guarded by
-/// [`validate_list_item`] and [`validate_priority`] at the write boundary.
+/// A single-quoted scalar cannot carry a control character (a newline would
+/// split it and break the document), so such values are double-quoted.
 pub fn yaml_scalar(value: &str) -> String {
     if value.chars().any(char::is_control) {
         yaml_double_quoted(value)
@@ -76,13 +51,8 @@ pub fn yaml_scalar(value: &str) -> String {
     }
 }
 
-/// A bare scalar when the value survives a round trip unquoted (the byte
-/// shape the backlog CLI writes for plain values), else the quoted form
-/// from [`yaml_scalar`]. The bare form is unsafe when the value is empty,
-/// carries a control character, a `:` or `#` (mapping / comment syntax), or
-/// outer whitespace the parser would strip. `status` is user-supplied
-/// (`task create -s`, `task edit -s`), so it needs the same encoder
-/// guarantee as the title without changing the common-case bytes.
+/// A bare scalar when the value survives a round trip unquoted (the CLI's
+/// byte shape), else the quoted form from [`yaml_scalar`].
 fn bare_or_quoted(value: &str) -> String {
     let plain = !value.is_empty()
         && !value.chars().any(char::is_control)
@@ -96,15 +66,9 @@ fn bare_or_quoted(value: &str) -> String {
     }
 }
 
-/// Whether `value` can be written as a bare token — a block-list item or the
-/// `priority` scalar — and read back unchanged by this parser and by YAML.
-///
-/// Rejected: empty, outer whitespace (the parser trims it), any control or
-/// Unicode line/paragraph separator (a newline would start a new frontmatter
-/// key — `a\nstatus: Done` injects a status), a leading YAML indicator
-/// (quote, flow bracket, anchor, alias, tag, comment, block scalar, …) that
-/// changes how the token parses, and `: ` / ` #` / a trailing `:`, which
-/// YAML reads as a mapping or a comment.
+/// Whether `value` can be written as a bare token and read back unchanged.
+/// Rejects empty values, outer whitespace, line breaks (a newline would inject
+/// a frontmatter key), leading YAML indicators, and `: ` / ` #` / trailing `:`.
 fn is_bare_safe(value: &str) -> bool {
     const LEADING_INDICATORS: &[char] =
         &['\'', '"', '[', ']', '{', '}', '>', '|', '*', '&', '!', '%', '@', '`', '#', ',', '?'];
@@ -121,14 +85,9 @@ fn is_bare_safe(value: &str) -> bool {
 
 /// Refuse a frontmatter list item that cannot be written bare and read back.
 ///
-/// Applies to `labels`, `assignee`, `dependencies` and `modified_files`;
-/// see `is_bare_safe` for the rules. Callers run it at the write
-/// boundary, before anything touches disk.
-///
 /// # Errors
 ///
-/// The item is not bare-safe; the error names `field` and shows the value
-/// escaped.
+/// The item is not bare-safe.
 pub fn validate_list_item(field: &str, value: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         is_bare_safe(value),
@@ -139,13 +98,12 @@ pub fn validate_list_item(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse a `priority` that cannot be written bare and read back as the
-/// same scalar: an empty priority re-parses as an empty list and makes the
-/// file unparseable, and a multi-line one injects keys.
+/// Refuse a `priority` that cannot be written bare and read back: an empty
+/// one makes the file unparseable and a multi-line one injects keys.
 ///
 /// # Errors
 ///
-/// The priority is not bare-safe; the error shows the value escaped.
+/// The priority is not bare-safe.
 pub fn validate_priority(value: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         is_bare_safe(value),
@@ -155,10 +113,7 @@ pub fn validate_priority(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// YAML single-quoted scalar: wrap in `'` and double any embedded `'`. The
-/// backlog CLI quotes titles containing `: `; quoting unconditionally is
-/// byte-compatible for our titles. Only safe for control-character-free
-/// values — [`yaml_scalar`] owns that decision.
+/// YAML single-quoted scalar; only safe for control-character-free values.
 fn yaml_single_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len().saturating_add(2));
     out.push('\'');
@@ -167,9 +122,7 @@ fn yaml_single_quoted(value: &str) -> String {
     out
 }
 
-/// YAML double-quoted scalar, the only form that can carry a control
-/// character: `\\`, `"` and the C0/C1 controls are escaped, everything else
-/// (non-ASCII included) is emitted literally.
+/// YAML double-quoted scalar, the only form that can carry a control character.
 fn yaml_double_quoted(value: &str) -> String {
     use std::fmt::Write as _;
 
@@ -182,8 +135,7 @@ fn yaml_double_quoted(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // `fmt::Write for String` never returns `Err`, so there is
-            // nothing to report and nothing to panic on.
+            // `fmt::Write for String` never returns `Err`.
             control if control.is_control() => {
                 let _ = write!(out, "\\x{:02x}", u32::from(control));
             }
@@ -194,46 +146,35 @@ fn yaml_double_quoted(value: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Parsed document
-// ---------------------------------------------------------------------------
-
-/// One parsed task markdown file: YAML-ish frontmatter plus the body, kept
-/// verbatim so edits only touch the sections they mean to touch.
+/// One parsed task file: frontmatter plus the body, kept verbatim so edits
+/// only touch the sections they mean to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskDoc {
     pub frontmatter: Frontmatter,
     pub body: Body,
 }
 
-/// Frontmatter values we model. Unknown keys (and known-but-rare ones like
-/// `parent_task_id` and `type`) ride in [`Frontmatter::extras`] in file
-/// order and are re-emitted on write.
+/// Frontmatter values we model; other keys ride in [`Frontmatter::extras`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frontmatter {
     pub id: String,
     pub title: String,
-    /// Free-form: the census shows `Done`, `To Do`, `Triage`; config may add
-    /// others, so no enum.
+    /// Free-form: config may add statuses, so no enum.
     pub status: String,
-    /// Always a list on disk (`assignee: []` or a 2-space block list).
     pub assignees: Vec<String>,
-    /// Raw unquoted `'YYYY-MM-DD HH:MM'` value (24 oldest files carry `:SS`).
+    /// Raw `'YYYY-MM-DD HH:MM'` value (some old files carry `:SS`).
     pub created_date: String,
-    /// Absent in 4 pre-history files.
     pub updated_date: Option<String>,
     pub labels: Vec<String>,
     pub dependencies: Vec<String>,
-    /// Absent in 243 files; `low`/`medium`/`high`/`critical` bare scalar.
     pub priority: Option<String>,
     pub modified_files: Vec<String>,
-    /// Kept as the raw scalar string, rendered verbatim.
     pub ordinal: Option<String>,
     /// Unknown keys in file order, preserved on write.
     pub extras: Vec<(String, FmValue)>,
 }
 
-/// A frontmatter value: scalar or list — the only two shapes in the corpus.
+/// A frontmatter value: scalar or list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FmValue {
     Scalar(String),
@@ -241,15 +182,9 @@ pub enum FmValue {
 }
 
 /// Body of a task file: verbatim text after the closing `---`, with parsed
-/// views over the marker-delimited sections.
-///
-/// Unmarked hand-written sections (`## Closure`, `## Scope`, `## Triage
-/// Notes` — all present in the corpus) are just text in [`Body::raw`] and
-/// pass through every edit byte-identical.
+/// views over the marker-delimited sections. Unmarked sections pass through.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Body {
-    /// Verbatim body after the closing `---` delimiter line, including its
-    /// leading newline and trailing newline.
     pub raw: String,
 }
 
@@ -267,40 +202,29 @@ const PLAN_END: &str = "<!-- SECTION:PLAN:END -->";
 
 /// One checkbox item. `text` carries no `#N ` prefix; the index is
 /// regenerated from list position on write.
-///
-/// Acceptance criteria and definition-of-done items are the same shape on
-/// disk (`- [x] #N text` between their own markers), so one type serves
-/// both — see [`DodItem`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcItem {
     pub checked: bool,
     pub text: String,
 }
 
-/// One definition-of-done checkbox — the same shape as [`AcItem`], named
-/// for the section it belongs to at the call site.
+/// One definition-of-done checkbox, the same shape as [`AcItem`].
 pub type DodItem = AcItem;
 
 impl AcItem {
-    /// Fresh, unchecked items from their texts — the shape `--ac` and
-    /// `--dod` arrive in at create time, and the shape a wholesale section
-    /// replacement builds: a replacement always starts unchecked.
+    /// Fresh, unchecked items from their texts.
     #[must_use]
     pub fn unchecked_all(texts: &[String]) -> Vec<Self> {
         texts.iter().map(|text| Self { checked: false, text: text.clone() }).collect()
     }
 }
 
-/// Split a document into frontmatter lines and the verbatim body.
-///
-/// Only the FIRST `---` pair bounds the frontmatter: task-1834 in the real
-/// corpus carries YAML-looking text inside a fenced code block, and later
-/// `---` lines in the body are inert by construction here.
+/// Split a document into frontmatter lines and the verbatim body. Only the
+/// first `---` pair counts, so `---` lines in the body are inert.
 ///
 /// # Errors
 ///
-/// The source does not start with a `---` line, or no closing `---` line
-/// follows. The error names what was found instead.
+/// No opening or closing `---` line.
 pub fn split_frontmatter(src: &str) -> anyhow::Result<(&str, &str)> {
     let mut lines = src.split('\n');
     let Some(first) = lines.next() else {
@@ -309,10 +233,7 @@ pub fn split_frontmatter(src: &str) -> anyhow::Result<(&str, &str)> {
     if first.trim_end() != "---" {
         anyhow::bail!("first line is {first:?}, expected `---`: not a backlog task file");
     }
-    // Absolute byte offset just past the first line's newline — where the
-    // frontmatter content starts.
     let start = first.len().saturating_add(1);
-    // Absolute byte offset of the line currently being examined.
     let mut offset = start;
     for line in lines {
         if line.trim_end() == "---" {
@@ -332,16 +253,14 @@ impl TaskDoc {
     ///
     /// # Errors
     ///
-    /// As [`split_frontmatter`], or a frontmatter line that is neither a
-    /// `key: value` entry nor part of one; the error names the line number.
+    /// As [`split_frontmatter`], or a malformed frontmatter line.
     pub fn parse(src: &str) -> anyhow::Result<Self> {
         let (fm_src, body) = split_frontmatter(src)?;
         let frontmatter = Frontmatter::parse(fm_src)?;
         Ok(Self { frontmatter, body: Body { raw: body.to_string() } })
     }
 
-    /// Render the whole file: canonical frontmatter between `---` delimiters,
-    /// then the body verbatim.
+    /// Render the whole file: canonical frontmatter, then the body verbatim.
     #[must_use = "rendering is pure; the caller writes the bytes"]
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(self.body.raw.len().saturating_add(512));
@@ -363,8 +282,7 @@ impl Frontmatter {
         self.extra_scalar(DEDUP_KEY)
     }
 
-    /// The scalar value of an extras key (`parent_task_id`, `type`, …),
-    /// when that key carries one.
+    /// The scalar value of an extras key, when it carries one.
     #[must_use = "querying extras is pure; discarding the value wastes the scan"]
     pub fn extra_scalar(&self, key: &str) -> Option<&str> {
         self.extras.iter().find_map(|(k, v)| {
@@ -379,8 +297,7 @@ impl Frontmatter {
         })
     }
 
-    /// Set an extras key to a scalar, replacing any prior value for it or
-    /// appending it when absent.
+    /// Set an extras key to a scalar, replacing or appending it.
     pub fn set_extra_scalar(&mut self, key: &str, value: &str) {
         match self.extras.iter_mut().find(|(k, _)| k == key) {
             Some((_, v)) => *v = FmValue::Scalar(value.to_string()),
@@ -397,8 +314,7 @@ impl Frontmatter {
     ///
     /// # Errors
     ///
-    /// A line at column 0 that is not `key: value` (and not the indented
-    /// continuation of one), or a value in a shape the census never observed.
+    /// A line that is not `key: value` or its continuation, or an unknown shape.
     pub fn parse(src: &str) -> anyhow::Result<Self> {
         let lines: Vec<&str> = src.split('\n').collect();
         let mut fm = Self::default();
@@ -431,11 +347,8 @@ impl Frontmatter {
         Ok(fm)
     }
 
-    /// Canonical key order the backlog CLI writes (pinned by golden tests
-    /// against real files): known keys first, unknown keys after `ordinal`
-    /// in their original file order. `parent_task_id` — unknown to the model
-    /// but position-stable in the corpus — is re-emitted right after
-    /// `dependencies`, where the CLI puts it.
+    /// Canonical key order the backlog CLI writes: known keys, then unknown keys
+    /// in file order; `parent_task_id` goes right after `dependencies` as the CLI does.
     fn render_into(&self, out: &mut String) {
         use std::fmt::Write as _;
 
@@ -469,12 +382,6 @@ impl Frontmatter {
     }
 }
 
-/// Split a `key: rest` line at column 0.
-///
-/// # Errors
-///
-/// The line is not a `key:` entry; the error names the 1-based line number
-/// within the frontmatter block.
 fn split_key(line: &str, index: usize) -> anyhow::Result<(&str, &str)> {
     let line_no = index.saturating_add(1);
     let Some(colon) = line.find(':') else {
@@ -491,27 +398,19 @@ fn split_key(line: &str, index: usize) -> anyhow::Result<(&str, &str)> {
     Ok((key, rest))
 }
 
-/// Parse the value starting at `lines[i]` (whose post-colon text is `rest`),
-/// returning the value and how many lines it consumed (including the key
-/// line itself).
-///
-/// # Errors
-///
-/// A shape the census never observed (e.g. a flow list with items).
+/// Parse the value at `lines[i]`, returning it and the lines consumed
+/// (including the key line).
 fn parse_value(lines: &[&str], i: usize, rest: &str) -> anyhow::Result<(FmValue, usize)> {
     let rest = rest.strip_prefix(' ').unwrap_or(rest);
     if rest.is_empty() {
-        // Block list follows, or the key simply had no value (treated as an
-        // empty list — the tolerant reading; the corpus never exercises it).
+        // No inline value: a block list follows, or an empty list.
         let mut items = Vec::new();
         let mut j = i.saturating_add(1);
         while let Some(candidate) = lines.get(j) {
             let Some(item) = block_list_item(candidate) else {
                 break;
             };
-            // `  - >-` — prettier's wrap of one long item — folds the
-            // following deeper-indented lines into a single space-joined item
-            // (same semantics as the top-level folded scalar above).
+            // `  - >-` (prettier's wrap of a long item) folds deeper lines into one item.
             if item == ">-" || item == ">" {
                 let mut parts = Vec::new();
                 let mut k = j.saturating_add(1);
@@ -543,8 +442,7 @@ fn parse_value(lines: &[&str], i: usize, rest: &str) -> anyhow::Result<(FmValue,
         return Ok((FmValue::Scalar(decode_double_quoted(quoted, i)?), 1));
     }
     if rest == ">-" || rest == ">" {
-        // Folded: following lines indented by 2, dedented, joined with a
-        // single space (YAML folded semantics for our no-blank-line corpus).
+        // Folded: 2-space-indented lines, dedented and space-joined.
         let mut parts = Vec::new();
         let mut j = i.saturating_add(1);
         while let Some(candidate) = lines.get(j) {
@@ -559,11 +457,9 @@ fn parse_value(lines: &[&str], i: usize, rest: &str) -> anyhow::Result<(FmValue,
         }
         return Ok((FmValue::Scalar(parts.join(" ")), j.saturating_sub(i)));
     }
-    // Bare scalar.
     Ok((FmValue::Scalar(rest.trim().to_string()), 1))
 }
 
-/// A `  - item` block-list line (2-space indent, dash, space).
 fn block_list_item(line: &str) -> Option<&str> {
     let after_indent = line.strip_prefix("  ")?;
     let item = after_indent.strip_prefix("- ")?;
@@ -571,13 +467,10 @@ fn block_list_item(line: &str) -> Option<&str> {
 }
 
 /// Decode a single-quoted scalar whose opening quote was already stripped.
-/// An inner quote is a doubled `''`, so stripping one trailing `'` and
-/// un-doubling is the whole decode.
 ///
 /// # Errors
 ///
-/// No closing quote on the line — multi-line quoted scalars are not in the
-/// corpus and are refused rather than guessed at.
+/// No closing quote: multi-line quoted scalars are refused, not guessed at.
 fn decode_single_quoted(quoted: &str, i: usize) -> anyhow::Result<String> {
     let body = quoted.strip_suffix('\'').ok_or_else(|| {
         anyhow::anyhow!(
@@ -589,10 +482,6 @@ fn decode_single_quoted(quoted: &str, i: usize) -> anyhow::Result<String> {
 }
 
 /// Decode a double-quoted scalar whose opening quote was already stripped.
-///
-/// # Errors
-///
-/// An unsupported escape, or the closing quote never arrives.
 fn decode_double_quoted(quoted: &str, i: usize) -> anyhow::Result<String> {
     let line_no = i.saturating_add(1);
     let Some(end) = quoted.rfind('"') else {
@@ -621,7 +510,6 @@ fn decode_double_quoted(quoted: &str, i: usize) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// Extract a scalar value, or name the key that carried a list instead.
 fn scalar<'a>(value: &'a FmValue, i: usize, key: &str) -> anyhow::Result<&'a str> {
     match value {
         FmValue::Scalar(s) => Ok(s),
@@ -632,8 +520,7 @@ fn scalar<'a>(value: &'a FmValue, i: usize, key: &str) -> anyhow::Result<&'a str
     }
 }
 
-/// Extract a list value; a scalar degenerates to a one-element list (the
-/// tolerant reading — the corpus never mixes the two for one key).
+/// Extract a list value; a scalar degenerates to a one-element list.
 fn list(value: FmValue, _key: &str) -> Vec<String> {
     match value {
         FmValue::List(items) => items,
@@ -641,7 +528,6 @@ fn list(value: FmValue, _key: &str) -> Vec<String> {
     }
 }
 
-/// Render one `key: value` frontmatter line pair for an extras entry.
 fn render_extra(out: &mut String, key: &str, value: &FmValue) {
     use std::fmt::Write as _;
 
@@ -653,7 +539,6 @@ fn render_extra(out: &mut String, key: &str, value: &FmValue) {
     }
 }
 
-/// `key: []` when empty, else `key:` followed by 2-space block items.
 fn render_list(out: &mut String, key: &str, items: &[String]) {
     use std::fmt::Write as _;
 
@@ -667,13 +552,9 @@ fn render_list(out: &mut String, key: &str, items: &[String]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Body sections
-// ---------------------------------------------------------------------------
-
 impl Body {
-    /// Content between two marker lines, newline-edges trimmed. `None` when
-    /// either marker is absent (31 corpus files carry no body at all).
+    /// Content between two marker lines, newline-edges trimmed; `None` when
+    /// either marker is absent.
     #[must_use = "querying the body is pure"]
     pub fn section(&self, begin: &str, end: &str) -> Option<&str> {
         let begin_line = format!("{begin}\n");
@@ -683,9 +564,7 @@ impl Body {
         Some(self.raw.get(start..stop)?.trim_matches('\n'))
     }
 
-    /// Replace the content between two existing marker lines; `false` when
-    /// either marker is absent (caller decides whether to append a fresh
-    /// section instead).
+    /// Replace the content between two existing markers; `false` when either is absent.
     fn replace_between(&mut self, begin: &str, end: &str, content: &str) -> bool {
         let Some(new_raw) = self.replace_between_opt(begin, end, content) else {
             return false;
@@ -727,21 +606,18 @@ impl Body {
         self.section(PLAN_BEGIN, PLAN_END)
     }
 
-    /// Acceptance-criteria checkboxes between AC markers, `#N ` prefixes
-    /// stripped.
+    /// Acceptance-criteria checkboxes, `#N ` prefixes stripped.
     #[must_use = "querying the body is pure"]
     pub fn ac_items(&self) -> Vec<AcItem> {
         self.checkbox_items(AC_BEGIN, AC_END)
     }
 
-    /// Definition-of-done checkboxes between DOD markers, `#N ` prefixes
-    /// stripped. Same line shape as the acceptance criteria above.
+    /// Definition-of-done checkboxes, `#N ` prefixes stripped.
     #[must_use = "querying the body is pure"]
     pub fn dod_items(&self) -> Vec<DodItem> {
         self.checkbox_items(DOD_BEGIN, DOD_END)
     }
 
-    /// Parse `- [x] #N text` checkbox lines between one marker pair.
     fn checkbox_items(&self, begin: &str, end: &str) -> Vec<AcItem> {
         let Some(block) = self.section(begin, end) else {
             return Vec::new();
@@ -754,16 +630,14 @@ impl Body {
                 } else {
                     line.strip_prefix("- [ ] ")?
                 };
-                // Census: 100% of checkbox lines carry `#N `; strip it when
-                // present so the number is owned by list position on write.
+                // Strip `#N ` so the number is owned by list position on write.
                 let text = strip_ac_index(checked);
                 Some(AcItem { checked: line.starts_with("- [x] "), text: text.to_string() })
             })
             .collect()
     }
 
-    /// Write the description section: replace between existing markers, or
-    /// append a fresh `## Description` section when absent.
+    /// Write the description section, appending one when absent.
     pub fn set_description(&mut self, content: &str) {
         if !self.replace_between(DESC_BEGIN, DESC_END, content) {
             self.push_section("## Description", true, (DESC_BEGIN, DESC_END), content);
@@ -775,17 +649,12 @@ impl Body {
         self.set_checkboxes(items, (AC_BEGIN, AC_END), "## Acceptance Criteria");
     }
 
-    /// Write the definition-of-done section from items, regenerating `#N`.
-    ///
-    /// A body with no definition-of-done section yet gains one at the end,
-    /// the same way [`Body::set_ac`] appends acceptance criteria — the CLI
-    /// writes it right after the criteria at create time, and both parse.
+    /// Write the definition-of-done section from items, regenerating `#N`;
+    /// appended at the end when absent.
     pub fn set_dod(&mut self, items: &[DodItem]) {
         self.set_checkboxes(items, (DOD_BEGIN, DOD_END), "## Definition of Done");
     }
 
-    /// Render checkbox items between one marker pair, regenerating `#N` from
-    /// list position; append the section under `header` when it is absent.
     fn set_checkboxes(&mut self, items: &[AcItem], markers: (&str, &str), header: &str) {
         use std::fmt::Write as _;
 
@@ -825,9 +694,8 @@ impl Body {
         Ok(())
     }
 
-    /// Append implementation notes: inside existing SECTION:NOTES markers
-    /// (separated from what is there by a blank line), or as a fresh
-    /// `## Implementation Notes` section at the end of the body.
+    /// Append implementation notes inside existing SECTION:NOTES markers, or as
+    /// a fresh `## Implementation Notes` section.
     pub fn append_notes(&mut self, text: &str) {
         let merged = match self.notes() {
             Some(existing) if !existing.is_empty() => format!("{existing}\n\n{text}"),
@@ -846,9 +714,8 @@ impl Body {
         }
     }
 
-    /// Append a fresh section to the body. `blank_after_header` matches the
-    /// CLI's per-section shapes: Description/Notes/Plan carry a blank line
-    /// between header and marker, Acceptance Criteria does not.
+    /// Append a fresh section. `blank_after_header` matches the CLI: only
+    /// Acceptance Criteria has no blank line between header and marker.
     fn push_section(
         &mut self,
         header: &str,
@@ -859,16 +726,12 @@ impl Body {
         use std::fmt::Write as _;
 
         let (begin, end) = markers;
-        // Sections are separated by one blank line; the body always ends
-        // with a newline.
         let mut trimmed = self.raw.trim_end_matches('\n').to_string();
         if !trimmed.is_empty() {
             trimmed.push('\n');
         }
         let section = format!(
             "\n{header}{}{begin}\n{content}\n{end}\n",
-            // Header line terminator, plus a blank line for the sections the
-            // CLI separates from their marker (Description/Notes/Plan).
             if blank_after_header { "\n\n" } else { "\n" }
         );
         let _ = write!(&mut trimmed, "{section}");
@@ -876,13 +739,6 @@ impl Body {
     }
 }
 
-/// Set the checked state of the 1-based `index` in a checkbox list.
-///
-/// # Errors
-///
-/// No item with that index — the message names `what` ("acceptance
-/// criterion", "definition-of-done item") so the CLI error points at the
-/// section the caller meant.
 fn check_item_at(
     items: &mut [AcItem],
     index: usize,
@@ -896,7 +752,6 @@ fn check_item_at(
     Ok(())
 }
 
-/// Strip a leading `#N ` from an acceptance-criterion line, when present.
 fn strip_ac_index(text: &str) -> &str {
     let Some(rest) = text.strip_prefix('#') else {
         return text;
@@ -920,7 +775,6 @@ pub fn render_body(
     let mut body = Body::default();
     body.set_description(description);
     body.set_ac(ac);
-    // The CLI writes Definition of Done between the criteria and the plan.
     if !dod.is_empty() {
         body.set_dod(dod);
     }
@@ -932,10 +786,6 @@ pub fn render_body(
     }
     body.raw
 }
-
-// ---------------------------------------------------------------------------
-// Tests: one golden per census shape
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -975,10 +825,8 @@ priority: low
 <!-- AC:END -->
 ";
 
-    /// `status` is user-supplied, so a YAML-hostile status must come back
-    /// out quoted: the file this crate writes has to re-parse (the same
-    /// round-trip rule the module header states for titles), while
-    /// a plain status keeps its bare CLI byte shape.
+    /// A YAML-hostile status must come back quoted so the file re-parses,
+    /// while a plain status keeps its bare CLI byte shape.
     #[test]
     fn hostile_status_round_trips_and_plain_status_stays_bare() {
         let mut doc = TaskDoc::parse(SAMPLE).expect("must parse");
@@ -1001,10 +849,6 @@ priority: low
         }
     }
 
-    /// Every value the validators accept is written bare and re-parses to
-    /// itself; the hostile ones the review reproduced (a newline-bearing
-    /// label that injected `status: Done`, an empty priority that made the
-    /// file unparseable) are refused, so they can never reach the renderer.
     #[test]
     fn list_items_and_priority_round_trip_or_are_refused() {
         for accepted in ["code-review-rust", "crates/foo/src/lib.rs", "TASK-0042", "-x", "a:b"] {
@@ -1085,9 +929,6 @@ priority: low
 
     #[test]
     fn folded_block_list_item_joins_continuation_lines() {
-        // Prettier wraps one long list item as `  - >-` plus deeper-indented
-        // continuation lines; the fold must rejoin into a single item, and a
-        // following plain item must still be read as its own entry.
         let src = "---\nid: TASK-0180\ntitle: folded item\ntype: plan\nstatus: Done\nassignee: []\ncreated_date: '2026-08-19 09:00'\nlabels: []\ndependencies: []\nmodified_files:\n  - >-\n    crates/proxy/src/encrypt/mod.rs crates/proxy/src/encrypt/array.rs\n    crates/proxy/src/encrypt/catalog.rs\n  - Cargo.toml\n---\n";
         let doc = TaskDoc::parse(src).expect("must parse");
         assert_eq!(
@@ -1101,7 +942,6 @@ priority: low
 
     #[test]
     fn single_quoted_title_with_escaped_quotes() {
-        // Census: 7 quoted titles contain YAML-doubled quotes.
         let src = SAMPLE.replacen(
             "title: >-\n  DUP-3: six more hand-rolled tracing-capture scaffolds outside the TASK-2058\n  enumeration\n",
             "title: 'include a, b and it''s fine'\n",
@@ -1113,8 +953,6 @@ priority: low
 
     #[test]
     fn bare_scalar_title_and_missing_optional_keys() {
-        // Census: ~239 old files have bare titles; 4 lack updated_date; 243
-        // lack priority.
         let src = "---\nid: TASK-0001\ntitle: Old style plain title\nstatus: Done\nassignee: []\ncreated_date: '2026-04-10 07:15:00'\nlabels: []\ndependencies: []\n---\n";
         let doc = TaskDoc::parse(src).expect("must parse");
         assert_eq!(doc.frontmatter.title, "Old style plain title");
@@ -1137,15 +975,12 @@ priority: low
         );
         let rendered = doc.render();
         let reparsed = TaskDoc::parse(&rendered).expect("re-parse");
-        // `parent_task_id` is deliberately repositioned next to
-        // `dependencies` on write, so compare extras as a sorted key set —
-        // nothing may be dropped, values must survive.
+        // `parent_task_id` is repositioned on write, so compare extras as a set.
         let mut before = doc.frontmatter.extras;
         let mut after = reparsed.frontmatter.extras;
         before.sort_by(|a, b| a.0.cmp(&b.0));
         after.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(after, before);
-        // parent_task_id renders right after dependencies, before priority.
         let deps = rendered.find("dependencies: []").expect("deps");
         let parent = rendered.find("parent_task_id: 'TASK-2000'").expect("parent");
         let priority = rendered.find("priority: high").expect("priority");
@@ -1154,8 +989,6 @@ priority: low
 
     #[test]
     fn fenced_yaml_in_body_is_inert() {
-        // task-1834: YAML-looking text inside a fenced code block must not
-        // confuse the frontmatter split.
         let src = "---\nid: TASK-1834\ntitle: 't'\nstatus: To Do\nassignee: []\ncreated_date: '2026-06-01 09:00'\nlabels: []\ndependencies: []\n---\n\n## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\n```\nstatus: To Do\ntitle: not frontmatter\n---\n```\n<!-- SECTION:DESCRIPTION:END -->\n";
         let doc = TaskDoc::parse(src).expect("must parse");
         assert_eq!(doc.frontmatter.status, "To Do");
@@ -1203,7 +1036,6 @@ priority: low
             notes, "Overlaps: TASK-0119\n\nBranch: code-review/TASK-2069",
             "appends separate with a blank line, got: {notes}"
         );
-        // The AC section after the inserted notes is still parseable.
         assert_eq!(doc.body.ac_items().len(), 2);
     }
 
@@ -1245,7 +1077,6 @@ priority: low
             Some("the plan"),
             None,
         );
-        // The section order the backlog CLI writes at create time.
         let offsets: Vec<usize> = [
             body.find("## Description").expect("description"),
             body.find("## Acceptance Criteria").expect("ac"),
@@ -1259,8 +1090,6 @@ priority: low
 
     #[test]
     fn dod_items_parse_and_check_independently_of_ac() {
-        // A body carrying both sections: checking a DoD item must not touch
-        // the criteria, and the `#N` numbering is per section.
         let mut doc = TaskDoc::parse(
             "---\nid: TASK-0001\ntitle: 'x'\nstatus: Triage\n---\n\n## Acceptance Criteria\n<!-- AC:BEGIN -->\n- [ ] #1 criterion\n<!-- AC:END -->\n\n## Definition of Done\n<!-- DOD:BEGIN -->\n- [ ] #1 gate one\n- [ ] #2 gate two\n<!-- DOD:END -->\n",
         )
@@ -1278,7 +1107,6 @@ priority: low
 
     #[test]
     fn dod_survives_an_edit_that_does_not_mention_it() {
-        // ops must not eat a DoD section written by the npm CLI.
         let source = "---\nid: TASK-0001\ntitle: 'x'\nstatus: Triage\n---\n\n## Definition of Done\n<!-- DOD:BEGIN -->\n- [x] #1 gate one\n<!-- DOD:END -->\n";
         let mut doc = TaskDoc::parse(source).expect("must parse");
         doc.body.set_description("new description");

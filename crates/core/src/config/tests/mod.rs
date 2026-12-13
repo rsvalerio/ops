@@ -1,15 +1,6 @@
 //! Tests for configuration loading and merging.
 //!
-//! # Test Serialization (TQ-003, TQ-004)
-//!
-//! Some tests in this module are annotated with `#[serial]` because they modify
-//! process-global state (environment variables). Without serialization, parallel
-//! test execution would cause race conditions where one test's env var changes
-//! affect another test.
-//!
-//! **Trade-off**: Serialization reduces parallelism for these tests, but it's
-//! necessary for correctness. Future improvements could use process-isolated
-//! tests (e.g., running each test in a subprocess) to restore parallelism.
+//! Some tests are `#[serial]` because they modify environment variables, which are process-global.
 
 use super::*;
 use crate::config::sections::{scale_columns, AUTO_COLUMNS};

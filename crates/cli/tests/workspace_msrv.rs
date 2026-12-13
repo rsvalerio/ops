@@ -1,14 +1,9 @@
 //! Every workspace member inherits the workspace MSRV.
 //!
-//! Each member is meant to declare `rust-version.workspace = true`, but a
-//! new crate created without the key still builds, lints and passes
-//! `ops verify`: cargo just stops rejecting older toolchains for it. This
-//! test reads what cargo actually resolves (`cargo metadata`), so any form of
-//! drift fails it — a missing key, or a literal that differs from the root
-//! `[workspace.package] rust-version`.
+//! A member missing `rust-version.workspace = true` still builds, so this
+//! checks what `cargo metadata` resolves.
 
-// An integration-test target is its own crate (docs/clippy.md layer 2): the
-// helpers below are fixtures where a panic is the desired failure mode.
+// Test fixtures: a panic is the desired failure mode.
 #![allow(clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

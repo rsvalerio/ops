@@ -1,10 +1,8 @@
 //! The one place the backlog commands shell out to `git`.
 //!
-//! Every call is `git -C <dir> <args…>` through [`std::process::Command`] —
-//! never a shell — so task paths, branch names and commit messages reach git
-//! as single argv entries and cannot be reinterpreted. Callers pass
-//! `--` before any path list so a path starting with `-` is never read as an
-//! option.
+//! Every call is `git -C <dir> <args…>` through [`std::process::Command`],
+//! never a shell, so paths and messages reach git as single argv entries.
+//! Callers pass `--` before any path list.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -16,8 +14,7 @@ use anyhow::Context as _;
 ///
 /// # Errors
 ///
-/// `git` cannot be spawned, or it exits non-zero — the error carries the
-/// subcommand and git's own stderr, trimmed.
+/// `git` cannot be spawned, or exits non-zero (the error carries its stderr).
 pub fn run<I, S>(dir: &Path, args: I) -> anyhow::Result<String>
 where
     I: IntoIterator<Item = S>,
@@ -30,12 +27,10 @@ where
         Command::new("git")
             .arg("-C")
             .arg(dir)
-            // Task file names are data, not globs: a `*` or `[` in a slug must
-            // match only itself.
+            // Task file names are data, not globs.
             .env("GIT_LITERAL_PATHSPECS", "1")
-            // `-C <dir>` must decide the repository: a GIT_DIR / GIT_WORK_TREE /
-            // GIT_INDEX_FILE inherited from an enclosing git hook would silently
-            // redirect every step to another repository's index.
+            // `-C <dir>` must decide the repository, not a GIT_DIR / GIT_WORK_TREE /
+            // GIT_INDEX_FILE inherited from an enclosing git hook.
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -56,8 +51,7 @@ where
 ///
 /// # Errors
 ///
-/// `dir` is not inside a git working tree, or the path cannot be
-/// canonicalized.
+/// `dir` is not inside a git working tree, or cannot be canonicalized.
 pub fn toplevel(dir: &Path) -> anyhow::Result<PathBuf> {
     let raw = run(dir, ["rev-parse", "--show-toplevel"])?;
     let top = PathBuf::from(raw.trim_end_matches(['\n', '\r']));
@@ -104,8 +98,7 @@ pub(crate) mod test_support {
     use std::path::Path;
     use std::process::Command;
 
-    /// Run `git -C <dir> <args…>` with any hook-inherited repository
-    /// environment removed, asserting success; returns stdout.
+    /// Run git with hook-inherited repository environment removed, asserting success.
     pub fn git(dir: &Path, args: &[&str]) -> String {
         let out = ops_core::subprocess::output_locked(
             Command::new("git")
@@ -121,8 +114,7 @@ pub(crate) mod test_support {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// `git init` on `main` with a local identity and signing off, so
-    /// commits work on any machine.
+    /// `git init` on `main` with a local identity and signing off.
     pub fn init_repo(root: &Path) {
         git(root, &["init", "-q", "-b", "main"]);
         git(root, &["config", "user.email", "t@example.com"]);

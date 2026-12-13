@@ -1,9 +1,4 @@
 //! Rendering with Unicode labels (CJK, emoji, RTL, mixed-width).
-//!
-//! `assert!(line.contains(<the input>))` is true for any
-//! function that echoes its argument, so these tests said nothing about the
-//! layout they exist to cover. Each now also pins the rendered width against
-//! the budget it was rendered at.
 
 use super::*;
 use ops_theme::style::visible_width;
@@ -56,10 +51,6 @@ fn render_handles_mixed_width_unicode() {
     assert!(line.contains("🚀"));
 }
 
-/// 200 display columns of CJK rendered at
-/// `columns = 80` must be truncated to the budget, not merely contained —
-/// a containment check alone would accept a line two and a half times the
-/// requested width.
 #[test]
 fn render_handles_very_long_unicode_label() {
     let theme = ConfigurableTheme::new(ThemeConfig::compact());
@@ -77,10 +68,7 @@ fn render_handles_right_to_left_text() {
     assert!(line.contains("مرحبا"));
 }
 
-/// A wide (CJK / emoji) label at a narrow width in
-/// boxed layout must produce a line exactly as wide as the frame border — the
-/// case where a half-truncated wide glyph would otherwise leave the closing
-/// bar one column off.
+/// A half-truncated wide glyph must not leave the closing bar one column off.
 #[test]
 fn boxed_wide_label_at_narrow_width_matches_border_width() {
     use ops_core::config::theme_types::LayoutKind;

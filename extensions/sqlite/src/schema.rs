@@ -8,8 +8,7 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// [`DbError::MutexPoisoned`] if the connection lock is poisoned, or
-/// [`DbError::Sqlite`] if the schema batch fails to execute.
+/// If the connection lock is poisoned or the schema batch fails.
 pub fn init_schema(db: &Sqlite) -> DbResult<()> {
     let conn = db.lock()?;
     conn.execute_batch(
@@ -33,9 +32,7 @@ pub fn init_schema(db: &Sqlite) -> DbResult<()> {
 
 /// The `source_name` half of the `data_sources` primary key.
 ///
-/// A distinct type from [`WorkspaceRoot`] so the two adjacent key arguments
-/// of [`DataSourceMetadata::new`] cannot be swapped: a swap would write the
-/// row under the wrong key, and it is a compile error instead.
+/// Distinct from [`WorkspaceRoot`] so the two adjacent key arguments cannot be swapped.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceName<'a>(&'a str);
 
@@ -54,9 +51,6 @@ impl<'a> SourceName<'a> {
 }
 
 /// The `workspace_root` half of the `data_sources` primary key.
-///
-/// Holds the root's raw OS string; see [`SourceName`] for why the two key
-/// halves are distinct types.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkspaceRoot<'a>(&'a std::ffi::OsStr);
 
@@ -111,17 +105,12 @@ impl<'a> DataSourceMetadata<'a> {
 
 /// Upsert a `data_sources` row after a load.
 ///
-/// A path persisted here must map back to the actual file, so a `source_path`
-/// or workspace root that is not valid UTF-8 is rejected with
-/// [`DbError::NonUtf8Path`] rather than stored through a lossy conversion.
-/// `ops_about::identity::build_identity_value` applies the same policy to the
-/// `project_root` it serializes.
+/// Non-UTF-8 paths are rejected: a stored path must map back to the actual file.
 ///
 /// # Errors
 ///
-/// [`DbError::MutexPoisoned`] if the connection lock is poisoned,
-/// [`DbError::NonUtf8Path`] if `source_path` or the workspace root is not
-/// valid UTF-8, or [`DbError::QueryFailed`] if the upsert fails.
+/// [`DbError::MutexPoisoned`], [`DbError::NonUtf8Path`] for a non-UTF-8 path or root,
+/// or [`DbError::QueryFailed`] if the upsert fails.
 pub fn upsert_data_source(db: &Sqlite, meta: &DataSourceMetadata<'_>) -> DbResult<()> {
     let conn = db.lock()?;
     upsert_data_source_with(&conn, meta)
@@ -129,14 +118,11 @@ pub fn upsert_data_source(db: &Sqlite, meta: &DataSourceMetadata<'_>) -> DbResul
 
 /// [`upsert_data_source`] on an already-locked connection.
 ///
-/// A loader that publishes its table and provenance row in one transaction
-/// (see [`crate::sql::in_transaction`]) holds the connection lock across
-/// both, so it upserts through the connection it already has.
+/// For loaders already holding the lock inside [`crate::sql::in_transaction`].
 ///
 /// # Errors
 ///
-/// [`DbError::NonUtf8Path`] if `source_path` or the workspace root is not
-/// valid UTF-8, or [`DbError::QueryFailed`] if the upsert fails.
+/// [`DbError::NonUtf8Path`] for a non-UTF-8 path or root, or [`DbError::QueryFailed`].
 pub fn upsert_data_source_with(
     conn: &rusqlite::Connection,
     meta: &DataSourceMetadata<'_>,
@@ -145,9 +131,7 @@ pub fn upsert_data_source_with(
         .source_path
         .to_str()
         .ok_or_else(|| DbError::NonUtf8Path(meta.source_path.as_os_str().to_os_string()))?;
-    // `read_workspace_sidecar` preserves raw OS bytes verbatim, so the root
-    // may not be UTF-8; a lossy conversion would ship a garbled key into the
-    // `(source_name, workspace_root)` primary key.
+    // Sidecars keep raw OS bytes; a lossy root would garble the primary key.
     let workspace_root_str = meta
         .workspace_root
         .to_str()
@@ -235,15 +219,11 @@ mod tests {
         assert!(matches!(result, Err(DbError::NonUtf8Path(_))));
     }
 
-    /// The column must hold i64 so counts exceeding
-    /// `i32::MAX` round-trip without truncation or driver-level bind error
-    /// (SQLite INTEGER is i64 natively).
+    /// Counts above `i32::MAX` round-trip (SQLite INTEGER is i64).
     #[test]
     fn record_count_over_i32_max_round_trips() {
         let db = Sqlite::open_in_memory().unwrap();
         init_schema(&db).unwrap();
-        // `i32::MAX` is positive, so `unsigned_abs` is an exact widening to
-        // `u32` and `u64::from` an exact widening from there.
         let big = u64::from(i32::MAX.unsigned_abs()) + 7;
         upsert_data_source(
             &db,
@@ -265,8 +245,6 @@ mod tests {
             )
             .unwrap();
         drop(conn);
-        // The stored INTEGER must be exactly `big`; an out-of-`u64` (i.e.
-        // negative) value fails the assertion instead of wrapping silently.
         assert_eq!(u64::try_from(stored).ok(), Some(big));
     }
 

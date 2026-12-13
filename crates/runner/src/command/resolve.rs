@@ -1,8 +1,5 @@
-//! Command resolution: lookups across config / stack / extension stores,
+//! Command resolution across the config / stack / extension / builtin stores,
 //! alias resolution, and composite expansion into plan trees.
-//!
-//! Kept apart from `command/mod.rs` so the orchestrator file is purely
-//! about *running* plans, not naming them.
 
 use super::{CommandRunner, ExpandError, ResolveExecError, UnknownCommand};
 use indexmap::IndexMap;
@@ -10,30 +7,20 @@ use ops_core::config::{CommandId, CommandSpec, ExecCommandSpec};
 
 /// One command's execution plan after composite expansion.
 ///
-/// Expansion used to flatten the whole composite tree into one leaf list
-/// scheduled by its root, so a sequential root silently downgraded a nested
-/// parallel group ("run these groups in order, but let the steps inside one
-/// group run together" was impossible). The tree keeps each group's own
-/// scheduling:
-///
-/// - [`CommandPlan::Stage`] is one schedulable flat plan — everything under a
-///   `parallel = true` group (or a lone exec leaf). The stage's `parallel`
-///   and `fail_fast` come from that group's own subtree.
-/// - [`CommandPlan::Sequence`] is a `parallel = false` group: each entry runs
-///   as its own plan, one after another, under that entry's own schedule —
-///   exactly what typing the entries on the command line does.
+/// A tree, so each group keeps its own scheduling: [`CommandPlan::Stage`] is
+/// one flat plan (a `parallel = true` group's subtree, or a lone exec leaf);
+/// [`CommandPlan::Sequence`] is a `parallel = false` group whose entries run
+/// one after another, each under its own schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandPlan {
-    /// A flat, schedulable plan: `leaf_ids` run sequentially, or in
-    /// exclusive-split stages when `parallel` (see `parallel.rs`).
-    /// `fail_fast` is the value every composite in the stage's subtree
+    /// A flat plan: `leaf_ids` run sequentially, or in exclusive-split stages
+    /// when `parallel`. `fail_fast` is what every composite in the subtree
     /// agreed on (`true` for an exec-only stage).
     Stage { leaf_ids: Vec<CommandId>, parallel: bool, fail_fast: bool },
-    /// A sequential group's entries, in declaration order. `fail_fast` is the
-    /// group's *own* declaration: when false, every entry runs regardless of
-    /// failures; when true, a failing entry whose
-    /// [`effective_fail_fast`](CommandPlan::effective_fail_fast) is true
-    /// stops the entries after it.
+    /// A sequential group's entries, in order. `fail_fast` is the group's own
+    /// declaration: when true, a failing entry whose
+    /// [`effective_fail_fast`](CommandPlan::effective_fail_fast) is true stops
+    /// the entries after it.
     Sequence { children: Vec<Self>, fail_fast: bool },
 }
 
@@ -47,10 +34,7 @@ impl CommandPlan {
     }
 
     /// `fail_fast` as a parent sees it: the node's own declaration AND every
-    /// descendant's — a single `fail_fast = false` anywhere in the tree makes
-    /// the whole tree non-fail-fast. This is the same whole-tree aggregation
-    /// the pre-TASK-2275 flat walk computed, so a name's plan reports what
-    /// the config's uniform value always said.
+    /// descendant's, so one `fail_fast = false` anywhere disables it tree-wide.
     #[must_use]
     pub fn effective_fail_fast(&self) -> bool {
         match self {
@@ -79,10 +63,8 @@ impl CommandPlan {
         }
     }
 
-    /// Whether the tree needs a multi-thread runtime: a parallel stage with
-    /// more than one leaf actually fans out (a 1-leaf parallel stage takes
-    /// `run_plan`'s sequential shortcut, so worker threads would be pure
-    /// start-up cost — mirrors the threshold the pre-tree executor used).
+    /// Whether the tree needs a multi-thread runtime: only a parallel stage with
+    /// more than one leaf fans out (a 1-leaf stage takes the sequential path).
     #[must_use]
     pub fn needs_worker_threads(&self) -> bool {
         match self {
@@ -92,13 +74,11 @@ impl CommandPlan {
     }
 }
 
-/// Which command store a resolved command lives in, in
-/// resolution priority order: config shadows stack defaults, which shadow
-/// extensions, which shadow builtins.
+/// Which command store a resolved command lives in, in priority order: each
+/// shadows the ones after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandSource {
-    /// `Config::commands`: `.ops.toml` and its layers, plus entries the
-    /// loader's `clone` / `[extend]` passes materialized there.
+    /// `Config::commands`, including entries `clone` / `[extend]` materialized.
     Config,
     /// The detected stack's default commands.
     Stack,
@@ -108,18 +88,16 @@ pub enum CommandSource {
     Builtin,
 }
 
-/// Walk state for `expand_node` / `expand_flat_node`. Shared across the
-/// whole expansion so cycle detection and the depth budget span sequential
-/// and flat recursion alike.
+/// Walk state shared across the whole expansion, so cycle detection and the
+/// depth budget span sequential and flat recursion alike.
 struct PlanCtx<'a> {
     visited: std::collections::HashSet<&'a str>,
     depth: usize,
     max_depth: usize,
 }
 
-/// Flag-aggregation state for one flat walk (the subtree of a single
-/// `parallel = true` group). Every composite in that subtree must agree on
-/// both flags; a disagreement is rejected naming the parallel root.
+/// Flag-aggregation state for one `parallel = true` group's subtree: every
+/// composite in it must agree on both flags.
 struct FlatFlags<'a> {
     /// Whether a leaf declared `after`, which the stage must then honour.
     any_after: bool,
@@ -131,15 +109,11 @@ struct FlatFlags<'a> {
 }
 
 /// Enforce that every composite in one flat stage agrees on a scheduling
-/// flag, recording the first declaration and rejecting any later
-/// disagreement.
+/// flag, rejecting any disagreement with the first declaration.
 ///
-/// Comparing against the *first* composite visited is sufficient to prove
-/// whole-stage agreement: expansion is a depth-first walk from the parallel
-/// root, so the first declaration is the root's, and if every later node
-/// matches the root then all nodes match each other. It also makes the error
-/// name the root the user actually invoked rather than an arbitrary interior
-/// pair.
+/// The walk is depth-first from the parallel root, so the first declaration
+/// is the root's: matching it proves whole-stage agreement, and the error
+/// names the root the user invoked.
 fn check_schedule_flag<'a>(
     decl: &mut Option<(&'a str, bool)>,
     flag: &'static str,
@@ -172,9 +146,7 @@ fn check_schedule_flag<'a>(
     }
 }
 
-/// Shared depth-budget check for both recursion shapes, so the sequential
-/// and flat walks keep one guard (and one warning) instead of two drifting
-/// copies. Returns the [`ExpandError::DepthExceeded`] to propagate, if any.
+/// Depth-budget check shared by the sequential and flat walks.
 fn depth_guard(id: &str, ctx: &PlanCtx<'_>) -> Option<ExpandError> {
     if ctx.depth > ctx.max_depth {
         tracing::warn!(
@@ -188,19 +160,9 @@ fn depth_guard(id: &str, ctx: &PlanCtx<'_>) -> Option<ExpandError> {
     None
 }
 
-// Counts walks over the command stores.
-//
-// `canonical_with_spec` resolves a command and its canonical name in a
-// single pass, so each visited node costs one store traversal rather than
-// two. That contract is pinned by counting the traversals rather than
-// timing 1k expansions against a wall-clock budget: timing is
-// load-dependent in a debug build and too coarse to catch a 2x
-// regression, while counting pins it exactly and deterministically.
-// **Thread-local**, not a global counter. Test binaries run tests in parallel
-// threads and many of them resolve commands, so a process-wide counter is
-// incremented by unrelated tests between a reader's two observations. Each
-// test observes only the walks made on its own thread, which makes an exact
-// equality assertion sound.
+// Counts store walks, pinning that `canonical_with_spec` resolves in one
+// traversal (counting is exact where timing is load-dependent).
+// Thread-local because tests run in parallel threads and also resolve.
 #[cfg(test)]
 thread_local! {
     static STORE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -208,8 +170,7 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) fn record_store_walk() {
-    // Test-only traversal counter: bounded by the walks one test thread
-    // performs, so `saturating_add` is exactly equal to `+ 1` here.
+    // Bounded by one test thread's walks, so this equals `+ 1`.
     STORE_WALKS.with(|c| c.set(c.get().saturating_add(1)));
 }
 
@@ -230,10 +191,8 @@ impl CommandRunner {
             .chain(self.builtin_commands.keys().map(ops_core::config::CommandId::as_str))
     }
 
-    /// The command stores in resolution priority order. This array is the one definition of store precedence — builtins land
-    /// last so user config, stack defaults and extensions can shadow them —
-    /// and every lookup ([`Self::resolve`], [`Self::locate`], composite
-    /// expansion) walks it through [`Self::lookup_in`].
+    /// The command stores in resolution priority order: the one definition of
+    /// store precedence, walked by every lookup via [`Self::lookup_in`].
     const STORE_ORDER: [CommandSource; 4] = [
         CommandSource::Config,
         CommandSource::Stack,
@@ -270,21 +229,15 @@ impl CommandRunner {
         })
     }
 
-    /// Resolve a command by ID or alias (config first, then stack defaults, then extension, then aliases).
+    /// Resolve a command by ID or alias.
     #[must_use]
     pub fn resolve(&self, id: &str) -> Option<&CommandSpec> {
         self.canonical_with_spec(id).map(|(_, spec)| spec)
     }
 
-    /// Resolve a command id (or alias) to its `(canonical_name, spec)` pair
-    /// in a single pass over the command stores and alias maps.
-    ///
-    /// Composite expansion calls this once per node rather than doing a
-    /// canonical-name-only lookup followed by `resolve(canonical)`, which
-    /// would traverse the config → stack → extension → alias chain twice
-    /// per node. For a recursion-heavy composite graph the duplication
-    /// scales linearly with graph size; this helper folds the work into
-    /// one walk.
+    /// Resolve a command id (or alias) to its `(canonical_name, spec)` pair in
+    /// a single walk, so composite expansion does not traverse the stores twice
+    /// per node.
     pub(super) fn canonical_with_spec<'a>(
         &'a self,
         id: &str,
@@ -292,19 +245,16 @@ impl CommandRunner {
         self.canonical_entry(id).map(|(name, spec, _)| (name, spec))
     }
 
-    /// The single resolution walk behind [`Self::resolve`],
-    /// [`Self::canonical_with_spec`] and [`Self::locate`]: the id itself
-    /// across every store, then a config alias, then a non-config alias.
+    /// The single resolution walk: the id across every store, then a config
+    /// alias, then a non-config alias.
     fn canonical_entry(&self, id: &str) -> Option<(&str, &CommandSpec, CommandSource)> {
         #[cfg(test)]
         record_store_walk();
         if let Some(entry) = self.lookup_in(&Self::STORE_ORDER, id) {
             return Some(entry);
         }
-        // A config alias is looked up in every store, not just config: an
-        // orphan config alias (the alias map survived a config edit that
-        // removed the underlying entry) still resolves to a stack /
-        // extension / builtin command of the canonical name it points to.
+        // A config alias is looked up in every store: an orphan alias whose
+        // config entry was removed still resolves to a same-named command.
         if let Some(entry) =
             self.config.resolve_alias(id).and_then(|name| self.lookup_in(&Self::STORE_ORDER, name))
         {
@@ -315,41 +265,20 @@ impl CommandRunner {
         self.lookup_in(&Self::STORE_ORDER[1..], name)
     }
 
-    /// Resolve `id` (or an alias) to its canonical name and the store it
-    /// resolves from — the same lookup expansion uses, so a plan's origin
-    /// always names the spec that would run.
+    /// Resolve `id` (or an alias) to its canonical name and source store, via
+    /// the same lookup expansion uses.
     #[must_use]
     pub fn locate(&self, id: &str) -> Option<(&str, CommandSource)> {
         self.canonical_entry(id).map(|(name, _, source)| (name, source))
     }
 
-    /// List all available command IDs (config first, then stack, then extension commands; sorted for stable order).
-    ///
-    /// Collects into a `BTreeSet<&str>` so sort+dedup happens during
-    /// insertion, then maps straight into `CommandId` — one pass, with no
-    /// intermediate `Vec<&str>` / `Vec<CommandId>` pair and no separate
-    /// `sort_unstable`/`dedup` pass. Tab-completion latency on `--list` and
-    /// the help/discovery paths benefits from the single-pass form.
+    /// List all available command IDs, sorted and deduplicated.
     pub fn list_command_ids(&self) -> Vec<CommandId> {
         let ids: std::collections::BTreeSet<&str> = self.all_command_keys().collect();
         ids.into_iter().map(CommandId::from).collect()
     }
 
-    /// Expand to a flat list of exec-only command IDs (no composites), in
-    /// execution order, so `run_plan` need not recurse.
-    ///
-    /// Returns [`ExpandError`] distinguishing the three distinct failure modes
-    /// — unknown id, cycle, depth exceeded — so callers can render accurate
-    /// diagnostics instead of blanket "unknown command".
-    ///
-    /// # Recursion Depth
-    ///
-    /// The recursion is bounded by the cycle detection mechanism - each composite can only
-    /// be visited once per expansion. For deeply nested composites, the call stack depth is
-    /// limited by the number of unique composites, not the total depth. In practice, this
-    /// means a graph with N composites has at most N stack frames during expansion.
-    ///
-    /// An additional guard limits expansion to 100 levels to prevent pathological cases.
+    /// Expand to a flat list of exec-only command IDs, in execution order.
     ///
     /// # Errors
     ///
@@ -361,27 +290,19 @@ impl CommandRunner {
 
     /// Expand a named command into a [`CommandPlan`] tree.
     ///
-    /// One walk of the composite tree produces both the structure and every
-    /// stage's scheduling flags, so the executed steps and their schedule
-    /// are derived from the same traversal (no risk of independent walks
-    /// drifting in cycle/ordering semantics).
+    /// One walk produces both the structure and every stage's scheduling flags,
+    /// so the steps and their schedule cannot drift apart.
     ///
     /// # Errors
     ///
     /// [`ExpandError`] if `id` is unknown, the composite tree cycles, expansion
-    /// exceeds the depth limit, a parallel group contains a sequential one,
-    /// a parallel group's subtree declares conflicting `fail_fast` values, or
-    /// an `after` entry anywhere is invalid. That check spans every command,
-    /// not just this plan: it is the load error the loader cannot raise
-    /// itself, since it never sees the extension and builtin stores.
+    /// exceeds the depth limit, a parallel group contains a sequential one or
+    /// conflicting `fail_fast` values, or any `after` entry in any command is
+    /// invalid (the loader cannot check that: it never sees the extension and
+    /// builtin stores).
     pub fn expand_to_plan(&self, id: &str) -> Result<CommandPlan, ExpandError> {
-        /// Maximum recursion depth for composite expansion.
-        ///
-        /// This limit prevents stack overflow from pathological configs with deeply
-        /// nested composites (e.g., a -> b -> c -> ... -> z with 100+ levels). Normal
-        /// configs typically have 2-5 levels (e.g., verify -> [build, test] -> cargo).
-        /// The cycle detection already catches circular references, so this is a
-        /// defense against accidental deep nesting.
+        /// Guards against pathologically deep nesting; real configs use 2-5 levels
+        /// and cycles are caught separately.
         const MAX_DEPTH: usize = 100;
         self.check_after_names()?;
         let mut ctx =
@@ -389,10 +310,8 @@ impl CommandRunner {
         self.expand_node(id, &mut ctx)
     }
 
-    /// Expand one node of the plan tree: an exec leaf becomes a sequential
-    /// one-leaf stage, a `parallel = true` group becomes one flat stage over
-    /// its whole subtree, and a `parallel = false` group becomes a sequence
-    /// that expands each entry as its own plan.
+    /// Expand one plan-tree node: an exec leaf becomes a one-leaf stage, a
+    /// parallel group one flat stage, a sequential group a sequence.
     fn expand_node<'a>(
         &'a self,
         id: &str,
@@ -401,8 +320,6 @@ impl CommandRunner {
         if let Some(err) = depth_guard(id, ctx) {
             return Err(err);
         }
-        // One traversal over the config / stack / extension / alias chain
-        // resolves both the canonical name and the spec.
         let (canonical, spec) = self
             .canonical_with_spec(id)
             .ok_or_else(|| ExpandError::Unknown(UnknownCommand::new(id)))?;
@@ -413,29 +330,17 @@ impl CommandRunner {
                 fail_fast: true,
             }),
             CommandSpec::Composite(c) => {
-                // Track only the active recursion
-                // stack so a diamond DAG (A -> [B, C]; B, C -> [D]) does not
-                // raise a false-positive cycle on the second visit to D.
-                // True cycles (self-reference, A -> B -> A) still re-enter
-                // a node already on the stack and trigger the check.
-                //
-                // `visited` stores `&'a str` borrowed from
-                // the runner's command stores, so canonical names are not
-                // cloned per recursion.
+                // Track only the active recursion stack, so a diamond DAG does not
+                // raise a false-positive cycle on its second visit to a shared node.
                 if !ctx.visited.insert(canonical) {
                     return Err(ExpandError::Cycle(canonical.to_string()));
                 }
-                // `expand_node` returns early above unless `ctx.depth <=
-                // ctx.max_depth` (`MAX_DEPTH`), so the increment stays far
-                // below `usize::MAX`, and the matching decrement only runs
-                // after it, on a depth `>= 1`. Both saturating forms are
-                // therefore exactly equal to `+= 1` / `-= 1` here.
+                // The depth guard above keeps depth far below `usize::MAX`, and the
+                // decrement follows the increment, so saturating ops are exact here.
                 ctx.depth = ctx.depth.saturating_add(1);
                 let plan = if c.parallel {
-                    // The whole subtree is one flat plan scheduled by this
-                    // group. Seed the agreement checks with the root's own
-                    // values so any disagreement names this group as the
-                    // plan the conflicting flag belongs to.
+                    // Seed the agreement checks with the root's values so a
+                    // disagreement names this group.
                     let mut flat = FlatFlags {
                         any_after: false,
                         parallel_decl: Some((canonical, true)),
@@ -452,9 +357,8 @@ impl CommandRunner {
                         fail_fast: !flat.fail_fast_disabled,
                     }
                 } else {
-                    // TASK-2275: a sequential group runs each entry as its
-                    // own plan, under that entry's own schedule — the same
-                    // treatment command-line names get (TASK-2262).
+                    // Each entry runs as its own plan under its own schedule, as
+                    // command-line names do.
                     let mut children = Vec::with_capacity(c.commands.len());
                     for sub in &c.commands {
                         children.push(self.expand_node(sub, ctx)?);
@@ -465,14 +369,13 @@ impl CommandRunner {
                 ctx.visited.remove(canonical);
                 Ok(plan)
             }
-            // The load path materializes clones before the runner exists;
-            // this arm only fires for a Config built outside the loader.
+            // Clones are materialized at load; this fires only for a Config
+            // built outside the loader.
             CommandSpec::Clone(_) => Err(ExpandError::UnmaterializedClone(canonical.to_string())),
         }
     }
 
-    /// Flatten one `parallel = true` group's entries into a single leaf
-    /// list, enforcing the whole-stage flag agreement.
+    /// Flatten one `parallel = true` group's entries into a single leaf list.
     fn expand_flat<'a>(
         &'a self,
         subs: &[String],
@@ -507,12 +410,9 @@ impl CommandRunner {
                 if !ctx.visited.insert(canonical) {
                     return Err(ExpandError::Cycle(canonical.to_string()));
                 }
-                // The stage is flat and scheduled as one unit by its
-                // parallel root. A nested sequential group is rejected:
-                // running that group's steps concurrently would break the
-                // ordering it declares. `fail_fast` must agree across the
-                // stage. Checked before recursing so the error names the
-                // shallowest offender.
+                // A nested sequential group is rejected: running its steps
+                // concurrently would break its declared order. Checked before
+                // recursing so the error names the shallowest offender.
                 check_schedule_flag(&mut flat.parallel_decl, "parallel", canonical, c.parallel)?;
                 check_schedule_flag(&mut flat.fail_fast_decl, "fail_fast", canonical, c.fail_fast)?;
                 if !c.fail_fast {
@@ -533,14 +433,9 @@ impl CommandRunner {
 
     /// Check every `after` entry in every store names an exec command.
     ///
-    /// Runs inside [`Self::expand_to_plan`] only, by decision:
-    /// resolving a name needs the extension and builtin stores, which exist
-    /// solely on the plan-expansion path — the loader and the plan-less
-    /// commands (`ops about`, `ops config`, …) never see them, so they cannot
-    /// raise this error without falsely rejecting names that a registered
-    /// extension defines. A typo therefore stays silent until the first
-    /// `ops <cmd>`, `--dry-run` or `ops explain` — documented as a limit in
-    /// the "Ordering steps with `after`" section of `docs/configuration.md`.
+    /// Runs only on plan expansion, the one path with the extension and builtin
+    /// stores, so a typo stays silent until the first `ops <cmd>`, `--dry-run`
+    /// or `ops explain` (documented in `docs/configuration.md`).
     fn check_after_names(&self) -> Result<(), ExpandError> {
         let configured = self.config.commands.iter().map(|(k, v)| (k.as_str(), v));
         let stored = [&self.stack_commands, &self.extension_commands, &self.builtin_commands]
@@ -583,11 +478,10 @@ impl CommandRunner {
     /// Reorder a parallel stage's leaves so each follows the steps it runs
     /// `after`, otherwise keeping list order.
     ///
-    /// Stage boundaries stay put: steps only move within the run of
-    /// non-exclusive steps they share, so the leaf list still splits as
-    /// [`super::parallel::stage_lengths`] says. Listing dependencies first is
-    /// also what keeps `--raw`, which walks this list one step at a time, and
-    /// the batch scheduler, which wires only backward edges, correct.
+    /// Steps move only within their run of non-exclusive steps, so stage
+    /// boundaries stay as [`super::parallel::stage_lengths`] says. Listing
+    /// dependencies first keeps `--raw` and the batch scheduler (which wires only
+    /// backward edges) correct.
     ///
     /// # Errors
     ///
@@ -675,9 +569,8 @@ impl CommandRunner {
         Ok(order.into_iter().filter_map(|at| leaves.get(at).cloned()).collect())
     }
 
-    /// Resolve a leaf ID to an owned [`ExecCommandSpec`], producing a typed
-    /// [`ResolveExecError`] that sequential (`execute_step`) and raw
-    /// (`run_plan_raw`) paths both surface identically.
+    /// Resolve a leaf ID to an owned [`ExecCommandSpec`], with a typed
+    /// [`ResolveExecError`] shared by the sequential and raw paths.
     pub(super) fn resolve_exec_leaf(&self, id: &str) -> Result<ExecCommandSpec, ResolveExecError> {
         match self.resolve(id) {
             Some(CommandSpec::Exec(e)) => Ok(e.clone()),
@@ -689,7 +582,7 @@ impl CommandRunner {
         }
     }
 
-    /// Resolve command IDs to exec specs, returning Err with the offending ID on failure.
+    /// Resolve command IDs to exec specs; `Err` carries the offending ID.
     pub(super) fn resolve_exec_specs(
         &self,
         command_ids: &[CommandId],
@@ -697,8 +590,7 @@ impl CommandRunner {
         let mut steps = Vec::with_capacity(command_ids.len());
         for id in command_ids {
             match self.resolve(id) {
-                // Clone is required: specs must be owned to move into spawned tasks.
-                // Acceptable for typical parallel groups (<10 commands).
+                // Owned specs are needed to move into spawned tasks.
                 Some(CommandSpec::Exec(e)) => steps.push((id.clone(), e.clone())),
                 _ => return Err(id.clone()),
             }
@@ -707,11 +599,8 @@ impl CommandRunner {
     }
 }
 
-/// Build an `alias → canonical_name` map by flattening one or more command
-/// stores in iteration order. Later stores override earlier ones (matching
-/// the existing stack → extension precedence). Collisions across stores are
-/// logged at `tracing::warn!` with both canonical owners, consistent with
-/// `CommandRegistry` and `DataRegistry` duplicate-detection policy.
+/// Build an `alias → canonical_name` map from the stores in order; later
+/// stores override earlier ones, and collisions are logged.
 pub(super) fn build_alias_map<'a, I>(stores: I) -> std::collections::HashMap<String, String>
 where
     I: IntoIterator<Item = &'a IndexMap<CommandId, CommandSpec>>,

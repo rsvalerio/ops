@@ -5,8 +5,7 @@ use std::path::Path;
 
 use ops_core::config::{edit_ops_toml, ensure_table, insert_command};
 
-/// Run `ops new-command`: interactively prompt for a command and append it
-/// to `.ops.toml`.
+/// Run `ops new-command`: prompt for a command and append it to `.ops.toml`.
 pub fn run_new_command(workspace_root: &Path) -> anyhow::Result<()> {
     run_new_command_with_tty_check(workspace_root, crate::tty::is_prompt_tty)
 }
@@ -56,23 +55,17 @@ where
     Ok(())
 }
 
-/// Writer-injection seam for the
-/// `Added command '…' to .ops.toml` success line. The interactive entry
-/// point passes `io::stdout()`; tests pass a `Vec<u8>` so the
-/// confirmation is observable without spawning the binary.
 fn write_added_confirmation<W: Write>(w: &mut W, name: &str) -> io::Result<()> {
     writeln!(w, "Added command '{name}' to .ops.toml. Run it with: ops {name}")
 }
 
-/// Validate that `name` is usable both as a TOML key under `[commands.<name>]`
-/// and as a `clap` subcommand name. Empty input, whitespace, control
-/// characters, path separators, and a leading `-` (which clap parses as a
-/// flag) are all rejected so the on-disk config never ends up with an entry
-/// the rest of the tool cannot reach.
+/// Validate that `name` works as a `[commands.<name>]` key and as a clap
+/// subcommand (a leading `-` would parse as a flag).
 ///
-/// Returns `anyhow::Result<()>` so callers compose
-/// directly via `?` and the inquire validator can format the error chain
-/// with `{e:#}` without an intermediate `String` round-trip.
+/// # Errors
+///
+/// The name is empty, contains whitespace, control characters or path
+/// separators, starts with `-`, or names a built-in subcommand.
 pub fn validate_command_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty() {
         anyhow::bail!("command name cannot be empty");
@@ -91,12 +84,8 @@ pub fn validate_command_name(name: &str) -> anyhow::Result<()> {
             anyhow::bail!("command name cannot contain path separators ('/' or '\\\\')");
         }
     }
-    // Reject names that collide with a built-in clap subcommand. Clap matches built-ins before the `External` catch-all, so
-    // a `[commands.<name>]` entry that shadows one (e.g. `init`, `theme`,
-    // `about`) would persist successfully but never be reachable via
-    // `ops <name>`. The list is derived from clap's own registered
-    // subcommands so future additions to `CoreSubcommand` are covered
-    // without editing this function.
+    // Clap matches built-ins before the `External` catch-all, so such an entry
+    // would persist but never be reachable.
     if crate::args::builtin_subcommand_names().contains(name) {
         anyhow::bail!(
             "command name '{name}' collides with a built-in `ops` subcommand; pick a different name"
@@ -105,9 +94,7 @@ pub fn validate_command_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse a full command string into (program, args), honouring shell
-/// quoting and backslash escapes via [`shlex`]. Unbalanced quotes produce a
-/// clear error rather than silently mangling the args.
+/// Split into (program, args) with shell quoting via [`shlex`].
 fn parse_command(input: &str) -> anyhow::Result<(String, Vec<String>)> {
     let parts = shlex::split(input).ok_or_else(|| {
         anyhow::anyhow!(
@@ -120,13 +107,7 @@ fn parse_command(input: &str) -> anyhow::Result<(String, Vec<String>)> {
     Ok((program, args))
 }
 
-/// Append a new command entry to `.ops.toml`, creating the file if needed.
-///
-/// Anchor the write to `workspace_root` (threaded from `run()` →
-/// `dispatch()`) rather than `PathBuf::from(".ops.toml")` at the user's
-/// cwd. Mirrors the `about_cmd` and `init_cmd` fixes — running
-/// `ops new-command` from a subdirectory must update the workspace's
-/// `.ops.toml`, not split state by writing a stray file in the subdir.
+/// Append a command entry to `<workspace_root>/.ops.toml`, creating it if needed.
 fn append_command_to_config(
     workspace_root: &Path,
     name: &str,
@@ -187,8 +168,6 @@ mod tests {
         assert_eq!(args, vec![r#"a "quoted" word"#]);
     }
 
-    /// The success-line writer seam is observable
-    /// from a captured `Vec<u8>` without spawning the binary.
     #[test]
     fn write_added_confirmation_renders_name_into_writer() {
         let mut buf: Vec<u8> = Vec::new();
@@ -291,9 +270,6 @@ theme = "classic"
         assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
     }
 
-    /// Regression — running `ops new-command` from a
-    /// subdirectory must write to `workspace_root/.ops.toml`, not into the
-    /// subdir, mirroring `save_about_fields_writes_to_workspace_root_from_subdir`.
     #[test]
     fn append_command_writes_to_workspace_root_from_subdir() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -346,12 +322,6 @@ theme = "classic"
         }
     }
 
-    /// Every clap-registered built-in subcommand on the
-    /// `Cli` definition must be rejected as a command name. Driving the
-    /// iteration off `builtin_subcommand_names()` (which derives from
-    /// clap's own command tree) means future additions to `CoreSubcommand`
-    /// are covered automatically — the iteration shape mirrors
-    /// `args::stack_specific_commands` for the same reason.
     #[test]
     fn validate_command_name_rejects_every_builtin_subcommand() {
         let builtins = crate::args::builtin_subcommand_names();
@@ -359,8 +329,6 @@ theme = "classic"
             !builtins.is_empty(),
             "clap must expose at least one built-in subcommand for this guard to be meaningful"
         );
-        // Spot-check that the unconditional built-ins are present; feature
-        // flags determine the rest.
         for required in [
             "init",
             "theme",
@@ -398,9 +366,7 @@ theme = "classic"
         assert!(result.unwrap_err().to_string().contains("interactive terminal"));
     }
 
-    /// Esc / Ctrl-C at this command's picker is a user cancel —
-    /// it must reach `main` as the shared cancellation error (exit 130, no
-    /// `ops: error:` frame), not as a plain anyhow failure exiting 1.
+    /// A picker cancel must reach `main` as the cancellation error (exit 130).
     #[test]
     fn new_command_full_command_cancel_exits_130_without_an_error_frame() {
         for err in
@@ -417,9 +383,7 @@ theme = "classic"
         }
     }
 
-    /// Esc / Ctrl-C at this command's picker is a user cancel —
-    /// it must reach `main` as the shared cancellation error (exit 130, no
-    /// `ops: error:` frame), not as a plain anyhow failure exiting 1.
+    /// A picker cancel must reach `main` as the cancellation error (exit 130).
     #[test]
     fn new_command_name_cancel_exits_130_without_an_error_frame() {
         for err in

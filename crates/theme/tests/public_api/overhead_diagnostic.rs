@@ -3,15 +3,10 @@
 
 use super::*;
 
-/// Constructing a misconfigured theme must expose
-/// the diagnostic programmatically — `ConfigurableTheme::new` performs no
-/// I/O, so the warning is a value, not a stderr side effect the test has to
-/// capture.
+/// `ConfigurableTheme::new` does no I/O, so the mis-budget warning is a value the test reads.
 #[test]
 fn a_misbudgeted_theme_reports_its_diagnostic_as_a_value() {
-    // `running_template`'s literal text ("  " + the space before {msg} is
-    // inside the placeholder args, so just the leading two spaces) plus the
-    // widest tick glyph occupies more than the configured 0 columns.
+    // The leading two spaces of `running_template` plus the widest tick glyph exceed 0 columns.
     let mut config: ThemeConfig = toml::from_str(MINIMAL_THEME_TOML).unwrap();
     config.running_template_overhead = 0;
 
@@ -30,9 +25,6 @@ fn a_misbudgeted_theme_reports_its_diagnostic_as_a_value() {
     );
 }
 
-/// The well-formed counterpart: a theme whose overhead meets the lower
-/// bound diagnoses nothing, so the resolution-time warn stays silent for
-/// every sane theme.
 #[test]
 fn a_well_budgeted_theme_diagnoses_nothing() {
     let config: ThemeConfig = toml::from_str(MINIMAL_THEME_TOML).unwrap();

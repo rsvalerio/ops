@@ -1,10 +1,4 @@
 //! Run-finished finalization helpers for `ProgressDisplay`.
-//!
-//! The `RunFinished` dispatch
-//! previously dispatched four independent finishing concerns inline:
-//! orphan-bar finalization, tap-truncation reporting, boxed-layout border
-//! emission, and flat-layout summary fallback. Each owns its own state
-//! machine and failure mode, so each lives in its own helper here.
 
 use super::github::StepOutcome;
 use super::style::pending_style;
@@ -15,21 +9,10 @@ use ops_theme::{self as theme, BoxSnapshot, RunOutcome};
 use std::io::{self, Write};
 
 impl ProgressDisplay {
-    /// Finalize any step bars still in the "running" state. Without this, a
-    /// bar whose task was aborted mid-flight (e.g. `fail_fast` cancellation)
-    /// never receives a `StepFinished/Failed/Skipped` event, so its row gets
-    /// dropped from the multi-progress draw on the next redraw — leaving a
-    /// hole in the boxed frame and a visible row count that disagrees with
-    /// `Done N/M`.
-    ///
-    /// Each finalized orphan also bumps `completed_steps`:
-    /// without that, the footer shows `Done 1/3` while three rows are visibly
-    /// finished — defeating the very disagreement this routine was added to
-    /// fix.
+    /// Finalize step bars still running (e.g. cancelled by `fail_fast`), which
+    /// would otherwise vanish from the frame and disagree with the `Done N/M` count.
     pub(super) fn finalize_orphan_bars(&mut self) {
-        // `bars` and `steps` are filled in lock-step by `create_pending_bars`,
-        // so zipping visits exactly the rows the index loop used to; if the
-        // two ever diverged we finalize the common prefix instead of panicking.
+        // `bars` and `steps` are filled in lock-step; zip tolerates divergence.
         for (bar, (id, display)) in self.state.bars.iter().zip(self.state.steps.iter()) {
             if bar.is_finished() {
                 continue;
@@ -37,9 +20,6 @@ impl ProgressDisplay {
             bar.disable_steady_tick();
             let elapsed = bar.elapsed().as_secs_f64();
             let step = StepLine::new(StepStatus::Skipped, display.clone(), Some(elapsed));
-            // Both counters advance at most once per element of
-            // `self.state.bars`, an in-memory `Vec`, so these are exactly
-            // equal to `+= 1`.
             self.completed_steps = self.completed_steps.saturating_add(1);
             self.skipped_steps = self.skipped_steps.saturating_add(1);
             if let Some(ref mut github) = self.github {
@@ -61,16 +41,13 @@ impl ProgressDisplay {
         }
     }
 
-    /// Write the `--junit` report. A write failure is reported
-    /// on stderr but never fails the run the report describes — the same
-    /// contract as a truncated tap file.
+    /// Write the `--junit` report; a failure is reported but never fails the run.
     pub(super) fn write_junit_report(&self, duration_secs: f64) {
         let Some(ref junit) = self.junit else {
             return;
         };
         if let Err(e) = junit.write(duration_secs) {
-            // Debug-format the path (ERR-7): a path containing newlines or
-            // ANSI escapes must not forge log records.
+            // Debug-format so a path with newlines or ANSI escapes cannot forge log records.
             tracing::warn!(
                 path = ?junit.path().display(),
                 error = %e,
@@ -83,21 +60,13 @@ impl ProgressDisplay {
         }
     }
 
-    /// Surface tap-file truncation
-    /// if we hit a write error mid-run. Emitted exactly once per run to
-    /// both stderr (for the user) and the tap file itself (for downstream
-    /// test harnesses that scan the tap), so a partial tap is never
-    /// silently treated as "no failures". The tap re-open is best-effort.
+    /// Report tap truncation once, to stderr and as a marker in the tap file, so a
+    /// partial tap is never read as "no failures".
     pub(super) fn report_tap_truncation(&mut self) {
         let Some(ref mut tap) = self.tap else {
             return;
         };
-        // PERF-2 / TASK-1928: flush before draining the truncation record.
-        // The tap file is buffered, so this is both the point where the tap
-        // becomes complete on disk for a downstream reader and the point
-        // where a deferred write failure (ENOSPC noticed only when the
-        // buffer spilled) is discovered — in time for the very report
-        // below.
+        // Flushing here completes the file and surfaces deferred write failures in time.
         tap.flush();
         let Some((step_id, kind)) = tap.take_truncation() else {
             return;
@@ -113,9 +82,7 @@ impl ProgressDisplay {
         tap.append_marker(&line);
     }
 
-    /// Finalize the boxed layout: locks the live header to "Done" and emits
-    /// the bottom border. Returns `true` when the active theme renders a
-    /// boxed layout and no further finalization is needed.
+    /// Finalize the boxed layout; returns `true` when the theme renders one.
     pub(super) fn finalize_boxed_layout(&self, duration_secs: f64, success: bool) -> bool {
         let Some(bottom) = self.render.theme.box_bottom_border(BoxSnapshot {
             completed: self.completed_steps,
@@ -142,9 +109,7 @@ impl ProgressDisplay {
         true
     }
 
-    /// Finalize the flat (non-boxed) layout: emit the summary line into the
-    /// existing footer bar, or as a fallback create a separator + summary
-    /// pair when no plan was ever started.
+    /// Finalize the flat layout, falling back to a separator + summary when no plan started.
     pub(super) fn finalize_flat_layout(&self, duration_secs: f64, success: bool) {
         let summary = self.format_summary(duration_secs, success);
 
@@ -162,9 +127,7 @@ impl ProgressDisplay {
     fn format_summary(&self, duration_secs: f64, success: bool) -> String {
         if self.total_steps > 0 {
             let elapsed = theme::format_duration(duration_secs);
-            // CL-3 / TASK-0771: on failure, surface the succeeded/skipped/failed
-            // breakdown rather than a single "Failed N/M" — that label
-            // conflated terminal-step count with success count.
+            // On failure, show the breakdown: "Failed N/M" conflated terminal and successful steps.
             let body = if success {
                 format!("Done {}/{} in {}", self.completed_steps, self.total_steps, elapsed)
             } else {

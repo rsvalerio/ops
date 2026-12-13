@@ -15,27 +15,14 @@ fn parse_default_config() -> Result<ops_core::config::Config, anyhow::Error> {
         .context("failed to parse default config")
 }
 
-/// Cache the set of built-in theme names parsed from the embedded default
-/// config. The previous shape rebuilt the entire `Config` on every
-/// `collect_theme_options` call (twice — once each from `run_theme_list`
-/// and `run_theme_select`) only to compute a `contains_key` boolean.
-/// Aligned with the `OnceLock` discipline used by
-/// `crates/core/src/expand.rs::TMPDIR_DISPLAY` and
-/// `crates/core/src/text.rs::MANIFEST_MAX_BYTES`.
+/// Built-in theme names, parsed once from the embedded default config.
 static BUILTIN_THEME_NAMES: OnceLock<HashSet<String>> = OnceLock::new();
 
-/// Panic message used when the embedded default config
-/// fails to parse. The embedded TOML is compiled into the binary
-/// (`config::default_ops_toml()`), so a parse failure is a compile-time
-/// invariant violation — not a runtime condition. Crashing loud at startup
-/// surfaces a broken default immediately instead of silently degrading to
-/// an empty set and mislabelling every built-in theme as `(custom)` for
-/// the process lifetime.
+/// The embedded default config is compiled in, so a parse failure is an
+/// invariant violation: crash loudly rather than mislabel every built-in theme as `(custom)`.
 const EMBEDDED_DEFAULT_CONFIG_PARSE_EXPECT: &str = "embedded default config must parse";
 
-// See `EMBEDDED_DEFAULT_CONFIG_PARSE_EXPECT` above: the config is compiled
-// into the binary, so a parse failure is a build-time invariant violation
-// and crashing loud is the intended behaviour (docs/clippy.md layer 3).
+// Embedded config failing to parse is a build-time invariant violation.
 #[allow(clippy::expect_used)]
 fn builtin_theme_names() -> &'static HashSet<String> {
     BUILTIN_THEME_NAMES.get_or_init(|| {
@@ -47,9 +34,6 @@ fn builtin_theme_names() -> &'static HashSet<String> {
     })
 }
 
-/// Extracted helper to collect theme options from config.
-///
-/// Used by both `run_theme_list` and `run_theme_select` to avoid duplication.
 fn collect_theme_options(config: &ops_core::config::Config) -> Vec<ThemeOption> {
     let builtins = builtin_theme_names();
 
@@ -67,9 +51,7 @@ fn collect_theme_options(config: &ops_core::config::Config) -> Vec<ThemeOption> 
     options
 }
 
-/// Lists all available themes (from config, including built-in classic/compact).
-///
-/// Prints theme names with descriptions to stdout. Local overrides are marked.
+/// Lists all available themes, marking local overrides.
 pub fn run_theme_list(config: &config::Config) -> anyhow::Result<()> {
     run_theme_list_to(config, &mut std::io::stdout())
 }
@@ -77,13 +59,7 @@ pub fn run_theme_list(config: &config::Config) -> anyhow::Result<()> {
 fn run_theme_list_to(config: &config::Config, w: &mut dyn Write) -> anyhow::Result<()> {
     let options = collect_theme_options(config);
 
-    // Theme names are user-supplied via `[themes.<name>]` and may contain
-    // CJK / emoji / combining marks. Mirror the tools_cmd / help.rs
-    // alignment pattern: measure by `display_width` so wide characters and
-    // emoji align with ASCII names in the same column. Row styling (cyan
-    // name, dim description + marker, padded to `max_name_width`) routes
-    // through [`crate::row::write_list_row`] so the `theme list` and
-    // `tools list` surfaces share a single colour / padding policy.
+    // Theme names may contain wide characters, so pad by display width.
     let max_name_width = options.iter().map(|o| display_width(&o.name)).max().unwrap_or(0);
 
     for option in options {
@@ -104,21 +80,7 @@ fn run_theme_list_to(config: &config::Config, w: &mut dyn Write) -> anyhow::Resu
     Ok(())
 }
 
-/// Interactively selects a theme and updates `.ops.toml`.
-///
-/// Requires an interactive terminal. Shows a selection prompt with all
-/// available themes, then updates the config file with the chosen theme.
-///
-/// # Testing Limitation
-///
-/// The interactive path using `inquire::Select` requires a TTY and cannot
-/// be fully tested in automated test environments. The non-TTY error path
-/// is tested via `run_theme_select_non_tty_returns_error`.
-///
-/// To test the interactive path, you would need to:
-/// 1. Mock `inquire::Select` using a trait
-/// 2. Use a TTY emulation library
-/// 3. Run manual testing with `cargo ops theme select`
+/// Interactively selects a theme and updates `.ops.toml`. Requires a TTY.
 pub fn run_theme_select(config: &config::Config, workspace_root: &Path) -> anyhow::Result<()> {
     run_theme_select_with_tty_check(
         config,
@@ -163,9 +125,6 @@ where
     write_theme_select_result(w, &selected.name, current_theme, workspace_root)
 }
 
-/// Post-prompt result rendering split out so unit tests
-/// can drive the happy-path message text (both "already set" and "set to")
-/// against a `Vec<u8>` buffer without spinning up a TTY for the picker.
 fn write_theme_select_result(
     w: &mut dyn Write,
     selected_name: &str,
@@ -189,10 +148,7 @@ struct ThemeOption {
     is_custom: bool,
 }
 
-/// Shared "(custom)" suffix used by both surfaces that
-/// render `ThemeOption` — the `theme list` table (`run_theme_list_to`) and the
-/// `theme select` picker (`Display`). Centralising prevents the two surfaces
-/// from drifting on marker text / position.
+/// Shared "(custom)" suffix for `theme list` and the `theme select` picker.
 const fn theme_custom_marker(is_custom: bool) -> &'static str {
     if is_custom {
         " (custom)"
@@ -203,36 +159,25 @@ const fn theme_custom_marker(is_custom: bool) -> &'static str {
 
 impl std::fmt::Display for ThemeOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Mirror the `theme list` row order
-        // (`name   description{marker}`) so a user running both surfaces sees
-        // the same shape (sans column padding / colour) — the list adds
-        // alignment padding around `name` and TTY colour, the picker omits
-        // both since inquire's prompt does its own selection-cursor styling.
+        // Same order as the `theme list` row, minus padding and colour.
         write!(f, "{}   {}{}", self.name, self.description, theme_custom_marker(self.is_custom))
     }
 }
 
-/// Anchor the saved `.ops.toml` to the same root the rest of the CLI
-/// threads through (`crate::cwd()` → `Stack::resolve(...)`), so running
-/// `ops theme select` from a subdirectory writes the file alongside the
-/// loaded config rather than next to the user's cwd. Mirrors the
-/// `save_about_fields` fix in `about_cmd`.
+/// Writes to the workspace root, not the cwd, so running from a subdirectory
+/// updates the loaded config.
 fn update_theme_in_config(workspace_root: &Path, theme_name: &str) -> anyhow::Result<()> {
     let config_path = workspace_root.join(".ops.toml");
     config::edit_ops_toml(&config_path, |doc| set_theme(doc, theme_name))
 }
 
-/// Route the `[output]` lookup through the shared
-/// `ensure_table` helper so a legacy/malformed `.ops.toml` containing
-/// `output = "classic"` (or any non-table value) surfaces a clean
-/// `anyhow::Error` instead of panicking inside `toml_edit`'s `IndexMut`.
+/// A non-table `output` value must error rather than panic in `toml_edit`.
 fn set_theme(doc: &mut toml_edit::DocumentMut, theme_name: &str) -> anyhow::Result<()> {
     let output = ensure_table(doc, "output")?;
     output.insert("theme", toml_edit::value(theme_name));
     Ok(())
 }
 
-/// Update the theme value in TOML content, preserving formatting.
 #[cfg(test)]
 fn update_toml_theme(content: &str, theme_name: &str) -> String {
     let mut doc = content.parse::<toml_edit::DocumentMut>().expect("test input must be valid TOML");
@@ -244,18 +189,8 @@ fn update_toml_theme(content: &str, theme_name: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The injection-defence contract is that a
-    /// malicious theme name cannot break out of its string-value slot and
-    /// inject new TOML structure. Pin three observable properties:
-    ///
-    ///   1. surrounding `[output]` keys survive unchanged,
-    ///   2. the rewritten document parses without errors,
-    ///   3. `[output]` contains only the expected keys — no payload-leaked
-    ///      sibling entries from a successful injection.
-    ///
-    /// A regression that pasted the raw payload byte-for-byte (breaking
-    /// neighbour keys) would have silently passed the prior round-trip-only
-    /// assertion.
+    /// A malicious theme name must not inject TOML structure: neighbour keys
+    /// survive, the document parses, and `[output]` gains no extra keys.
     #[test]
     fn update_toml_theme_injection_prevention() {
         let input = r#"[output]
@@ -334,12 +269,6 @@ build = "cargo build"
         assert!(display.contains("(custom)"));
     }
 
-    /// The `theme list` row and the `theme select` picker
-    /// (Display) render `ThemeOption` with the same shape — `name`, then
-    /// description, then `(custom)` marker. List adds column padding and TTY
-    /// colour around the name; the picker omits both. The (name, description,
-    /// marker) ordering and the `   ` separator are the shared contract that
-    /// keeps the two operator-facing surfaces from drifting.
     #[test]
     fn theme_option_display_matches_list_row_shape() {
         let mut config = ops_core::config::Config::empty();
@@ -362,13 +291,11 @@ build = "cargo build"
         };
         let display = format!("{opt}");
 
-        // Both surfaces produce the same `name   description (custom)` ordering.
         assert_eq!(display, "my-theme   Custom theme (custom)");
         let list_line = list_output
             .lines()
             .find(|l| l.contains("my-theme"))
             .expect("my-theme row in list output");
-        // List row carries the same suffix order: description before marker.
         let desc_idx = list_line.find("Custom theme").expect("description");
         let marker_idx = list_line.find("(custom)").expect("marker");
         assert!(
@@ -377,19 +304,9 @@ build = "cargo build"
         );
     }
 
-    /// Pin the loud-failure contract. The embedded
-    /// default config is compiled in, so a parse failure is a compile-time
-    /// invariant violation. `builtin_theme_names` must panic with the
-    /// named message rather than silently degrading to an empty set and
-    /// mislabelling every built-in theme as `(custom)` for the rest of
-    /// the process lifetime.
     #[test]
     fn embedded_default_config_parse_failure_panic_message_is_named() {
-        // The constant is the load-bearing contract — any rename would
-        // break operator-visible diagnostics on a broken default.
         assert_eq!(EMBEDDED_DEFAULT_CONFIG_PARSE_EXPECT, "embedded default config must parse",);
-        // And on a healthy build the embedded TOML must parse, so the
-        // expect path is never taken in practice.
         assert!(
             parse_default_config().is_ok(),
             "embedded default config is expected to parse on a healthy build"
@@ -433,11 +350,6 @@ build = "cargo build"
         assert!(buf.is_empty(), "non-TTY path must not write anything");
     }
 
-    /// Pin the happy-path message text against an
-    /// in-memory buffer. The picker itself still requires a TTY, but the
-    /// post-prompt rendering is deterministic format-and-write — exercising
-    /// `write_theme_select_result` directly covers both branches without
-    /// emulating a terminal.
     #[test]
     fn write_theme_select_result_already_set_message() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -468,7 +380,6 @@ theme = "compact"
 "#;
         let malicious = "theme\nwith\nnewlines";
         let result = update_toml_theme(input, malicious);
-        // Verify the output is valid TOML that round-trips correctly
         let doc: toml_edit::DocumentMut = result.parse().expect("valid TOML");
         assert_eq!(doc["output"]["theme"].as_str().unwrap(), malicious);
     }
@@ -507,10 +418,6 @@ theme = "compact"
         assert!(content.contains("theme = \"classic\""));
     }
 
-    /// Regression — `ops theme select` from a
-    /// subdirectory must write to `workspace_root/.ops.toml`, not into the
-    /// subdir, so the persisted theme matches the config the rest of the
-    /// CLI loaded. Mirrors `save_about_fields_writes_to_workspace_root_from_subdir`.
     #[test]
     fn update_theme_in_config_writes_to_workspace_root_from_subdir() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -528,11 +435,6 @@ theme = "compact"
         );
     }
 
-    /// When `.ops.toml` already has a non-table value at
-    /// `output` (e.g. `output = "classic"`), `set_theme` must bail with a
-    /// clear anyhow error rather than panicking inside `toml_edit`'s
-    /// `IndexMut`. The previous shape (`doc["output"]["theme"] = ...`) only
-    /// guarded against missing keys, not type mismatches.
     #[test]
     fn set_theme_bails_on_non_table_output() {
         let mut doc: toml_edit::DocumentMut = "output = \"classic\"\n".parse().unwrap();
@@ -560,18 +462,9 @@ theme = "compact"
             assert!(output.contains("compact"), "should list compact: {output}");
         }
 
-        /// Theme name padding is measured by display width (not byte
-        /// length / char count) so wide-character names (CJK / emoji /
-        /// combining marks) align the description column at the same
-        /// visual column as ASCII names. Mirrors the
-        /// `tools_list_aligns_wide_char_names_by_display_width` test in
-        /// `tools_cmd.rs`.
         #[test]
         fn run_theme_list_aligns_wide_char_names_by_display_width() {
-            // Build the config in-process: ThemeConfig has many required
-            // fields that the TOML round-trip would otherwise duplicate
-            // verbatim. Description differentiates the two rows so we can
-            // locate them in the rendered output.
+            // Built in-process: ThemeConfig has many required fields.
             let mut config = ops_core::config::Config::empty();
             config.themes.insert(
                 "ビルド".to_string(),
@@ -627,12 +520,7 @@ theme = "compact"
             assert!(custom.is_custom, "custom theme should be marked as custom");
         }
 
-        /// The built-in theme name set is parsed
-        /// at most once across N calls. Asserted indirectly by checking
-        /// that two `builtin_theme_names()` calls return the *same*
-        /// `&'static HashSet` reference (the `OnceLock` initialiser fired
-        /// exactly once); a re-parse would have to rebuild a different
-        /// `HashSet` to allocate fresh leaked strings.
+        /// Same `&'static` reference twice means the `OnceLock` initialiser ran once.
         #[test]
         fn builtin_theme_names_parser_runs_at_most_once() {
             let a = builtin_theme_names();
@@ -656,9 +544,7 @@ theme = "compact"
         }
     }
 
-    /// Esc / Ctrl-C at this command's picker is a user cancel — it must
-    /// reach `main` as the shared cancellation error (exit 130, no
-    /// `ops: error:` frame), not as a plain anyhow failure exiting 1.
+    /// Esc / Ctrl-C must surface as the shared cancellation error (exit 130).
     #[test]
     fn theme_select_cancel_exits_130_without_an_error_frame() {
         for err in

@@ -10,15 +10,8 @@ use std::time::Instant;
 
 /// A captured stdout/stderr line carried by [`RunnerEvent::StepOutput`].
 ///
-/// Holds an `Arc<str>` view onto the parent capture buffer plus the byte
-/// range of this line. `emit_output_events` constructs one `Arc<str>` per
-/// buffer (copying the captured `String` into the refcounted allocation)
-/// and emits per-line `OutputLine` values that share that buffer via cheap
-/// atomic refcount increments, so even a noisy step pays one copy per
-/// buffer rather than per line.
-///
-/// JSON serialization preserves that shape: the field renders as a plain
-/// string.
+/// A byte range into an `Arc<str>` shared by every line of a capture buffer,
+/// so per-line events cost a refcount bump; serializes as a plain string.
 #[derive(Clone)]
 pub struct OutputLine {
     buf: Arc<str>,
@@ -35,9 +28,7 @@ impl OutputLine {
 
     /// Build an `OutputLine` over a sub-range of `buf`.
     ///
-    /// Caller is responsible for `range` being a valid byte slice that lands
-    /// on UTF-8 boundaries (the normal case when `range` came from
-    /// `str::lines` / split-on-newline byte indexing).
+    /// `range` must be in bounds and on UTF-8 char boundaries.
     #[must_use]
     pub fn slice(buf: Arc<str>, range: Range<usize>) -> Self {
         debug_assert!(range.end <= buf.len());
@@ -49,18 +40,12 @@ impl OutputLine {
     /// Visible bytes of this line.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        // `slice` debug-asserts that `range` is in bounds and lands on char
-        // boundaries, so a well-formed value always yields `Some`. If that
-        // invariant ever broke we degrade to an empty line rather than
-        // panicking mid-render.
+        // Degrade to an empty line rather than panicking mid-render if the
+        // `slice` invariant ever breaks.
         self.buf.get(self.range.clone()).unwrap_or("")
     }
 
-    /// Crate-internal handle on the backing buffer so regression tests can
-    /// pin the Arc-sharing model with `Arc::ptr_eq` / `Arc::strong_count`.
-    /// Not part of the public API — the buffer representation is an
-    /// implementation detail of how per-line events avoid per-line
-    /// allocations.
+    /// Backing buffer, so tests can pin Arc sharing with `Arc::ptr_eq`.
     #[cfg(test)]
     pub(crate) const fn buf_arc(&self) -> &Arc<str> {
         &self.buf
@@ -87,7 +72,6 @@ impl std::ops::Deref for OutputLine {
 }
 
 impl Serialize for OutputLine {
-    /// Render the field as a plain string, preserving the JSON shape.
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         ser.serialize_str(self.as_str())
     }
@@ -123,12 +107,8 @@ impl PlanLifecycle {
         Self { start: Instant::now() }
     }
 
-    /// Take `success` explicitly rather than a full `&[StepResult]`.
-    /// Callers already walk the results inside the run loop to compute
-    /// success anyway, so threading a bool is clearer than handing over the
-    /// entire slice for an `iter().all()` re-walk. It also prevents a
-    /// future refactor from passing a partial-result slice and silently
-    /// misreporting the run outcome.
+    /// Takes `success` rather than the results so a partial slice cannot
+    /// misreport the run outcome.
     pub(crate) fn finish(self, success: bool, on_event: &mut impl FnMut(RunnerEvent)) {
         on_event(RunnerEvent::RunFinished {
             duration_secs: self.start.elapsed().as_secs_f64(),
@@ -139,10 +119,7 @@ impl PlanLifecycle {
 
 /// Events emitted during command execution for plain-text (theme) output.
 ///
-/// Marked `#[non_exhaustive]` so adding new variants (e.g. a future
-/// dropped-output event) is not a `SemVer` break for downstream matchers
-/// in display / CLI / extensions. Cross-crate `match` sites must include
-/// a wildcard arm.
+/// `#[non_exhaustive]`: cross-crate `match` sites need a wildcard arm.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub enum RunnerEvent {
@@ -150,30 +127,16 @@ pub enum RunnerEvent {
     PlanStarted { command_ids: Vec<CommandId> },
     /// A single command started.
     ///
-    /// `display_cmd` is kept as `Option<String>` rather than
-    /// `Option<Arc<str>>` intentionally. The Started/Finished pair owns a
-    /// separate snapshot per event so each variant is independently
-    /// movable into the bounded mpsc channel without lifetime coupling, and
-    /// the public `RunnerEvent` serde shape stays a plain string for
-    /// downstream JSON consumers. The single extra allocation per spawn is
-    /// below the spawn cost itself and not worth the API / test churn an
-    /// `Arc<str>` payload would force.
+    /// `display_cmd` stays `Option<String>` so the serde shape is a plain string.
     StepStarted {
         id: CommandId,
         /// Display string for the command (e.g. "cargo build --all-targets").
         display_cmd: Option<String>,
     },
-    /// A single command produced stdout/stderr line(s).
-    ///
-    /// `line` is an [`OutputLine`] view sharing one `Arc<str>` per capture
-    /// buffer, so emitting a line costs a refcount bump rather than a heap
-    /// allocation. The JSON serialization is preserved (the field still
-    /// renders as a plain string).
+    /// A single command produced a stdout/stderr line.
     StepOutput { id: CommandId, line: OutputLine, stderr: bool },
-    /// Emitted when a parallel step stopped forwarding its output because
-    /// the run was aborted, so the display can say that `dropped_count`
-    /// trailing stdout/stderr lines are missing instead of presenting the
-    /// lines it did receive as the end of the output.
+    /// A parallel step stopped forwarding output because the run aborted, so
+    /// the display can say `dropped_count` trailing lines are missing.
     StepOutputDropped { id: CommandId, dropped_count: u64 },
     /// A single command finished successfully.
     StepFinished { id: CommandId, duration_secs: f64, display_cmd: Option<String> },

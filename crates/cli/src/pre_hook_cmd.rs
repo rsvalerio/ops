@@ -1,7 +1,4 @@
 //! CLI handlers for `ops run-before-{commit,push}` install subcommands.
-//!
-//! The two pre-* hooks differ only in their `HookOps` descriptor; install,
-//! dispatch, and tests are otherwise identical, so they share this module.
 
 use crate::hook_shared::{self, HookOps};
 
@@ -31,8 +28,7 @@ pub const PUSH_OPS: HookOps = HookOps {
     gate: Some(ops_run_before_push::skip_reason),
 };
 
-/// Run `ops run-before-commit install`: write the git pre-commit hook and
-/// record the chosen command in `.ops.toml`.
+/// Run `ops run-before-commit install`: write the hook and record the command in `.ops.toml`.
 pub fn run_before_commit_install(config: &ops_core::config::Config) -> anyhow::Result<()> {
     hook_shared::run_hook_install(
         config,
@@ -42,8 +38,7 @@ pub fn run_before_commit_install(config: &ops_core::config::Config) -> anyhow::R
     )
 }
 
-/// Run `ops run-before-push install`: write the git pre-push hook and
-/// record the chosen command in `.ops.toml`.
+/// Run `ops run-before-push install`: write the hook and record the command in `.ops.toml`.
 pub fn run_before_push_install(config: &ops_core::config::Config) -> anyhow::Result<()> {
     hook_shared::run_hook_install(
         config,

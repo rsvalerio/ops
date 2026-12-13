@@ -1,6 +1,4 @@
-//! Maven `project_identity` provider — wires the [`pom`] parser to a
-//! [`DataProvider`] that emits a [`ops_core::project_identity::ProjectIdentity`] for the current
-//! workspace.
+//! Maven `project_identity` provider: wires the [`pom`] parser to a [`DataProvider`].
 
 mod pom;
 
@@ -36,10 +34,8 @@ impl DataProvider for MavenIdentityProvider {
                 m.description = pom.description;
                 m.license = pom.license;
                 m.authors = pom.developers;
-                // The POM's top-level `<url>` is the project homepage;
-                // `<scm><url>` is the repository. Keeping them on separate
-                // fields lets a POM that declares only `<url>` still fall
-                // back to the git remote for the repository.
+                // Top-level `<url>` is the homepage and `<scm><url>` the repository, so a POM
+                // with only `<url>` still falls back to the git remote for the repository.
                 m.homepage = pom.project_url;
                 m.repository = pom.scm_url;
                 m.stack_label = "Java";
@@ -52,11 +48,7 @@ impl DataProvider for MavenIdentityProvider {
 }
 
 /// Maven `project_units` provider: one [`ProjectUnit`] per `<module>`, in
-/// declaration order.
-///
-/// The identity card counts `<modules><module>` entries, so the units page
-/// lists exactly those modules; otherwise the card's "N modules" and the units
-/// table would disagree by construction.
+/// declaration order, so the units table matches the card's module count.
 pub struct MavenUnitsProvider;
 
 impl DataProvider for MavenUnitsProvider {
@@ -70,10 +62,8 @@ impl DataProvider for MavenUnitsProvider {
     }
 }
 
-/// Build one [`ProjectUnit`] per `<modules><module>` entry. Every entry
-/// becomes a unit — including one whose child `pom.xml` is missing or whose
-/// path is hostile — so `units.len()` always equals the identity provider's
-/// `module_count` (which counts the same list).
+/// One [`ProjectUnit`] per `<module>` entry, even with a missing or hostile child
+/// path, so `units.len()` equals `module_count`.
 fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
     let Some(pom) = parse_pom_xml(cwd) else {
         return Vec::new();
@@ -81,14 +71,9 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
     pom.modules
         .into_iter()
         .map(|module| {
-            // A `<module>` entry is untrusted manifest text, so an absolute,
-            // root- or prefix-anchored (`\evil`, `C:evil`) or `..`-carrying
-            // path never reaches `join` + read — the same policy the Go
-            // stack applies to `go.work` `use` directives. The child read is
-            // then contained against `cwd`, so a module directory symlinked
-            // out of the workspace is not read either. The unit is still
-            // emitted (count parity); only the child-pom enrichment is
-            // skipped.
+            // `<module>` is untrusted: an absolute, root/prefix-anchored or `..` path is
+            // never joined and read, and the child read is contained against `cwd`. The
+            // unit is still emitted for count parity.
             let child = is_in_tree(&module)
                 .then(|| parse_pom_xml_within(&cwd.join(&module), cwd))
                 .flatten();
@@ -104,8 +89,7 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
         .collect()
 }
 
-/// Whether a `<module>` path stays relative to the directory it is joined
-/// onto: not absolute and free of root, prefix and parent components.
+/// Whether a `<module>` path is relative and free of root, prefix and parent components.
 fn is_in_tree(module: &str) -> bool {
     let path = Path::new(module);
     !path.is_absolute()
@@ -130,11 +114,6 @@ mod tests {
         assert!(!fields.is_empty());
     }
 
-    /// With **no `pom.xml` at all** the provider still
-    /// yields an identity whose `name` is the working-directory name — not
-    /// merely "some non-empty string", which every realistic breakage of the
-    /// fallback (wrong ancestor, hardcoded placeholder, whitespace) would
-    /// also satisfy.
     #[test]
     fn maven_provider_provide_no_pom_falls_back_to_dir_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -147,10 +126,6 @@ mod tests {
         assert!(result["version"].is_null());
     }
 
-    /// A `pom.xml` that exists but carries **no name and
-    /// no artifactId** takes the same fallback — a distinct scenario from the
-    /// missing-manifest case above, since here the parser did run (its
-    /// `<version>` comes through).
     #[test]
     fn maven_provider_provide_pom_without_name_falls_back_to_dir_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -168,9 +143,6 @@ mod tests {
         assert_eq!(result["version"], "1.0");
     }
 
-    /// Provider-specific shape: empty modules yields null `module_count`, a
-    /// POM without `<url>` yields null `homepage`, and `stack_detail` is
-    /// always "Maven". Parser coverage lives in `pom::tests::parse_pom_basic`.
     #[test]
     fn maven_provider_provide_shape() {
         let dir = tempfile::tempdir().unwrap();
@@ -188,10 +160,6 @@ mod tests {
         assert!(result["homepage"].is_null());
     }
 
-    /// A POM declaring only a top-level `<url>` yields that
-    /// URL as the homepage and leaves `repository` to the git-remote fallback
-    /// (null here — the fixture has no `.git`), instead of mislabelling the
-    /// homepage as the repository.
     #[test]
     fn maven_provider_top_level_url_is_homepage_not_repository() {
         let dir = tempfile::tempdir().unwrap();
@@ -212,9 +180,6 @@ mod tests {
         );
     }
 
-    /// A POM declaring both a top-level `<url>` and an
-    /// `<scm><url>` maps the former to homepage and the latter to
-    /// repository, in either source order.
     #[test]
     fn maven_provider_homepage_and_repository_come_from_distinct_elements() {
         for (label, pom_xml) in [
@@ -238,9 +203,6 @@ mod tests {
         }
     }
 
-    /// The units provider's list length must equal the
-    /// identity card's `module_count` on the same fixture — one unit per
-    /// `<module>` entry, whether or not the child `pom.xml` exists.
     #[test]
     fn maven_units_length_equals_identity_module_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -255,8 +217,7 @@ mod tests {
 </project>",
         )
         .unwrap();
-        // A child pom for one module only: enrichment must not decide
-        // whether a module is a unit.
+        // Child pom for one module only: enrichment must not decide unit membership.
         std::fs::create_dir_all(dir.path().join("core")).unwrap();
         std::fs::write(
             dir.path().join("core/pom.xml"),
@@ -271,26 +232,18 @@ mod tests {
 
         assert_eq!(identity["module_count"].as_u64(), Some(2));
         assert_eq!(units.len(), 2, "one unit per <module> entry");
-        // The module with a child pom takes its name/version from there…
         assert_eq!(units[0].name, "core-lib");
         assert_eq!(units[0].version.as_deref(), Some("1.0.0"));
         assert_eq!(units[0].path, "core");
-        // …and the module without one falls back to the directory name.
         assert_eq!(units[1].name, "Web");
         assert_eq!(units[1].path, "web");
         assert_eq!(units[1].version, None);
     }
 
-    /// An out-of-tree `<module>` entry (absolute or `..`-carrying) still
-    /// becomes a unit — count parity — but its child `pom.xml` is never read,
-    /// mirroring the policy the Go stack applies to `use` directives.
     #[test]
     fn maven_units_out_of_tree_module_is_listed_but_not_read() {
-        // The project root and its `../sibling` traversal target both live
-        // inside this test's own tempdir (root = <tmp>/root), so the fixture
-        // occupies the exact `../sibling` path `collect_units` would resolve
-        // from the pom — a pom elsewhere proves nothing — and concurrent
-        // runs cannot collide in the shared tempdir parent.
+        // Root and its `../sibling` target both live in this test's tempdir, so the
+        // fixture occupies the exact path `collect_units` would resolve.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
@@ -304,7 +257,6 @@ mod tests {
 </project>",
         )
         .unwrap();
-        // A pom at the traversal target — it must not be read into the unit.
         let sibling = dir.path().join("sibling");
         std::fs::create_dir_all(&sibling).unwrap();
         std::fs::write(
@@ -321,9 +273,6 @@ mod tests {
         assert_eq!(units[0].version, None);
     }
 
-    /// A `<module>` naming an in-tree symlink to a directory outside the
-    /// workspace is still listed (count parity), but the pom behind the link
-    /// is not read: the child read is contained against the workspace root.
     #[cfg(unix)]
     #[test]
     fn maven_units_symlinked_out_of_tree_module_is_listed_but_not_read() {
@@ -352,8 +301,6 @@ mod tests {
         assert_eq!(units[0].version, None);
     }
 
-    /// An in-tree module directory is still read: containment against the
-    /// workspace root does not refuse a child pom that lives under it.
     #[test]
     fn maven_units_in_tree_module_pom_is_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -375,8 +322,6 @@ mod tests {
         assert_eq!(units[0].version.as_deref(), Some("3"));
     }
 
-    /// Absolute, root-anchored and parent-carrying module paths are out of
-    /// tree; plain relative and nested paths are in tree.
     #[test]
     fn is_in_tree_rejects_anchored_and_parent_paths() {
         assert!(is_in_tree("core"));

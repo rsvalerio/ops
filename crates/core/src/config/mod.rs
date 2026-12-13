@@ -1,55 +1,16 @@
 //! Hierarchical configuration parsing and command resolution.
 //!
-//! Resolution order — five layers, lowest precedence first; each one overrides
-//! everything before it:
+//! Resolution order, lowest precedence first:
 //!
-//! 1. the base defaults — the embedded internal config (`.default.ops.toml`,
-//!    merged first by `loader::load_config_at`) plus the detected stack's
-//!    default commands. The stack defaults are not merged into the `Config`
-//!    at all: the runner keeps them in a separate store and consults it only
-//!    after `config.commands` misses (`runner::command::resolve`), so they
-//!    behave as the lowest-precedence source of commands: a command defined
-//!    by any layer below shadows the stack default of the same name,
+//! 1. base defaults: the embedded `.default.ops.toml`, plus the stack's default commands, which
+//!    the runner consults only after `config.commands` misses,
 //! 2. the global config (`~/.config/ops/config.toml`),
-//! 3. the workspace's `.ops.toml`,
-//! 4. the workspace's `.ops.d/*.toml` fragments, merged in sorted filename order,
+//! 3. `.ops.toml`,
+//! 4. `.ops.d/*.toml` fragments in sorted filename order, so they win over `.ops.toml`,
 //! 5. `OPS__*` environment variables.
 //!
-//! `.ops.d` is layer 4 — **above** `.ops.toml`; a reader who puts a
-//! setting in `.ops.toml` expecting it to win over a fragment gets the
-//! opposite. The chain is implemented in `loader::load_config_at` and
-//! pinned end-to-end by the precedence tests there, so reordering those
-//! merge calls now fails the suite.
-//!
-//! After every layer has merged, `loader::load_config_at` applies the
-//! `[extend.<target>]` sections (`extend::apply`): each entry's commands are
-//! appended to the target composite — a config-defined target in place, a
-//! stack-default target materialized into `Config::commands` — so the
-//! extended command is what every downstream consumer resolves.
-//!
-//! This module is a re-export hub; the types live in focused submodules:
-//!
-//!
-//! - `root` — the root [`Config`] type and its validation.
-//! - `sections` — the `[extensions]`, `[about]`, `[data]`, `[output]` sections.
-//! - `commands` / `command_id` — command specs and the [`CommandId`] newtype.
-//! - `history` — the release each field arrived in, behind `ops config check`.
-//! - `extend` — the `[extend.<target>]` sections appending commands to an
-//!   existing composite at load time.
-//! - `locked` — the `[cargo] locked = true` switch, adding `--locked` to
-//!   every lockfile-resolving cargo command after `[extend]`.
-//! - `workspaces` — the `[cargo] workspaces` list, turning the
-//!   workspace-wide Rust stack defaults into one matrix cell per cargo
-//!   workspace after `[extend]`.
-//! - `clone` — the `[commands.<name>] clone = "<source>"` declarations,
-//!   materialized into concrete specs at load time before `[extend]` runs.
-//! - `overlay` / `merge` — the partial-config mirror types and their merge.
-//! - `loader` — the file/env resolution order described above.
-//! - `init` — `ops init` template rendering.
-//! - `edit` — in-place `.ops.toml` editing.
-//! - [`theme_types`] — the `[themes]` payload types.
-//! - `strategy` — `[commands.<name>.strategy]` matrices: one exec command
-//!   run once per cell as a single plan step.
+//! After merging, `loader::load_config_at` applies `[extend.<target>]` and the other load-time
+//! rewrites.
 
 mod clone;
 pub(crate) mod command_id;

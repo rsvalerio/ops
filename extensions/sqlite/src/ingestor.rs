@@ -1,8 +1,6 @@
 //! `DataIngestor` trait for loading data into `Sqlite`.
 
 use crate::connection::Sqlite;
-// `DbError` is imported for the intra-doc links in the `# Errors` sections
-// below; the `use` is doc-only, hence the narrow `expect`.
 #[expect(unused_imports, reason = "referenced only by intra-doc links in this module")]
 use crate::error::DbError;
 use crate::error::DbResult;
@@ -11,17 +9,9 @@ use crate::sql::{CreateViewSql, JsonTableLoad};
 use ops_extension::Context;
 use std::path::Path;
 
-/// Result of a load operation (record count, etc.).
+/// Result of a load operation.
 ///
-/// Fields are intentionally `pub` so downstream
-/// extensions parsing this struct (test assertions, ingestor wrappers,
-/// future `--ingest-stats` output) can read them directly without paying
-/// for accessor boilerplate. Construction stays funneled through
-/// [`LoadResult::success`] so adding a future field (e.g. `bytes_loaded`)
-/// remains a non-breaking change at the type level — combined with
-/// `#[non_exhaustive]`, downstream code can match `LoadResult { source_name,
-/// record_count, .. }` without regression. `#[must_use]` keeps a silent
-/// discard of `record_count` from compiling without warning.
+/// Built only through [`LoadResult::success`] so new fields stay non-breaking.
 #[derive(Debug, Clone)]
 #[must_use = "LoadResult carries the ingested record_count — discarding it silently hides whether any rows landed in SQLite"]
 #[non_exhaustive]
@@ -52,23 +42,16 @@ pub struct SidecarIngestorConfig {
     /// Entry name of the staged JSON file inside the ingest directory.
     pub json_filename: &'static str,
     /// Table whose row count is reported as the load's `record_count`.
-    ///
-    /// A [`TableName`](crate::sql::validation::TableName), so an invalid
-    /// identifier is a build error and the quoted form is interpolated
-    /// without a runtime validation pass.
+    /// Table whose row count is reported as the load's `record_count`.
     pub count_table: crate::sql::validation::TableName,
 }
 
 impl SidecarIngestorConfig {
     /// Construct a sidecar ingestor config.
     ///
-    /// The type is `#[non_exhaustive]`, so this constructor is the only way
-    /// to build one outside the crate.
-    ///
     /// # Panics
     ///
-    /// If `count_table` is not a valid SQL identifier. In a `const` context
-    /// this is a compile-time error.
+    /// If `count_table` is not a valid SQL identifier (a compile error in `const` context).
     #[must_use]
     pub const fn new(
         name: &'static str,
@@ -82,33 +65,23 @@ impl SidecarIngestorConfig {
         }
     }
 
-    /// Refuse a workspace path the sidecar format cannot carry.
-    ///
-    /// [`Self::collect_sidecar`] applies the same check when it writes the
-    /// sidecar, but only after the ingestor's external tool has run. Call
-    /// this from [`DataIngestor::precheck`] so a deterministic refusal
-    /// happens before that cost is paid, on every run.
+    /// Refuse a workspace path the sidecar format cannot carry, before the
+    /// external tool runs; call from [`DataIngestor::precheck`].
     ///
     /// # Errors
     ///
-    /// [`DbError::Io`] with [`std::io::ErrorKind::InvalidInput`] if
-    /// `working_directory` holds an ASCII control byte or (off Unix) is not
-    /// valid UTF-8.
+    /// [`DbError::Io`] (`InvalidInput`) for a control byte or, off Unix, non-UTF-8.
     pub fn check_workspace(&self, working_directory: &Path) -> DbResult<()> {
         crate::sql::check_workspace_path(working_directory)
     }
 
     /// Write serializable data to JSON and create workspace sidecar.
     ///
-    /// Both files are staged through the verified [`IngestDir`] anchor with
-    /// [`IngestDir::write_atomic`], so each destination holds either its
-    /// previous content or the full new payload — never a torn write — and
-    /// neither can be redirected by swapping the ingest directory's name.
+    /// Both are staged atomically through the verified [`IngestDir`] anchor.
     ///
     /// # Errors
     ///
-    /// [`DbError::Io`] if the JSON or the sidecar cannot be staged, or
-    /// [`DbError::Serialization`] if `data` fails to serialize.
+    /// [`DbError::Io`] if staging fails, [`DbError::Serialization`] if `data` fails to serialize.
     pub fn collect_sidecar(
         &self,
         dir: &IngestDir,
@@ -122,60 +95,18 @@ impl SidecarIngestorConfig {
         Ok(())
     }
 
-    /// Standard load pipeline.
+    /// Standard load pipeline: checksum the staged JSON, then under the connection
+    /// lock and in one transaction load the table, create the view, count rows and
+    /// upsert the `data_sources` row, then clean up staging files best-effort.
     ///
-    /// # Steps and side effects
-    ///
-    /// 1. `init_schema(db)` — idempotent; creates `data_sources` if absent.
-    /// 2. Read the workspace sidecar and checksum `<json_filename>` through
-    ///    the verified anchor (file I/O, no lock held). Failure here aborts
-    ///    before any DB mutation.
-    /// 3. Acquire the connection lock and, in **one transaction**
-    ///    ([`in_transaction`](crate::sql::in_transaction)): execute the
-    ///    `load` DDL batch, insert the staged bytes as a bound parameter,
-    ///    execute `view_sql`, `SELECT COUNT(*) FROM count_table`, and upsert
-    ///    the `data_sources` provenance row. Holding the lock across all of
-    ///    it means the recorded `record_count` describes the table this call
-    ///    wrote, not one a concurrent ingestor replaced in between.
-    /// 4. Rename `<json_filename>` to `<json_filename>.done`, then unlink it
-    ///    — best-effort. If the rename fails the original name is unlinked
-    ///    directly.
-    /// 5. Remove the workspace sidecar — best-effort, and only once the
-    ///    staged JSON is gone.
-    ///
-    /// # Failure semantics
-    ///
-    /// A failure in step 3 rolls the whole step back: the database keeps
-    /// whatever table, view and provenance row it had before the call (none,
-    /// on a first load). No populated table is ever left without its view and
-    /// provenance row, so the orchestrator's load probe
-    /// ([`source_is_loaded`](crate::sql::source_is_loaded)) sees the source
-    /// as not loaded and the next run collects and loads again. Failures
-    /// before step 4 leave the JSON file and sidecar on disk, so calling
-    /// `load_with_sidecar` again retries from the staged files.
-    ///
-    /// # Crash during steps 4-5
-    ///
-    /// The `data_sources` row committed in step 3 is the durable source of
-    /// truth; steps 4 and 5 only clear staging debris. A host crash
-    /// (`kill -9`, OOM, power loss) after step 3 leaves one of these states
-    /// in the ingest directory:
-    ///
-    /// - before the rename: `<json_filename>` and the sidecar;
-    /// - between the rename and the unlink: `<json_filename>.done` and the
-    ///   sidecar;
-    /// - between the unlink and step 5: the sidecar alone.
-    ///
-    /// A `*.done` file is therefore always post-load debris, never a staged
-    /// file in flight. All three states are safe to delete by hand, and none
-    /// blocks the next invocation: `provide_via_ingestor` sees the source
-    /// loaded and skips collect and load.
+    /// Holding the lock across the transaction makes `record_count` describe the
+    /// table this call wrote. A failure rolls back to the prior state and leaves the
+    /// staged files for a retry; once committed, the `data_sources` row is the source
+    /// of truth and any leftover JSON, `*.done` or sidecar is debris safe to delete.
     ///
     /// # Errors
     ///
-    /// If schema initialisation, the sidecar read, the checksum, the table
-    /// load, the view SQL, the count or the provenance upsert fails; see
-    /// [`DbError`] for the specific variants.
+    /// If schema init, sidecar read, checksum, load, view, count or upsert fails.
     pub fn load_with_sidecar(
         &self,
         db: &Sqlite,
@@ -185,14 +116,9 @@ impl SidecarIngestorConfig {
     ) -> DbResult<crate::ingestor::LoadResult> {
         crate::schema::init_schema(db)?;
 
-        // `count_table` is a `TableName`, validated at construction, so the
-        // quoted form needs no runtime identifier check.
         let quoted = self.count_table.quoted();
         let workspace_root = crate::sql::read_workspace_sidecar(dir, self.name)?;
-        // The checksum reads the staged file, not the database, so it runs
-        // before the lock is taken and before anything is published. It is
-        // computed over the file opened *through the anchor*, so the bytes
-        // recorded in `data_sources` are the bytes this pipeline staged.
+        // Checksum the file opened through the anchor, before taking the lock.
         let checksum = dir.checksum(self.json_filename)?;
 
         let record_count = {
@@ -219,9 +145,7 @@ impl SidecarIngestorConfig {
         Ok(LoadResult::success(self.name, record_count))
     }
 
-    /// Table load (DDL batch + bound-parameter insert) and view batch of
-    /// [`Self::load_with_sidecar`], on the connection whose lock and
-    /// transaction the caller holds.
+    /// Table load and view batch, under the caller's lock and transaction.
     fn load_tables_with(
         &self,
         conn: &rusqlite::Connection,
@@ -230,16 +154,12 @@ impl SidecarIngestorConfig {
         view_sql: &CreateViewSql,
     ) -> DbResult<()> {
         crate::sql::execute_json_load(conn, dir, load, self.json_filename)?;
-        // Both statements in the batch (DROP VIEW IF EXISTS + CREATE VIEW)
-        // must run together, hence `execute_batch`.
         conn.execute_batch(view_sql.as_str())
             .map_err(|e| crate::error::DbError::query_failed(format!("{} view", self.name), e))?;
         Ok(())
     }
 
-    /// Row count of the loaded count table, read inside the same transaction
-    /// as the load. `quoted` must be the double-quoted identifier returned by
-    /// `self.count_table.quoted()`.
+    /// Row count of `quoted` (the quoted `count_table`), inside the load transaction.
     fn count_records_with(&self, conn: &rusqlite::Connection, quoted: &str) -> DbResult<u64> {
         let raw_count: i64 = conn
             .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |row: &rusqlite::Row<'_>| {
@@ -257,44 +177,17 @@ impl SidecarIngestorConfig {
         })
     }
 
-    /// Steps 4-5 of [`Self::load_with_sidecar`]: rename the staged JSON to
-    /// `.done`, unlink it, then remove the sidecar.
-    ///
-    /// Every removal is best-effort: data is already persisted in `SQLite` by
-    /// the time this runs, so a leftover staged JSON or sidecar is a
-    /// recoverable disk-hygiene issue, not a load failure. A transient
-    /// permission error must not fail the whole ingest.
-    ///
-    /// The sidecar is removed only after the JSON is gone. If the JSON cannot
-    /// be deleted, the sidecar stays in place so `read_workspace_sidecar` can
-    /// drive a clean recovery on the next run instead of failing on a missing
-    /// sidecar while leftover JSON still sits on disk.
-    ///
-    /// Every breadcrumb that references the staging file logs *both* the
-    /// original JSON path and the effective path the unlink targeted. The two
-    /// are equal when the rename failed and differ (`<json>.done`) when it
-    /// succeeded, so an operator reading a half-cleaned crash knows which
-    /// file to look for.
+    /// Steps 4-5 of [`Self::load_with_sidecar`]; every removal is best-effort since
+    /// the data is already committed. The sidecar is removed only once the JSON is
+    /// gone, so `read_workspace_sidecar` can drive recovery on the next run.
     fn cleanup_artifacts(&self, dir: &IngestDir) {
         let effective = rename_json_to_done(self.name, dir, self.json_filename);
         unlink_and_remove_sidecar(self.name, dir, self.json_filename, &effective);
     }
 }
 
-/// Step 4, first half: rename the staging JSON to a `.done` suffix before
-/// it is unlinked.
-///
-/// A `kill -9` between rename and unlink leaves a single `*.done` file on
-/// disk that operators can unambiguously identify as post-load debris, as
-/// opposed to a `*.json` still in flight. The rename is a `renameat` on the
-/// verified anchor, so it cannot be redirected into a directory substituted
-/// for the ingest dir's name.
-///
-/// Returns the entry name that the subsequent unlink should target:
-/// * the `.done` name on successful rename,
-/// * the original name on EXDEV/permission failure (logged as debug) or
-///   when the source was already absent (`NotFound`, no log — the caller's
-///   `NotFound` branch will emit the appropriate breadcrumb).
+/// Rename the staging JSON to `.done` so a crash before the unlink leaves
+/// identifiable post-load debris. Returns the name the unlink should target.
 fn rename_json_to_done(source: &'static str, dir: &IngestDir, json_name: &str) -> String {
     let done_name = format!("{json_name}.done");
     match dir.rename(json_name, &done_name) {
@@ -311,23 +204,11 @@ fn rename_json_to_done(source: &'static str, dir: &IngestDir, json_name: &str) -
             );
             json_name.to_owned()
         }
-        // NotFound on the rename: source already absent — fall through to
-        // the unlink helper for the same recovery semantics.
         Err(_) => json_name.to_owned(),
     }
 }
 
-/// Step 4, second half, and step 5: unlink the post-rename staging file,
-/// then remove the workspace sidecar. Both go through the verified anchor.
-///
-/// The sidecar is only removed once the JSON is gone, so a transient
-/// permission/IO error leaves the sidecar in place and `read_workspace_sidecar`
-/// can drive a clean recovery on the next run.
-///
-/// A `NotFound` on the unlink is operationally rare (external scrubber,
-/// manual `rm`, mid-pipeline interruption). The JSON is absent either way,
-/// so the sidecar is removed too; a debug breadcrumb makes the unexpected
-/// absence visible.
+/// Unlink the staging file, then remove the sidecar only if the JSON is gone.
 fn unlink_and_remove_sidecar(
     source: &'static str,
     dir: &IngestDir,
@@ -362,20 +243,12 @@ fn unlink_and_remove_sidecar(
     }
 }
 
-/// Format both the original JSON staging path and the post-rename effective
-/// path into a single breadcrumb field. Sharing this helper between the warn /
-/// debug call sites and the unit test pins the dual-path logging contract: an
-/// operator chasing a half-cleaned crash always sees both names, regardless
-/// of which branch the cleanup hit.
+/// Both the original and post-rename paths, so a half-cleaned crash is traceable.
 fn cleanup_artifacts_breadcrumb_paths(original: &Path, effective: &Path) -> String {
     format!("original={:?} effective={:?}", original.display(), effective.display())
 }
 
 /// Trait for data sources that collect raw data and load it into `SQLite`.
-///
-/// Implementations handle the full lifecycle of external data:
-/// 1. **Collect**: Run external commands or read files to produce JSON
-/// 2. **Load**: Parse JSON and load into `SQLite` tables/views
 ///
 /// # Example
 ///
@@ -393,19 +266,11 @@ fn cleanup_artifacts_breadcrumb_paths(original: &Path, effective: &Path) -> Stri
 /// }
 /// ```
 pub trait DataIngestor: Send + Sync {
-    /// Unique source name (e.g. "metadata", "tokei").
-    ///
-    /// Used as the primary key in the `data_sources` tracking table.
+    /// Unique source name; the primary key in `data_sources`.
     fn name(&self) -> &'static str;
 
-    /// Cheap pre-flight check, run before [`Self::collect`].
-    ///
-    /// The orchestrator calls this before it creates the ingest directory or
-    /// runs `collect`, so a failure that is certain to recur (an input the
-    /// staged format cannot represent) is reported without paying for the
-    /// external tool run. It must not run external commands or stage files.
-    /// The default accepts everything; sidecar ingestors forward to
-    /// [`SidecarIngestorConfig::check_workspace`].
+    /// Cheap pre-flight check, run before the ingest dir is created or [`Self::collect`]
+    /// runs. Must not run external commands or stage files.
     ///
     /// # Errors
     ///
@@ -415,37 +280,23 @@ pub trait DataIngestor: Send + Sync {
         Ok(())
     }
 
-    /// Collect raw data (run external commands, produce JSON files).
+    /// Run the external tool and stage its output in `dir`; no database access.
     ///
-    /// This method runs the external tool (e.g., `cargo metadata`) and stages
-    /// the output inside the ingest directory. It should not interact with the
-    /// database.
-    ///
-    /// `dir` is a verified [`IngestDir`] anchor. Stage through
-    /// [`IngestDir::write_atomic`] so the write resolves against the directory
-    /// descriptor that was verified; opening a path derived from
-    /// [`IngestDir::path`] instead would let a swapped directory name redirect
-    /// the write.
+    /// Stage through [`IngestDir::write_atomic`]: a path built from
+    /// [`IngestDir::path`] could be redirected by a swapped directory name.
     ///
     /// # Errors
     ///
     /// If the provider cannot gather its data or stage it into `dir`.
     fn collect(&self, ctx: &Context, dir: &IngestDir) -> DbResult<()>;
 
-    /// Load collected data into `SQLite` tables/views.
+    /// Load staged data into `SQLite` tables/views; should be idempotent.
     ///
-    /// This method reads the files staged in `dir` and creates or replaces
-    /// tables/views in the database. Should be idempotent.
-    ///
-    /// Reads and cleanup go through the anchor ([`IngestDir::open_read`],
-    /// [`IngestDir::rename`], [`IngestDir::remove_file`]); the staged JSON
-    /// reaches the engine as a bound parameter, never as an interpolated
-    /// path. [`IngestDir::entry_path`] is for provenance labels only.
+    /// Read through the anchor; [`IngestDir::entry_path`] is for provenance labels only.
     ///
     /// # Errors
     ///
-    /// If the staged files cannot be read or the tables/views cannot be
-    /// created.
+    /// If the staged files cannot be read or the tables/views cannot be created.
     fn load(&self, dir: &IngestDir, db: &Sqlite) -> DbResult<LoadResult>;
 }
 
@@ -454,17 +305,11 @@ mod tests {
     use super::*;
     use crate::{connection::Sqlite, error::DbError};
 
-    /// The cleanup breadcrumb must surface *both* the
-    /// original JSON staging path and the post-rename effective path.
-    /// Pinned via the shared formatter so a future refactor that drops
-    /// one of the two fields trips this test instead of silently
-    /// collapsing the cross-device-fallback diagnostic.
     #[test]
     fn cleanup_breadcrumb_includes_both_original_and_effective_paths() {
         let original = Path::new("/tmp/ops-data/source.json");
         let effective = original.with_extension("json.done");
 
-        // Successful rename: the two paths differ. Both must be visible.
         let rendered = cleanup_artifacts_breadcrumb_paths(original, &effective);
         assert!(
             rendered.contains("original=") && rendered.contains("source.json"),
@@ -478,11 +323,7 @@ mod tests {
 
     #[test]
     fn cleanup_breadcrumb_dual_path_on_cross_device_fallback() {
-        // EXDEV cross-device fallback: rename failed, so `effective`
-        // collapses back onto `original`. The breadcrumb must still
-        // emit both labelled fields so an operator parsing structured
-        // logs sees the dual-path contract is honoured even on the
-        // fallback branch.
+        // EXDEV fallback: `effective` equals `original`, both fields still emitted.
         let original = Path::new("/mnt/dataA/source.json");
         let effective = original;
         let rendered = cleanup_artifacts_breadcrumb_paths(original, effective);
@@ -490,7 +331,6 @@ mod tests {
             rendered.contains("original=") && rendered.contains("effective="),
             "fallback must still emit both labelled fields: got {rendered}"
         );
-        // The path itself appears twice — once per field.
         let occurrences = rendered.matches("/mnt/dataA/source.json").count();
         assert_eq!(
             occurrences, 2,
@@ -498,8 +338,6 @@ mod tests {
         );
     }
 
-    /// Every test stages through a verified anchor, the
-    /// same way `provide_via_ingestor` does in production.
     fn anchor(tmp: &tempfile::TempDir) -> IngestDir {
         IngestDir::open(&tmp.path().join("data.db.ingest")).expect("open ingest dir")
     }
@@ -545,8 +383,6 @@ mod tests {
         assert!(dir.entry_path("data.json").exists());
     }
 
-    /// `check_workspace` refuses exactly the paths `collect_sidecar` would
-    /// refuse when writing the sidecar, and accepts an ordinary path.
     #[test]
     fn check_workspace_refuses_control_byte_path() {
         let cfg = SidecarIngestorConfig::new("precheck", "data.json", "data_sources");
@@ -560,7 +396,6 @@ mod tests {
         }
     }
 
-    /// The default `precheck` accepts any context.
     #[test]
     fn default_precheck_accepts() {
         let ingestor = MockIngestor { name: "test" };
@@ -571,10 +406,6 @@ mod tests {
         ingestor.precheck(&ctx).expect("default precheck accepts");
     }
 
-    /// a successful `collect_sidecar` must leave no
-    /// `.tmp.*` leftover from the `atomic_write` sibling-temp pattern. Pin
-    /// the JSON path on the same crash-safe write helper that the
-    /// workspace sidecar already uses.
     #[test]
     fn collect_sidecar_writes_json_atomically_no_tmp_leftover() {
         let cfg = SidecarIngestorConfig {
@@ -597,9 +428,7 @@ mod tests {
         assert!(leftovers.is_empty(), "atomic_write left a tmp sibling: {leftovers:?}");
     }
 
-    /// if JSON removal fails for a real I/O reason
-    /// (write-protected parent dir), the sidecar must remain on disk so the
-    /// next run can recompute the checksum from leftover JSON.
+    /// A failed JSON removal must leave the sidecar for the next run's recovery.
     #[cfg(unix)]
     #[test]
     fn cleanup_keeps_sidecar_when_json_removal_fails() {
@@ -616,9 +445,7 @@ mod tests {
         crate::sql::write_workspace_sidecar(&dir, config.name, temp_dir.path())
             .expect("write sidecar");
 
-        // Strip write permissions from the parent dir so remove_file fails
-        // with PermissionDenied. Restore on drop via a guard so a panicking
-        // assertion doesn't leak an unwritable temp dir.
+        // Guard restores perms even if an assertion panics.
         struct PermsGuard {
             path: std::path::PathBuf,
             original: std::fs::Permissions,
@@ -636,20 +463,13 @@ mod tests {
 
         config.cleanup_artifacts(&dir);
 
-        // Restore perms before asserting so the test environment can clean up.
         std::fs::set_permissions(&parent, original).expect("restore");
 
         let sidecar = dir.entry_path(&crate::sql::sidecar_name(config.name));
         assert!(sidecar.exists(), "sidecar must remain when JSON removal fails: {sidecar:?}");
     }
 
-    /// Simulate a `kill -9` between the upsert and
-    /// the post-load cleanup. The crashed run leaves a `*.json.done`
-    /// file (rename-then-unlink ordering — the rename succeeded, the
-    /// unlink didn't). The next user-driven invocation re-runs
-    /// `cleanup_artifacts` against the original JSON path; the helper
-    /// must leave no `*.json` and no `*.json.done` residue, so a
-    /// `target/ops/data.db.ingest/` audit shows the directory clean.
+    /// A rerun after a crash left `*.json.done` must clear both JSON and `.done`.
     #[test]
     fn cleanup_artifacts_clears_done_residue_left_by_prior_crash() {
         let config = SidecarIngestorConfig {
@@ -662,19 +482,13 @@ mod tests {
         let json_path = dir.entry_path("data.json");
         let done_path = dir.entry_path("data.json.done");
 
-        // Prior crash residue: `.done` file exists but `.json` is gone.
         dir.write_atomic("data.json.done", b"crash-residue").unwrap();
 
-        // Re-run a successful ingest path: the staging JSON exists again.
         dir.write_atomic("data.json", b"new-load").unwrap();
         crate::sql::write_workspace_sidecar(&dir, config.name, temp_dir.path()).unwrap();
         config.cleanup_artifacts(&dir);
 
         assert!(!json_path.exists(), "json staging file must be gone after successful cleanup");
-        // The rename overwrites the prior `.done` residue, then unlink
-        // removes the result — so a clean rerun also clears any leftover
-        // crash debris on disk. The directory ends up empty (modulo the
-        // sidecar removal already exercised by sister tests).
         assert!(
             !done_path.exists(),
             "prior-crash .done residue must be reaped by the next successful cleanup"
@@ -683,9 +497,6 @@ mod tests {
 
     #[test]
     fn cleanup_is_best_effort_when_json_missing() {
-        // TASK-0367: post-upsert JSON removal is best-effort; a missing
-        // staged JSON file (e.g. removed by a concurrent retry) must not
-        // turn a successful load into an error.
         let config = SidecarIngestorConfig {
             name: "cleanup_best_effort",
             json_filename: "data.json",
@@ -693,8 +504,7 @@ mod tests {
         };
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let dir = anchor(&temp_dir);
-        // Intentionally do NOT stage data.json — simulate a removal that
-        // raced with cleanup. Writing the sidecar is enough.
+        // No data.json staged: simulates a removal racing cleanup.
         crate::sql::write_workspace_sidecar(&dir, config.name, temp_dir.path()).unwrap();
         config.cleanup_artifacts(&dir);
         assert!(
@@ -750,10 +560,6 @@ mod tests {
 
         #[test]
         fn negative_record_count_surfaces_as_invalid_record_count_error() {
-            // Simulate the i64-from-COUNT-to-u64 conversion when COUNT is
-            // negative (anomaly / schema bug). The matching code in
-            // load_with_sidecar uses `u64::try_from(raw_count)` and maps the
-            // failure to DbError::InvalidRecordCount.
             let raw_count: i64 = -1;
             let result: Result<u64, _> = u64::try_from(raw_count).map_err(|_| {
                 DbError::InvalidRecordCount { table: "tokei_files".to_string(), count: raw_count }
@@ -767,14 +573,7 @@ mod tests {
             }
         }
 
-        /// Two ingestors writing the same `count_table`
-        /// concurrently must each observe their *own* row count, not the
-        /// other's. The fix holds the connection lock across
-        /// `load_tables_with` and `count_records_with` so a concurrent
-        /// table replacement cannot interleave between them. Uses the real
-        /// [`JsonTableLoad`] path (staged JSON arrays of different lengths)
-        /// rather than fixture SQL, so the lock is exercised against the
-        /// production load pipeline.
+        /// Concurrent loads into the same `count_table` each observe their own count.
         #[test]
         fn concurrent_load_each_observes_own_record_count() {
             use crate::sql::JsonColumn;
@@ -805,9 +604,7 @@ mod tests {
                 json_filename: "b.json",
                 count_table: crate::sql::validation::TableName::from_static("shared_table"),
             };
-            // `flat_array` takes `&'static [JsonColumn]`; an inline `&[…]`
-            // literal is not rvalue-promotable (const-fn calls never are),
-            // so the column slice is a named `const`.
+            // Const-fn calls are not rvalue-promotable, so the slice is a named const.
             const SHARED_COLS: &[JsonColumn] = &[JsonColumn::integer("i", "$.i")];
             let load_a = JsonTableLoad::flat_array("shared_table", SHARED_COLS);
             let load_b = JsonTableLoad::flat_array("shared_table", SHARED_COLS);
@@ -831,20 +628,11 @@ mod tests {
             assert_eq!(res_b.record_count, 5, "ingB must observe its own 5 rows");
         }
 
-        /// an invalid `count_table` can no longer reach
-        /// runtime — `TableName::from_static` asserts at compile time. The
-        /// previous runtime-error test (which built `count_table: "bad;
-        /// DROP TABLE users; --"`) is now structurally impossible: the
-        /// equivalent `SidecarIngestorConfig::new(...)` would panic at
-        /// build time. We pin the validator's positive shape here as a
-        /// const-context test so a future regression that loosens the
-        /// validator (e.g. to allow `;`) trips a build failure.
+        /// An invalid `count_table` is a compile error; this pins the accepted shape.
         #[test]
         fn count_table_const_validation_accepts_simple_identifier() {
             const CFG: SidecarIngestorConfig =
                 SidecarIngestorConfig::new("ok", "ok.json", "data_sources");
-            // (compile-time check: the const eval would fail if validation
-            // rejected the literal.)
             assert_eq!(CFG.count_table.as_str(), "data_sources");
         }
     }

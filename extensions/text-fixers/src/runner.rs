@@ -15,16 +15,10 @@ use crate::{atomic, binary, discovery, eof, trailing};
 
 /// Strip trailing whitespace from every text file under `opts.root`.
 ///
-/// [`FixerReport`] carries `#[must_use]` on the type itself, so a discarded
-/// report warns even after `?` has unwrapped the `Result`.
-///
 /// # Errors
 ///
-/// If the candidate file set cannot be discovered (including a failing
-/// `git ls-files` under [`Scope::Tracked`](discovery::Scope::Tracked)), or if the writer fails.
-/// Per-file read and write failures are not returned: each is recorded in
-/// [`FixerReport::files_failed`] and the run continues, and
-/// [`FixerReport::failed`] tells the caller whether any occurred.
+/// If discovery fails or the writer fails. Per-file failures are recorded in
+/// [`FixerReport::files_failed`] instead; see [`FixerReport::failed`].
 pub fn run_trailing_whitespace(
     opts: &FixerOptions,
     writer: &mut dyn Write,
@@ -34,16 +28,10 @@ pub fn run_trailing_whitespace(
 
 /// Ensure every text file under `opts.root` ends with exactly one newline.
 ///
-/// [`FixerReport`] carries `#[must_use]` on the type itself, so a discarded
-/// report warns even after `?` has unwrapped the `Result`.
-///
 /// # Errors
 ///
-/// If the candidate file set cannot be discovered (including a failing
-/// `git ls-files` under [`Scope::Tracked`](discovery::Scope::Tracked)), or if the writer fails.
-/// Per-file read and write failures are not returned: each is recorded in
-/// [`FixerReport::files_failed`] and the run continues, and
-/// [`FixerReport::failed`] tells the caller whether any occurred.
+/// If discovery fails or the writer fails. Per-file failures are recorded in
+/// [`FixerReport::files_failed`] instead; see [`FixerReport::failed`].
 pub fn run_end_of_file_fixer(
     opts: &FixerOptions,
     writer: &mut dyn Write,
@@ -53,22 +41,9 @@ pub fn run_end_of_file_fixer(
 
 /// Apply `fix` to every candidate file under `opts.root`.
 ///
-/// # Per-file failures do not abort the run
-///
-/// This is a deliberate policy. A batch rewriter that dies on the first
-/// unwritable file (a read-only fixture, a root-owned file, a read-only
-/// mount) leaves the
-/// user with a half-fixed tree **and no record of what it already changed**,
-/// because the report is dropped by the propagating error. Instead each read
-/// or write failure is rendered on `writer` with the offending path and
-/// recorded in [`FixerReport::files_failed`]; the run continues, and the
-/// caller still receives every file that *was* fixed. A run with failures is
-/// not a passing run — [`FixerReport::failed`] is what the CLI maps onto a
-/// non-zero exit.
-///
-/// Only two things still abort: discovery failing outright (there is no
-/// candidate set to work from) and the writer failing (a report nobody can
-/// read is worse than an error).
+/// Per-file failures do not abort the run: dying on the first unwritable file
+/// would drop the report of what was already changed. Each is rendered and
+/// recorded, and [`FixerReport::failed`] still fails the run.
 ///
 /// # Errors
 ///
@@ -91,9 +66,6 @@ fn run_fixer(
     let files = discovered.into_reported_files(&mut report, writer, label, &opts.root)?;
 
     let mut ctx = RunContext { label, check: opts.check, root: &opts.root, writer };
-    // Every counter below tallies entries of `files`, an in-memory `Vec` from
-    // one discovery pass, so the totals are bounded by its length and the
-    // `saturating_add` guards can never actually saturate.
     for path in files {
         let outcome = classify_candidate(opts.max_bytes, fix, &path);
         record_outcome(&mut ctx, &mut report, &path, outcome)?;
@@ -102,9 +74,7 @@ fn run_fixer(
     Ok(report)
 }
 
-/// Everything the per-file stage needs to record one outcome: the run's label
-/// and root for rendering paths, the check-mode flag that decides write-back,
-/// and the writer the lines go to.
+/// What the per-file stage needs to record one outcome.
 struct RunContext<'a> {
     label: &'a str,
     check: bool,
@@ -114,30 +84,20 @@ struct RunContext<'a> {
 
 /// What the examining stage found for one discovered file.
 ///
-/// The variants are the per-file accounting contract: each maps to exactly
-/// one counter — `Unchanged` and a completed [`FileOutcome::NeedsWrite`] to
-/// `files_scanned`, [`FileOutcome::Skipped`] to `files_skipped`,
-/// [`FileOutcome::Failed`] to `files_failed` — so `scanned + skipped +
-/// failed` accounts for every discovered path exactly once.
+/// Each variant maps to exactly one counter, so `scanned + skipped + failed`
+/// accounts for every discovered path exactly once.
 enum FileOutcome {
-    /// Read and examined, but no rewrite is warranted: the fixer found
-    /// nothing to change, or the fix produced identical bytes.
+    /// Nothing to change.
     Unchanged,
-    /// Deliberately not examined; see [`SkipReason`].
+    /// Deliberately not examined.
     Skipped(SkipReason),
-    /// Could not be read, with the failure kind and message to record.
+    /// Could not be read.
     Failed { kind: FailureKind, message: String },
-    /// The fix produced new bytes that must be written back — or, in check
-    /// mode, reported without writing.
+    /// New bytes to write back, or report in check mode.
     NeedsWrite { fixed: Vec<u8>, metadata: Metadata },
 }
 
-/// Read one discovered file and classify it, without touching the report or
-/// the writer.
-///
-/// The bounded read pipeline is shared with the config checkers; one
-/// implementation in `ops_core::bounded_read`, so its symlink/type guards and
-/// read ceiling stay in one place.
+/// Read one discovered file and classify it, without touching the report.
 fn classify_candidate(
     max_bytes: u64,
     fix: fn(&[u8]) -> Option<Vec<u8>>,
@@ -157,8 +117,7 @@ fn classify_candidate(
     }
 }
 
-/// Record one classified outcome: tally the counter it belongs to and render
-/// its line.
+/// Record one classified outcome: tally its counter and render its line.
 ///
 /// # Errors
 ///
@@ -190,8 +149,7 @@ fn record_outcome(
     Ok(())
 }
 
-/// Write back a file the fix changed — or, in check mode, report it without
-/// writing — and tally the outcome.
+/// Write back a fixed file (or, in check mode, report it) and tally it.
 ///
 /// # Errors
 ///
@@ -206,22 +164,16 @@ fn record_rewrite(
     let display = relative_to(path, ctx.root);
     let label = ctx.label;
     if ctx.check {
-        // Check mode: the file needs fixing, which is the finding. It is
-        // recorded exactly like a rewrite so the exit code is the same,
-        // but the tree is never touched.
+        // Recorded exactly like a rewrite so the exit code matches.
         report.files_scanned = report.files_scanned.saturating_add(1);
         writeln!(ctx.writer, "{label}: would fix {}", display.display())
             .with_context(|| format!("{label}: writing the would-fix line failed"))?;
         report.files_changed.push(display);
         return Ok(());
     }
-    // The scanned tally is deliberately deferred past the write: a file
-    // whose rewrite fails is recorded in `files_failed`, and counting it
-    // as scanned too would put one discovered file in two buckets and
-    // make `scanned + failed + skipped` overshoot the discovered total.
+    // Counted as scanned only after the write, so a failed rewrite is not in
+    // two buckets.
     if let Err(e) = atomic::replace(path, fixed, metadata) {
-        // A refusal is the safety check working, not the write breaking, so
-        // it is named as one.
         let message = atomic::Refusal::of(&e)
             .map_or_else(|| format!("write: {e}"), |refusal| format!("write refused: {refusal}"));
         record_failure(
@@ -241,14 +193,8 @@ fn record_rewrite(
 
 /// Render a per-file skip line, except for the one skip that is routine.
 ///
-/// Unlike the config checkers, which filter by extension first, every file in
-/// the tree is a candidate here — so a repository with a few hundred images,
-/// fonts and archives would drown the run in `skipped (not text)` lines and
-/// bury the skips that actually mean something. `NotText` is therefore counted
-/// in [`FixerReport::files_skipped`] and reported in the summary, but not
-/// listed file by file. The unusual skips — over the cap, not a regular file,
-/// gone from the worktree — are each named, because each is a file the user
-/// might have expected to be checked.
+/// Every file is a candidate here, so `NotText` would drown the run in lines;
+/// it is only counted. The unusual skips are each named.
 fn write_skip(
     writer: &mut dyn Write,
     label: &str,
@@ -271,15 +217,13 @@ mod tests {
     use crate::discovery::Scope;
 
     thread_local! {
-        /// The file [`edit_then_fix`] overwrites, standing in for whoever
-        /// edits a candidate while the fixer is between read and write-back.
+        /// The file [`edit_then_fix`] overwrites mid-run.
         static VICTIM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
     const CONCURRENT_EDIT: &[u8] = b"saved by an editor mid-run\n";
 
-    /// A fix that changes the file on disk before returning its rewrite: the
-    /// exact interleaving of a concurrent edit landing after the read.
+    /// A fix that edits the file on disk before returning: a concurrent edit.
     #[expect(
         clippy::unnecessary_wraps,
         reason = "the signature is the one `run_fixer` takes for `fix`"

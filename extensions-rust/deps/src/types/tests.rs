@@ -43,8 +43,7 @@ fn deps_report_serialization_round_trip() {
     assert_eq!(deserialized.unused, report.unused);
 }
 
-/// The skipped check survives the cache round trip as skipped, so a cached
-/// report never re-renders a check that did not run as "None".
+/// A skipped check stays skipped through the cache round trip.
 #[test]
 fn unused_not_installed_round_trips() {
     let report = DepsReport { unused: UnusedDepsResult::NotInstalled, ..Default::default() };
@@ -54,8 +53,7 @@ fn unused_not_installed_round_trips() {
     assert_eq!(deserialized.unused, UnusedDepsResult::NotInstalled);
 }
 
-/// A payload cached before `unused_license_allowances` existed still decodes,
-/// with the section empty, rather than forcing an `ops deps --refresh`.
+/// A payload cached before `unused_license_allowances` existed still decodes.
 #[test]
 fn deny_result_without_unused_license_allowances_decodes() {
     let json = serde_json::json!({

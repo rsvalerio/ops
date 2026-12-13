@@ -1,7 +1,4 @@
-//! Data types for the dependency health report.
-//!
-//! Crate-private: the report reaches other crates only as the provider's
-//! JSON, never as these Rust types.
+//! Data types for the dependency health report; crate-private, shared as JSON.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +16,7 @@ pub struct UpgradeEntry {
     pub latest: String,
     /// Requirement `cargo upgrade` would write, verbatim.
     pub new_req: String,
-    /// Cargo's remark line for the entry. Load-bearing: an entry whose note
-    /// contains `incompatible` (case-insensitive) is classified as breaking
-    /// by `categorize_upgrades` — every other wording counts as compatible.
+    /// Cargo's remark; containing `incompatible` (case-insensitive) marks it breaking.
     pub note: Option<String>,
 }
 
@@ -62,8 +57,7 @@ pub struct DenyEntry {
     pub severity: String,
 }
 
-/// Distinct newtypes per diagnostic class — prevents cross-mixing at compile
-/// time. A cargo-deny license finding; see [`DenyEntry`] for the fields.
+/// A cargo-deny license finding; distinct newtypes keep finding classes apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct LicenseEntry(pub DenyEntry);
@@ -108,11 +102,8 @@ pub struct DenyResult {
     pub advisories: Vec<AdvisoryEntry>,
     /// License-policy findings.
     pub licenses: Vec<LicenseEntry>,
-    /// `[licenses]` config entries no dependency matched (cargo-deny's
-    /// `license-not-encountered` / `license-exception-not-encountered`); the
-    /// `package` field holds the unused license. Warnings here never fail the
-    /// gate. `serde(default)` keeps payloads cached before the field existed
-    /// decodable.
+    /// `[licenses]` entries no dependency matched; `package` holds the license.
+    /// `serde(default)` keeps older cached payloads decodable.
     #[serde(default)]
     pub unused_license_allowances: Vec<LicenseEntry>,
     /// Dependency-ban findings.
@@ -127,18 +118,13 @@ pub struct DenyResult {
 pub struct UnusedDepEntry {
     /// Package whose manifest declares the dependency.
     pub package: String,
-    /// Manifest path as cargo-machete printed it (relative to the directory
-    /// `ops deps` ran in, e.g. `./crates/cli/Cargo.toml`).
+    /// Manifest path as cargo-machete printed it, e.g. `./crates/cli/Cargo.toml`.
     pub manifest_path: String,
     /// Dependency name as declared in the manifest.
     pub dependency: String,
 }
 
-/// Outcome of the unused-dependencies check.
-///
-/// `cargo-machete` is an *optional* tool: when it is not installed the check
-/// is skipped rather than failing `ops deps`, so the variant records which of
-/// the two happened instead of rendering a skipped check as "None".
+/// Outcome of the optional unused-dependencies check, so a skip never renders as "None".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -153,7 +139,6 @@ pub enum UnusedDepsResult {
 }
 
 impl Default for UnusedDepsResult {
-    /// A clean run, matching the other sections' empty defaults.
     fn default() -> Self {
         Self::Checked { entries: Vec::new() }
     }

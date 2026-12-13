@@ -1,22 +1,8 @@
-//! GitHub Actions integration for [`super::ProgressDisplay`].
+//! GitHub Actions integration for [`super::ProgressDisplay`]: a `::group::` per
+//! step, an `::error` annotation per failure and a `$GITHUB_STEP_SUMMARY` table.
 //!
-//! When `ops` runs under GitHub Actions (`GITHUB_ACTIONS=true`) the plain
-//! step lines are hard to read in the job log: a failing step only shows its
-//! stderr tail, and nothing is collapsible. This module adds the three
-//! workflow-command surfaces the runner understands:
-//!
-//! - a collapsible `::group::` per finished step holding that step's captured
-//!   output,
-//! - an `::error` annotation per failed step naming the command and carrying
-//!   its output tail,
-//! - a Markdown run summary appended to `$GITHUB_STEP_SUMMARY`.
-//!
-//! Step output is untrusted text: a line such as `::add-mask::…` or
-//! `::stop-commands::…` would otherwise be interpreted by the runner as a
-//! workflow command that `ops` itself emitted. Group bodies are therefore
-//! fenced with `::stop-commands::<token>` / `::<token>::`, the token being an
-//! unguessable per-run value, and every value placed inside a workflow
-//! command is escaped the way `@actions/core` escapes it.
+//! Step output is untrusted: group bodies are fenced with `::stop-commands::` and an
+//! unguessable per-run token so output lines cannot act as workflow commands.
 
 use ops_core::output::StepStatus;
 use ops_theme as theme;
@@ -25,9 +11,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 
-/// Most recent output lines retained per step for its group body. The runner
-/// already caps each captured stream at `OPS_OUTPUT_BYTE_CAP`; this bounds
-/// the per-step line count the display holds until the step finishes.
+/// Most recent output lines retained per step for its group body.
 const MAX_GROUP_LINES: usize = 1000;
 
 /// Output lines carried in a failure annotation.
@@ -66,8 +50,7 @@ pub(super) struct GithubActions {
 }
 
 impl GithubActions {
-    /// Enabled only when the GitHub Actions runner says so; the summary path
-    /// is taken from `GITHUB_STEP_SUMMARY` when set and non-empty.
+    /// Enabled only when `GITHUB_ACTIONS=true`.
     pub(super) fn from_env() -> Option<Self> {
         if std::env::var("GITHUB_ACTIONS").ok().as_deref() != Some("true") {
             return None;
@@ -97,8 +80,7 @@ impl GithubActions {
         entry.lines.push_back(line.into());
     }
 
-    /// Record a step that was never run (orphaned by cancellation). It gets a
-    /// summary row but no group, since it produced no output.
+    /// Record a never-run (cancelled) step: a summary row but no group.
     pub(super) fn record_skipped(&mut self, display: &str, duration_secs: f64) {
         self.rows.push(SummaryRow {
             display: display.to_string(),
@@ -107,9 +89,7 @@ impl GithubActions {
         });
     }
 
-    /// Render the workflow-command lines for a finished step: its output
-    /// group and, when `failure` is set, an `::error` annotation with the
-    /// failure message and the output tail.
+    /// Render a finished step's output group and, on failure, an `::error` annotation.
     pub(super) fn step_finished(
         &mut self,
         display: &str,
@@ -184,9 +164,7 @@ impl GithubActions {
         out
     }
 
-    /// Append the run summary to `$GITHUB_STEP_SUMMARY`. A write failure is
-    /// logged and otherwise ignored: the summary is a convenience and must
-    /// never fail the run it describes.
+    /// Append the run summary to `$GITHUB_STEP_SUMMARY`; a failure never fails the run.
     pub(super) fn write_summary(&self, success: bool, duration_secs: f64) {
         let Some(ref path) = self.summary_path else {
             return;
@@ -218,9 +196,7 @@ const fn status_word(status: StepStatus) -> &'static str {
     }
 }
 
-/// Unguessable token for `::stop-commands::`. `RandomState` is seeded from
-/// OS randomness once per process, so the token cannot be predicted by the
-/// step output it fences.
+/// Unguessable token for `::stop-commands::` (`RandomState` is seeded from OS randomness).
 fn stop_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -233,14 +209,12 @@ fn escape_data(s: &str) -> String {
     s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
 }
 
-/// Escape a workflow-command property value, as `@actions/core`'s
-/// `escapeProperty`.
+/// Escape a workflow-command property value, as `@actions/core`'s `escapeProperty`.
 fn escape_property(s: &str) -> String {
     escape_data(s).replace(':', "%3A").replace(',', "%2C")
 }
 
-/// Keep a step label on one Markdown table row: newlines would end the row
-/// and a bare `|` would split the cell.
+/// Keep a step label on one Markdown table row.
 fn escape_markdown_cell(s: &str) -> String {
     s.replace(['\r', '\n'], " ").replace('|', "\\|")
 }

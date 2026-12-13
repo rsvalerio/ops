@@ -1,13 +1,6 @@
 //! `git` extension: exposes local git repository metadata as a data provider.
-//!
-//! Datasource-only. Registers a single [`provider::GitInfoProvider`] under
-//! the name `git_info` returning `{ host, owner, repo, remote_url, branch }`.
-//!
-//! This extension is stack-agnostic — it's useful in any project with a `.git`
-//! directory, regardless of language.
 
-// Fixture assertions read better as `.unwrap()`. No other lint is relaxed
-// at the crate root: the crate contains no `as` cast.
+// Fixture assertions read better as `.unwrap()`.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod config;
@@ -16,12 +9,11 @@ pub mod remote;
 
 use ops_extension::ExtensionType;
 
-/// Extension identifier used to register this crate in the engine's
-/// extension registry.
+/// Extension identifier in the engine's extension registry.
 pub const NAME: &str = "git";
 /// One-line description shown by `ops about` for this extension.
 pub const DESCRIPTION: &str = "Git repository metadata (remote, branch, etc.)";
-/// CLI-facing short name (`git`) used in commands and user-facing output.
+/// CLI-facing short name.
 pub const SHORTNAME: &str = "git";
 
 /// Datasource extension exposing the `git_info` provider to the engine.

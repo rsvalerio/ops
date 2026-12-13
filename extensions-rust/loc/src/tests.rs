@@ -1,16 +1,5 @@
-//! Tests for the rust-loc extension.
-//!
-//! The cases below are chosen to pin the behaviours that are *not*
-//! obvious from reading `counter.rs`: doc-comment reclassification,
-//! lexer-provided string handling, and `cfg` predicate variants that a
-//! textual matcher would miss.
-//!
-//! ## Test isolation policy
-//!
-//! Mirrors the tokei extension: tests that scan the live workspace via
-//! `env!("CARGO_MANIFEST_DIR")` are non-deterministic and slow, so they
-//! are gated behind `#[ignore]`. Default coverage uses
-//! `tempfile::tempdir()` plus canned fixture files.
+//! Tests for the rust-loc extension. Tests that scan the live workspace are
+//! `#[ignore]`d; default coverage uses tempdirs and canned fixtures.
 
 use std::path::{Path, PathBuf};
 
@@ -19,8 +8,6 @@ use ops_sqlite::{DataIngestor, Sqlite, init_schema};
 
 use super::{RustLocExtension, RustLocIngestor, RustLocProvider};
 use crate::counter::{LineKind, Locs, MAX_NESTING_DEPTH, Region, count_source, region_from_path};
-
-// -- Extension trait tests --
 
 ops_extension::test_datasource_extension!(
     RustLocExtension,
@@ -38,8 +25,6 @@ fn rust_loc_provider_schema_has_fields() {
     }
 }
 
-// -- region_from_path --
-
 #[test]
 fn region_from_path_detects_conventional_layouts() {
     assert_eq!(region_from_path(Path::new("src/lib.rs")), Region::Main);
@@ -50,15 +35,11 @@ fn region_from_path_detects_conventional_layouts() {
     assert_eq!(region_from_path(Path::new("examples/demo.rs")), Region::Example);
 }
 
-/// A directory merely *containing* the substring must not match; only
-/// whole path components count.
 #[test]
 fn region_from_path_requires_whole_component_match() {
     assert_eq!(region_from_path(Path::new("src/test_support/mod.rs")), Region::Main);
     assert_eq!(region_from_path(Path::new("src/latest.rs")), Region::Main);
 }
-
-// -- basic classification --
 
 #[test]
 fn counts_code_comments_docs_and_blanks() {
@@ -78,8 +59,6 @@ pub fn f() {
     assert_eq!(counts.main.lines(), 6);
 }
 
-/// A line holding both code and a trailing comment counts as code, the
-/// convention every other counter uses.
 #[test]
 fn trailing_comment_counts_as_code() {
     let counts = count_source("let x = 1; // trailing\n", Region::Main);
@@ -94,9 +73,7 @@ fn inner_doc_comment_is_docs_not_code() {
     assert_eq!(counts.main.code, 1);
 }
 
-/// A literal `#[doc = "..."]` is code the author wrote, not a comment.
-/// This is the case that separates span-checking from a naive
-/// "attribute named doc" rule.
+/// Separates span-checking from a naive "attribute named doc" rule.
 #[test]
 fn explicit_doc_attribute_counts_as_code() {
     let counts = count_source("#[doc = \"text\"]\npub fn f() {}\n", Region::Main);
@@ -111,11 +88,6 @@ fn multi_line_doc_block_is_docs() {
     assert_eq!(counts.main.docs, 2);
     assert_eq!(counts.main.code, 1);
 }
-
-// -- lexer-provided correctness --
-//
-// These are the cases that motivated using `proc_macro2` instead of a
-// hand-rolled scanner. Each one breaks a naive line-oriented matcher.
 
 #[test]
 fn comment_marker_inside_string_is_code() {
@@ -140,9 +112,7 @@ fn nested_block_comment_is_comments() {
     assert_eq!(counts.main.code, 1);
 }
 
-/// A comment nested inside a delimited group must survive: the group's
-/// own span covers its whole body, so marking it wholesale would
-/// swallow this.
+/// The group's span covers its whole body; marking it wholesale would swallow this.
 #[test]
 fn comment_inside_block_is_not_swallowed_by_group_span() {
     let src = "pub fn f() {\n    // inner\n    let x = 1;\n}\n";
@@ -150,8 +120,6 @@ fn comment_inside_block_is_not_swallowed_by_group_span() {
     assert_eq!(counts.main.comments, 1);
     assert_eq!(counts.main.code, 3);
 }
-
-// -- test-region attribution --
 
 #[test]
 fn cfg_test_module_is_attributed_to_tests() {
@@ -170,8 +138,6 @@ mod tests {
     assert_eq!(counts.test.code, 5);
 }
 
-/// The variants a string-matching scanner misses. Each of these is a
-/// real test gate that must not be counted as production code.
 #[test]
 fn compound_cfg_predicates_are_test_gates() {
     for gate in ["#[cfg(all(test, unix))]", "#[cfg(any(test, feature = \"x\"))]", "#[cfg( test )]"]
@@ -187,9 +153,6 @@ fn compound_cfg_predicates_are_test_gates() {
     }
 }
 
-/// `cfg(feature = "test")` carries `test` as a string literal, not an
-/// ident, so it is production code. This is why the predicate scan
-/// looks for a bare ident rather than doing a substring match.
 #[test]
 fn feature_named_test_is_not_a_test_gate() {
     let src = "#[cfg(feature = \"test\")]\npub fn f() {}\n";
@@ -198,10 +161,6 @@ fn feature_named_test_is_not_a_test_gate() {
     assert_eq!(counts.test, Locs::default());
 }
 
-/// `#[cfg_attr(test, ..)]` applies an attribute conditionally; it never
-/// removes the item, so the item ships in release builds and is
-/// production code. Counting it as test misattributes the whole item —
-/// a `#[cfg_attr(test, derive(Debug))]` struct is not a test.
 #[test]
 fn cfg_attr_is_not_a_test_gate() {
     let src = "\
@@ -215,8 +174,7 @@ pub struct Config {
     assert_eq!(counts.test, Locs::default());
 }
 
-/// A `#[cfg_attr(test, ..)]` sitting *next to* a real `#[test]` is still
-/// a test: the gate comes from `#[test]`, not from the `cfg_attr`.
+/// The gate comes from `#[test]`, not from the `cfg_attr`.
 #[test]
 fn cfg_attr_beside_a_test_attribute_stays_test() {
     let src = "#[test]\n#[cfg_attr(test, ignore = \"slow\")]\nfn t() {}\n";
@@ -225,8 +183,6 @@ fn cfg_attr_beside_a_test_attribute_stays_test() {
     assert_eq!(counts.main, Locs::default());
 }
 
-/// `#[cfg(not(test))]` compiles the item *out* of test builds, so it is
-/// production code even though the predicate mentions `test`.
 #[test]
 fn negated_cfg_test_is_not_a_test_gate() {
     let src = "#[cfg(not(test))]\npub fn f() {}\n";
@@ -243,10 +199,6 @@ fn file_level_region_overrides_and_suppresses_syn_pass() {
     assert_eq!(counts.main, Locs::default());
 }
 
-// -- degradation --
-
-/// A file the lexer rejects must still contribute a line count rather
-/// than silently vanishing from the totals.
 #[test]
 fn unlexable_source_falls_back_to_blank_versus_nonblank() {
     let src = "this ( is not ] valid rust\n\nstill counted\n";
@@ -255,11 +207,8 @@ fn unlexable_source_falls_back_to_blank_versus_nonblank() {
     assert_eq!(counts.main.blanks, 1);
 }
 
-/// Pins the [`MAX_NESTING_DEPTH`] bail-out. The input below
-/// lexes cleanly — `proc_macro2`'s lexer is iterative — so without the
-/// cap the recursive token walkers would overflow the stack, which
-/// aborts the test process with `SIGSEGV` rather than failing an
-/// assertion.
+/// Lexes cleanly, so without the cap the walkers would overflow the stack
+/// and abort the process rather than fail an assertion.
 #[test]
 fn nesting_past_the_depth_cap_degrades_instead_of_overflowing() {
     let depth = MAX_NESTING_DEPTH * 8;
@@ -276,11 +225,8 @@ fn empty_source_counts_nothing() {
     assert_eq!(count_source("", Region::Main).main, Locs::default());
 }
 
-/// `count_source` drops proc-macro2's thread-local source map on entry
-/// to bound memory across a whole-workspace scan. That invalidates every
-/// span issued by an earlier call, so this pins the property that makes
-/// it safe: counts depend only on the source passed in, never on what
-/// was counted before it on the same thread.
+/// `count_source` invalidates earlier spans on entry; counts must depend only
+/// on the source passed in.
 #[test]
 fn repeated_counts_on_one_thread_are_independent() {
     let first = "/// Doc.\npub fn a() {}\n";
@@ -295,11 +241,7 @@ fn repeated_counts_on_one_thread_are_independent() {
     assert_eq!(repeat.main.code, 1);
 }
 
-// -- ordering invariant --
-
-/// `mark_range` relies on `LineKind`'s ordering to implement
-/// precedence. If the variants are reordered, counting silently
-/// changes; this pins the invariant.
+/// `mark_range` relies on this ordering for precedence.
 #[test]
 fn line_kind_precedence_is_blank_comment_doc_code() {
     assert!(LineKind::Blank < LineKind::Comment);
@@ -307,10 +249,7 @@ fn line_kind_precedence_is_blank_comment_doc_code() {
     assert!(LineKind::Doc < LineKind::Code);
 }
 
-// -- collection over a real tree --
-
-/// Canned tree: one production file, one path-convention test file, one
-/// example. Deterministic, so it runs by default.
+/// Canned tree: one production file, one path-convention test file, one example.
 fn write_fixture_tree(root: &Path) {
     std::fs::create_dir_all(root.join("src")).expect("mkdir src");
     std::fs::create_dir_all(root.join("examples")).expect("mkdir examples");
@@ -358,9 +297,7 @@ fn collect_rust_loc_splits_regions_across_a_canned_tree() {
     }
 }
 
-/// `collect_rust_loc` walks in parallel, so workers finish in arbitrary
-/// order; it sorts before returning. Pins that the emitted rows are
-/// deterministic rather than schedule-dependent.
+/// The walk is parallel, so this guards against schedule-dependent order.
 #[test]
 fn collect_rust_loc_returns_rows_sorted_by_file_and_region() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -384,9 +321,7 @@ fn collect_rust_loc_returns_rows_sorted_by_file_and_region() {
     assert_eq!(keys, sorted, "rows must come back in (file, region) order");
 }
 
-/// Region attribution keys off the workspace-relative path. An absolute
-/// prefix such as `/home/someone/tests/ws` must not leak a `tests`
-/// component into the classification.
+/// An absolute prefix like `/home/someone/tests/ws` must not leak a `tests` component.
 #[test]
 fn region_uses_workspace_relative_path_not_absolute_prefix() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -421,10 +356,6 @@ fn collect_rust_loc_skips_build_directories() {
     assert_eq!(files, vec!["src/lib.rs"], "build dirs must be pruned");
 }
 
-/// Pins the depth-agnostic half of the [`crate::EXCLUDED_DIRS`] policy: an
-/// excluded name is pruned wherever it appears below the root, because a
-/// nested `target/` is a nested cargo workspace's build directory and a
-/// nested `.git/` a submodule's.
 #[test]
 fn excluded_directories_are_pruned_below_the_scan_root_too() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -451,10 +382,6 @@ fn excluded_directories_are_pruned_below_the_scan_root_too() {
     );
 }
 
-/// Pins the `MAX_SOURCE_BYTES` gate: a file past the cap is
-/// counted by the streaming blank-vs-non-blank fallback instead of being
-/// read, lexed and `syn`-parsed at full size, and its presence never
-/// stops the rest of the scan from being emitted.
 #[test]
 fn oversized_file_degrades_to_a_line_count_without_aborting_the_scan() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -488,12 +415,8 @@ fn oversized_file_degrades_to_a_line_count_without_aborting_the_scan() {
     );
 }
 
-/// The streaming fallback must stay bounded by its reader's buffer, not by
-/// the longest line in the file. `read_until(b'\n')` accumulated a whole line
-/// into one `Vec`, so a single over-cap line — a generated table, a minified
-/// blob, any machine-written `.rs` with no newlines — reproduced in memory
-/// exactly the allocation `MAX_SOURCE_BYTES` exists to prevent, on the very
-/// path chosen to avoid it. One line past the cap, and no newline at all.
+/// The streaming fallback must stay bounded by its buffer, not the longest
+/// line: here one over-cap line with no newline at all.
 #[test]
 fn a_single_line_larger_than_the_cap_is_counted_without_buffering_it() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -517,10 +440,8 @@ fn a_single_line_larger_than_the_cap_is_counted_without_buffering_it() {
     assert_eq!(wide[0]["blanks"].as_u64(), Some(0));
 }
 
-/// Blank-vs-non-blank state has to survive a chunk boundary now that the
-/// scan works in fixed-size reads: a run of blank lines longer than the
-/// reader's buffer must not be reclassified as code, and a line whose only
-/// non-blank byte lands in a later chunk must not stay blank.
+/// A blank run longer than the buffer stays blank, and a line whose only
+/// non-blank byte lands in a later chunk becomes code.
 #[test]
 fn blank_state_survives_chunk_boundaries() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -546,12 +467,8 @@ fn blank_state_survives_chunk_boundaries() {
     );
 }
 
-// -- degradation policy (`collect_rust_loc` warn-and-skip, `count_source` fallback) --
-
-/// Pins the **unreadable-file** branch of the warn-and-skip policy: a
-/// `.rs` file holding invalid UTF-8 makes `read_capped_source` fail with
-/// `InvalidData` for every user, root included, so the walk must warn,
-/// skip it, and still return the valid file's rows.
+/// Invalid UTF-8 fails `read_capped_source` with `InvalidData` for every
+/// user, root included.
 #[test]
 fn unreadable_file_is_skipped_and_the_rest_of_the_scan_survives() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -575,12 +492,7 @@ fn unreadable_file_is_skipped_and_the_rest_of_the_scan_survives() {
     );
 }
 
-/// Pins the **unwalkable-path** branch of the warn-and-skip policy: a
-/// subdirectory the process cannot descend produces a walker `Err`,
-/// which must be warned and skipped rather than aborting the scan.
-///
-/// Skips itself when the process can read the directory anyway (running
-/// as root), rather than passing vacuously.
+/// Skips itself when running as root, rather than passing vacuously.
 #[cfg(unix)]
 #[test]
 fn unwalkable_subdirectory_is_skipped_and_the_rest_of_the_scan_survives() {
@@ -625,16 +537,8 @@ fn unwalkable_subdirectory_is_skipped_and_the_rest_of_the_scan_survives() {
     );
 }
 
-/// Pins the **lexes-but-does-not-parse** branch: `let x = 1;` at file
-/// scope is a valid token stream but not a valid top-level item, so
-/// `TokenStream::from_str` succeeds and `syn` rejects the file. The
-/// whole test-attribution pass is then skipped, and every line —
-/// including the `#[cfg(test)]` module that would otherwise be a test
-/// gate — stays attributed to the file's base region.
-///
-/// Distinct from `unlexable_source_falls_back_to_blank_versus_nonblank`,
-/// which covers the earlier `TokenStream::from_str` failure and its
-/// different outcome (no classification at all).
+/// `let x = 1;` at file scope lexes but `syn` rejects it, so the test-gate
+/// pass is skipped and even the `#[cfg(test)]` module stays in the base region.
 #[test]
 fn source_that_lexes_but_fails_syn_keeps_every_line_in_the_base_region() {
     let src = "let x = 1;\n#[cfg(test)]\nmod t {}\n";
@@ -666,8 +570,6 @@ fn collect_rust_loc_returns_records_for_this_crate() {
         "this file is itself a test region"
     );
 }
-
-// -- provider / SQLite integration --
 
 #[test]
 fn rust_loc_provider_returns_json_without_a_database() {
@@ -717,18 +619,13 @@ fn rust_loc_collect_and_load_cycle() {
     assert!(regions >= 2, "fixture spans main, test and example");
 }
 
-/// Cross-crate contract: `ops about loc` reads this crate's summary view
-/// through [`ops_sqlite::sql::query_rust_loc_summary`], which selects the
-/// columns by name. The view SQL lives here and the SELECT lives in
-/// `ops-sqlite`, so a rename on either side would otherwise only fail at
-/// runtime, on a real workspace, as an empty about page.
+/// `ops_sqlite::sql::query_rust_loc_summary` selects this view's columns by
+/// name from another crate; a rename would otherwise only fail at runtime.
 #[test]
 fn rust_loc_summary_view_satisfies_the_shared_summary_query() {
     let workspace = tempfile::tempdir().expect("tempdir");
     write_fixture_tree(workspace.path());
     let data_dir = tempfile::tempdir().expect("data tempdir");
-    // Ingestors stage through a verified anchor, so the test drives the same
-    // handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -759,8 +656,6 @@ fn rust_loc_summary_view_satisfies_the_shared_summary_query() {
 #[test]
 fn rust_loc_ingestor_load_without_collect_fails() {
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Ingestors stage through a verified anchor, so the test drives the same
-    // handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -768,17 +663,8 @@ fn rust_loc_ingestor_load_without_collect_fails() {
     assert!(RustLocIngestor.load(&dir, &db).is_err(), "load without prior collect should fail");
 }
 
-// -- the parallel walk honours the dispatch deadline --
-
-/// AC #2: with a budget already spent, the provider aborts the walk instead
-/// of counting the tree and being told afterwards that it was too slow.
-///
-/// `rust-loc` is the harder of the two walkers: its per-entry closure runs on
-/// `ignore`'s worker threads, which cannot borrow the dispatch's `&mut
-/// Context`, so this pins that the detached deadline reaches them and that the
-/// resulting `Quit` is turned back into a *typed* `TimedOut` — not swallowed
-/// into a silently short row set, which is the failure mode a partial-count
-/// policy makes easy to miss.
+/// Workers cannot borrow `&mut Context`; the detached deadline must reach
+/// them and surface as a typed `TimedOut`, not a silently short row set.
 #[test]
 fn a_spent_budget_aborts_the_rust_loc_walk_with_a_typed_timeout() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -808,7 +694,6 @@ fn a_spent_budget_aborts_the_rust_loc_walk_with_a_typed_timeout() {
     );
 }
 
-/// A deadline that has not expired must not perturb the walk.
 #[test]
 fn a_live_budget_leaves_the_rust_loc_walk_intact() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -854,10 +739,8 @@ fn spent_deadline() -> ops_extension::Deadline {
     deadline
 }
 
-/// Pins that the streaming fallback polls the deadline too. The per-entry
-/// check admits a file before reading it, and an over-cap file is
-/// unbounded in size, so without a poll inside the read loop one huge file
-/// could scan to EOF arbitrarily long after the budget was spent.
+/// An over-cap file is unbounded, so the streaming read loop must poll the
+/// deadline itself rather than rely on the per-entry check.
 #[test]
 fn an_expired_deadline_stops_the_streaming_count() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -884,12 +767,8 @@ fn an_expired_deadline_stops_the_streaming_count() {
     );
 }
 
-/// Pins that the in-memory read is bounded against the *reader*, not a stat
-/// taken before it. `read_capped_source` reads `cap + 1` bytes so
-/// a file that grew past the cap after its size was checked is detected and
-/// degraded to the streaming count, never read whole; a file at or under the
-/// cap round-trips as UTF-8 source, and non-UTF-8 is an `InvalidData`
-/// error, the kind `read_to_string` reports for the same bytes.
+/// `cap + 1` is read so growth after the size check is detected, never read
+/// whole; non-UTF-8 is `InvalidData`, as `read_to_string` reports it.
 #[test]
 fn read_capped_source_detects_growth_past_the_cap() {
     use std::io::Cursor;

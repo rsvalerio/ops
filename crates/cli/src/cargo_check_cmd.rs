@@ -1,11 +1,5 @@
 //! `ops semver` and `ops feature-matrix`: generic Rust checks backed by a
-//! cargo plugin.
-//!
-//! Each is one fixed `cargo <plugin>` line. The value over a `[commands.*]`
-//! entry is the failure mode: a missing plugin is reported by name with the
-//! command that installs it, as `ops deps` does, instead of cargo's
-//! `no such command`. Both compile into `target/`, so as builtins they keep
-//! the exclusive default.
+//! cargo plugin; a missing plugin is reported with the command that installs it.
 
 use std::io::Write;
 use std::path::Path;
@@ -26,16 +20,14 @@ pub struct CargoCheck {
     pub args: &'static [&'static str],
 }
 
-/// `ops semver`: `cargo-semver-checks` compares each publishable workspace
-/// crate against its latest crates.io release.
+/// `ops semver`: check publishable crates against their latest crates.io release.
 pub const SEMVER: CargoCheck = CargoCheck {
     plugin: "semver-checks",
     install_crate: "cargo-semver-checks",
     args: &["--workspace"],
 };
 
-/// `ops feature-matrix`: `cargo-hack` checks each feature alone, no default
-/// features, and the default build.
+/// `ops feature-matrix`: `cargo-hack` over each feature alone, no default features, and the default build.
 pub const FEATURE_MATRIX: CargoCheck = CargoCheck {
     plugin: "hack",
     install_crate: "cargo-hack",
@@ -61,7 +53,6 @@ impl CargoCheck {
         format!("cargo {} {}", self.plugin, self.args.join(" "))
     }
 
-    /// Whether `cargo <plugin> --version` succeeds from `root`.
     fn is_installed(&self, root: &Path) -> anyhow::Result<bool> {
         let label = format!("cargo {} --version", self.plugin);
         let output = run_cargo(&[self.plugin, "--version"], root, PROBE_TIMEOUT, &label)
@@ -74,8 +65,7 @@ impl CargoCheck {
 ///
 /// # Errors
 ///
-/// The plugin is missing (naming its install command), or cargo could not be
-/// spawned.
+/// The plugin is missing (naming its install command), or cargo could not be spawned.
 pub fn run_cargo_check(check: &CargoCheck, root: &Path, dry_run: bool) -> anyhow::Result<ExitCode> {
     let mut out = std::io::stdout().lock();
     if dry_run {

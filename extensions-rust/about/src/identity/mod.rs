@@ -1,8 +1,4 @@
 //! Rust-specific `project_identity` data provider.
-//!
-//! Reads Cargo.toml directly and queries `DuckDB` for LOC stats to build a
-//! [`ProjectIdentity`](ops_core::project_identity::ProjectIdentity)
-//! with Rust-specific fields (crates, edition, etc.).
 
 mod metrics;
 mod resolver;
@@ -27,8 +23,7 @@ impl DataProvider for RustIdentityProvider {
     fn about_fields(&self) -> Vec<AboutFieldDef> {
         let mut fields = base_about_fields();
         insert_homepage_field(&mut fields);
-        // Insert Rust-specific `dependencies` right after the homepage slot,
-        // before `coverage` so the field ordering stays stable.
+        // Keep `dependencies` right before `coverage` for stable field ordering.
         let deps_pos = fields.iter().position(|f| f.id == "coverage").unwrap_or(fields.len());
         fields.insert(
             deps_pos,
@@ -43,15 +38,10 @@ impl DataProvider for RustIdentityProvider {
 
     fn provide(&self, ctx: &mut Context) -> Result<serde_json::Value, DataProviderError> {
         let manifest = load_workspace_manifest(ctx)?;
-        // Every manifest-derived field describes the resolved workspace, so
-        // `project_root` and the git repository fallback must describe it
-        // too — not whichever member directory `ops about` was run from.
+        // Manifest-derived fields describe the resolved workspace, so `project_root`
+        // must too.
         let project_root = manifest.workspace_root().to_path_buf();
 
-        // `LoadedManifest` exposes named accessors rather than `Deref`
-        // into the raw `CargoToml`: the manifest's `[workspace].members`
-        // holds the unexpanded glob spec, kept deliberately separate from
-        // the resolved member list.
         let pkg = manifest.package();
         let ws_pkg = manifest.workspace_package();
         let fields = resolve_identity_fields(pkg, ws_pkg, &project_root);
@@ -69,9 +59,7 @@ impl DataProvider for RustIdentityProvider {
                 m.stack_label = "Rust";
                 m.stack_detail = fields.edition.as_ref().map(|e| format!("Edition {e}"));
                 m.module_label = "crates";
-                // Count the resolved members (post glob
-                // expansion) rather than the raw `[workspace].members` spec,
-                // which may be a single `["crates/*"]` glob entry.
+                // Count resolved members, not the raw (possibly glob) spec.
                 m.module_count =
                     manifest.declares_workspace().then(|| manifest.resolved_members().len());
                 m.loc = metrics.loc;
@@ -212,8 +200,7 @@ repository = "https://example.com/manifest-wins"
         let id: ProjectIdentity =
             serde_json::from_value(provider.provide(&mut ctx).unwrap()).unwrap();
 
-        // An scp-style remote synthesises an ssh:// URL, not https —
-        // the original transport is preserved.
+        // An scp-style remote keeps its ssh transport.
         assert_eq!(id.repository.as_deref(), Some("ssh://github.com/o/r"));
     }
 
@@ -258,10 +245,7 @@ members = ["crates/core", "crates/cli"]
         assert_eq!(id.module_count, Some(2));
     }
 
-    /// Run from a member crate, identity still describes the workspace:
-    /// `project_root` is the resolved workspace root (the same root every
-    /// manifest-derived field came from), not the member directory the
-    /// process happens to stand in.
+    /// Run from a member crate, identity still describes the workspace.
     #[test]
     #[serial_test::serial(typed_manifest_cache)]
     fn identity_project_root_is_the_workspace_root_when_run_from_a_member() {
@@ -332,8 +316,6 @@ members = ["crates/*"]
         assert_eq!(id.module_count, Some(2));
     }
 
-    /// Verify `[workspace].exclude` filters members through
-    /// the identity provider (which feeds the same resolver as units/coverage).
     #[test]
     #[serial_test::serial(typed_manifest_cache)]
     fn identity_provide_workspace_exclude() {

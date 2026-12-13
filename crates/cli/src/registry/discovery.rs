@@ -1,9 +1,4 @@
 //! Compiled-in extension discovery and stack/config filtering.
-//!
-//! Split out from the parent `registry` module so the discovery surface
-//! (resolve stack, enumerate compiled-in factories, filter by stack +
-//! `extensions.enabled`) lives in one place separately from the
-//! registration audit pipeline in [`super::registration`].
 
 use ops_core::config::Config;
 use ops_core::stack::Stack;
@@ -15,30 +10,18 @@ use std::path::Path;
 use tracing::{debug, warn};
 
 /// Resolves the active stack from config override or auto-detection.
-/// Delegates to `Stack::resolve()` to avoid duplicating the chain.
 pub fn resolve_stack(config: &Config, workspace_root: &Path) -> Option<Stack> {
     Stack::resolve(config.stack.as_deref(), workspace_root)
 }
 
 /// Returns all compiled-in extensions as (`config_name`, extension) pairs, in
-/// a deterministic order.
-/// Does not filter by config or stack — caller decides what to do with disabled extensions.
-///
-/// Extensions self-register via `impl_extension!` with a `factory:` arm,
-/// which contributes to the `EXTENSION_REGISTRY` distributed slice at link time.
-/// No manual registration needed — if the crate is linked, it's discovered.
+/// a deterministic order, unfiltered by config or stack.
 pub fn collect_compiled_extensions(
     config: &Config,
     workspace_root: &Path,
 ) -> Vec<(&'static str, Box<dyn Extension>)> {
-    // Factories that return None (prerequisites not met,
-    // e.g. wrong stack, missing tool on PATH) used to be dropped silently —
-    // an extension that compiled in but quietly opts out was
-    // indistinguishable from one that never linked. Emit a one-shot debug
-    // event per slot so `RUST_LOG=ops=debug` answers "the X extension is not
-    // running for me" without changing behaviour for the success path. The
-    // `slot` index is a link-order artifact, not a stable identifier for an
-    // extension — it is a within-process breadcrumb only.
+    // Log declining factories so `RUST_LOG=ops=debug` explains an inactive extension;
+    // `slot` is a link-order index, not a stable identifier.
     let probed: Vec<(&'static str, Box<dyn Extension>)> = ops_extension::EXTENSION_REGISTRY
         .iter()
         .enumerate()
@@ -53,49 +36,16 @@ pub fn collect_compiled_extensions(
             pair
         })
         .collect();
-    // `EXTENSION_REGISTRY` yields pairs in unspecified linker order, and
-    // `dedup_compiled_extensions` below is last-write-wins —
-    // so without this the winner of a `config_name` collision is decided by
-    // link order and can flip between builds. Sorting is done in ops-extension
-    // so every consumer of the slice inherits the same total order.
+    // Linker order is unspecified and dedup is last-write-wins, so sort to make the
+    // collision winner stable across builds.
     ops_extension::sort_compiled_extensions(probed)
 }
 
-/// Collect all built-in extensions (feature-gated), filtered by config and stack.
-/// Returns an error if any enabled extension is not compiled in.
+/// Collect all built-in extensions, filtered by stack and then by `extensions.enabled`.
 ///
-/// # Filtering Logic
+/// # Errors
 ///
-/// Extensions are filtered in two stages:
-/// 1. **By stack**: Only extensions where `stack()` returns `None` (generic) or
-///    matches the detected/configured stack are included
-/// 2. **By config**: If `extensions.enabled` is set, only those named extensions are loaded
-///
-/// # Architecture
-///
-/// This function uses a two-phase approach:
-/// 1. **Collection**: Build a `BTreeMap` of all compiled-in extensions
-/// 2. **Filtering**: Return only enabled extensions, or all if none specified
-///
-/// The `BTreeMap` serves three purposes:
-/// - Enables O(log n) lookup for the "not compiled in" error message
-/// - Allows efficient filtering by key removal
-/// - Yields deterministic, sorted-by-`config_name` iteration order
-///
-/// # Ordering
-///
-/// The `enabled = None` branch must return extensions in a stable order
-/// because [`super::registration::register_extension_commands`] is
-/// **last-write-wins** on duplicate command ids. A
-/// `HashMap`-random iteration order would let the surviving extension for a
-/// command-id collision flip between processes — genuine functional
-/// non-determinism, not just log noise. Sorting by `config_name` (via
-/// `BTreeMap`) pins the winner across builds and matches the deterministic
-/// `enabled = Some(..)` branch (which iterates the user's config order).
-///
-/// Alternative designs considered:
-/// - Vec + iterator filter: Simpler but O(n) for each lookup
-/// - Registry pattern: More complex for the current 3-4 extensions
+/// Returns an error if any enabled extension is unavailable.
 pub fn builtin_extensions(
     config: &Config,
     workspace_root: &Path,
@@ -104,12 +54,8 @@ pub fn builtin_extensions(
     builtin_extensions_from(compiled, config, workspace_root)
 }
 
-/// Same as [`builtin_extensions`] but consumes a
-/// pre-collected `compiled` vector so callers that already walked
-/// `EXTENSION_REGISTRY` (e.g. `run_extension_show_to`) do not pay the
-/// factory probes twice. Public surface is unchanged: [`builtin_extensions`]
-/// still owns the collection step for callers that don't already hold the
-/// pairs.
+/// Same as [`builtin_extensions`] but consumes a pre-collected `compiled` vector,
+/// so callers that already probed the factories don't probe twice.
 pub fn builtin_extensions_from(
     compiled: Vec<(&'static str, Box<dyn Extension>)>,
     config: &Config,
@@ -130,10 +76,7 @@ pub fn builtin_extensions_from(
     select_enabled(available, &compiled_names, stack, config.extensions.enabled.as_deref())
 }
 
-/// Stack-filter pass extracted from `builtin_extensions` so the policy
-/// is independently testable. Generic extensions
-/// (`stack() == None`) always pass; stack-specific extensions only when
-/// `ext.stack() == detected`.
+/// Generic extensions (`stack() == None`) always pass; stack-specific ones only on a match.
 fn filter_by_stack(
     compiled: Vec<(&'static str, Box<dyn Extension>)>,
     detected: Option<Stack>,
@@ -144,10 +87,8 @@ fn filter_by_stack(
         .collect()
 }
 
-/// Enabled-validation + ordering pass extracted from `builtin_extensions`.
-/// Aggregates every missing entry into one error and distinguishes
-/// "compiled in but stack-filtered" from "not compiled in" using the
-/// unfiltered `compiled_names` set.
+/// Validate `enabled` against what is available, aggregating every missing entry and
+/// distinguishing "stack-filtered" from "not compiled in".
 fn select_enabled(
     mut available: std::collections::BTreeMap<&'static str, Box<dyn Extension>>,
     compiled_names: &std::collections::BTreeSet<&'static str>,
@@ -172,8 +113,6 @@ fn select_enabled(
         }
     }
     if !missing_not_compiled.is_empty() || !missing_stack_filtered.is_empty() {
-        // Sort `available` so the rendered list is
-        // deterministic across processes and snapshot-friendly.
         let mut available_names: Vec<&'static str> = available.keys().copied().collect();
         available_names.sort_unstable();
         let stack_label = detected_stack
@@ -200,33 +139,10 @@ fn select_enabled(
     Ok(exts)
 }
 
-/// Collapse `(config_name, extension)` pairs into a `BTreeMap`, emitting a
-/// `tracing::warn!` audit breadcrumb for each duplicate `config_name` that
-/// would otherwise be silently dropped by `BTreeMap::insert`.
+/// Collapse pairs into a map, warning on each duplicate `config_name`.
 ///
-/// The symmetric command and data-provider audit pipelines explicitly
-/// surface duplicate registrations via `take_duplicate_inserts` +
-/// `tracing::warn!`; the discovery layer used to regress by collapsing the
-/// `Vec<(name, ext)>` it gets back from `collect_compiled_extensions`
-/// straight into a map, dropping the earlier `Box` for any colliding
-/// `config_name` with no breadcrumb.
-///
-/// **Resolution policy**: last-write-wins on duplicate `config_name`,
-/// matching `register_extension_commands`. Which pair is *last* is only
-/// meaningful because [`collect_compiled_extensions`] has
-/// already run the probed pairs through
-/// `ops_extension::sort_compiled_extensions`, imposing a total order on
-/// `(config_name, Extension::name())`. Callers that build the `pairs` vector
-/// some other way must sort it the same way, or the surviving extension for a
-/// collision becomes link-order dependent again.
-///
-/// **Iteration order**: `BTreeMap` yields entries
-/// sorted by `config_name`. The `enabled = None` branch of
-/// [`builtin_extensions`] forwards that order to
-/// `register_extension_commands`, so the last-write-wins winner of a
-/// command-id collision between two compiled-in extensions is stable
-/// across processes. Using a `HashMap` here would re-randomise that order
-/// per process and silently flip the winner.
+/// Last-write-wins, which is only deterministic because the input is sorted by
+/// `ops_extension::sort_compiled_extensions`; other callers must sort the same way.
 pub(super) fn dedup_compiled_extensions(
     pairs: Vec<(&'static str, Box<dyn Extension>)>,
 ) -> BTreeMap<&'static str, Box<dyn Extension>> {

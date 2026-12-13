@@ -1,8 +1,5 @@
 //! Command-building helpers: cwd resolution, workspace-escape detection, and
 //! tokio [`Command`] construction from an [`ExecCommandSpec`].
-//!
-//! [`resolve_spec_cwd`] documents the workspace-escape policy and the trust
-//! model behind it.
 
 use super::secret_patterns::warn_if_sensitive_env;
 use ops_core::config::ExecCommandSpec;
@@ -15,22 +12,14 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use tokio::process::Command;
 
-/// Return the next monotonic LRU access tick, stamped on every cache hit and
-/// insert.
-///
-/// Mirrors the `next_lru_tick` pattern in
-/// `extensions/about/src/manifest_cache.rs`. `Relaxed` ordering suffices
-/// because every access happens under the cache mutex; victim selection only
-/// needs a strictly increasing stamp, not cross-thread ordering.
+/// Next monotonic LRU tick. `Relaxed` suffices: every access is under the
+/// cache mutex and eviction only needs a strictly increasing stamp.
 fn next_workspace_lru_tick() -> u64 {
     static LRU_TICK: AtomicU64 = AtomicU64::new(0);
     LRU_TICK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Cap on the number of distinct workspace paths held resident.
-/// Production runs see `1` key; tests inject many tempdirs.
-/// The cap is a high-water mark so embedders and integration tests
-/// cannot grow the cache without limit.
+/// Cap on distinct workspace paths held resident; production sees one, tests many.
 pub const WORKSPACE_CANONICAL_CACHE_CAP: usize = 256;
 
 #[derive(Clone)]
@@ -39,112 +28,56 @@ struct WorkspaceCacheEntry {
     last_accessed: u64,
 }
 
-/// Bounded, runner-scoped cache of `canonicalize(workspace)` results.
+/// Bounded, runner-scoped, LRU-evicted cache of `canonicalize(workspace)` results.
 ///
-/// The cache is an instance type owned by [`super::CommandRunner`]
-/// (see `mod.rs`). When the runner is dropped, the cache and its entries go
-/// with it. The runner exposes
-/// [`super::CommandRunner::invalidate_workspace_cache`]
-/// and [`super::CommandRunner::clear_workspace_cache`] for hosts that need to
-/// react to a known on-disk change without dropping the runner — a cached
-/// canonical path is otherwise never re-resolved, so a symlink swap under a
-/// cached workspace would leave subsequent containment decisions stale.
-///
-/// Eviction policy mirrors `extensions/about/src/manifest_cache.rs`:
-/// least-recently-used by access tick, evicted one entry at a time when the
-/// cap is reached.
+/// A cached path is never re-resolved on its own; hosts that see an on-disk
+/// change call [`super::CommandRunner::invalidate_workspace_cache`].
 pub struct WorkspaceCanonicalCache {
-    /// Map of raw workspace path to its cached canonicalization.
-    ///
-    /// A `Mutex` (rather than an `RwLock`) is sufficient: the hot path is
-    /// dominated by lock-free reads downstream of the canonicalize syscall,
-    /// and the per-spawn cost of the mutex acquisition is negligible against
-    /// the work it guards. Poison propagates through `ops_core::sync::lock`:
-    /// `get_or_compute` evicts, computes and inserts under one guard, so a
-    /// panic mid-section can leave the map torn. The panic
-    /// surfaces through `build_command_async`'s `JoinError` path as a step
-    /// failure.
+    /// Poison propagates: `get_or_compute` evicts, computes and inserts under one
+    /// guard, so a panic mid-section can leave the map torn.
     inner: Mutex<HashMap<PathBuf, WorkspaceCacheEntry>>,
     cap: usize,
 }
 
 impl WorkspaceCanonicalCache {
-    /// Create an empty cache with the given residency cap.
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self { inner: Mutex::new(HashMap::new()), cap }
     }
 
-    /// Default-capacity constructor used by [`super::CommandRunner::new`].
     pub(crate) fn new() -> Self {
         Self::with_capacity(WORKSPACE_CANONICAL_CACHE_CAP)
     }
 
-    /// Forget the cached canonicalization for `workspace` and any joined-path
-    /// descendants so the next call re-runs `canonicalize`. Used by hosts that
-    /// observe an on-disk swap.
-    ///
-    /// [`detect_workspace_escape`] caches joined-path canonicalizations in
-    /// this same cache, keyed by the (uncanonicalised) joined path. A
-    /// workspace symlink swap therefore invalidates not just the workspace
-    /// entry but every joined-path entry underneath it, so both shapes are
-    /// dropped in one pass and callers retain a single invalidate API.
+    /// Forget `workspace` and every joined-path entry under it, since
+    /// [`detect_workspace_escape`] caches those here too.
     pub(crate) fn invalidate(&self, workspace: &Path) {
         let mut guard = ops_core::sync::lock(&self.inner, "workspace canonicalize cache");
         guard.remove(workspace);
         guard.retain(|k, _| !k.starts_with(workspace));
     }
 
-    /// Drop every cached entry. Useful for tests and for embedders that
-    /// know the workspace layout has changed wholesale.
+    /// Drop every cached entry.
     pub(crate) fn clear(&self) {
         let mut guard = ops_core::sync::lock(&self.inner, "workspace canonicalize cache");
         guard.clear();
     }
 
-    /// Look up — or compute and insert — the canonical form of `workspace`,
-    /// using the supplied closure as the canonicalize implementation.
+    /// Look up, or compute and insert, the canonical form of `workspace`.
     ///
-    /// # Concurrency contract
-    ///
-    /// The cache mutex is held across the `canonicalize` closure. This is
-    /// **intentional** — the thundering-herd dedup the closure-under-lock
-    /// shape provides is the whole reason for this cache: concurrent
-    /// callers for the same uncached path collapse onto a single
-    /// `canonicalize` syscall. The cost is that concurrent first-time
-    /// lookups for **distinct** workspace paths also serialise on this
-    /// mutex during the syscall.
-    ///
-    /// For `ops` today this is acceptable:
-    /// - **Single-shot CLI:** one workspace per invocation; the cache
-    ///   takes a single miss at startup and is uncontended thereafter.
-    /// - **Test fixtures / embedders:** burst-startup with many workspace
-    ///   paths can serialise on the closure, but the canonicalize cost
-    ///   is bounded by the path depth and any contention is bounded by
-    ///   `WORKSPACE_CANONICAL_CACHE_CAP` distinct keys.
-    ///
-    /// If a future high-concurrency caller (a multi-workspace daemon,
-    /// or `MAX_PARALLEL=32` against many distinct workspaces) becomes
-    /// the dominant workload, migrate to a per-key in-flight sentinel
-    /// pattern: keep the outer mutex for the get-or-insert of an
-    /// `Arc<OnceLock<Option<PathBuf>>>`, drop it before calling the
-    /// closure, and let same-path readers serialise on the inner once-init
-    /// while distinct paths run in parallel. The sibling cache in
-    /// `extensions/about/src/manifest_cache.rs` uses that shape; this cache
-    /// deliberately keeps the simpler one because the workload does not
-    /// justify the extra indirection.
+    /// The mutex is held across `canonicalize` so concurrent callers for the same
+    /// uncached path collapse onto one syscall, at the cost of serialising first
+    /// lookups of distinct paths. A high-concurrency caller would need a per-key
+    /// `OnceLock` sentinel instead.
     pub(crate) fn get_or_compute<F>(&self, workspace: &Path, canonicalize: F) -> Option<PathBuf>
     where
         F: FnOnce(&Path) -> std::io::Result<PathBuf>,
     {
         let mut guard = ops_core::sync::lock(&self.inner, "workspace canonicalize cache");
         if let Some(entry) = guard.get_mut(workspace) {
-            // ARCH-1 / TASK-1106: bump LRU tick on hit so frequently
-            // accessed workspaces survive eviction.
+            // Bump on hit so frequently accessed workspaces survive eviction.
             entry.last_accessed = next_workspace_lru_tick();
             return entry.canonical.clone();
         }
-        // Cap-evict the LRU victim before inserting, mirroring
-        // `ArcTextCache`'s policy in extensions/about/src/manifest_cache.rs.
         if guard.len() >= self.cap {
             if let Some(victim) =
                 guard.iter().min_by_key(|(_, e)| e.last_accessed).map(|(k, _)| k.clone())
@@ -170,8 +103,6 @@ impl WorkspaceCanonicalCache {
             "workspace canonicalize cache exceeded cap of {}",
             self.cap
         );
-        // CONC-1: release the cache lock before returning; `canonical` is an
-        // owned clone and needs no further access to the map.
         drop(guard);
         canonical
     }
@@ -185,12 +116,8 @@ impl Default for WorkspaceCanonicalCache {
 
 /// Return the canonical form of `workspace`, cached by raw path.
 ///
-/// The cache instance is a parameter rather than a process-global static so
-/// the spawn path consults exactly the cache that
-/// [`super::CommandRunner::invalidate_workspace_cache`] and
-/// [`super::CommandRunner::clear_workspace_cache`] mutate; otherwise those
-/// public APIs would be no-ops against the cache that actually decides
-/// escape outcomes.
+/// The cache is a parameter, not a global, so the spawn path reads the same
+/// cache the runner's invalidate/clear APIs mutate.
 fn canonical_workspace_cached(
     cache: &WorkspaceCanonicalCache,
     workspace: &Path,
@@ -198,9 +125,7 @@ fn canonical_workspace_cached(
     cache.get_or_compute(workspace, |p| std::fs::canonicalize(p))
 }
 
-/// Testable seam for the cache: lets tests inject a canonicalize counter and
-/// verify that a burst-startup thundering herd collapses to a single syscall
-/// per workspace path.
+/// Test seam for injecting a counting canonicalize.
 #[cfg(test)]
 fn canonical_workspace_cached_with<F>(
     cache: &WorkspaceCanonicalCache,
@@ -213,11 +138,7 @@ where
     cache.get_or_compute(workspace, canonicalize)
 }
 
-/// Test-only ambient cache, so `resolve_spec_cwd` / `detect_workspace_escape`
-/// tests need not construct one per assertion.
-///
-/// Production callers MUST thread the runner-scoped
-/// `Arc<WorkspaceCanonicalCache>` and never reach this static.
+/// Test-only ambient cache; production threads the runner-scoped one.
 #[cfg(test)]
 pub fn test_default_workspace_cache() -> &'static Arc<WorkspaceCanonicalCache> {
     static CACHE: OnceLock<Arc<WorkspaceCanonicalCache>> = OnceLock::new();
@@ -226,13 +147,9 @@ pub fn test_default_workspace_cache() -> &'static Arc<WorkspaceCanonicalCache> {
 
 /// Why a step's command could not be built — nothing was spawned.
 ///
-/// Carried as the inner error of the `io::Error` the build
-/// functions return, so the exec layer can tell a build failure from a real
-/// spawn failure ([`build_failure`]) and report the cause instead of
-/// "failed to spawn `<program>`: `<ErrorKind>`". Every message is fixed and
-/// path-free; the offending path or variable name is logged at
-/// `tracing::debug!` where the failure is detected, so it never reaches
-/// `StepFailed` text or uploaded CI logs.
+/// Carried inside the returned `io::Error` so exec can tell it from a real spawn
+/// failure ([`build_failure`]). Messages are path-free; details go to `debug!`
+/// so they never reach `StepFailed` text or CI logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BuildFailure {
     /// The spec's `cwd` escapes the workspace under [`CwdEscapePolicy::Deny`].
@@ -246,8 +163,6 @@ pub(super) enum BuildFailure {
 }
 
 impl BuildFailure {
-    /// Wrap `self` in an `io::Error` of `kind`, keeping the `ErrorKind`
-    /// existing callers match on.
     fn into_io(self, kind: std::io::ErrorKind) -> std::io::Error {
         std::io::Error::new(kind, self)
     }
@@ -272,20 +187,11 @@ pub(super) fn build_failure(err: &std::io::Error) -> Option<BuildFailure> {
     err.get_ref()?.downcast_ref::<BuildFailure>().copied()
 }
 
-/// Convert a strict-expansion error into an `io::Error` so build failures
-/// share the spawn-error pipeline and surface as a `StepFailed` event.
+/// Convert a strict-expansion error into an `io::Error` for the spawn-error pipeline.
 ///
-/// The produced `io::Error` is the source of `StepFailed.message` and the TAP
-/// file body, both of which round-trip to CI artifacts. The full chain
-/// (including the offending variable name and the underlying `VarError`) is
-/// logged at `tracing::debug!`, mirroring `log_and_redact_spawn_error`, while
-/// the returned message stays generic so a variable name from a
-/// `.ops.toml`-supplied `${OPS_TOKEN}` reference cannot leak into uploaded CI
-/// logs. Operators chasing the detail use the same `RUST_LOG=debug` path as
-/// for spawn-error redaction.
-// Taken by value so the four call sites can stay point-free
-// (`.map_err(expand_err_to_io)`); a `&ExpandError` parameter would force a
-// closure at each. Consuming the error also matches `From<E> for io::Error`.
+/// The message stays generic (the variable name is only logged at debug) so a
+/// `${OPS_TOKEN}`-style reference cannot leak into uploaded CI logs.
+// By value so call sites stay point-free (`.map_err(expand_err_to_io)`).
 #[allow(clippy::needless_pass_by_value)]
 fn expand_err_to_io(err: ExpandError) -> std::io::Error {
     tracing::debug!(
@@ -314,13 +220,10 @@ fn normalize_path(p: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-/// Policy for how to treat spec `cwd` values that escape the workspace root.
+/// Policy for spec `cwd` values that escape the workspace root.
 ///
-/// Interactive invocations (`ops <cmd>`) tolerate escapes with a warning —
-/// `.ops.toml` is trusted the way a Makefile is trusted. Hook-triggered
-/// invocations (`run-before-commit`, `run-before-push`) are strict: a
-/// co-worker's PR can land a `.ops.toml` that runs on every commit the
-/// maintainer makes, so the hook path fails closed.
+/// Interactive runs trust `.ops.toml` like a Makefile; git-hook runs fail closed
+/// because a co-worker's PR can land a `.ops.toml` that runs on every commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CwdEscapePolicy {
     /// Log a warning and spawn anyway. Default for interactive `ops run`.
@@ -328,44 +231,13 @@ pub enum CwdEscapePolicy {
     WarnAndAllow,
     /// Refuse to spawn; return an error. Used by git-hook-triggered paths.
     ///
-    /// Hook-triggered entry points (`run-before-commit`, `run-before-push`)
-    /// construct a `CommandRunner` with this policy so a `.ops.toml` landed
-    /// by a coworker PR cannot escape the workspace on the next commit. The
-    /// interactive path is `WarnAndAllow`.
+    /// Both policies hand the canonical (symlink-free) path to `current_dir`; a
+    /// narrow TOCTOU race remains (e.g. mount-over between canonicalize and exec)
+    /// that only an `fchdir`-style fd handoff could close.
     ///
-    /// # Residual TOCTOU window
-    ///
-    /// The check happens in
-    /// `detect_workspace_escape`, which calls `std::fs::canonicalize`,
-    /// while the actual `chdir` is performed by the OS when the child is
-    /// spawned. To shrink the window, `resolve_spec_cwd` canonicalizes
-    /// the joined path on a best-effort basis under *both* policies and
-    /// hands the symlink-free result to `current_dir`, so the kernel does
-    /// not re-resolve any symlinks at exec time. The two policies share
-    /// the same TOCTOU surface; `Deny` differs only in failing closed on
-    /// detected escapes. A narrow race remains: an attacker who can
-    /// replace a component of the canonical path (e.g. by mounting over it
-    /// or swapping a directory they own) between canonicalization and exec
-    /// can still divert the child. Closing this fully would require an
-    /// `openat`/`fchdir`-style fd handoff to the child, which neither
-    /// `std::process::Command` nor `tokio::process::Command` exposes
-    /// today.
-    ///
-    /// Two fail-closed properties this policy delivers:
-    ///
-    /// 1. **Fail closed on an unresolvable path.** A `canonicalize`
-    ///    failure that is not `NotFound` (`EACCES` on an intermediate
-    ///    directory, `ELOOP`, `ENAMETOOLONG`, an unstattable mount point)
-    ///    is refused and logged — collapsing it to "does not escape"
-    ///    would leave only the lexical check, which cannot see symlinks,
-    ///    the very case the canonical check exists for. `NotFound` is
-    ///    exempt: a path that does not exist cannot be a symlink out of
-    ///    the workspace, and the spawn fails on its own.
-    /// 2. **No runner-lifetime memo of the decision.** `Deny`
-    ///    canonicalizes both sides per spawn rather than reading the
-    ///    `WorkspaceCanonicalCache`, so a symlink swapped after the
-    ///    first spawn of a path is re-detected on the next spawn. The
-    ///    cache still serves `WarnAndAllow`, whose check is advisory.
+    /// A non-`NotFound` canonicalize failure is refused rather than treated as
+    /// inside, since the lexical check cannot see symlinks. `Deny` re-canonicalizes
+    /// per spawn instead of reading the cache, so a later symlink swap is caught.
     Deny,
 }
 
@@ -378,26 +250,17 @@ pub enum EscapeKind {
     Escapes,
 }
 
-/// The three outcomes of canonicalizing a path, kept distinct so a
-/// *fail-closed* policy can tell "this path does not exist" from "this path
-/// could not be resolved".
+/// Canonicalize outcome; a fail-closed policy must tell "missing" from "unresolvable".
 enum CanonicalOutcome {
     /// Resolved to a symlink-free absolute path.
     Resolved(PathBuf),
-    /// `NotFound`. A path that does not exist cannot be a symlink pointing
-    /// out of the workspace, so the lexical check alone is authoritative —
-    /// and the spawn will fail on its own with a clearer error.
+    /// `NotFound`: cannot be a symlink out of the workspace, so the lexical check governs.
     Missing,
-    /// Anything else — `EACCES` on an intermediate directory, `ELOOP`,
-    /// `ENAMETOOLONG`, a mount point the process cannot stat. The
-    /// containment question is *unanswerable*, which is not the same as
-    /// answering "no".
+    /// Any other error (`EACCES`, `ELOOP`, ...): containment is unanswerable, not "no".
     Undetermined(std::io::ErrorKind),
 }
 
-/// Canonicalize `p` right now, classifying the failure kind.
-///
-/// Deliberately uncached — see [`detect_workspace_escape`].
+/// Canonicalize `p` now, uncached, classifying the failure kind.
 fn canonicalize_now(p: &Path) -> CanonicalOutcome {
     match std::fs::canonicalize(p) {
         Ok(c) => CanonicalOutcome::Resolved(c),
@@ -406,36 +269,12 @@ fn canonicalize_now(p: &Path) -> CanonicalOutcome {
     }
 }
 
-/// Classify `joined` against `workspace`. Fast lexical check first, then a
-/// canonical check so a symlink inside the workspace pointing outside is
-/// still caught.
+/// Classify `joined` against `workspace`: lexical check first, then a canonical
+/// check so an in-workspace symlink pointing outside is still caught.
 ///
-/// # Policy-dependent canonicalization
-///
-/// The canonical half behaves differently under the two policies, because
-/// they want different things from it:
-///
-/// - **`Deny`** (the hook path) is fail-closed, so it canonicalizes **both
-///   sides per call, uncached**, and treats an *unresolvable* path
-///   (`EACCES`, `ELOOP`, `ENAMETOOLONG`, an unstattable mount point) as an
-///   escape — swallowing the error would leave only the lexical check,
-///   which cannot see symlinks, the exact case this function exists for.
-///   Re-resolving per spawn also keeps the TOCTOU window no wider than
-///   "between this spawn's canonicalize and this spawn's exec". The cost
-///   is two `canonicalize` syscalls per spawn on the hook path, which is
-///   single-shot and short.
-/// - **`WarnAndAllow`** (interactive) warns and proceeds by design, so its
-///   check is advisory and reads the [`WorkspaceCanonicalCache`]: a
-///   composite fanning the same `cwd = "sub"` over many parallel spawns
-///   pays one canonicalize per distinct path rather than one per spawn.
-///   An unresolvable path stays non-escaping here — failing closed would
-///   turn an advisory warning into a refusal the policy does not promise.
-///
-/// Because `Deny` does not read the cache, a fan of distinct `cwd` values
-/// evicting the workspace entry under
-/// [`WORKSPACE_CANONICAL_CACHE_CAP`] cannot change a `Deny` outcome; under
-/// `WarnAndAllow` an eviction only costs a re-canonicalize, which yields
-/// the same classification.
+/// `Deny` canonicalizes both sides per call, uncached, and treats an unresolvable
+/// path as an escape. `WarnAndAllow` is advisory, so it reads the cache and lets
+/// an unresolvable path through.
 pub fn detect_workspace_escape(
     cache: &WorkspaceCanonicalCache,
     joined: &std::path::Path,
@@ -449,12 +288,9 @@ pub fn detect_workspace_escape(
                 (CanonicalOutcome::Resolved(a), CanonicalOutcome::Resolved(b)) => {
                     !a.starts_with(&b)
                 }
-                // Fail closed: "cannot determine" is treated as "escapes",
-                // and is logged so an operator hitting a permissions
-                // problem sees why the spawn was refused.
+                // Fail closed, and log so a permissions problem shows why the spawn was refused.
                 (CanonicalOutcome::Undetermined(kind), _)
                 | (_, CanonicalOutcome::Undetermined(kind)) => {
-                    // SEC-21 / TASK-1937: paths are `.ops.toml`-derived.
                     tracing::warn!(
                         joined = ?joined.display(),
                         workspace = ?workspace.display(),
@@ -485,11 +321,8 @@ pub fn detect_workspace_escape(
 
 /// Apply an escape policy to a detected escape.
 ///
-/// `Deny` converts it to a `PermissionDenied` `io::Error` carrying
-/// [`BuildFailure::CwdEscapesWorkspace`]; the paths are logged at
-/// `tracing::debug!`, never put in the error, so they cannot reach
-/// `StepFailed` text. `WarnAndAllow` emits a tracing warning and lets the
-/// caller continue.
+/// `Deny` returns a path-free `PermissionDenied` error (paths go to `debug!` only);
+/// `WarnAndAllow` warns and continues.
 pub fn apply_escape_policy(
     policy: CwdEscapePolicy,
     spec_cwd: &std::path::Path,
@@ -498,7 +331,6 @@ pub fn apply_escape_policy(
 ) -> Result<(), std::io::Error> {
     match policy {
         CwdEscapePolicy::Deny => {
-            // SEC-21: Debug-formatted for the same reason as the warning below.
             tracing::debug!(
                 cwd = ?workspace_cwd.display(),
                 spec_cwd = ?spec_cwd.display(),
@@ -508,13 +340,8 @@ pub fn apply_escape_policy(
             Err(BuildFailure::CwdEscapesWorkspace.into_io(std::io::ErrorKind::PermissionDenied))
         }
         CwdEscapePolicy::WarnAndAllow => {
-            // SEC-21 / TASK-1937: `spec_cwd` is `.ops.toml`-supplied and
-            // `joined` is derived from it, so both are Debug-formatted —
-            // `Path::display()` renders embedded newlines and ANSI escapes
-            // verbatim, which would let a config forge log records on the
-            // very warning that reports it escaping the workspace. Matches
-            // the policy already applied to `program` (TASK-1127) and tap
-            // paths (TASK-0940).
+            // Debug-formatted: these paths come from `.ops.toml`, and `display()` would
+            // let embedded newlines or ANSI escapes forge log records.
             tracing::warn!(
                 cwd = ?workspace_cwd.display(),
                 spec_cwd = ?spec_cwd.display(),
@@ -526,13 +353,10 @@ pub fn apply_escape_policy(
     }
 }
 
-/// Resolve an exec spec's `cwd` field against the workspace root, canonicalizing
-/// both sides before the containment check so symlinks cannot smuggle an
-/// absolute path past the check lexically.
+/// Resolve an exec spec's `cwd` against the workspace root, checking containment
+/// on canonical paths so symlinks cannot smuggle an escape past a lexical check.
 ///
-/// Returns an error when the resolved path escapes the workspace root **and**
-/// `policy` is [`CwdEscapePolicy::Deny`] (the hook path). Otherwise logs and
-/// continues.
+/// Errors when the path escapes and `policy` is [`CwdEscapePolicy::Deny`].
 pub fn resolve_spec_cwd(
     cache: &WorkspaceCanonicalCache,
     spec_cwd: Option<&std::path::Path>,
@@ -543,13 +367,7 @@ pub fn resolve_spec_cwd(
     let Some(p) = spec_cwd else {
         return Ok(workspace_cwd.to_path_buf());
     };
-    // READ-5 / TASK-0900: previously this called `p.to_string_lossy()`
-    // before variable expansion, silently replacing non-UTF-8 bytes with
-    // U+FFFD and then spawning the child in the wrong-but-similar
-    // directory. Reject non-UTF-8 cwd values loudly so the operator
-    // sees a real error instead of a quiet redirect.
-    // The path goes to debug only (Debug-formatted: it is not valid UTF-8,
-    // so `Display` is not lossless); the error carries a path-free cause.
+    // Reject non-UTF-8 rather than lossy-expanding into a wrong-but-similar dir.
     let s = p.to_str().ok_or_else(|| {
         tracing::debug!(
             spec_cwd = ?p,
@@ -559,28 +377,14 @@ pub fn resolve_spec_cwd(
     })?;
     let expanded = vars.try_expand(s).map_err(expand_err_to_io)?;
     let ep = std::path::PathBuf::from(expanded.as_ref());
-    // SEC-23 / TASK-0500: an absolute spec_cwd must still be checked against
-    // the workspace root. A malicious `cwd = "/etc"` would previously bypass
-    // the policy entirely because it short-circuited here without invoking
-    // detect_workspace_escape. Run the check against the absolute path
-    // unchanged (it is its own joined form) and let `apply_escape_policy`
-    // decide whether to allow or deny.
+    // An absolute spec cwd is checked too; it is its own joined form.
     let joined = if ep.is_relative() { workspace_cwd.join(&ep) } else { ep.clone() };
     if detect_workspace_escape(cache, &joined, workspace_cwd, policy) == EscapeKind::Escapes {
         apply_escape_policy(policy, &ep, workspace_cwd, &joined)?;
     }
-    // SEC-25 / SEC-23 / READ-5 / TASK-0773 / TASK-1140: hand the kernel a
-    // symlink-free canonical path so it does not re-resolve symlinks at
-    // chdir time. Narrows (but does not close) the TOCTOU window — see
-    // `CwdEscapePolicy::Deny` docs. Applied uniformly to relative *and*
-    // absolute spec_cwd values *and* under both policies: TASK-1140 lifts
-    // the previous `Deny`-only gate because `detect_workspace_escape`
-    // already pays the canonicalize cost regardless, and gating the
-    // symlink-free handoff on `Deny` left the interactive `WarnAndAllow`
-    // path uniquely exposed to symlink swap between the escape check and
-    // the spawn. Best effort: if canonicalize fails (e.g. cwd does not
-    // exist yet), fall back to the joined path and let the OS surface the
-    // spawn error.
+    // Hand the kernel a symlink-free path so it does not re-resolve symlinks at
+    // chdir time (narrows, not closes, the TOCTOU window). Best effort: on failure
+    // fall back and let the spawn surface the error.
     if let Ok(canonical) = std::fs::canonicalize(&joined) {
         return Ok(canonical);
     }
@@ -590,22 +394,8 @@ pub fn resolve_spec_cwd(
     Ok(joined)
 }
 
-/// Build a tokio Command from an exec spec and working directory.
-///
-/// ## Cwd traversal guard
-///
-/// Delegates to [`resolve_spec_cwd`] with [`CwdEscapePolicy::WarnAndAllow`],
-/// which warns but still spawns (interactive trust model). Callers that
-/// need fail-closed behaviour (git hooks) should call [`build_command_with`]
-/// with [`CwdEscapePolicy::Deny`].
-///
-/// Note: `current_dir` is validated by the OS when the command is spawned — if the
-/// path does not exist, `Command::output()` returns an `io::Error` that propagates
-/// through the existing error handling in `exec_command`.
-// The no-panic guarantee is structural in the return type: `build_command`
-// returns `Result` because variable expansion is fallible (a non-UTF-8 env
-// var must surface as a step failure rather than crashing the runner), and
-// every caller threads the error into a `StepFailed` event.
+/// Build a tokio Command under [`CwdEscapePolicy::WarnAndAllow`]; hooks use
+/// [`build_command_with`] with [`CwdEscapePolicy::Deny`].
 #[cfg(test)]
 pub fn build_command(
     spec: &ExecCommandSpec,
@@ -616,22 +406,11 @@ pub fn build_command(
     build_command_with(&cache, spec, cwd, vars, CwdEscapePolicy::WarnAndAllow)
 }
 
-/// Async variant that runs the synchronous filesystem work in
-/// `build_command` (notably `std::fs::canonicalize` calls inside
-/// [`detect_workspace_escape`] and [`resolve_spec_cwd`]) on the blocking
-/// thread pool.
+/// Async [`build_command_with`] that runs the `canonicalize` syscalls on the
+/// blocking pool so parallel spawns do not stall tokio workers.
 ///
-/// Without this, every parallel command spawn blocks a tokio worker on
-/// `canonicalize` syscalls — slow on NFS or symlink-heavy paths and
-/// proportional to the spec cwd's depth. Under high `MAX_PARALLEL` counts
-/// that starves other tasks scheduled on the same worker.
-///
-/// `spec`, `vars` and `cwd` are all taken as `Arc`, so the only per-spawn
-/// allocations on the parallel hot path are `Arc::clone` refcount bumps —
-/// never a deep clone of `Variables`, of a `PathBuf`, or of the spec's
-/// `args: Vec<String>` / `env: IndexMap` / `program: String`. Callers must
-/// share one instance across spawns rather than building a fresh `Arc` per
-/// call; the debug assertions below pin that invariant.
+/// Inputs are `Arc`s shared across spawns so the hot path only bumps refcounts;
+/// the debug assertions below pin that.
 pub async fn build_command_async(
     cache: std::sync::Arc<WorkspaceCanonicalCache>,
     spec: std::sync::Arc<ExecCommandSpec>,
@@ -639,12 +418,8 @@ pub async fn build_command_async(
     vars: std::sync::Arc<Variables>,
     policy: CwdEscapePolicy,
 ) -> Result<Command, std::io::Error> {
-    // API-2 / TASK-0659: pin the Arc-only invariant in debug builds. Production
-    // call sites pass `Arc::clone(cwd_ref)` from a `&Arc<...>` held by the
-    // caller, so the strong_count is always ≥ 2 on the parallel hot path.
-    // A future caller that reverts to `Arc::new(fresh_pathbuf)` per spawn
-    // (re-introducing the deep-clone regression that TASK-0462 fixed) will
-    // trip this assert in test runs.
+    // Callers pass `Arc::clone` of a shared handle; a fresh `Arc::new` per spawn
+    // would reintroduce deep clones on the hot path.
     debug_assert!(
         std::sync::Arc::strong_count(&cwd) > 1,
         "OWN-2 / API-2: cwd Arc must be shared across spawns (strong_count > 1); fresh Arc::new per call defeats the Arc-only invariant"
@@ -653,27 +428,14 @@ pub async fn build_command_async(
         std::sync::Arc::strong_count(&vars) > 1,
         "OWN-2 / API-2: vars Arc must be shared across spawns (strong_count > 1); fresh Arc::new per call defeats the Arc-only invariant"
     );
-    // OWN-2 / TASK-0462: emit a trace event on every spawn so we can
-    // confirm in `RUST_LOG=trace` runs that the only allocations per
-    // spawn are Arc::clone counts (logged here as the existing
-    // strong_count) and the spec move — no Variables/PathBuf deep
-    // clones. Strong counts > 1 prove the parallel path is sharing the
-    // same instance across MAX_PARALLEL workers.
-    // SEC-21 / TASK-1127: spec.program is `.ops.toml`-supplied; format via Debug so
-    // embedded newlines/ANSI cannot forge log entries on this trace event either.
+    // `program` is `.ops.toml`-supplied: Debug-format so it cannot forge log lines.
     tracing::trace!(
         program = ?spec.program,
         vars_strong = std::sync::Arc::strong_count(&vars),
         cwd_strong = std::sync::Arc::strong_count(&cwd),
         "build_command_async: Arc-only inputs, no deep clone"
     );
-    // ERR-5 / TASK-0456: a panicking blocking task previously surfaced
-    // here as a runner-wide panic via `.expect`. Now we downgrade to a
-    // `tracing::error!` plus a synthesized `io::Error` so the calling
-    // step fails gracefully (StepFailed) instead of aborting the runner.
-    // Cancellation of the blocking task is treated identically — it can
-    // only happen if the runtime is shutting down, in which case
-    // returning Err is no worse than a hard panic.
+    // A panicked or cancelled build task fails the step instead of the runner.
     match tokio::task::spawn_blocking(move || {
         build_command_with(&cache, spec.as_ref(), cwd.as_ref(), vars.as_ref(), policy)
     })
@@ -704,11 +466,7 @@ pub fn build_command_with(
     let head = argv.next().unwrap_or(&spec.program);
     let program = vars.try_expand(head).map_err(expand_err_to_io)?;
     let mut cmd = Command::new(program.as_ref());
-    // PERF-2 / TASK-0772: stream expanded args directly into `cmd.arg`. The
-    // common case (no `${VAR}` substitution) returns `Cow::Borrowed`, so
-    // `arg(expanded.as_ref())` does not allocate at all — the prior path
-    // collected into a fresh `Vec<String>` regardless. Errors short-circuit
-    // on the first failing arg, matching the previous behaviour.
+    // `Cow::Borrowed` in the common no-substitution case, so no allocation.
     for a in argv {
         let expanded = vars.try_expand(a).map_err(expand_err_to_io)?;
         cmd.arg(expanded.as_ref());
@@ -720,12 +478,9 @@ pub fn build_command_with(
         warn_if_sensitive_env(k, &expanded_v);
         cmd.env(k, expanded_v.as_ref());
     }
-    // CONC-9 / TASK-1919: `kill_on_drop` reaches the *direct child only*, so
-    // it is no longer the primary cancellation mechanism on unix — captured
-    // spawns are made process-group leaders in `spawn_capped` and the group
-    // is signalled by `ChildGroup` (see `super::process_group`). It stays as
-    // the last-resort reaper for the leader itself, and remains the only
-    // mechanism on non-unix targets, where process groups do not exist.
+    // On unix the process group (see `super::process_group`) is the primary
+    // cancellation; `kill_on_drop` only reaps the leader, and is the sole
+    // mechanism on non-unix.
     cmd.kill_on_drop(true);
     Ok(cmd)
 }
@@ -737,10 +492,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// A poisoned workspace cache is propagated, not recovered. The
-    /// next spawn that consults the cache panics on the blocking pool, and
-    /// `build_command_async` turns that `JoinError` into a failed step
-    /// instead of continuing with possibly torn cache state.
+    /// A poisoned cache is propagated, not recovered: it fails the step.
     #[tokio::test]
     async fn poisoned_workspace_cache_surfaces_as_a_step_failure() {
         let cache = Arc::new(WorkspaceCanonicalCache::new());
@@ -795,10 +547,7 @@ mod tests {
         assert_eq!(args, ["--pg", "--", "cargo", "nextest", "run"]);
     }
 
-    /// `program = "${OPS_BIN}"` is the config-side spelling for
-    /// re-invoking the running ops (e.g. wrapping a group). The spawn head
-    /// must expand to the running binary's absolute path — never a bare
-    /// name `PATH` (or a wrapper that rewrote it) resolves.
+    /// `${OPS_BIN}` must expand to the running binary's absolute path, not a bare name.
     #[test]
     fn ops_bin_program_spawns_the_running_binary() {
         let spec = exec_spec("${OPS_BIN}", &["some-group"]);
@@ -819,15 +568,7 @@ mod tests {
         assert_eq!(args, ["some-group"]);
     }
 
-    /// The async variant dispatches its canonicalize work to the blocking
-    /// pool, so a single-threaded runtime can still drive other tasks while
-    /// `build_command` runs.
-    ///
-    /// The test uses a `current_thread` runtime — one worker — and asserts a
-    /// concurrent counter task makes progress while `build_command_async` is
-    /// in flight. Running the filesystem work on the worker itself would
-    /// block it for the duration of every canonicalize syscall and starve
-    /// every other task scheduled there.
+    /// Canonicalize work runs on the blocking pool, so a single worker stays free.
     #[test]
     fn build_command_async_does_not_starve_concurrent_tokio_task() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -845,13 +586,7 @@ mod tests {
             std::fs::create_dir(tmp.path().join("sub")).unwrap();
             let vars = Variables::from_env(tmp.path()).expect("UTF-8 path");
 
-            // Run several build_command_async invocations. Each dispatches
-            // canonicalize to the blocking pool, leaving the runtime
-            // worker free to poll the counting task between awaits.
-            // API-2 / TASK-0659: hold the Arcs in the test so each call's
-            // strong_count > 1, mirroring the production call pattern
-            // (`Arc::clone` from a held reference) and satisfying the
-            // debug_assert pinned in build_command_async.
+            // Hold the Arcs so strong_count > 1, as the debug asserts require.
             let cwd_arc = std::sync::Arc::new(tmp.path().to_path_buf());
             let vars_arc = std::sync::Arc::new(vars.clone());
             let cache_arc = std::sync::Arc::clone(test_default_workspace_cache());
@@ -881,16 +616,12 @@ mod tests {
         });
     }
 
-    /// Functional parity: the async wrapper must produce a Command with
-    /// the same observable program as the sync version. Catches refactors
-    /// that accidentally rewrite the spec inside `spawn_blocking`.
     #[tokio::test]
     async fn build_command_async_preserves_program_name() {
         let tmp = tempfile::tempdir().unwrap();
         let vars = Variables::from_env(tmp.path()).expect("UTF-8 path");
         let spec = std::sync::Arc::new(exec_spec("echo", &["hello"]));
-        // API-2 / TASK-0659: hold the Arcs locally so strong_count > 1
-        // when the call clones them, satisfying the Arc-only debug_assert.
+        // Hold the Arcs so strong_count > 1, as the debug asserts require.
         let cwd_arc = std::sync::Arc::new(tmp.path().to_path_buf());
         let vars_arc = std::sync::Arc::new(vars);
         let cache_arc = std::sync::Arc::clone(test_default_workspace_cache());
@@ -903,12 +634,10 @@ mod tests {
         )
         .await
         .unwrap();
-        // tokio::process::Command exposes the program via as_std()
         let program = cmd.as_std().get_program().to_string_lossy().into_owned();
         assert_eq!(program, "echo");
     }
 
-    // SEC-14 / FN-1 regression tests for the extracted resolve_spec_cwd.
     #[test]
     fn resolve_spec_cwd_none_returns_workspace() {
         let ws = std::path::PathBuf::from("/tmp/ws");
@@ -926,9 +655,7 @@ mod tests {
 
     #[test]
     fn resolve_spec_cwd_absolute_inside_workspace_is_returned_verbatim() {
-        // SEC-23 / TASK-0500: absolute paths still go through the escape
-        // check. A path lexically inside the workspace is allowed under
-        // Deny; verbatim because absolute paths are not joined.
+        // Absolute paths still go through the escape check; returned unjoined.
         let ws = std::path::PathBuf::from("/tmp/ws");
         let vars = Variables::from_env(&ws).expect("UTF-8 path");
         let abs = std::path::Path::new("/tmp/ws/inside");
@@ -943,9 +670,6 @@ mod tests {
         assert_eq!(out, std::path::PathBuf::from("/tmp/ws/inside"));
     }
 
-    /// An absolute `spec_cwd` outside the workspace is rejected under `Deny`:
-    /// an absolute path is checked against the workspace root like a relative
-    /// one, so `cwd = "/etc"` cannot spawn at `/etc` on the hook path.
     #[test]
     fn resolve_spec_cwd_absolute_outside_workspace_is_denied() {
         let ws = std::path::PathBuf::from("/tmp/ws");
@@ -964,9 +688,6 @@ mod tests {
         assert!(!err.to_string().contains("/etc"), "no path in the error: {err}");
     }
 
-    /// Under `WarnAndAllow` the absolute path is still returned (the
-    /// interactive trust model lets `.ops.toml` choose its cwd) but the
-    /// escape is logged.
     #[test]
     fn resolve_spec_cwd_absolute_outside_workspace_warns_under_warn_and_allow() {
         let ws = std::path::PathBuf::from("/tmp/ws");
@@ -1034,9 +755,6 @@ mod tests {
         assert_eq!(out, ws.join("sub/dir"));
     }
 
-    /// A non-UTF-8 cwd surfaces a loud `InvalidInput` error rather than
-    /// being lossy-expanded into a wrong-but-similar path that would chdir
-    /// the child into the wrong directory.
     #[cfg(unix)]
     #[test]
     fn resolve_spec_cwd_rejects_non_utf8_cwd_loudly() {
@@ -1111,10 +829,7 @@ mod tests {
         assert!(apply_escape_policy(CwdEscapePolicy::WarnAndAllow, spec, &ws, &joined).is_ok());
     }
 
-    /// An absolute `spec_cwd` inside the workspace goes through the same
-    /// canonicalize-under-`Deny` narrowing as a relative one. Pins that
-    /// symmetry so a refactor cannot leave absolute hook-path cwds
-    /// unprotected.
+    /// Absolute paths get the same canonicalize narrowing as relative ones.
     #[cfg(unix)]
     #[test]
     fn deny_canonicalizes_absolute_inside_workspace() {
@@ -1136,9 +851,7 @@ mod tests {
         .expect("absolute path inside workspace must be allowed under Deny");
         assert_eq!(resolved, inside, "Deny should return the canonical path");
 
-        // Swap the absolute target for a symlink to outside the workspace.
-        // The already-resolved canonical path is unaffected — that is the
-        // protection canonicalize-under-Deny grants to absolute paths.
+        // Swap the target for an outside symlink; the resolved path is unaffected.
         std::fs::remove_dir(&inside).unwrap();
         std::os::unix::fs::symlink(&escape_target_canonical, &inside).unwrap();
         assert_ne!(
@@ -1147,21 +860,8 @@ mod tests {
         );
     }
 
-    /// Under burst startup with N threads asking for the same fresh
-    /// workspace path, the cache collapses the thundering herd to exactly
-    /// one canonicalize call.
-    ///
-    /// The test builds a fresh `WorkspaceCanonicalCache` per invocation, so
-    /// the property is pinned at the cache API surface rather than against
-    /// the `test_default_workspace_cache()` static, where a broken
-    /// runner-scoped cache could still pass.
-    ///
-    /// Because the cache holds a single mutex across the closure, the
-    /// burst-dedup property holds regardless of how long the closure takes:
-    /// racers either queue on the mutex or arrive after population, and both
-    /// branches return the cached value without re-running the closure. A
-    /// `Barrier(N)` at thread start is therefore the only rendezvous needed —
-    /// no wall-clock sleep — and `temp_dir()` keeps the test portable.
+    /// N concurrent first-callers for one path collapse to a single canonicalize.
+    /// The mutex is held across the closure, so a `Barrier` is the only rendezvous needed.
     #[test]
     fn canonical_workspace_cached_collapses_burst_to_single_canonicalize() {
         use std::sync::Barrier;
@@ -1198,9 +898,6 @@ mod tests {
         );
     }
 
-    /// Caching the workspace canonicalization does not change the escape
-    /// verdict: a symlink **inside the workspace** that points outside is
-    /// still flagged as an escape once the cache is populated.
     #[cfg(unix)]
     #[test]
     fn detect_workspace_escape_via_symlink_still_fires_with_cached_workspace() {
@@ -1224,8 +921,7 @@ mod tests {
             EscapeKind::Inside
         );
 
-        // The trap is lexically inside but resolves outside via symlink.
-        // The cached workspace path must not mask the escape.
+        // Lexically inside, resolves outside: the cached workspace must not mask it.
         assert_eq!(
             detect_workspace_escape(
                 test_default_workspace_cache(),
@@ -1237,14 +933,7 @@ mod tests {
         );
     }
 
-    /// Under `Deny`, a joined path that cannot be canonicalized is not
-    /// admitted.
-    ///
-    /// The symlink loop below is lexically inside the workspace, so the
-    /// lexical check passes it, and `canonicalize` fails with `ELOOP`. A
-    /// path whose resolution is unanswerable is exactly the case a
-    /// fail-closed policy must refuse rather than collapse into "does not
-    /// escape".
+    /// Fail closed: a lexically-inside `ELOOP` path is refused under `Deny`.
     #[cfg(unix)]
     #[test]
     fn deny_refuses_a_joined_path_that_cannot_be_canonicalized() {
@@ -1277,10 +966,8 @@ mod tests {
         );
     }
 
-    /// A `cwd` that simply does not exist is *not* an unresolvable path
-    /// under `Deny`: it cannot be a symlink out of the workspace, and
-    /// the spawn reports its own error — refusing it here would break every
-    /// plan whose step directory is created by an earlier step.
+    /// A missing dir cannot be a symlink out; refusing it would break steps whose
+    /// directory an earlier step creates.
     #[test]
     fn deny_still_admits_a_missing_but_contained_cwd() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1293,11 +980,8 @@ mod tests {
         );
     }
 
-    /// Under `Deny` the joined-path canonicalization is not memoised for the
-    /// runner's lifetime: a symlink swapped *after* a first spawn of the same
-    /// path is re-detected on the next spawn without anyone calling
-    /// `invalidate`. A host cannot know a swap happened, so memoising the
-    /// verdict would widen the TOCTOU window rather than act as a cache.
+    /// A host cannot know a swap happened, so memoising the `Deny` verdict would
+    /// widen the TOCTOU window.
     #[cfg(unix)]
     #[test]
     fn deny_re_resolves_the_joined_path_on_every_spawn() {
@@ -1325,11 +1009,6 @@ mod tests {
         );
     }
 
-    /// A fan of distinct `cwd` values sharing
-    /// [`WORKSPACE_CANONICAL_CACHE_CAP`] with the workspace entry cannot
-    /// change an escape outcome by evicting it: `Deny` does not read the
-    /// cache at all, and under `WarnAndAllow` an eviction only costs a
-    /// re-canonicalize that returns the same answer.
     #[cfg(unix)]
     #[test]
     fn cache_eviction_by_many_distinct_cwds_does_not_change_escape_outcomes() {
@@ -1346,7 +1025,6 @@ mod tests {
         let cache = WorkspaceCanonicalCache::with_capacity(4);
         for policy in [CwdEscapePolicy::Deny, CwdEscapePolicy::WarnAndAllow] {
             assert_eq!(detect_workspace_escape(&cache, &inside, &ws, policy), EscapeKind::Inside);
-            // Fan many distinct joined paths through the cache.
             for i in 0..32 {
                 let p = ws.join(format!("fan{i}"));
                 let _ = detect_workspace_escape(&cache, &p, &ws, policy);
@@ -1364,14 +1042,7 @@ mod tests {
         }
     }
 
-    /// Best-effort coverage of the symlink-swap window. Layout:
-    /// `ws/sub` is initially a real directory inside the workspace, so the
-    /// escape check passes. We then swap it for a symlink pointing outside
-    /// the workspace and assert that, because `Deny` canonicalizes the
-    /// returned path, the chdir target the kernel sees is the original
-    /// in-workspace path — not the post-swap escape destination. The
-    /// residual window above this (e.g. mount-over) is documented on
-    /// `CwdEscapePolicy::Deny` rather than closed in code.
+    /// After a symlink swap, the path `Deny` returned is still the in-workspace one.
     #[cfg(unix)]
     #[test]
     fn deny_returns_canonical_path_to_shrink_toctou_window() {
@@ -1398,20 +1069,14 @@ mod tests {
         std::fs::remove_dir(&inside).unwrap();
         std::os::unix::fs::symlink(&escape_target_canonical, &inside).unwrap();
 
-        // The previously resolved path is the canonical in-workspace one;
-        // a chdir to it does not re-traverse the symlink we just planted.
-        // This is the protection the canonicalize-under-Deny step provides.
         assert_ne!(
             resolved, escape_target_canonical,
             "resolved path must not be the post-swap escape target"
         );
     }
 
-    /// `WarnAndAllow` gets the same canonicalize-on-success narrowing as
-    /// `Deny`. Both policies already pay the canonicalize cost in the escape
-    /// check, and gating the symlink-free handoff on `Deny` would leave the
-    /// interactive path uniquely exposed to a symlink swap between
-    /// `detect_workspace_escape` and the spawn.
+    /// `WarnAndAllow` also gets the symlink-free path, so the interactive path is
+    /// not uniquely exposed to a swap.
     #[cfg(unix)]
     #[test]
     fn warn_and_allow_canonicalizes_inside_workspace() {
@@ -1437,17 +1102,7 @@ mod tests {
         );
     }
 
-    /// A cached workspace canonicalization is refreshed once the entry is
-    /// invalidated, so a symlink swap under a cached workspace path cannot
-    /// keep serving a stale canonical destination — which would be an escape
-    /// window opened by the cache itself.
-    ///
-    /// This test populates the cache against a symlink workspace path,
-    /// swaps the symlink to point at a different real directory, calls
-    /// `invalidate(...)` to mark the entry stale (the supported
-    /// runner-scoped flow — see [`CommandRunner::invalidate_workspace_cache`]),
-    /// and asserts that the next lookup re-runs canonicalize and observes
-    /// the new target.
+    /// After `invalidate`, a swapped workspace symlink is re-canonicalized.
     #[cfg(unix)]
     #[test]
     fn workspace_canonical_cache_re_canonicalizes_after_symlink_swap_and_invalidate() {
@@ -1457,7 +1112,6 @@ mod tests {
         let canonical_b = std::fs::canonicalize(target_b.path()).unwrap();
         assert_ne!(canonical_a, canonical_b, "two tempdirs must canonicalize to distinct paths");
 
-        // Create a workspace symlink that initially points at target_a.
         let parent = tempfile::tempdir().unwrap();
         let workspace = parent.path().join("ws-link");
         std::os::unix::fs::symlink(&canonical_a, &workspace).unwrap();
@@ -1468,8 +1122,7 @@ mod tests {
             .expect("first canonicalize must succeed");
         assert_eq!(first, canonical_a, "first call resolves to target_a");
 
-        // Without invalidation, a second call still hits the cache and
-        // returns the memoised entry — this pins the dedup behaviour.
+        // Without invalidation the stale entry is served.
         std::fs::remove_file(&workspace).unwrap();
         std::os::unix::fs::symlink(&canonical_b, &workspace).unwrap();
         let stale = cache
@@ -1480,8 +1133,7 @@ mod tests {
             "cache hit must return the original canonicalization until invalidated"
         );
 
-        // After invalidation, the next call re-runs canonicalize and
-        // observes the new target. This is the AC #3 contract.
+        // After invalidation the new target is observed.
         cache.invalidate(&workspace);
         let refreshed = cache
             .get_or_compute(&workspace, |p| std::fs::canonicalize(p))
@@ -1492,18 +1144,10 @@ mod tests {
         );
     }
 
-    /// `CommandRunner::invalidate_workspace_cache` observably affects
-    /// subsequent spawn-time canonicalize results, because the spawn path and
-    /// the invalidate API share one runner-scoped cache instance rather than
-    /// the invalidate API mutating a cache no escape decision reads.
-    ///
-    /// The test drives the runner cache through the same
-    /// `detect_workspace_escape` entry point the spawn path uses and asserts
-    /// the second call observes a re-canonicalize after invalidate.
+    /// The spawn path and the invalidate API share one cache instance.
     #[cfg(unix)]
     #[test]
     fn invalidate_workspace_cache_changes_subsequent_spawn_canonicalize() {
-        // Two distinct on-disk targets behind a single workspace symlink.
         let target_a = tempfile::tempdir().unwrap();
         let target_b = tempfile::tempdir().unwrap();
         let canonical_a = std::fs::canonicalize(target_a.path()).unwrap();
@@ -1515,23 +1159,17 @@ mod tests {
         let workspace = parent.path().join("ws-link");
         std::os::unix::fs::symlink(&canonical_a, &workspace).unwrap();
 
-        // Spawn-path cache (the type the runner holds).
         let cache = WorkspaceCanonicalCache::new();
 
-        // Prime: an "inside" join under the workspace symlink resolves to
-        // target_a/inside, which starts_with(canonical_a) — Inside.
+        // Prime: `inside` resolves under target_a.
         let inside = workspace.join("inside");
         assert_eq!(
             detect_workspace_escape(&cache, &inside, &workspace, CwdEscapePolicy::WarnAndAllow),
             EscapeKind::Inside
         );
 
-        // PERF-3 / TASK-1172: with joined-path canonicalize results also
-        // cached under the same key shape, a fresh `inside2` path issued
-        // *after* the symlink swap will canonicalize against the *stale*
-        // workspace canonical (target_a), producing an Escapes
-        // mis-classification — that's the AC-mandated equivalent of the
-        // original "cache stale until invalidate" symptom.
+        // Joined paths are cached too, so a fresh path after the swap is checked
+        // against the stale workspace canonical and misclassified.
         std::fs::create_dir(canonical_a.join("inside2")).unwrap();
         std::fs::create_dir(canonical_b.join("inside2")).unwrap();
         std::fs::remove_file(&workspace).unwrap();
@@ -1543,10 +1181,7 @@ mod tests {
             "stale workspace cache must mis-classify a freshly-issued path until invalidate"
         );
 
-        // After invalidate, the spawn path observes the new canonical for
-        // both the workspace and the joined-path entries underneath it
-        // (TASK-1172 invalidate clears descendants too) and classifies as
-        // inside again.
+        // Invalidate clears descendants too, so the path reclassifies as inside.
         cache.invalidate(&workspace);
         assert_eq!(
             detect_workspace_escape(&cache, &inside2, &workspace, CwdEscapePolicy::WarnAndAllow),
@@ -1555,8 +1190,6 @@ mod tests {
         );
     }
 
-    /// The cache hard-caps residency, so a long-running embedder injecting
-    /// many distinct workspace paths cannot grow the map without bound.
     #[test]
     fn workspace_canonical_cache_evicts_lru_at_cap() {
         let cap = 4;
@@ -1570,12 +1203,6 @@ mod tests {
         assert!(len <= cap, "cache residency {len} must be bounded by cap {cap}");
     }
 
-    /// `expand_err_to_io` does not leak the offending variable name into the
-    /// user-facing message body. The full error (including `var_name`) is
-    /// logged at debug for operator follow-up, while the rendered
-    /// `io::Error` message stays generic so a `${OPS_TOKEN}` reference
-    /// dropped into a `.ops.toml` cannot surface in a `StepFailed` message
-    /// uploaded to CI.
     #[test]
     fn expand_err_to_io_does_not_leak_variable_name_in_message() {
         let err = ops_core::expand::ExpandError {

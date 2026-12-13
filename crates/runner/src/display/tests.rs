@@ -57,13 +57,12 @@ fn test_display_with_config(
 fn progress_display_handles_full_lifecycle() {
     let mut display = test_display(&[("echo_hi", "echo hi")]);
 
-    // Non-TTY: events go to stderr (we just verify no panics and state is correct)
     display.handle_event(RunnerEvent::PlanStarted { command_ids: vec!["echo_hi".into()] });
     assert_eq!(display.state.steps.len(), 1);
     assert_eq!(display.step_index("echo_hi"), Some(0));
     assert_eq!(display.step_index("unknown"), None);
 
-    // TQ-004: Verify the rendered pending step line contains the label text
+    // The rendered pending step line contains the label text.
     let pending_msg = display.state.bars[0].message();
     assert!(
         pending_msg.contains("echo hi"),
@@ -115,7 +114,6 @@ fn progress_display_handles_failure_with_error_detail() {
         display_cmd: Some("false".to_string()),
     });
     display.handle_event(RunnerEvent::RunFinished { duration_secs: 0.01, success: false });
-    // Verify stderr was captured
     assert_eq!(display.state.step_stderr["fail_cmd"].len(), 1);
 }
 
@@ -151,9 +149,7 @@ fn emit_line_non_tty_writes_to_stderr() {
 
 #[test]
 fn tap_file_captures_raw_output() {
-    // TEST-20: use a per-test tempdir instead of a shared
-    // `std::env::temp_dir().join("ops_tap_test.log")`, which two
-    // concurrent `cargo test` invocations would race on.
+    // Per-test tempdir: a shared path would race across concurrent test runs.
     let dir = tempfile::tempdir().expect("tempdir");
     let tap_path = dir.path().join("ops_tap_test.log");
     let output = config::OutputConfig::default();
@@ -188,8 +184,6 @@ fn tap_file_captures_raw_output() {
     let contents = std::fs::read_to_string(&tap_path).expect("read tap file");
     assert!(contents.contains("hello world"), "tap should contain stdout: {contents}");
     assert!(contents.contains("error line"), "tap should contain stderr: {contents}");
-
-    // tempdir is cleaned up on drop; no manual remove_file needed.
 }
 
 #[test]
@@ -242,9 +236,7 @@ fn render_config_uses_output_settings() {
     assert_eq!(display.render.stderr_tail, StderrTail::Limited(10));
 }
 
-/// User's `stderr_tail_lines` config value is preserved when verbose
-/// is true — verbose overrides at the display layer via `StderrTail::Unbounded`
-/// without mutating the underlying config.
+/// Verbose overrides at the display layer without mutating the config.
 #[test]
 fn verbose_overrides_to_unbounded_without_mutating_config() {
     let output = config::OutputConfig {
@@ -267,7 +259,6 @@ fn verbose_overrides_to_unbounded_without_mutating_config() {
     .expect("test display construct");
     // Verbose → Unbounded, not Limited(usize::MAX)
     assert_eq!(display.render.stderr_tail, StderrTail::Unbounded);
-    // The original config is unchanged (not mutated)
     assert_eq!(output.stderr_tail_lines, 1000);
 }
 
@@ -289,9 +280,8 @@ fn progress_display_handles_step_skipped() {
     assert_eq!(display.state.bars.len(), 1);
 }
 
-/// Under GitHub Actions the display consumes step output and
-/// finished/failed/orphaned steps, and `RunFinished` appends the run summary
-/// to `$GITHUB_STEP_SUMMARY`.
+/// Under GitHub Actions the display consumes step output and terminal steps,
+/// and `RunFinished` appends the run summary to `$GITHUB_STEP_SUMMARY`.
 #[test]
 fn github_actions_summary_covers_every_step() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -329,9 +319,7 @@ fn github_actions_summary_covers_every_step() {
     assert!(written.contains("1 failed, 1 succeeded of 3"), "{written}");
 }
 
-/// `--junit <file>` writes one testcase per plan step — failed
-/// (with message and output tail), succeeded, and orphaned-as-skipped — at
-/// `RunFinished`.
+/// `--junit <file>` writes one testcase per step, orphans as skipped.
 #[test]
 fn junit_report_has_one_testcase_per_plan_step() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -445,13 +433,12 @@ mod edge_case_tests {
 
     #[test]
     fn write_stderr_handles_none_and_some() {
-        // Verifies no-panic on both None and Some inputs.
         write_stderr(None);
         write_stderr(Some("test line"));
     }
 }
 
-/// TQ-018: Test rapid concurrent event sequences don't cause panics or race conditions.
+/// Rapid concurrent event sequences don't panic or race.
 mod concurrent_event_tests {
     use super::*;
 
@@ -459,7 +446,6 @@ mod concurrent_event_tests {
     fn handle_event_rapid_sequence_no_panic() {
         let mut display = test_display(&[("cmd1", "echo 1"), ("cmd2", "echo 2")]);
 
-        // Simulate rapid event sequence as would occur in parallel execution
         let events = vec![
             RunnerEvent::PlanStarted { command_ids: vec!["cmd1".into(), "cmd2".into()] },
             RunnerEvent::StepStarted { id: "cmd1".into(), display_cmd: Some("echo 1".into()) },
@@ -479,12 +465,10 @@ mod concurrent_event_tests {
             RunnerEvent::RunFinished { duration_secs: 0.2, success: true },
         ];
 
-        // Handle all events - should not panic
         for event in events {
             display.handle_event(event);
         }
 
-        // Verify state is consistent
         assert_eq!(display.state.steps.len(), 2);
         assert_eq!(display.state.bars.len(), 2);
     }
@@ -496,7 +480,6 @@ mod concurrent_event_tests {
             &[("ok", "true"), ("fail", "false")],
         );
 
-        // Simulate parallel execution with one failure
         let events = vec![
             RunnerEvent::PlanStarted { command_ids: vec!["ok".into(), "fail".into()] },
             RunnerEvent::StepStarted { id: "ok".into(), display_cmd: Some("true".into()) },
@@ -524,12 +507,11 @@ mod concurrent_event_tests {
             display.handle_event(event);
         }
 
-        // Verify stderr was captured for failed command
         assert!(display.state.step_stderr.contains_key("fail"));
     }
 }
 
-/// TQ-005: Test `ProgressDisplay` error handling for invalid theme/template.
+/// `ProgressDisplay` error handling for invalid theme/template.
 mod error_path_tests {
     use super::*;
 
@@ -570,7 +552,7 @@ mod error_path_tests {
     }
 }
 
-/// TQ-013: Test `handle_event` with unknown command IDs.
+/// `handle_event` with unknown command IDs.
 mod unknown_command_tests {
     use super::*;
 
@@ -612,19 +594,9 @@ mod unknown_command_tests {
         );
     }
 
-    /// A running step that never receives a terminal event (e.g. its task was
-    /// aborted under `fail_fast`) must still be finalized on `RunFinished` so
-    /// its bar stays visible in the boxed frame instead of being dropped from
-    /// the multi-progress draw.
-    ///
-    /// This test exercises the orphan-finalization path beyond mere
-    /// `is_finished()` liveness — it also asserts the rendered message reflects
-    /// `StepStatus::Skipped` (so a regression that finalizes with Failed/Succeeded
-    /// would be caught) and that the elapsed value flows from the bar's own
-    /// timer rather than a hard-coded zero.
-    ///
-    /// The footer count must include orphan-finalized rows so that
-    /// `Done N/M` agrees with the number of rendered rows.
+    /// A running step with no terminal event (aborted under `fail_fast`) is
+    /// finalized as Skipped on `RunFinished`, with elapsed from its own timer and
+    /// counted in the footer.
     #[test]
     fn run_finished_finalizes_orphan_running_bars() {
         let mut display = test_display(&[("a", "echo a"), ("b", "echo b")]);
@@ -639,8 +611,7 @@ mod unknown_command_tests {
             id: "b".into(),
             display_cmd: Some("echo b".to_string()),
         });
-        // Sleep briefly so the orphan bar accrues measurable elapsed time;
-        // finalize_orphan_bars reads the bar's own timer (TASK-0337 / 0329 #2).
+        // Let the orphan bar accrue measurable elapsed time.
         std::thread::sleep(std::time::Duration::from_millis(15));
         display.handle_event(RunnerEvent::StepFinished {
             id: "a".into(),
@@ -659,9 +630,7 @@ mod unknown_command_tests {
             "orphan running step b should be finalized on RunFinished"
         );
 
-        // TASK-0329 #1 / #3: orphan bar's rendered message must carry the
-        // Skipped icon (classic theme uses U+2298 "⊘"). This rules out a
-        // regression where the bar is finalized with Failed (✗) or Succeeded.
+        // Classic theme's Skipped icon (U+2298), not Failed or Succeeded.
         let orphan_msg = display.state.bars[1].message();
         assert!(
             orphan_msg.contains('\u{2298}'),
@@ -672,37 +641,31 @@ mod unknown_command_tests {
             "orphan bar must not be finalized as Failed, got: {orphan_msg}"
         );
 
-        // TASK-0329 #2: the rendered elapsed must be derived from the bar's
-        // timer (so a non-trivial >0ms run shows a non-zero elapsed). The
-        // classic theme renders elapsed as "Ns" / "Nms"; assert the string
-        // does not collapse to a 0.0/0ms placeholder.
+        // Elapsed comes from the bar's timer, so it must not collapse to zero.
         assert!(
             !orphan_msg.contains(" 0.00s") && !orphan_msg.contains(" 0ms"),
             "orphan bar elapsed should be non-zero (read from bar timer), got: {orphan_msg}"
         );
 
-        // TASK-0333: completed_steps must include the orphan-finalized row,
-        // so Done 2/2 agrees with the two visible finished rows.
+        // Done 2/2 must count the orphan-finalized row.
         assert_eq!(
             display.completed_steps, 2,
             "orphan-finalization should bump completed_steps so footer agrees with visible row count"
         );
     }
 
-    /// TQ-012: `finish_step` with unknown step ID returns None.
+    /// `finish_step` with an unknown step ID returns None.
     #[test]
     fn finish_step_unknown_id_returns_none() {
         let mut display = test_display(&[]);
 
         display.handle_event(RunnerEvent::PlanStarted { command_ids: vec!["known".into()] });
 
-        // finish_step is called internally via on_step_finished -- trigger it with unknown ID
         display.handle_event(RunnerEvent::StepFinished {
             id: "never_registered".into(),
             duration_secs: 1.0,
             display_cmd: None,
         });
-        // No panic means finish_step correctly returned None and was handled
     }
 
     #[test]
@@ -724,8 +687,3 @@ mod unknown_command_tests {
         display.handle_event(RunnerEvent::RunFinished { duration_secs: 0.1, success: false });
     }
 }
-
-// TRAIT-9 / TASK-1141: the `!Send` invariant assertion was moved out of
-// this test-only module into `display.rs` itself so every compilation
-// profile (not just `cargo test`) enforces it. See
-// `assert_progress_display_not_send` there.

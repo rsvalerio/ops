@@ -9,9 +9,7 @@
         clippy::cast_sign_loss
     )
 )]
-// Tests mutate the process environment and probe processes through libc.
-// Production unsafe is not covered: each site carries its own scoped
-// `#[expect(unsafe_code)]`.
+// Tests mutate the environment and use libc; production unsafe carries its own `#[expect]`.
 #![cfg_attr(test, allow(unsafe_code))]
 
 // Force the linker to retain extension crates that only register via linkme
@@ -98,26 +96,15 @@ use subcommands::{
     run_end_of_file_fixer, run_extension, run_theme, run_trailing_whitespace,
 };
 
-/// Error sentinel that lets a fallible code path bubble a specific exit
-/// code through `anyhow::Error`. Attach it via
-/// `anyhow::Error::context(ExitCodeOverride(code))` (or `err.context(...)`)
-/// and `main` will surface that code instead of the generic
-/// `ExitCode::FAILURE`. Without this, e.g. an `Err(...)` that wants SIGINT
-/// semantics (130) or SIGPIPE (141) silently collapses to exit 1, which
-/// breaks shell scripts that distinguish cancellation from real failure.
-/// Named constant for the SIGINT exit convention so the literal `130` is
-/// not repeated at user-cancel call sites.
+/// Exit code for a user cancel (SIGINT).
 pub(crate) const SIGINT_EXIT: u8 = 130;
 
-/// The shell's exit code for a death by `signo`: `128 + signo`
-/// (130 for SIGINT, 143 for SIGTERM). Shared by the run and lock paths so
-/// the convention lives in one place beside [`SIGINT_EXIT`]. The fallback
-/// is unreachable for real signals (signo fits u8 and `128 + signo` fits
-/// u8 for every defined signal) but keeps the total function.
+/// The shell's exit code for a death by `signo`: `128 + signo`.
 pub(crate) fn shell_exit_code_for_signal(signo: i32) -> u8 {
     u8::try_from(signo).ok().and_then(|s: u8| s.checked_add(128)).unwrap_or(SIGINT_EXIT)
 }
 
+/// Context that makes `main` exit with this code instead of 1.
 #[derive(Debug)]
 pub(crate) struct ExitCodeOverride(pub u8);
 
@@ -130,10 +117,7 @@ impl std::fmt::Display for ExitCodeOverride {
 impl std::error::Error for ExitCodeOverride {}
 
 fn extract_exit_code_override(err: &anyhow::Error) -> Option<u8> {
-    // anyhow surfaces context values via `downcast_ref` on the error itself,
-    // not via the `chain()` iterator (which only walks `std::error::Error`
-    // sources). Check the top-level error first, then walk any nested
-    // anyhow::Error sources for completeness.
+    // anyhow surfaces context values via `downcast_ref`, not `chain()`.
     if let Some(o) = err.downcast_ref::<ExitCodeOverride>() {
         return Some(o.0);
     }
@@ -148,9 +132,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            // A cancelled prompt is not a failure: render it as a note and
-            // exit SIGINT_EXIT, so a wrapper script can tell "the user backed
-            // out" from "the command broke". See `prompt::PromptCancelled`.
+            // A cancelled prompt is a note and SIGINT_EXIT, not an error frame.
             if let Some(cancel) = prompt::cancellation_of(&e) {
                 ops_core::ui::note(cancel.to_string());
             } else {
@@ -165,31 +147,18 @@ fn parse_log_level<W: io::Write>(
     raw: Option<&str>,
     warn: &mut W,
 ) -> tracing_subscriber::filter::Directive {
-    // Treat unset and empty/whitespace-only the same.
-    // `OPS_LOG_LEVEL=` (e.g. `${LEVEL:-}` with `LEVEL` unset) maps to
-    // `Ok("")`, which would otherwise trip the directive parser and print a
-    // spurious "invalid OPS_LOG_LEVEL=''" warning on every CI run. Mirrors
-    // the empty-string handling in `env_flag_enabled` (subcommands.rs).
+    // Blank counts as unset, so `OPS_LOG_LEVEL=` from `${LEVEL:-}` does not warn.
     let Some(v) = raw.filter(|s| !s.trim().is_empty()) else {
         return tracing_subscriber::filter::LevelFilter::INFO.into();
     };
-    // Bare `info`/`debug`/etc. is the documented form. Anything else (target
-    // directives like `ops=debug`) falls through to Directive parse so we
-    // do not narrow accepted syntax.
+    // Anything but a bare level falls through to directive parsing.
     if let Ok(level) = v.parse::<tracing_subscriber::filter::LevelFilter>() {
         return level.into();
     }
     match v.parse::<tracing_subscriber::filter::Directive>() {
         Ok(d) => d,
         Err(e) => {
-            // The tracing subscriber is not yet registered when init_logging
-            // runs, so any tracing::* event is dropped — write directly.
-            //
-            // The writeln result is intentionally discarded: if stderr is
-            // unwritable (closed pipe, broken consumer), the user has already
-            // lost the diagnostic channel — propagating the write error up
-            // would abort startup over a secondary concern (the log level is
-            // still correctly defaulted to INFO below).
+            // No subscriber yet, so write directly; a failed stderr write is not worth aborting startup.
             let _ = writeln!(
                 warn,
                 "ops: warning: invalid OPS_LOG_LEVEL='{v}': {e}; falling back to info"
@@ -199,8 +168,7 @@ fn parse_log_level<W: io::Write>(
     }
 }
 
-// `"tokei=error"` is a string literal in a directive grammar that accepts
-// it; there is no runtime input to report on (docs/clippy.md layer 3).
+// A literal directive the grammar accepts; nothing runtime to report.
 #[allow(clippy::expect_used)]
 fn init_logging() {
     let raw = std::env::var("OPS_LOG_LEVEL").ok();
@@ -221,20 +189,7 @@ fn run() -> anyhow::Result<ExitCode> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let effective_args = expand_backlog_task_shorthand(preprocess_args(args));
 
-    // Load config early so stack detection and help output can use it.
-    //
-    // A malformed `.ops.toml` previously degraded silently to
-    // `Config::default()`, hiding the real cause behind downstream
-    // "unknown command" errors. The shared helper logs to `tracing::warn!`
-    // *and* surfaces a user-visible note so `ops --help` / `ops init` still
-    // work without hiding the parse diagnostic.
-    //
-    // Wrap the loaded config in an Arc once at the top-level entry so
-    // `dispatch` and the run-path (build_runner →
-    // CommandRunner::from_arc_config) can share one allocation. Eliminates
-    // the per-invocation deep clone in build_runner.
-    // Capture the workspace root at the CLI boundary so the config loader
-    // is not implicitly coupled to the live process cwd.
+    // A malformed `.ops.toml` warns and defaults so `ops --help` still works.
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -246,16 +201,10 @@ fn run() -> anyhow::Result<ExitCode> {
         std::sync::Arc::new(ops_core::config::load_config_or_default_at(&cwd, "early"));
     let detected_stack = ops_core::stack::Stack::resolve(early_config.stack.as_deref(), &cwd);
 
-    // The process-wide cached tree (see `args::command_tree`) covers the
-    // derive walk once; cheap `clap::Command::clone` covers the rare case
-    // where both `run()` and `dispatch()` need a consumed copy (parse path
-    // followed by a `None`-subcommand help render).
     let built_cmd = hide_irrelevant_commands(crate::args::command_tree().clone(), detected_stack);
 
-    // If the user asked for top-level help (`ops -h` / `ops --help`), show
-    // help with dynamic commands included and exit.  We intercept before clap
-    // parsing because dynamic subcommands cannot be registered at parse time
-    // (they would shadow the `External` catch-all).
+    // Intercept top-level help before clap: dynamic subcommands cannot be registered at parse
+    // time (they would shadow the `External` catch-all).
     if is_toplevel_help(&effective_args) {
         let long = effective_args.iter().any(|a| a == "--help");
         print_categorized_help(built_cmd, &early_config, detected_stack, long);
@@ -280,15 +229,7 @@ fn dispatch(
     detected_stack: Option<ops_core::stack::Stack>,
     built_cmd: clap::Command,
 ) -> anyhow::Result<ExitCode> {
-    // The same Config loaded once in `run()` is threaded
-    // through every handler so a single CLI invocation reads `.ops.toml`
-    // exactly once. Previously dispatch -> handler -> `load_config_and_cwd`
-    // re-loaded the file with a stricter (hard-error) policy than the
-    // early `load_config_or_default("early")`, so a malformed manifest
-    // could succeed `--help` and bail later in the same run.
-    //
-    // A builtin that cannot preview refuses the global `--dry-run` here,
-    // before it writes or spawns anything.
+    // A builtin that cannot preview refuses `--dry-run` here, before it writes or spawns anything.
     if let Some(sub) = &cli.subcommand {
         dry_run::refuse_unpreviewable(sub, cli.dry_run)?;
     }
@@ -305,8 +246,7 @@ fn dispatch(
         Some(CoreSubcommand::NewCommand) => new_command_cmd::run_new_command(&cwd()?)?,
         Some(CoreSubcommand::ImportMakefile { file }) => {
             let cwd = cwd()?;
-            // Forward the exit code: Esc at the picker is a user cancel
-            // surfaced as SIGINT_EXIT (130), not a hard error.
+            // Esc at the picker exits SIGINT_EXIT, not a hard error.
             return import_makefile_cmd::run_import_makefile(&cwd, file);
         }
         Some(CoreSubcommand::RunBeforeCommit { changed_only, action }) => {
@@ -366,8 +306,6 @@ fn dispatch(
             )
         }
         None => {
-            // Reuse the pre-built command tree from `run()` instead of
-            // re-walking the clap derive metadata.
             print_categorized_help(built_cmd, early_config, detected_stack, false);
         }
     }
@@ -375,8 +313,6 @@ fn dispatch(
     Ok(ExitCode::SUCCESS)
 }
 
-/// `ops lock`: dispatch to status / break, or run the command under the
-/// named lock and forward its exit code.
 /// `ops init`: `.ops.toml` by default, the Rust foundation under `--rust`.
 fn run_init(args: &args::InitArgs, config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
     #[cfg(feature = "stack-rust")]
@@ -508,15 +444,7 @@ fn run_lock(args: args::LockArgs) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// CLI-level cwd lookup. The pre-resolved `Config` is threaded by the
-/// caller — we only need the current directory at the handler boundary.
-///
-/// Attach an anyhow context so a failing `current_dir()`
-/// (deleted cwd, permission denied on a parent component, very long path)
-/// surfaces with the operation name rather than a bare
-/// `No such file or directory (os error 2)`. This helper is routed through
-/// by every CLI subcommand that needs cwd, so the context applies workspace-
-/// wide.
+/// The current directory, with context naming the operation when it cannot be read.
 pub(crate) fn cwd() -> anyhow::Result<PathBuf> {
     use anyhow::Context as _;
     std::env::current_dir().context("failed to read current working directory")
@@ -526,19 +454,12 @@ pub(crate) fn cwd() -> anyhow::Result<PathBuf> {
 mod cwd_tests {
     use super::cwd;
 
-    /// When `std::env::current_dir()` fails, the error surfaced to the
-    /// user must carry the `failed to read current working directory`
-    /// context rather than a bare `No such file or directory (os error 2)`.
-    /// Reproduce a failing `current_dir()` by cwd'ing into a tempdir and
-    /// removing it from under ourselves. Linux/macOS only — Windows does
-    /// not let you remove the active cwd, so the failure mode does not
-    /// exist in this form.
+    /// Deleting the tempdir under the process makes `current_dir()` fail; Windows cannot remove
+    /// the active cwd.
     #[cfg(unix)]
     #[test]
     fn cwd_attaches_context_when_current_dir_fails() {
-        // Acquire the process-wide CWD mutex via CwdGuard so this test does
-        // not race with other CWD-dependent tests; the guard's drop restores
-        // a valid cwd even though we delete the tempdir mid-test.
+        // CwdGuard serialises cwd tests and restores a valid cwd after the tempdir is deleted.
         let dir = tempfile::tempdir().expect("tempdir");
         let _guard = crate::CwdGuard::new(dir.path()).expect("CwdGuard");
         std::fs::remove_dir(dir.path()).expect("remove cwd");
@@ -604,11 +525,6 @@ mod log_level_tests {
         assert!(buf.is_empty(), "no warning when unset");
     }
 
-    /// `OPS_LOG_LEVEL=` (set to empty) and
-    /// `OPS_LOG_LEVEL="   "` (whitespace only) must be treated the same as
-    /// unset. Without this, a CI matrix that uses `${LEVEL:-}` prints
-    /// `ops: warning: invalid OPS_LOG_LEVEL=''` on every invocation, drowning
-    /// real typos in the same channel.
     #[test]
     fn empty_string_writes_nothing() {
         let mut buf: Vec<u8> = Vec::new();
@@ -645,8 +561,6 @@ mod log_level_tests {
             }
         }
         let directive = parse_log_level(Some("!!bad!!"), &mut FailingWriter);
-        // The returned directive should still be the INFO fallback despite
-        // the writeln failure — the swallow is documented and intentional.
         let s = format!("{directive}");
         assert!(s.contains("info"), "expected INFO fallback directive, got: {s}");
     }

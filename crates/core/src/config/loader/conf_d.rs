@@ -1,9 +1,4 @@
 //! `.ops.d/*.toml` overlay walking and merging.
-//!
-//! Extracted from the historical grab-bag `loader.rs`. Owns the directory
-//! walk ([`read_conf_d_files`]) and the per-file merge loop
-//! ([`merge_conf_d`]) with the "loud failure" contract for parse / IO /
-//! broken-symlink overlays.
 
 use std::path::{Path, PathBuf};
 
@@ -12,19 +7,10 @@ use tracing::debug;
 
 use super::super::{merge::merge_config, Config};
 
-/// Read sorted `.toml` files from a directory.
+/// Read sorted `.toml` files from a directory; `Ok(None)` only when it does not exist.
 ///
-/// Returns `Ok(None)` only when the directory itself does not exist —
-/// every other failure (permission flip, racing rename on a `DirEntry`,
-/// `read_dir` IO error) is surfaced as an `Err` so the layered-config
-/// load fails loudly. See [`merge_conf_d`] for the "loud failure"
-/// contract.
-///
-/// A `DirEntry` whose `?` access fails is a hard
-/// error, not a warn-and-skip: a permission flip or racing rename on a
-/// single overlay file must not make it disappear while the rest of the
-/// merge proceeds, producing a config that differs
-/// from what the operator authored.
+/// Any other failure, including on a single `DirEntry`, is an `Err`: a skipped
+/// overlay would yield a config different from what the operator authored.
 pub(in crate::config) fn read_conf_d_files(dir: &Path) -> anyhow::Result<Option<Vec<PathBuf>>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -50,35 +36,10 @@ pub(in crate::config) fn read_conf_d_files(dir: &Path) -> anyhow::Result<Option<
 
 /// Merge every `.ops.d/*.toml` overlay, in sorted order.
 ///
-/// A parse or IO error on any single overlay file surfaces as a hard
-/// error with the offending path in context rather than being silently
-/// dropped. Users whose overlay "mysteriously does nothing" in CI should see
-/// a loud failure instead of a tracing warning that gets swallowed.
-///
-/// The `Ok(None)` arm below is a hard
-/// error rather than benign absence. `read_dir` already proved the entry
-/// existed, so an entry that then reads as "missing" means the tree changed
-/// under us — the "loud failure" contract, not absence.
-///
-/// **What actually reaches that arm.** A broken symlink does not: the
-/// config open uses `O_NOFOLLOW`, a dangling symlink under `O_NOFOLLOW`
-/// returns `ELOOP` (which `text::open_refusing_symlinks` maps to
-/// `InvalidInput`), not `NotFound` — so a broken symlink takes the `Err(e)`
-/// arm carrying the symlink-refusal message. The only remaining route into
-/// `Ok(None)` is a
-/// **delete or rename between `read_dir` and `open`**: a genuine TOCTOU race,
-/// kept as defence in depth. It has no unit test because reproducing it needs
-/// a scheduler-timed unlink inside the loop; `merge_conf_d_rejects_broken_\
-/// symlink` pins the symlink route instead and asserts the *specific* message,
-/// so deleting either branch fails the suite.
-///
-/// **Symlinks in `.ops.d` stay refused.** `.ops.d` is workspace-relative
-/// and therefore repo-supplied: the same attacker-controlled trust boundary
-/// as `.ops.toml`. The symlink relaxation applies only to the user's own
-/// `~/.config/ops/config.toml`; see
-/// [`super::SymlinkPolicy`] for why the two differ. A repo that wants to share
-/// config fragments should commit the fragment, not a link out of the
-/// workspace.
+/// Any parse or IO error on an overlay is a hard error, including a file
+/// `read_dir` listed that then reads as missing (a delete/rename race).
+/// Symlinks stay refused: `.ops.d` is repo-supplied, unlike the global config
+/// (see [`super::SymlinkPolicy`]).
 pub(super) fn merge_conf_d(config: &mut Config, workspace_root: &Path) -> anyhow::Result<()> {
     let Some(files) = read_conf_d_files(&workspace_root.join(".ops.d"))? else {
         return Ok(());
@@ -119,11 +80,7 @@ mod tests {
         assert!(files[1].ends_with("b.toml"));
     }
 
-    /// Tracing fields for `.ops.d/*.toml` overlay paths
-    /// flow through the `?` formatter so an attacker-controlled filename with
-    /// embedded newlines / ANSI escapes cannot forge a log record. Mirrors the
-    /// regression guard pattern used by the `manifest_declares_workspace` /
-    /// hook-common log-forging sweep tests.
+    /// Paths flow through the `?` formatter so control characters cannot forge logs.
     #[test]
     fn conf_d_path_debug_escapes_control_characters() {
         let p = PathBuf::from("malicious\n[fake] info: pwned\u{1b}[31m.toml");
@@ -164,10 +121,6 @@ args = ["hello"]
         assert!(config.commands.contains_key("extra"));
     }
 
-    /// a `read_dir` failure (e.g. permission denied on
-    /// the `.ops.d` directory itself) must surface as a hard error with the
-    /// offending path attached rather than being warn-and-skipped. Mirrors
-    /// the "loud failure" contract that already governs parse errors.
     #[cfg(unix)]
     #[test]
     fn read_conf_d_files_propagates_read_dir_error() {
@@ -195,17 +148,8 @@ args = ["hello"]
         );
     }
 
-    /// a broken `.toml` symlink in `.ops.d` is listed by
-    /// `read_dir` but fails to open at merge time. The "loud failure"
-    /// contract on `merge_conf_d` requires this to abort the load, not to be
-    /// silently mapped to `Ok(None)`.
-    ///
-    /// The assertion pins the **specific** error the code
-    /// produces today — the `O_NOFOLLOW` refusal, since a dangling
-    /// symlink returns `ELOOP` rather than `NotFound`. Asserting only that the
-    /// message names `dangling.toml` was satisfied by *either* branch, so the
-    /// `Ok(None)` bail this test is named for could have been deleted with the
-    /// suite still green.
+    /// Pins the `O_NOFOLLOW` refusal message: a dangling symlink yields `ELOOP`,
+    /// not `NotFound`.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -232,10 +176,7 @@ args = ["hello"]
         );
     }
 
-    /// Recorded decision: the symlink
-    /// relaxation for the user's own global config must NOT reach `.ops.d`.
-    /// A `.ops.d` fragment symlinked to a real, readable file outside the
-    /// workspace is still refused, because `.ops.d` is repo-supplied content.
+    /// The global-config symlink relaxation must not reach repo-supplied `.ops.d`.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

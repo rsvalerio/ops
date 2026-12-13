@@ -10,15 +10,9 @@ use super::helpers::{
     Resolved,
 };
 
-/// Join alias of the per-crate coverage query, validated at build time.
 const COVERAGE_ALIAS: ColumnAlias = ColumnAlias::from_static("c");
 
 /// Query total coverage across the whole project from `coverage_files`.
-///
-/// Shares the lock + `table_exists` + `query_row` + `with_context`
-/// prologue with `query_project_scalar` via the generalised
-/// `query_project_row` helper. Both project-scalar (LOC, deps) and
-/// project-row (coverage) callers flow through the same scaffolding.
 ///
 /// # Errors
 ///
@@ -36,11 +30,8 @@ pub fn query_project_coverage(db: &Sqlite) -> anyhow::Result<CrateCoverage> {
 
 /// Query per-crate coverage from `coverage_files`.
 ///
-/// Returns a map of member path -> `CrateCoverage`. Members with no matching
-/// files get zeroed coverage. Handles both absolute and relative filenames
-/// from LLVM coverage output. Each file counts toward exactly one member,
-/// the one with the longest matching path prefix, so nested members do not
-/// double-count.
+/// Members with no matching files get zeroed coverage. Each file counts
+/// toward the member with the longest matching prefix only.
 ///
 /// # Errors
 ///
@@ -52,19 +43,12 @@ pub fn query_crate_coverage(
     member_paths: &[&str],
     workspace_root: &str,
 ) -> anyhow::Result<HashMap<String, CrateCoverage>> {
-    // workspace_root flows into a bound parameter (not interpolated), so SQL
-    // injection is structurally impossible and any character a real directory
-    // name can hold is accepted. The checks are semantic only: control
-    // characters and parent-traversal segments would produce nonsense prefix
-    // matches and confuse coverage attribution.
+    // Bound, not interpolated: these checks are semantic only (nonsense
+    // prefixes would confuse attribution), not injection defence.
     validate_path_chars(workspace_root)?;
     validate_no_traversal(std::path::Path::new(workspace_root))?;
 
-    // Strip a trailing '/' so the prefix join below produces a single
-    // boundary slash. With a trailing slash the join would build
-    // "/ws//crates/foo/" and absolute filenames "/ws/crates/foo/src/lib.rs"
-    // would silently fail to match, dropping per-crate coverage to 0 with no
-    // diagnostic. Done at validation time (callers may pass either form).
+    // A trailing '/' would build "/ws//crates/foo/" and silently zero coverage.
     let workspace_root = workspace_root.trim_end_matches('/');
 
     let label = "query_crate_coverage";
@@ -74,13 +58,8 @@ pub fn query_crate_coverage(
         Resolved::Continue(conn, placeholders) => (conn, placeholders),
     };
 
-    // LLVM coverage filenames may be either:
-    //   1. relative to workspace_root (e.g., "crates/foo/src/lib.rs")
-    //   2. absolute (e.g., "/abs/workspace_root/crates/foo/src/lib.rs")
-    // The derived table strips the workspace-root prefix from the absolute
-    // shape, so both reach the member join as one relative `rel` column.
-    // `:root` is a named parameter: every occurrence binds the one value,
-    // which takes the index after the VALUES placeholders.
+    // LLVM filenames are relative or absolute; the derived table strips the
+    // root so both join as `rel`. `:root` binds after the VALUES placeholders.
     let cte = members_cte_prefix(&placeholders);
     let owns = member_owns_file(&format!("{COVERAGE_ALIAS}.rel"));
     let sql = format!(
@@ -129,7 +108,6 @@ mod tests {
     #[test]
     fn dual_prefix_matches_relative_filenames() {
         let db = Sqlite::open_in_memory().expect("db");
-        // Relative filenames (no workspace_root prefix)
         setup_coverage_table(
             &db,
             &[
@@ -147,7 +125,6 @@ mod tests {
     #[test]
     fn dual_prefix_matches_absolute_filenames() {
         let db = Sqlite::open_in_memory().expect("db");
-        // Absolute filenames including workspace_root
         setup_coverage_table(
             &db,
             &[
@@ -164,9 +141,6 @@ mod tests {
     #[test]
     fn dual_prefix_does_not_double_count_when_both_match() {
         let db = Sqlite::open_in_memory().expect("db");
-        // A pathological row matching both branches would otherwise be counted
-        // once: starts_with(filename, "crates/foo/") matches relatively.
-        // Filename is relative, so only the first branch matches.
         setup_coverage_table(&db, &[("crates/foo/src/lib.rs", 100, 50)]);
         let result = query_crate_coverage(&db, &["crates/foo"], "/ws").expect("query ok");
         let foo = result.get("crates/foo").expect("foo present");
@@ -174,9 +148,6 @@ mod tests {
         assert_eq!(foo.lines_covered, 50);
     }
 
-    /// `workspace_root` with and without a trailing '/' must yield
-    /// identical results. Before normalization a trailing '/' produced
-    /// "/ws//crates/foo/" in the prefix join and silently zeroed coverage.
     #[test]
     fn workspace_root_trailing_slash_yields_same_results() {
         let db_a = Sqlite::open_in_memory().expect("db a");
@@ -209,8 +180,6 @@ mod tests {
         assert_eq!(foo.lines_count, 0, "trailing slash boundary preserved");
     }
 
-    /// A file under a nested member counts only toward the innermost member,
-    /// in both filename shapes, so per-crate totals sum to the project total.
     #[test]
     fn nested_members_attribute_each_file_once() {
         let db = Sqlite::open_in_memory().expect("db");
@@ -226,9 +195,6 @@ mod tests {
         assert_eq!(result.values().map(|c| c.lines_count).sum::<i64>(), total.lines_count);
     }
 
-    /// Paths are bound parameters, so characters that are legal in a
-    /// directory name (parentheses, `+`, `@`, spaces, non-ASCII) must not turn
-    /// the query into an error and silently drop per-crate coverage.
     #[test]
     fn paths_with_punctuation_and_non_ascii_are_queried_not_rejected() {
         let db = Sqlite::open_in_memory().expect("db");
@@ -248,8 +214,6 @@ mod tests {
         assert_eq!(cov.lines_covered, 125);
     }
 
-    /// Control characters stay rejected in both the workspace root and
-    /// a member path.
     #[test]
     fn control_characters_in_paths_are_still_rejected() {
         let db = Sqlite::open_in_memory().expect("db");

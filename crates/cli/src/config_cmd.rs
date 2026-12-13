@@ -1,9 +1,4 @@
 //! `ops config check`: whether an `ops` release accepts this project's config.
-//!
-//! A `.ops.toml` field newer than the `ops` CI installs passes every local
-//! gate when the developer's `ops` is newer still. This names the fields a
-//! target release would reject, without installing it. The field history
-//! lives in `ops_core::config`.
 
 use std::io::Write;
 use std::path::Path;
@@ -24,10 +19,8 @@ pub fn run_config(root: &Path, action: &ConfigAction) -> anyhow::Result<ExitCode
     }
 }
 
-/// `ops config check`: compare the config against `--as`, else the
-/// project's mise `ops` pin, and always print the minimum accepting
-/// version. Without a target there is nothing to reject, so that is all it
-/// reports.
+/// `ops config check`: compare against `--as`, else the mise `ops` pin, and always
+/// print the minimum accepting version.
 ///
 /// # Errors
 ///

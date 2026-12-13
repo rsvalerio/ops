@@ -10,64 +10,41 @@ use ops_core::stack::Stack;
 
 use crate::tty::SelectOption;
 
-/// Optional pre-flight predicate paired with the message used when it returns
-/// `Ok(false)`. Lifted out of `HookOps` to satisfy `clippy::type_complexity`.
+/// Pre-flight predicate and the message used when it returns `Ok(false)`.
 pub type HookPreflight = (fn() -> anyhow::Result<bool>, &'static str);
 
-/// Unconditional pre-run gate: `Some(reason)` short-circuits the hook with
-/// success, `None` runs the configured commands. Infallible by construction —
-/// a gate that cannot decide must answer `None` (run) rather than fail the
-/// push.
+/// Gate run before every hook: `Some(reason)` skips with success. Infallible:
+/// a gate that cannot decide must answer `None` (run) rather than fail.
 pub type HookGate = fn() -> Option<&'static str>;
 
 /// Hook-specific operations provided by each extension crate.
-///
-/// Collapses the parallel `HookDispatch` descriptor that previously lived in
-/// `subcommands` into this single struct so adding a new hook means editing
-/// one constant table, not two.
 pub struct HookOps {
     pub hook_name: &'static str,
     pub find_git_dir: fn(&Path) -> Option<PathBuf>,
     pub install_hook: fn(&Path, &mut dyn Write) -> anyhow::Result<PathBuf>,
     pub ensure_config_command: fn(&Path, &[String], &mut dyn Write) -> anyhow::Result<()>,
-    /// Install entry point used by `Action::Install`. Folds the two
-    /// `run_before_*_install` thin wrappers into this field so a single
-    /// dispatch helper handles both hooks.
+    /// Install entry point used by `Action::Install`.
     pub install_fn: fn(&Config) -> anyhow::Result<()>,
     /// Env var that, when set, instructs the dispatcher to skip the hook.
     pub skip_env_var: &'static str,
-    /// Returns `true` when the hook should be skipped (e.g. `skip_env_var` set).
+    /// `true` when the hook should be skipped.
     pub should_skip: fn() -> bool,
     /// Optional pre-flight predicate. If `Some`, returning `Ok(false)` short-circuits
     /// the hook with the supplied skip message instead of executing the command.
     pub preflight: Option<HookPreflight>,
-    /// Optional gate consulted on **every** hook run, unlike [`HookOps::preflight`]
-    /// which only runs under the user-requested `--changed-only`. Returning
-    /// `Some(reason)` short-circuits the hook with success and that reason.
-    ///
-    /// `run-before-push` uses it to skip a delete-only or empty push, which git
-    /// describes on the hook's stdin rather than in any repository state a
-    /// predicate could probe.
+    /// Gate consulted on every run, unlike [`HookOps::preflight`] (only under
+    /// `--changed-only`). `run-before-push` skips delete-only or empty pushes,
+    /// which git describes only on the hook's stdin.
     pub gate: Option<HookGate>,
 }
 
 /// Source of the command list to install in the hook config.
-///
-/// Collapses the previous split between the production `run_hook_install`
-/// (hard-coded `io::stdout()` + `inquire::MultiSelect`) and the test-only
-/// `run_hook_install_with` (capturing buffer + fixed list) into one
-/// orchestration with a single selection-source seam.
 #[derive(Clone, Copy)]
 pub enum CommandSelector<'a> {
-    /// Production path: present an `inquire::MultiSelect` of available
-    /// commands. Requires a TTY.
+    /// Prompt with `inquire::MultiSelect`. Requires a TTY.
     Interactive,
-    /// Bypass the prompt and use these names verbatim. Only constructed
-    /// from tests today, but the variant is part of the public seam so
-    /// future scripted callers (a `--commands=…` non-interactive install
-    /// flag, for instance) can land without a second entry point. The
-    /// expectation below fails the build once a production caller appears,
-    /// so it cannot outlive that change.
+    /// Use these names verbatim (test-only for now; the expectation below fails
+    /// the build once a production caller appears).
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "test-only seam until a scripted install caller lands")
@@ -75,10 +52,7 @@ pub enum CommandSelector<'a> {
     Fixed(&'a [String]),
 }
 
-/// Extension-load degradation policy lifted out of `run_hook_install` so
-/// the orchestration body covers only the install flow. Hard error if the
-/// user opted in to extensions explicitly
-/// (`config.extensions.enabled = Some(_)`); soft UI warn otherwise.
+/// Hard error if the user enabled extensions explicitly; UI warning otherwise.
 fn load_hook_extensions(
     config: &Config,
     cwd: &Path,
@@ -88,9 +62,6 @@ fn load_hook_extensions(
     let exts = match crate::registry::builtin_extensions(config, cwd) {
         Ok(exts) => exts,
         Err(e) => {
-            // Surface the load failure through exactly one operator-facing
-            // channel (UI) — earlier this path double-emitted via
-            // `tracing::warn!` *and* `ops_core::ui::warn`.
             if config.extensions.enabled.is_some() {
                 anyhow::bail!("could not load extensions for {hook_name} install: {e:#}");
             }
@@ -106,21 +77,12 @@ fn load_hook_extensions(
 }
 
 /// Shared install orchestration for all hook types.
-///
-/// Takes the pre-resolved CLI config so the install path does not re-parse
-/// `.ops.toml` after `run()` already loaded it.
-///
-/// Takes `w: &mut dyn Write` so the production happy-path messages are
-/// observable from tests, and a `CommandSelector` so the same entry point
-/// covers both interactive and scripted callers.
 pub fn run_hook_install(
     config: &Config,
     ops: &HookOps,
     selector: CommandSelector<'_>,
     w: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    // Surface which path operation failed when the process cannot resolve
-    // its cwd (EACCES, ENOENT on a deleted dir).
     let cwd = std::env::current_dir().with_context(|| {
         format!("could not determine working directory while installing {} hook", ops.hook_name)
     })?;
@@ -132,8 +94,6 @@ pub fn run_hook_install(
         CommandSelector::Interactive => {
             crate::tty::require_tty(&format!("{} install", ops.hook_name))?;
             let stack = Stack::resolve(config.stack.as_deref(), &cwd);
-            // Build the extension registry once here so
-            // `gather_available_commands` stays a pure data-shaper.
             let cmd_registry = load_hook_extensions(config, &cwd, ops.hook_name)?;
             let options = gather_available_commands(config, stack, &cmd_registry, ops.hook_name);
 
@@ -144,9 +104,7 @@ pub fn run_hook_install(
                 Vec::new()
             } else {
                 let prompt = format!("Select commands to run in {} hook:", ops.hook_name);
-                // Ctrl-C / Esc at the selection prompt is the user
-                // cancelling, not a failure: the shared helper turns it into
-                // a SIGINT exit with no `ops: error:` frame.
+                // Ctrl-C / Esc is a cancel, exiting like SIGINT with no error frame.
                 crate::prompt::require_answer(
                     inquire::MultiSelect::new(&prompt, options).prompt(),
                     &format!("command selection for {} install", ops.hook_name),
@@ -164,16 +122,8 @@ pub fn run_hook_install(
     Ok(())
 }
 
-/// Collect available commands for hook selection, excluding the hook's own command name.
-///
-/// Sources are checked in priority order: config > stack defaults > extension commands.
-/// Later sources are deduped against earlier ones.
-///
-/// Takes a pre-built `CommandRegistry` so the helper stays a synchronous
-/// data-shaping function — no factory probes, no extension I/O, no
-/// re-emitted collision warnings on repeated calls. The caller
-/// (`run_hook_install`) builds the registry once via
-/// `register_extension_commands` and passes it down.
+/// Commands offered for hook selection, minus the hook's own: config, then
+/// stack defaults, then extension commands, deduped in that order.
 pub fn gather_available_commands(
     config: &Config,
     stack: Option<Stack>,
@@ -181,19 +131,8 @@ pub fn gather_available_commands(
     exclude_name: &str,
 ) -> Vec<SelectOption> {
     let mut options: Vec<SelectOption> = Vec::new();
-    // O(1) dedupe set alongside `options` instead of an O(N) linear scan
-    // per push. Insertion order (config > stack > extensions) is preserved
-    // by appending to `options` only on the surviving-insert branch.
     let mut seen: HashSet<String> = HashSet::new();
 
-    // A single helper handles the exclude/dedup/push body so the priority
-    // order (config > stack > extensions) is explicit at the call site.
-    //
-    // `try_push` borrows the name and clones only on the
-    // surviving-insert branch. Surviving names allocate exactly once
-    // (into both `seen` and the `SelectOption`); names that match
-    // `exclude_name` or collide with an already-collected option never
-    // allocate.
     let mut try_push = |name: &str, spec: &CommandSpec| {
         if name == exclude_name || seen.contains(name) {
             return;
@@ -219,8 +158,7 @@ pub fn gather_available_commands(
     options
 }
 
-/// The one-line description of `spec` for hook listings: its help text when
-/// it has one, else the rendered command fallback.
+/// The help text of `spec`, else its rendered command.
 pub fn command_description(spec: &CommandSpec) -> String {
     spec.help().map_or_else(|| spec.display_cmd_fallback(), std::string::ToString::to_string)
 }
@@ -243,8 +181,6 @@ mod tests {
         );
         config
     }
-
-    // -- command_description --
 
     #[test]
     fn command_description_exec_with_help() {
@@ -274,7 +210,6 @@ mod tests {
     fn command_description_composite_without_help() {
         let spec = CommandSpec::Composite(CompositeCommandSpec::new(["build", "test"]));
         let desc = command_description(&spec);
-        // Should fall back to display_cmd_fallback which shows the composite commands
         assert!(!desc.is_empty(), "description should not be empty");
     }
 
@@ -308,9 +243,6 @@ mod tests {
         assert!(names.contains(&"verify"));
     }
 
-    /// `gather_available_commands` is a pure data reshape — it accepts a
-    /// pre-built `CommandRegistry`, so callers can inject a mock registry
-    /// without compiling-in any extension state.
     #[test]
     fn gather_includes_injected_registry_commands() {
         let config = Config::default();
@@ -328,12 +260,6 @@ mod tests {
         );
     }
 
-    /// Excluded and duplicate names must not be pushed into `options`.
-    /// Asserting *zero allocation* on the reject
-    /// path would require a custom global allocator and is not worth the
-    /// fixture cost; this test pins the observable behaviour instead —
-    /// the hook name is never offered for selection and the same name
-    /// appearing in multiple sources surfaces exactly once.
     #[test]
     fn gather_skips_excluded_and_duplicate_names() {
         let mut config = Config::default();
@@ -381,9 +307,7 @@ mod tests {
         assert!(build.description.contains("Custom build"));
     }
 
-    /// Esc / Ctrl-C at this command's picker is a user cancel — it must
-    /// reach `main` as the shared cancellation error (exit 130, no
-    /// `ops: error:` frame), not as a plain anyhow failure exiting 1.
+    /// A picker cancel must reach `main` as the cancellation error (exit 130).
     #[test]
     fn hook_install_selection_cancel_exits_130_without_an_error_frame() {
         for err in

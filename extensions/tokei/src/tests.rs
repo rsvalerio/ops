@@ -1,34 +1,18 @@
 //! Tests for the tokei extension.
-//!
-//! ## Test isolation policy
-//!
-//! Tests that scan the live workspace via `env!("CARGO_MANIFEST_DIR")` are
-//! non-deterministic (file counts depend on the working tree) and slow.
-//! Any such test MUST be gated behind
-//! `#[ignore = "scans CARGO_MANIFEST_DIR; non-deterministic and slow"]`,
-//! matching the precedent set by `tokei_provider_returns_valid_json_on_real_project`.
-//! Prefer `tempfile::tempdir()` plus canned fixture files for default `cargo test`
-//! coverage; ignored tests remain available for ad-hoc smoke runs via
-//! `cargo test -- --ignored`.
+//! Live-workspace scans must be `#[ignore]`d (non-deterministic and slow); prefer tempdir fixtures.
 
 use super::*;
 use ops_extension::{Extension, ExtensionType};
 use ops_sqlite::{DataIngestor, Sqlite, init_schema};
 
-// -- fixtures --
-
-/// Number of files in [`fixture_project`], and therefore the exact record
-/// count every scan of it must produce.
+/// Exact record count every scan of [`fixture_project`] must produce.
 const FIXTURE_FILE_COUNT: usize = 2;
 /// Lines of code across [`fixture_project`]: one per source file.
 const FIXTURE_TOTAL_CODE: i64 = 2;
 /// Distinct languages in [`fixture_project`]: Rust and Python.
 const FIXTURE_LANGUAGE_COUNT: i64 = 2;
 
-/// A deterministic two-file, two-language project in a tempdir.
-///
-/// `src/lib.rs` and `app.py` each hold exactly one line of code and one
-/// comment line, so every count derived from this tree is exact.
+/// A two-language tempdir project; each file holds one code and one comment line.
 fn fixture_project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
@@ -37,11 +21,6 @@ fn fixture_project() -> tempfile::TempDir {
     dir
 }
 
-// -- Extension trait tests --
-
-// Macro generates two tests:
-//   - extension_name: TokeiExtension.name() == "tokei"
-//   - extension_registers_data_provider: registry.get("tokei").is_some() after register_data_providers
 ops_extension::test_datasource_extension!(
     TokeiExtension,
     name: "tokei",
@@ -58,8 +37,6 @@ fn tokei_extension_stack_is_none() {
     assert!(TokeiExtension.stack().is_none(), "tokei should be language-agnostic");
 }
 
-// -- Provider tests --
-
 #[test]
 fn tokei_provider_name() {
     assert_eq!(TokeiProvider.name(), "tokei");
@@ -67,8 +44,6 @@ fn tokei_provider_name() {
 
 #[test]
 fn tokei_provider_returns_valid_json_on_canned_dir() {
-    // Deterministic: a fixed Rust file in a tempdir, independent of repo
-    // contents. Avoids scanning the whole crate at test time.
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("hello.rs"),
@@ -91,8 +66,6 @@ fn tokei_provider_returns_valid_json_on_canned_dir() {
     assert!(first.get("lines").is_some());
 }
 
-// Live workspace scan retained but ignored — kept for ad-hoc smoke testing
-// against the actual repo via `cargo test -- --ignored`.
 #[test]
 #[ignore = "scans CARGO_MANIFEST_DIR; non-deterministic and slow"]
 fn tokei_provider_returns_valid_json_on_real_project() {
@@ -130,12 +103,9 @@ fn tokei_provider_schema_has_fields() {
     assert!(names.contains(&"lines"));
 }
 
-// -- exclusion tests --
-
 #[test]
 fn collect_tokei_excludes_every_default_excluded_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
-    // Real source file
     std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
     std::fs::write(dir.path().join("src/lib.rs"), "fn a() {}\n").expect("write src");
 
@@ -162,9 +132,7 @@ fn collect_tokei_excludes_every_default_excluded_dir() {
     }
 }
 
-// Exclusion is anchored to direct children of the scan
-// root. A directory with an excluded name deeper in the tree is real source
-// and is counted.
+// Exclusion is anchored to direct children of the scan root.
 #[test]
 fn collect_tokei_counts_build_dir_nested_under_src() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -189,8 +157,7 @@ fn collect_tokei_counts_build_dir_nested_under_src() {
     );
 }
 
-// Only *directories* are pruned. A plain file whose name
-// matches an entry is source like any other.
+// Only directories are pruned, not files with an excluded name.
 #[test]
 fn collect_tokei_counts_file_named_like_an_excluded_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -205,8 +172,6 @@ fn collect_tokei_counts_file_named_like_an_excluded_dir() {
         .collect();
     assert_eq!(files, vec!["build".to_owned()]);
 }
-
-// -- scan bound tests --
 
 #[test]
 fn scan_tokei_skips_files_over_the_byte_cap() {
@@ -224,10 +189,7 @@ fn scan_tokei_skips_files_over_the_byte_cap() {
     assert!(!scan.truncated);
 }
 
-/// Pins that the byte cap is enforced on the open handle and the bytes read,
-/// not only on the walk's `stat`: `count_capped` refuses a file over the cap
-/// by the time it is opened, counts one at the cap, and decodes a UTF-16 file
-/// through tokei's BOM sniffing exactly as `LanguageType::parse` would.
+/// The byte cap holds on the opened handle and the bytes read, not only the walk's `stat`.
 #[test]
 fn count_capped_enforces_the_cap_on_the_opened_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -324,17 +286,11 @@ fn scan_tokei_truncates_at_the_file_cap() {
     assert!(scan.truncated, "a truncated result must say so");
 }
 
-/// Records are emitted sorted by file path (language as
-/// tiebreak), not in tokei's rayon completion order. The exact sequence is
-/// pinned — not just the count — so a regression to worker order fails here
-/// and with it the byte-stable sidecar/SQLite-ingest contract the sort
-/// exists to keep.
+/// Records are sorted by file path, then language, not in rayon completion order.
 #[test]
 fn scan_tokei_orders_records_by_file_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
-    // Three files across two languages, written in an order deliberately
-    // unlike the expected output order.
     std::fs::write(dir.path().join("src/lib.rs"), "// comment\nfn a() {}\n").expect("write rust");
     std::fs::write(dir.path().join("zeta.py"), "# c\nprint(1)\n").expect("write zeta");
     std::fs::write(dir.path().join("app.py"), "# c\nprint(1)\n").expect("write app");
@@ -363,13 +319,7 @@ fn scan_tokei_orders_records_by_file_path() {
     );
 }
 
-/// The file cap counts **candidates**, not directory entries: a file tokei has
-/// no language for is never opened, counted, or materialised, so it must not
-/// consume the budget. Counting every regular file instead would make an
-/// asset-heavy but ordinary repository — images, fixtures, data — truncate
-/// before reaching any source at all, turning a correct statistic into a
-/// warned-but-wrong one. The cap bounds the expensive half (read + count),
-/// which is what `ScanLimits::files` documents.
+/// The file cap counts language candidates, not every directory entry.
 #[test]
 fn unsupported_files_do_not_consume_the_file_cap() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -428,8 +378,6 @@ fn scan_tokei_within_the_depth_cap_reports_nothing_too_deep() {
     assert!(!scan.is_incomplete());
 }
 
-// -- scan root error tests --
-
 #[test]
 fn collect_tokei_errors_on_missing_directory() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -480,8 +428,6 @@ fn scan_tokei_counts_unreadable_files() {
     );
 }
 
-// -- per-report transformation tests --
-
 #[test]
 fn report_to_json_strips_workspace_prefix() {
     let report = tokei::Report::new(std::path::PathBuf::from("/ws/root/src/lib.rs"));
@@ -509,8 +455,6 @@ fn report_to_json_includes_stats_fields() {
     assert_eq!(value["blanks"], 2);
     assert_eq!(value["lines"], 15);
 }
-
-// -- flatten_tokei_to_json tests --
 
 #[test]
 fn flatten_tokei_empty_languages() {
@@ -546,7 +490,6 @@ fn flatten_tokei_real_project_structure() {
         assert!(record["blanks"].is_number());
         assert!(record["lines"].is_number());
 
-        // lines should equal code + comments + blanks
         let code = record["code"].as_u64().unwrap();
         let comments = record["comments"].as_u64().unwrap();
         let blanks = record["blanks"].as_u64().unwrap();
@@ -580,8 +523,6 @@ fn flatten_tokei_strips_workspace_prefix() {
     }
 }
 
-// -- collect_tokei tests --
-
 #[test]
 #[ignore = "scans CARGO_MANIFEST_DIR; non-deterministic and slow"]
 fn collect_tokei_on_real_project() {
@@ -595,9 +536,7 @@ fn collect_tokei_on_real_project() {
     );
 }
 
-// The counterpart to `collect_tokei_errors_on_missing_directory`: a readable
-// but genuinely empty directory is an empty *success*, so a caller can tell
-// the two apart.
+// An empty directory is an empty success, distinguishable from a missing one.
 #[test]
 fn collect_tokei_on_empty_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -611,59 +550,43 @@ fn collect_tokei_on_empty_dir() {
     );
 }
 
-// -- SQLite integration tests --
-
 #[test]
 #[ignore = "scans CARGO_MANIFEST_DIR; non-deterministic and slow"]
 fn tokei_collect_and_load_cycle() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Ingestors stage through a verified anchor, so the
-    // test drives the same handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
 
     let ctx = Context::test_context(manifest_dir);
 
-    // Collect
     let ingestor = TokeiIngestor;
     ingestor.collect(&ctx, &dir).expect("collect should succeed");
     assert!(dir.entry_path("tokei_files.json").exists());
     assert!(dir.entry_path("tokei_workspace.txt").exists());
 
-    // Load
     let load_result = ingestor.load(&dir, &db).expect("load should succeed");
     assert!(load_result.record_count > 0);
 
-    // Verify data in SQLite
     let conn = db.lock().expect("lock");
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM tokei_files", [], |row| row.get(0))
         .expect("count query");
     assert!(count > 0, "should have loaded records into tokei_files");
 
-    // Verify view exists
     let lang_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM tokei_languages", [], |row| row.get(0))
         .expect("lang count query");
     drop(conn);
     assert!(lang_count > 0, "should have language aggregations");
 
-    // Verify staged files cleaned up
     assert!(!dir.entry_path("tokei_files.json").exists());
 }
-
-// -- TokeiIngestor::load tests --
-//
-// `TokeiIngestor::load` is the single supported entry point for loading
-// staged tokei data; these tests drive it directly.
 
 #[test]
 fn ingestor_load_errors_when_json_missing() {
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Ingestors stage through a verified anchor, so the
-    // test drives the same handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -681,14 +604,11 @@ fn ingestor_load_errors_when_json_missing() {
 fn load_tokei_succeeds_after_collect() {
     let project = fixture_project();
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Ingestors stage through a verified anchor, so the
-    // test drives the same handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
     init_schema(&db).expect("init schema");
 
-    // Collect data first
     let ctx = Context::test_context(project.path().to_path_buf());
     let ingestor = TokeiIngestor;
     ingestor.collect(&ctx, &dir).expect("collect should succeed");
@@ -704,14 +624,10 @@ fn load_tokei_succeeds_after_collect() {
     assert_eq!(count, i64::try_from(FIXTURE_FILE_COUNT).expect("fits"));
 }
 
-// -- query_tokei_files tests --
-
 #[test]
 fn query_tokei_files_returns_json_array() {
     let project = fixture_project();
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Ingestors stage through a verified anchor, so the
-    // test drives the same handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -725,7 +641,6 @@ fn query_tokei_files_returns_json_array() {
     let arr = result.as_array().expect("should be array");
     assert_eq!(arr.len(), FIXTURE_FILE_COUNT);
 
-    // Verify all expected fields present with correct types
     for record in arr {
         assert!(record["language"].is_string());
         assert!(record["file"].is_string());
@@ -736,14 +651,10 @@ fn query_tokei_files_returns_json_array() {
     }
 }
 
-// -- TokeiIngestor tests --
-
 #[test]
 fn tokei_ingestor_collect_empty_dir() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let data_dir = tempfile::tempdir().expect("data tempdir");
-    // Ingestors stage through a verified anchor, so the
-    // test drives the same handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let ctx = Context::test_context(workspace.path().to_path_buf());
@@ -764,8 +675,6 @@ fn tokei_ingestor_collect_empty_dir() {
     );
 }
 
-// -- flatten_tokei_to_json edge cases --
-
 #[test]
 fn flatten_tokei_with_unrelated_prefix_keeps_full_path() {
     // When workspace_root is not a prefix of the file path, the full path is kept.
@@ -775,15 +684,12 @@ fn flatten_tokei_with_unrelated_prefix_keeps_full_path() {
     let excluded: &[&str] = &[];
     languages.get_statistics(&[project.path()], excluded, &config);
 
-    // Use a root that shares no prefix with the fixture. Built from the
-    // platform's own root component so the test carries no unix-only path
-    // assumption.
+    // Built from the platform's root component: no unix-only path assumption.
     let unrelated_root = std::env::temp_dir().join("ops-tokei-unrelated-root");
     let result = serde_json::Value::Array(flatten_tokei_records(&languages, &unrelated_root));
     let arr = result.as_array().unwrap();
     assert_eq!(arr.len(), FIXTURE_FILE_COUNT);
 
-    // Files should retain full absolute paths since the prefix does not match.
     for record in arr {
         let file = record["file"].as_str().unwrap();
         assert!(
@@ -797,21 +703,10 @@ fn flatten_tokei_with_unrelated_prefix_keeps_full_path() {
     }
 }
 
-// -- views tests --
-//
-// DDL-shape assertions for the `views::TOKEI_FILES_LOAD` spec live in
-// `views::tests::tokei_files_load_declares_typed_quoted_columns`; the
-// real-fixture collect→load→query path is pinned by
-// `tokei_languages_view_aggregates_correctly` below.
-
-// -- SQLite query correctness --
-
 #[test]
 fn tokei_languages_view_aggregates_correctly() {
     let project = fixture_project();
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Ingestors stage through a verified anchor, so the
-    // test drives the same handle `provide_via_ingestor` builds.
     let dir =
         ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("open ingest dir");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -823,12 +718,10 @@ fn tokei_languages_view_aggregates_correctly() {
 
     let conn = db.lock().expect("lock");
 
-    // Get total from files table
     let files_total: i64 = conn
         .query_row("SELECT SUM(code) FROM tokei_files", [], |row| row.get(0))
         .expect("files sum");
 
-    // Get total from languages view
     let view_total: i64 = conn
         .query_row("SELECT SUM(code) FROM tokei_languages", [], |row| row.get(0))
         .expect("view sum");
@@ -839,7 +732,6 @@ fn tokei_languages_view_aggregates_correctly() {
     );
     assert_eq!(files_total, FIXTURE_TOTAL_CODE);
 
-    // Verify language count matches distinct languages
     let distinct_langs: i64 = conn
         .query_row("SELECT COUNT(DISTINCT language) FROM tokei_files", [], |row| row.get(0))
         .expect("distinct langs");
@@ -851,27 +743,17 @@ fn tokei_languages_view_aggregates_correctly() {
     assert_eq!(distinct_langs, FIXTURE_LANGUAGE_COUNT);
 }
 
-// -- the walk honours the dispatch deadline --
-
 /// With a budget already spent, the provider must abort *during* the
 /// walk rather than run it to completion and be told afterwards.
 ///
-/// Driven through `DataRegistry::provide`, which is what installs the
-/// deadline, so this pins the dispatch path an operator's dispatch takes —
-/// not just `scan_tokei`'s parameter. With no database attached this
-/// exercises the **fallback branch** of `try_provide_from_db` only; the
-/// ingest branch (a `Sqlite` attached, `tokei_files` empty) is pinned by
-/// `a_spent_budget_keeps_the_typed_timeout_on_the_ingest_path` below. The
-/// control run shows the same tree scans cleanly, so the failure is the
-/// deadline and not the fixture.
+/// Covers the fallback branch of `try_provide_from_db` (no database attached).
 #[test]
 fn a_spent_budget_aborts_the_tokei_walk_with_a_typed_timeout() {
     let dir = fixture_project();
     let mut registry = ops_extension::DataRegistry::new();
     let _ = registry.register(DATA_PROVIDER_NAME, Box::new(TokeiProvider));
 
-    // One nanosecond is spent by the time the first entry is examined, so the
-    // check fires on the first iteration.
+    // One nanosecond is spent before the first entry is examined.
     let mut ctx = Context::test_context(dir.path().to_path_buf())
         .with_provider_budget(Some(std::time::Duration::from_nanos(1)));
     match registry.provide(DATA_PROVIDER_NAME, &mut ctx) {
@@ -892,23 +774,15 @@ fn a_spent_budget_aborts_the_tokei_walk_with_a_typed_timeout() {
     );
 }
 
-/// The production shape is the **ingest path** — a
-/// `Sqlite` attached and `tokei_files` empty, so dispatch runs
-/// `provide_via_ingestor` → `TokeiIngestor::collect` → `external_err` →
-/// the orchestrator's context wrap. The orchestrator re-raises typed
-/// payloads through an anyhow-internal context (a plain context wrap
-/// would erase the typed `TimedOut` into `ComputationFailed`, since
-/// anyhow cannot recurse into a foreign `DbError` payload), and this
-/// test pins the variant surviving the whole way out.
+/// The ingest path: the orchestrator must re-raise the typed `TimedOut` through
+/// its context wrap rather than erase it into `ComputationFailed`.
 #[test]
 fn a_spent_budget_keeps_the_typed_timeout_on_the_ingest_path() {
     let dir = fixture_project();
     let mut registry = ops_extension::DataRegistry::new();
     let _ = registry.register(DATA_PROVIDER_NAME, Box::new(TokeiProvider));
 
-    // File-backed, not in-memory: the ingest pipeline derives its staging
-    // directory from the database path and refuses a `:memory:` handle
-    // before ever reaching `collect`.
+    // File-backed: the ingest pipeline refuses a `:memory:` handle.
     let db_path = dir.path().join("tokei-ingest-test.db");
     let db = Sqlite::open(&db_path).expect("open file-backed db");
     let mut ctx = Context::test_context(dir.path().to_path_buf())

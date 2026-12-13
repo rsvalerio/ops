@@ -1,10 +1,5 @@
-//! The error block and report details are the crate's
-//! largest untrusted-input surface — everything else it renders comes from
-//! config, these come from arbitrary child processes. Nothing on that path
-//! called the project's own `ui::sanitise_line` defence, so a failing command
-//! could repaint the operator's terminal (and break this crate's own layout,
-//! because `visible_width` scores an escape as zero columns while the
-//! terminal acts on it).
+//! The error block and report details render untrusted child-process output, so it is
+//! sanitised: `visible_width` scores an escape as zero columns while the terminal acts on it.
 
 use super::*;
 use crate::render::render_error_block_gated;
@@ -34,7 +29,6 @@ fn chars() -> ErrorBlockChars {
     }
 }
 
-/// No ESC, no CR, no other C0 byte survives into a rendered line.
 #[test]
 fn error_block_neutralises_control_bytes_from_subprocess_stderr() {
     let lines = render_error_block_gated(&hostile_detail(), 2, &chars(), 0, false);
@@ -53,8 +47,7 @@ fn error_block_neutralises_control_bytes_from_subprocess_stderr() {
     assert!(joined.contains("\\x1b"), "escape rendered literally: {joined}");
 }
 
-/// In boxed layout the sanitised (and therefore wider) text is clamped,
-/// so the closing frame bar still lands at the frame width.
+/// Sanitised (wider) text is clamped so the closing bar still lands at the frame width.
 #[test]
 fn boxed_error_block_keeps_frame_width_with_hostile_stderr() {
     let theme = ConfigurableTheme::new(ThemeConfig {
@@ -77,7 +70,6 @@ fn boxed_error_block_keeps_frame_width_with_hostile_stderr() {
     }
 }
 
-/// Report row details take the same treatment on both layout paths.
 #[test]
 fn report_details_are_sanitised_on_both_layouts() {
     let mut report = Report::new("deps");
@@ -103,13 +95,9 @@ fn report_details_are_sanitised_on_both_layouts() {
     }
 }
 
-/// Tab is the one control character `sanitise_line`
-/// deliberately passes through, and it must be measured by its terminal
-/// effect — `UnicodeWidthChar` scores it as zero columns while the terminal
-/// advances to the next 8-column stop, so an unmeasured tab makes the right
-/// pad too long and the closing bar land short. Tabs are ordinary in rustc
-/// notes and test-runner panics, so this is the common case rather than an
-/// adversarial one.
+/// Tab is the one control byte `sanitise_line` passes through. `UnicodeWidthChar` scores it
+/// zero columns while the terminal advances to the next 8-column stop, so it must be measured;
+/// tabs are common in rustc notes and test panics.
 #[test]
 fn boxed_error_block_keeps_frame_width_with_tabbed_stderr() {
     let theme = ConfigurableTheme::new(ThemeConfig {

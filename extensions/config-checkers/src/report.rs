@@ -2,40 +2,23 @@
 
 use std::io::Write;
 
-// The per-file outcome vocabulary — failure kinds and the
-// failed-file record — is shared with the text fixers through one definition
-// in `ops_core::bounded_read`, so the two file-walking extensions cannot
-// drift on what a failure means. `FailureKind::Write` is the fixers' kind;
-// this crate never constructs it, and `Parse` is the one only checkers use.
+// Shared with the text fixers; this crate never constructs `FailureKind::Write`.
 pub use ops_core::bounded_read::{FailedFile, FailureKind};
 
 /// Outcome of a checker run.
 ///
-/// The `#[must_use]` sits on the *type*, not on the
-/// `run_check_*` functions, so it survives `?` — discarding the report after
-/// unwrapping the `Result` is still a warning, because the report (via
-/// [`CheckerReport::failed`]) is what drives the process exit code.
+/// `#[must_use]` sits on the type so it still warns after `?`.
 #[must_use = "the report drives the process exit code; dropping it after `?` exits 0 on a failed run"]
 #[derive(Debug, Default)]
 pub struct CheckerReport {
-    /// Files that were actually read *and* handed to the parser. A file whose
-    /// metadata or read failed was not scanned in any sense and is not
-    /// counted here.
+    /// Files read in full and handed to the parser.
     pub files_scanned: usize,
-    /// Files the run could not complete, with the failure kind and message.
-    /// Paths are relative to [`crate::CheckerOptions::root`]. Any entry at
-    /// all means the run failed — see [`CheckerReport::failed`].
+    /// Files the run could not complete; any entry fails the run.
     pub files_failed: Vec<FailedFile>,
-    /// Files that were not validated: over [`crate::CheckerOptions::max_bytes`],
-    /// not a regular file, gone from the worktree by the time the checker
-    /// reached them, or a tracked path discovery could not decode on this
-    /// platform. Counted separately from `files_scanned` so callers can
-    /// distinguish "validated and OK" from "not validated at all".
+    /// Files not validated: oversized, not a regular file, gone, or an
+    /// undecodable tracked path.
     pub files_skipped: usize,
-    /// Directories the discovery walk could not traverse. Each one hides an
-    /// unknown number of candidates, so a run that carries any of these did
-    /// not see the whole tree and must not report "clean" — see
-    /// [`CheckerReport::failed`].
+    /// Directories the discovery walk could not traverse.
     pub walk_errors: Vec<String>,
 }
 
@@ -56,10 +39,7 @@ impl ops_core::bounded_read::FileRunReport for CheckerReport {
 impl CheckerReport {
     /// Whether the run should be treated as a failure by the caller.
     ///
-    /// A walk error counts: the checker validated every candidate it was
-    /// given, but traversal silently omitted candidates it never learned
-    /// about. Exiting 0 there is fail-open — the CLI would report a clean
-    /// tree over directories it could not read.
+    /// A walk error counts: exiting 0 over unread directories is fail-open.
     #[must_use]
     pub const fn failed(&self) -> bool {
         !self.files_failed.is_empty() || !self.walk_errors.is_empty()
@@ -69,8 +49,7 @@ impl CheckerReport {
 /// One-line summary for the CLI.
 ///
 /// # Errors
-/// Propagates writer I/O errors so a broken pipe in CI is not silently
-/// hidden from the caller.
+/// Propagates writer I/O errors.
 pub fn write_summary(
     report: &CheckerReport,
     label: &str,

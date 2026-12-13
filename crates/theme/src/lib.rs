@@ -1,16 +1,9 @@
 //! Theme types and step-line rendering.
 //!
-//! [`ThemeConfig`] is the serializable theme definition (TOML-compatible),
-//! defined in `ops-core`; this crate re-exports it, `PlanHeaderStyle` and
-//! `ErrorBlockChars` at its root as the theme-facing surface.
-//! [`ConfigurableTheme`] wraps a `ThemeConfig` and renders step lines and
-//! error details.
+//! [`ConfigurableTheme`] wraps a `ThemeConfig` (re-exported from `ops-core`).
 
-// This crate holds no `unsafe` and must stay that way.
-// `forbid` (not `deny`) so a later scoped `#[allow(unsafe_code)]` cannot lift
-// it. Crate-root attribute rather than a `[lints.rust]` table because the
-// workspace centralizes lint levels in `[workspace.lints]` and Cargo cannot merge a
-// per-crate lints table with `workspace = true` inheritance.
+// `forbid` so a scoped `#[allow(unsafe_code)]` cannot lift it; crate-root because
+// Cargo cannot merge a per-crate lints table with `workspace = true`.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     test,

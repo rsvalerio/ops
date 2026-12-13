@@ -4,8 +4,6 @@ use crate::run_cmd::plan::{build_display_map, display_cmd_for, log_step_results}
 use crate::test_utils::{exec_spec, TestConfigBuilder};
 use std::path::PathBuf;
 
-// -- display_cmd_for --
-
 #[test]
 fn display_cmd_for_exec_command() {
     let config = TestConfigBuilder::new().exec("build", "cargo", &["build", "--all"]).build();
@@ -20,9 +18,6 @@ fn display_cmd_for_unknown_returns_id() {
     assert_eq!(display_cmd_for(&runner, "missing"), "missing");
 }
 
-/// Composites render as their child list rather
-/// than the bare id, so plan rows surface a useful label instead of an
-/// internal identifier.
 #[test]
 fn display_cmd_for_composite_returns_child_list() {
     let config = TestConfigBuilder::new().composite("verify", &["build", "test"]).build();
@@ -30,28 +25,8 @@ fn display_cmd_for_composite_returns_child_list() {
     assert_eq!(display_cmd_for(&runner, "verify"), "build, test");
 }
 
-/// Full lifecycle integration test.
-///
-/// This test validates the complete command execution path:
-/// - Config loading
-/// - Extension setup
-/// - Command resolution and execution
-/// - Event emission
-/// - Result aggregation
-///
-/// This test runs by default: none of "spawns real subprocesses; writes to
-/// stderr; requires `echo`" distinguishes it from tests that run by default
-/// beside it —
-/// `run_command_returns_success_for_valid_command` spawns `echo` through the
-/// same runner, `run_command_returns_failure_for_failing_command` spawns
-/// `false`, and `cli_run_echo_reports_resolved_command_and_timing_in_stderr`
-/// in `tests/integration.rs` spawns the whole binary and asserts on its
-/// stderr. Since this is the *only* assertion that the CLI run path emits
-/// `PlanStarted` / `StepFinished` / `RunFinished { success }`, ignoring it
-/// meant that emission was covered by nothing in `ops next` / `ops qa-next`.
-///
-/// `with_temp_config` serialises on `CWD_MUTEX`, so running by default does
-/// not race the other cwd-dependent tests.
+/// The only assertion that the CLI run path emits `PlanStarted` /
+/// `StepFinished` / `RunFinished`. `with_temp_config` serialises on `CWD_MUTEX`.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_command_cli_full_lifecycle() {
     let (_dir, _guard) = crate::test_utils::with_temp_config(
@@ -238,8 +213,6 @@ mod build_display_map_tests {
     }
 }
 
-// -- run_external_command --
-
 mod run_external_command_tests {
     use super::*;
 
@@ -312,16 +285,11 @@ args = ["test"]
     }
 }
 
-// -- log_step_results --
-
 mod log_step_results_tests {
     use super::*;
     use crate::test_utils::capture_debug;
 
-    /// Previously asserted only that the function didn't panic. Capture
-    /// the tracing debug events so a mutation that dropped or swapped any
-    /// of the per-step fields (id, success, `duration_ms`, `stdout_len`,
-    /// `stderr_len`) is caught.
+    /// Captures tracing events so a dropped or swapped per-step field is caught.
     #[test]
     fn log_step_results_emits_one_debug_event_per_step_with_fields() {
         let results = vec![
@@ -353,7 +321,6 @@ mod log_step_results_tests {
         assert!(logs.contains("stdout_len=2"), "got: {logs}");
     }
 
-    /// An empty slice must emit zero events.
     #[test]
     fn log_step_results_empty_emits_no_events() {
         let logs = capture_debug(|| log_step_results(&[]));
@@ -381,9 +348,6 @@ mod run_command_dry_run_tests {
         ops_runner::command::CommandRunner::new(config, PathBuf::from("."))
     }
 
-    /// Assert against captured dry-run output, not
-    /// just `is_ok`. A mutation that emptied `run_command_dry_run_to`
-    /// after leaf-id resolution would otherwise still pass these tests.
     #[test]
     fn dry_run_returns_success_for_known_command() {
         let runner = build_test_runner();
@@ -402,9 +366,6 @@ mod run_command_dry_run_tests {
         );
     }
 
-    /// Verify the error message names the missing
-    /// command, so a mutation that swallowed the unknown-command label
-    /// no longer slips past `is_err()`.
     #[test]
     fn dry_run_returns_error_for_unknown_command() {
         let runner = build_test_runner();
@@ -414,8 +375,6 @@ mod run_command_dry_run_tests {
         assert!(msg.contains("nonexistent"), "error must name the missing command: {msg}");
     }
 
-    /// Composites are expanded: the rendered preview lists each leaf step
-    /// with its program, under a header naming the composite command.
     #[test]
     fn dry_run_expands_composite_commands() {
         let runner = build_test_runner();
@@ -433,8 +392,6 @@ mod run_command_dry_run_tests {
         assert!(output.contains("program: cargo"), "got: {output}");
     }
 
-    /// The preview keeps the wrapper apart from the wrapped
-    /// command, and shows the step's `after`.
     #[test]
     fn dry_run_shows_wrapper_and_after_separately() {
         let mut spec = ops_core::config::ExecCommandSpec::new("cargo", ["nextest", "run"]);
@@ -460,8 +417,6 @@ mod run_command_dry_run_tests {
         assert!(output.contains("after:   build\n"), "got: {output}");
     }
 
-    /// A matrix step lists every cell with its fully
-    /// expanded args, under its schedule.
     #[test]
     fn dry_run_lists_every_matrix_cell() {
         let mut spec = ops_core::config::ExecCommandSpec::new(
@@ -543,16 +498,10 @@ mod run_command_dry_run_tests {
         assert!(output.contains("***REDACTED***"), "should show redaction: {output}");
     }
 
-    /// An env entry whose name matches a sensitive prefix is
-    /// redacted regardless of whether the value trips the heuristic. Uses
-    /// values that are deliberately innocuous (short, lowercase-only, no mixed
-    /// case) so they would *not* be flagged by `looks_like_secret_value` —
-    /// proving the redaction comes from the key match alone.
+    /// Values pass the value heuristic, so the redaction comes from the key alone.
     #[test]
     fn dry_run_redacts_on_key_match_when_value_is_innocuous() {
         let mut env = std::collections::HashMap::new();
-        // Each value is short / lowercase-only and would not be flagged by
-        // any value heuristic on its own.
         env.insert("MY_AUTH_HEADER".to_string(), "ok".to_string());
         env.insert("USER_TOKEN".to_string(), "x".to_string());
         env.insert("DEPLOY_PASSWORD".to_string(), "a".to_string());
@@ -616,9 +565,6 @@ mod run_command_dry_run_tests {
         assert!(!output.contains("args:"), "should omit args line: {output}");
     }
 
-    /// When an env var referenced in argv is non-UTF-8,
-    /// dry-run must surface the failure to the user via a returned error
-    /// rather than silently rendering the literal `${VAR}` and only logging.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -628,8 +574,7 @@ mod run_command_dry_run_tests {
 
         let key = "OPS_TEST_DRY_RUN_NON_UTF8";
         let bad: OsString = OsString::from_vec(vec![0xff, 0xfe]);
-        // TEST-23: RAII, so the var is restored even if the assertions below
-        // panic. Env races are additionally excluded by #[serial_test::serial].
+        // RAII, so the var is restored even if an assertion panics.
         let _guard = crate::test_utils::EnvVarGuard::set(key, &bad);
 
         let config = TestConfigBuilder::new()
@@ -643,9 +588,6 @@ mod run_command_dry_run_tests {
         assert!(msg.contains(key), "error must name the offending var: {msg}");
     }
 
-    /// A non-UTF-8 cwd `PathBuf` is rendered through a
-    /// lossy conversion in the dry-run preview. Annotate explicitly so the
-    /// user can tell the printed path is approximate, not byte-exact.
     #[cfg(unix)]
     #[test]
     fn dry_run_annotates_non_utf8_cwd() {
@@ -665,11 +607,6 @@ mod run_command_dry_run_tests {
         assert!(output.contains("(non-UTF-8 path; lossy preview)"), "annotation missing: {output}");
     }
 
-    /// `print_exec_spec` routes program / args / env
-    /// values / cwd through `sanitise_line` so an adversarial `.ops.toml`
-    /// (or `${VAR}` expansion) carrying ANSI clear-screen / cursor-move
-    /// bytes cannot repaint the operator's terminal during dry-run.
-    /// Mirrors the stderr policy from `ops_core::ui::emit_to`.
     #[test]
     fn dry_run_escapes_ansi_in_program_args_env_and_cwd() {
         let mut spec = ops_core::config::ExecCommandSpec::new(
@@ -695,11 +632,6 @@ mod run_command_dry_run_tests {
         assert!(output.contains("\\x1b"), "expected escaped \\x1b form in: {output:?}");
     }
 
-    /// The command name and resolved leaf id printed
-    /// by `run_command_dry_run_to` come from `.ops.toml` keys (which TOML
-    /// allows to be arbitrary Unicode). They must be routed through
-    /// `sanitise_to_string` like program/args/env/cwd so an adversarial config
-    /// key like `"evil\x1b[2J"` cannot repaint the operator's terminal.
     #[test]
     fn dry_run_escapes_ansi_in_command_name_and_id() {
         let name = "evil\u{1b}[2J";
@@ -761,9 +693,6 @@ mod raw_warnings_tests {
         assert!(logs.is_empty(), "unexpected output: {logs}");
     }
 
-    /// `--junit` is rejected beside the `--raw` *flag* by clap, but a
-    /// command's own `raw = true` reaches the raw path with `--junit` clap
-    /// never saw — this runtime warning is the only guard on that path.
     #[test]
     fn raw_with_junit_emits_warning() {
         let logs = capture(|| {
@@ -772,10 +701,6 @@ mod raw_warnings_tests {
         assert!(logs.contains("--junit is ignored under --raw"), "got: {logs}");
     }
 
-    /// `--raw -v` previously emitted nothing — raw mode
-    /// inherits child stdio directly so the verbose stderr-tail policy has
-    /// nothing to act on, and the user spent minutes wondering why `-v` had
-    /// no effect. Mirrors the existing parallel/tap warning shape.
     #[test]
     fn raw_with_verbose_emits_warning() {
         let logs = capture(|| {
@@ -784,9 +709,6 @@ mod raw_warnings_tests {
         assert!(logs.contains("--verbose is ignored under --raw"), "got: {logs}");
     }
 
-    /// Dry-run gets the symmetric `--verbose` warning —
-    /// dry-run never executes children, so the stderr-tail policy is
-    /// equally a no-op there.
     #[test]
     fn dry_run_with_verbose_emits_warning() {
         let logs = capture(|| {
@@ -797,10 +719,6 @@ mod raw_warnings_tests {
         assert!(logs.contains("--verbose is ignored under --dry-run"), "got: {logs}");
     }
 
-    /// The single-command `--raw` path used to inline its
-    /// own copy of the tap-warning string; route it through
-    /// `emit_raw_warnings` so the message lives in one place and never fires
-    /// twice for the same invocation.
     #[test]
     fn single_command_raw_path_emits_tap_warning_exactly_once() {
         use crate::run_cmd::run_command_raw;
@@ -819,8 +737,6 @@ mod raw_warnings_tests {
     }
 }
 
-/// A command's `raw = true` promotes the invocation to raw mode — the
-/// config-side twin of the `--raw` flag.
 mod config_raw_tests {
     use super::*;
     use crate::test_utils::{capture_warnings, TestConfigBuilder};
@@ -843,8 +759,6 @@ mod config_raw_tests {
         assert!(!command_tree_is_raw(&runner, "plain"));
     }
 
-    /// A raw step inside a composite promotes the group's whole invocation —
-    /// raw mode is a property of the run, not of the single step.
     #[test]
     fn command_tree_is_raw_nested_child() {
         let mut raw_spec = exec_spec("echo", &["hi"]);
@@ -880,9 +794,6 @@ mod config_raw_tests {
         assert!(!command_tree_is_raw(&runner_with(config), "a"));
     }
 
-    /// Under `--dry-run` the "--raw is ignored" warning keys off the CLI
-    /// flag alone: a config-raw command previews without warning (the user
-    /// supplied no flag to ignore), while `--dry-run --raw` still warns.
     #[test]
     fn dry_run_raw_warning_reflects_only_the_cli_flag() {
         let logs = {
@@ -909,8 +820,6 @@ raw = true
         );
     }
 
-    /// The flag-side counterpart: `--dry-run --raw` still warns, whether or
-    /// not the command also sets `raw = true`.
     #[test]
     fn dry_run_raw_flag_still_warns_on_a_config_raw_command() {
         let (_dir, _guard) = crate::test_utils::with_temp_config(
@@ -935,9 +844,7 @@ raw = true
         );
     }
 
-    /// End-to-end: `ops <cmd>` with `raw = true` and no `--raw` flag must
-    /// take the raw path — asserted through the `--tap` warning only the raw
-    /// path emits.
+    /// Asserted through the `--tap` warning only the raw path emits.
     #[test]
     fn run_commands_config_raw_bypasses_the_display_path() {
         let (_dir, _guard) = crate::test_utils::with_temp_config(
@@ -1029,15 +936,6 @@ mod nested_parallel_detection_tests {
     }
 }
 
-/// `plans_for_names` takes each name's scheduling flags from its own
-/// composite tree: flags are per-name and never merged across
-/// names, so a parallel name cannot promote a sequential name's steps
-/// into a parallel plan.
-///
-/// Within one name the plan is a tree: a sequential root's
-/// entries are separate stages with their own schedules, a parallel root is
-/// one flat stage that rejects a nested sequential group, and a nested
-/// `fail_fast` that disagrees is only an error inside one parallel stage.
 mod name_plan_expansion_tests {
     use crate::run_cmd::plan::plans_for_names;
     use crate::test_utils::TestConfigBuilder;
@@ -1061,9 +959,6 @@ mod name_plan_expansion_tests {
         CommandPlan::Sequence { children, fail_fast }
     }
 
-    /// A parallel inner composite under a sequential outer
-    /// one keeps its own parallel schedule as its own stage — the sequential
-    /// root neither flattens nor downgrades it.
     #[test]
     fn nested_parallel_under_sequential_outer_gets_its_own_parallel_stage() {
         let mut inner = CompositeCommandSpec::new(["a", "b"]);
@@ -1088,9 +983,6 @@ mod name_plan_expansion_tests {
         assert!(plans[0].plan.any_parallel(), "the parallel child schedules its own steps");
     }
 
-    /// A sequential group whose entries are groups runs each
-    /// child as its own stage in declaration order, keeping each child's own
-    /// schedule — the shape `ops <child1> <child2> ...` produces.
     #[test]
     fn sequential_group_runs_each_child_as_its_own_stage() {
         let mut par_child = CompositeCommandSpec::new(["p1", "p2"]);
@@ -1114,8 +1006,6 @@ mod name_plan_expansion_tests {
             sequence(
                 vec![
                     stage(&["p1", "p2"], true, true),
-                    // A sequential child is itself a sequence of its own
-                    // entries — the recursion is faithful at every depth.
                     sequence(vec![stage(&["s1"], false, true), stage(&["s2"], false, true)], true,),
                     stage(&["tail"], false, true),
                 ],
@@ -1125,9 +1015,6 @@ mod name_plan_expansion_tests {
         );
     }
 
-    /// `ops <seq-group>` and `ops <children...>` produce the
-    /// same schedule — the group's plan tree is a sequence of exactly the
-    /// children's own plan trees.
     #[test]
     fn sequential_group_matches_naming_its_children() {
         let mut par_child = CompositeCommandSpec::new(["p1", "p2"]);
@@ -1161,9 +1048,6 @@ mod name_plan_expansion_tests {
         );
     }
 
-    /// A nested `fail_fast = false` under a sequential root is allowed —
-    /// each entry keeps its own value. The whole-tree aggregation (a single
-    /// `false` makes the name's effective fail-fast false) still holds.
     #[test]
     fn nested_fail_fast_false_under_sequential_outer_is_allowed() {
         let mut inner = CompositeCommandSpec::new(["a"]);
@@ -1181,7 +1065,6 @@ mod name_plan_expansion_tests {
         );
     }
 
-    /// Inside one *parallel* stage a `fail_fast` disagreement is rejected.
     #[test]
     fn fail_fast_disagreement_inside_parallel_stage_is_rejected() {
         let mut inner = CompositeCommandSpec::new(["a"]);
@@ -1202,9 +1085,6 @@ mod name_plan_expansion_tests {
         );
     }
 
-    /// A tree whose composites *agree* still expands, and the
-    /// agreed value is what the stage reports. This is the positive case
-    /// that proves the check rejects disagreement rather than nesting itself.
     #[test]
     fn nested_composites_that_agree_expand() {
         let mut inner = CompositeCommandSpec::new(["a", "b"]);
@@ -1225,10 +1105,6 @@ mod name_plan_expansion_tests {
         );
     }
 
-    /// Independent roots keep their own flags — `ops run seq par` names two
-    /// independent plans, and one name's `parallel = true` never leaks into
-    /// the other's scheduling (a merged plan OR-folding `any_parallel`
-    /// across every name would).
     #[test]
     fn independent_roots_keep_their_own_flags() {
         let mut par = CompositeCommandSpec::new(["b"]);
@@ -1254,12 +1130,6 @@ mod name_plan_expansion_tests {
         );
     }
 
-    /// `plans_for_names` rejects an empty `names` slice
-    /// rather than returning an empty plan list and letting the
-    /// executor run zero steps under a silent success. The single
-    /// production caller (`run_external_command`) already rejects empty
-    /// argv earlier; this test pins the defensive fail-loud contract so a
-    /// future refactor cannot regress to the silent-success shape.
     #[test]
     fn empty_names_are_rejected() {
         let config = TestConfigBuilder::new().exec("a", "echo", &["a"]).build();
@@ -1272,13 +1142,8 @@ mod name_plan_expansion_tests {
     }
 }
 
-/// Each named command runs as its own plan, one after another,
-/// with its own `parallel` / `fail_fast` scheduling. Assertions run against
-/// the captured `RunnerEvent` stream: `StepStarted` vs terminal
-/// (`StepFinished` / `StepFailed` / `StepSkipped`) ordering is the observable
-/// for "ran one after another" and "one at a time". Sleeps widen the margins
-/// so scheduling, not timing, decides the order (same idiom as the runner's
-/// `parallel.rs` tests).
+/// Asserts on the `RunnerEvent` start/finish ordering; sleeps widen the
+/// margins so scheduling, not timing, decides the order.
 mod run_name_plans_tests {
     use super::*;
     use crate::run_cmd::plan::plans_for_names;
@@ -1308,11 +1173,6 @@ mod run_name_plans_tests {
             .unwrap_or_else(|| panic!("expected event not found in {events:?}"))
     }
 
-    /// A parallel name followed by a sequential name
-    /// runs the parallel name's stages concurrently, finishes them, then runs
-    /// the sequential name's steps one at a time. The one result set
-    /// covers every step of both names, which is what the single summary is
-    /// computed from.
     #[tokio::test(flavor = "multi_thread")]
     async fn parallel_name_then_sequential_name_runs_one_after_another() {
         let mut config = TestConfigBuilder::new()
@@ -1334,14 +1194,11 @@ mod run_name_plans_tests {
 
         assert_eq!(results.len(), 4, "the single result set covers every step of both names");
 
-        // The parallel name still overlaps its own steps.
         assert!(
             first_matching(&events, |e| is_started(e, "p_quick"))
                 < first_matching(&events, |e| is_terminal(e, "p_slow")),
             "the parallel name's steps overlap: {events:?}"
         );
-        // …and every one of its steps is finished before the sequential
-        // name starts anything.
         for id in ["p_slow", "p_quick"] {
             assert!(
                 first_matching(&events, |e| is_terminal(e, id))
@@ -1349,7 +1206,6 @@ mod run_name_plans_tests {
                 "named commands must run one after another: {events:?}"
             );
         }
-        // The sequential name's steps run one at a time.
         assert!(
             first_matching(&events, |e| is_terminal(e, "s_slow"))
                 < first_matching(&events, |e| is_started(e, "s_quick")),
@@ -1357,12 +1213,6 @@ mod run_name_plans_tests {
         );
     }
 
-    /// The display lifecycle covers the whole named
-    /// sequence — exactly one outer `PlanStarted` naming every leaf of
-    /// every plan before any step event, and one `RunFinished` with the
-    /// aggregate success after all of them — instead of the per-plan
-    /// bookend pair that resets and finalizes the shared display between
-    /// names.
     #[tokio::test(flavor = "multi_thread")]
     async fn named_sequence_emits_one_outer_lifecycle_for_all_plans() {
         let config = TestConfigBuilder::new()
@@ -1405,8 +1255,6 @@ mod run_name_plans_tests {
         );
     }
 
-    /// Under `fail_fast`, a failing command stops the
-    /// commands named after it.
     #[tokio::test(flavor = "multi_thread")]
     async fn failing_command_under_fail_fast_stops_the_names_after_it() {
         let config = TestConfigBuilder::new()
@@ -1432,9 +1280,6 @@ mod run_name_plans_tests {
         assert!(!results[0].success, "the failing step is reported failed");
     }
 
-    /// The fail-fast counterpart: a name that declares `fail_fast = false` asks
-    /// for continue-on-error, so the sequence keeps going — the same
-    /// semantics the flag has for steps inside one plan.
     #[tokio::test(flavor = "multi_thread")]
     async fn failing_fail_fast_false_name_lets_the_next_name_run() {
         let mut config = TestConfigBuilder::new()
@@ -1461,15 +1306,10 @@ mod run_name_plans_tests {
         assert!(results[1].success);
     }
 
-    /// `run_commands` executes every named
-    /// command and aggregates the summary over all of them.
     #[test]
     fn run_commands_two_names_summarise_across_every_step() {
-        // Each scenario is scoped: `CwdGuard` holds CWD_MUTEX for its
-        // lifetime and is not reentrant, so a second `with_temp_config` in
-        // the same test must run after the first guard has dropped —
-        // shadowing the binding would keep the first guard alive and
-        // deadlock the second acquisition.
+        // `CwdGuard` is not reentrant: scope each scenario so the first guard drops
+        // before the next `with_temp_config`.
         {
             let (_dir, _guard) = crate::test_utils::with_temp_config(
                 r#"
@@ -1514,11 +1354,6 @@ args = []
     }
 }
 
-/// Each nested group keeps its own scheduling. A sequential
-/// group's entries run as their own stages — a parallel child's steps
-/// overlap, a failing child stops the entries after it under fail-fast,
-/// and `ops <seq-group>` behaves exactly like naming its entries — while
-/// the whole run still produces one lifecycle (one display, one summary).
 mod staged_scheduling_tests {
     use super::*;
     use crate::run_cmd::plan::plans_for_names;
@@ -1548,8 +1383,7 @@ mod staged_scheduling_tests {
             .unwrap_or_else(|| panic!("expected event not found in {events:?}"))
     }
 
-    /// `root = ["grp", "tail"]` where `grp` is parallel — the motivating
-    /// `pre-release = ["verify", ...]` shape.
+    /// `root = ["grp", "tail"]` with a parallel `grp`.
     fn seq_root_with_parallel_child() -> ops_runner::command::CommandRunner {
         let mut config = TestConfigBuilder::new()
             .exec("g_slow", "sh", &["-c", "sleep 0.3"])
@@ -1564,10 +1398,6 @@ mod staged_scheduling_tests {
         ops_runner::command::CommandRunner::new(config, std::path::PathBuf::from("."))
     }
 
-    /// The parallel child's staged schedule survives under
-    /// the sequential root — its steps overlap, and nothing after the group
-    /// starts until the group finishes (a root that flattened the plan would
-    /// run `g_slow` and `g_quick` one at a time).
     #[tokio::test(flavor = "multi_thread")]
     async fn parallel_child_under_sequential_root_keeps_its_staged_schedule() {
         let runner = seq_root_with_parallel_child();
@@ -1576,14 +1406,11 @@ mod staged_scheduling_tests {
         let results = run_name_plans(&runner, &plans, false, &mut |e| events.push(e)).await;
 
         assert_eq!(results.len(), 3, "every step of every entry runs");
-        // Inside the parallel child the quick step starts while the slow one
-        // is still running — the staged schedule `ops grp` would get.
         assert!(
             first_matching(&events, |e| is_started(e, "g_quick"))
                 < first_matching(&events, |e| is_terminal(e, "g_slow")),
             "the parallel child's steps must overlap: {events:?}"
         );
-        // …and the entry after the group waits for the whole group.
         for id in ["g_slow", "g_quick"] {
             assert!(
                 first_matching(&events, |e| is_terminal(e, id))
@@ -1593,8 +1420,6 @@ mod staged_scheduling_tests {
         }
     }
 
-    /// Under fail-fast a failing child group stops the
-    /// entries after it.
     #[tokio::test(flavor = "multi_thread")]
     async fn failing_child_group_stops_later_entries_under_fail_fast() {
         let mut config = TestConfigBuilder::new()
@@ -1620,8 +1445,6 @@ mod staged_scheduling_tests {
         assert!(!results[0].success);
     }
 
-    /// The `fail_fast = false` counterpart, at the sequence level: a root that
-    /// declares `fail_fast = false` runs every entry regardless of failures.
     #[tokio::test(flavor = "multi_thread")]
     async fn fail_fast_false_root_runs_every_entry() {
         let mut config = TestConfigBuilder::new()
@@ -1646,11 +1469,8 @@ mod staged_scheduling_tests {
         assert!(results[1].success);
     }
 
-    /// `ops root` and `ops grp boom c` produce the same
-    /// results — same steps, same order, same outcomes. The failing entry
-    /// is a deterministic exec (not a step inside the parallel group, whose
-    /// in-flight cancellation would make the result set timing-dependent)
-    /// and it stops the entries after it both ways.
+    /// The failing entry is a plain exec: a failure inside the parallel group
+    /// would make the result set timing-dependent.
     #[tokio::test(flavor = "multi_thread")]
     async fn sequential_group_runs_what_naming_its_entries_runs() {
         let make_runner = || {
@@ -1677,10 +1497,7 @@ mod staged_scheduling_tests {
             .expect("the entries must expand on their own");
         let named = run_name_plans(&named_runner, &named_plans, false, &mut |_| {}).await;
 
-        // A parallel stage's steps complete in nondeterministic order, so
-        // equivalence is asserted on the step *set* plus each step's
-        // outcome — the stage structure itself is pinned by the expansion
-        // tests above.
+        // Parallel steps finish in any order, so compare the step set and outcomes.
         let outline = |rs: &Vec<StepResult>| {
             let mut pairs: Vec<(String, bool)> =
                 rs.iter().map(|r| (r.id.to_string(), r.success)).collect();
@@ -1688,7 +1505,6 @@ mod staged_scheduling_tests {
             pairs
         };
         assert_eq!(outline(&grouped), outline(&named), "same steps with the same outcomes");
-        // …and the shared tail is real: `boom` stops `c` in both forms.
         assert!(
             !grouped.iter().any(|r| r.id.as_str() == "c"),
             "fail-fast stops the entries after the failing one: {:?}",
@@ -1696,9 +1512,6 @@ mod staged_scheduling_tests {
         );
     }
 
-    /// A sequential group that fans out into several stages
-    /// still gets exactly one display lifecycle — one outer `PlanStarted`
-    /// naming every leaf, one `RunFinished` with the aggregate success.
     #[tokio::test(flavor = "multi_thread")]
     async fn sequential_group_gets_one_lifecycle() {
         let runner = seq_root_with_parallel_child();
@@ -1729,10 +1542,6 @@ mod staged_scheduling_tests {
     }
 }
 
-/// Dry-run overrides --raw and --tap. The execute path's
-/// `emit_raw_warnings` already surfaces the same flag conflicts; pin the
-/// dry-run-side contract via the static-message helper so a future
-/// refactor cannot silently drop one branch.
 mod dry_run_override_warnings_tests {
     #[test]
     fn dry_run_overrides_messages_emits_for_raw() {
@@ -1768,9 +1577,6 @@ mod dry_run_override_warnings_tests {
         assert!(msgs.is_empty(), "no override flags must not emit any message: got {msgs:?}");
     }
 
-    /// Dry-run picks up the symmetric `--verbose`
-    /// override branch — dry-run never executes children, so the verbose
-    /// stderr-tail policy has nothing to act on.
     #[test]
     fn dry_run_overrides_messages_emits_for_verbose() {
         let msgs = super::super::dry_run_overrides_messages(false, false, true);
@@ -1782,19 +1588,12 @@ mod dry_run_override_warnings_tests {
     }
 }
 
-// -- signal shutdown path --
-
 mod signal_shutdown_tests {
     use crate::run_cmd::{run_until_signal, PlanOutcome};
     #[cfg(unix)]
     use crate::run_cmd::{SIGINT_SIGNO, SIGTERM_SIGNO};
     use crate::shell_exit_code_for_signal;
 
-    /// The shell convention: 128 + signo. 130 for SIGINT (matching the
-    /// existing `SIGINT_EXIT` constant), 143 for SIGTERM.
-    ///
-    /// The signal-number constants only exist on Unix, where the shutdown
-    /// handlers that read them are compiled.
     #[cfg(unix)]
     #[test]
     fn signal_exit_codes_follow_the_128_plus_signo_convention() {
@@ -1803,7 +1602,6 @@ mod signal_shutdown_tests {
         assert_eq!(shell_exit_code_for_signal(SIGTERM_SIGNO), 143);
     }
 
-    /// A plan that finishes on its own is not disturbed by the race.
     #[test]
     #[serial_test::serial]
     fn plan_completes_normally_when_no_signal_arrives() {
@@ -1812,56 +1610,17 @@ mod signal_shutdown_tests {
         assert!(matches!(outcome, PlanOutcome::Completed(7)));
     }
 
-    /// Several signal-shutdown behaviours asserted by a **single**
-    /// test on purpose.
-    ///
-    /// What it covers:
-    /// 1. a real `SIGTERM` delivered mid-plan cuts the run short and reports
-    ///    SIGTERM, rather than terminating the process with no destructor
-    ///    run;
-    /// 2. once the shutdown path has been entered, both shutdown signals are
-    ///    back on their default disposition, so a second Ctrl-C during a slow
-    ///    or wedged teardown kills the process (`128 + signo`) instead of
-    ///    being swallowed by a tokio stream nobody reads any more.
-    ///
-    /// **Why the two assertions share one test.** Raising `SIGTERM` at our
-    /// own pid is only safe while a handler is installed, and (2) is the
-    /// assertion that the shutdown path puts `SIGINT`/`SIGTERM` *back* on
-    /// `SIG_DFL`. That reset is process-global and not undoable in-process:
-    /// tokio registers each OS handler behind a `Once`, so a later
-    /// `signal(SignalKind::terminate())` will not reinstall one it has
-    /// already registered. Two separate signalling tests would therefore
-    /// depend on a process-per-test harness — under `cargo nextest` (what
-    /// this project runs) they pass, but under a plain in-process `cargo
-    /// test` whichever ran second would find the disposition already at
-    /// `SIG_DFL` and its `kill` would terminate the whole test binary, with
-    /// no useful diagnostic. `#[serial]` orders nothing, so that failure
-    /// would be intermittent and would look like a harness crash.
-    ///
-    /// Collapsing them means exactly one test in the process ever raises a
-    /// signal, and it leaves the dispositions where the process started —
-    /// so no sibling test is affected under either harness.
-    ///
-    /// The plan future below never completes on its own; the only way this
-    /// test can return is through the signal arm. Dropping that future is
-    /// exactly what cancels in-flight children in production.
-    ///
-    /// `#[serial]` is still required: the signal is delivered to the
-    /// *process*, and `run_until_signal` installs process-global handlers,
-    /// so under an in-process, thread-per-test harness a concurrently
-    /// running test could observe — or swallow — a SIGTERM not addressed
-    /// to it.
+    /// One test on purpose: the `SIG_DFL` reset it asserts is process-global and
+    /// tokio will not reinstall a handler, so a second signalling test would kill an
+    /// in-process `cargo test` binary. `#[serial]`: the signal hits the whole process.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn sigterm_interrupts_the_plan_and_restores_default_dispositions() {
-        /// Read the currently installed handler for `signo`.
         fn disposition(signo: i32) -> libc::sighandler_t {
             let mut current = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-            // SAFETY: a null `act` makes `sigaction` a pure query; `oldact`
-            // points at properly aligned, writable storage owned by this
-            // frame for the whole call, and the kernel fully initialises it
-            // on success.
+            // SAFETY: a null `act` makes `sigaction` a pure query; `oldact` points at
+            // aligned, writable storage owned by this frame.
             let rc = unsafe { libc::sigaction(signo, std::ptr::null(), current.as_mut_ptr()) };
             assert_eq!(rc, 0, "sigaction query failed for signal {signo}");
             // SAFETY: `sigaction` returned 0, so `current` is initialised.
@@ -1874,15 +1633,10 @@ mod signal_shutdown_tests {
             .build()
             .unwrap();
         let outcome = rt.block_on(run_until_signal(async {
-            // TEST-9: raise the signal from inside the plan future rather
-            // than from a spawned task on a timer. `run_until_signal`
-            // installs both handlers before it first polls the plan, so by
-            // the time this line runs the default "terminate the process"
-            // disposition is already replaced — no sleep, and no race
-            // between handler installation and delivery.
+            // Raised inside the plan: `run_until_signal` installs both handlers before its
+            // first poll, so there is no installation race.
             //
-            // SAFETY: `kill` with a valid signal number targeting our own
-            // pid; it touches no memory and cannot alias.
+            // SAFETY: `kill` on our own pid with a valid signal touches no memory.
             unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
             std::future::pending::<()>().await;
         }));

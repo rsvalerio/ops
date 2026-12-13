@@ -1,10 +1,4 @@
 //! Command resolution, execution, dry-run preview, and display helpers.
-//!
-//! Split for cohesion:
-//! - [`dry_run`] — resolve and print commands without executing
-//! - [`plan`]    — leaf-id expansion, display-map, step logging
-//! - [`explain`] — `ops explain`: the resolved plan, never executed
-//! - [`tools`]   — the external binaries a plan step needs (`explain --json`)
 
 mod dry_run;
 mod explain;
@@ -27,11 +21,8 @@ use crate::{shell_exit_code_for_signal, ExitCodeOverride};
 use dry_run::run_command_dry_run;
 use plan::{build_display_map, log_step_results, plans_for_names, NamePlan};
 
-/// Options for a top-level `run` invocation, threaded through the
-/// `run_command` / `run_commands` helpers. Collapses five positional args
-/// (including three `bool`s) into a named struct so swap bugs like
-/// `run_command(name, true, false, …)` — was that `dry_run` or verbose? —
-/// become impossible at call sites.
+/// Options for a top-level `run` invocation: named fields rather than
+/// positional bools a call site could swap.
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub dry_run: bool,
@@ -40,12 +31,8 @@ pub struct RunOptions {
     /// `--junit <file>` `JUnit` XML report of the run's steps.
     pub junit: Option<PathBuf>,
     pub raw: bool,
-    /// cwd-escape policy applied to the runner this invocation builds. Hook-triggered entry points
-    /// (`run-before-commit`, `run-before-push`) set
-    /// `CwdEscapePolicy::Deny` so a coworker-landed `.ops.toml` cannot
-    /// escape the workspace on the next commit. Default
-    /// (`CwdEscapePolicy::WarnAndAllow`) preserves the interactive trust
-    /// model for `ops <cmd>`.
+    /// cwd-escape policy for the runner. Hook entry points set `Deny` so a landed
+    /// `.ops.toml` cannot escape the workspace on the next commit.
     pub cwd_escape_policy: ops_runner::command::CwdEscapePolicy,
 }
 
@@ -54,13 +41,9 @@ pub fn run_external_command(
     args: &[OsString],
     opts: RunOptions,
 ) -> anyhow::Result<ExitCode> {
-    // Report non-UTF-8 argv entries explicitly. Previously a bad
-    // OsString silently vanished via `filter_map(OsStr::to_str)` and the
-    // user saw a generic "missing command name" when that left zero args.
+    // Report non-UTF-8 argv entries instead of dropping them.
     let mut names: Vec<&str> = Vec::with_capacity(args.len());
-    // `{a:?}` is deliberate, as in `build.rs`/`identity.rs`: the argument is
-    // not valid UTF-8, which is precisely what this error reports, so `Debug`
-    // escapes the offending bytes where `display()` would render them lossily.
+    // `Debug` escapes the non-UTF-8 bytes this error reports.
     #[allow(clippy::unnecessary_debug_formatting)]
     for a in args {
         match a.to_str() {
@@ -73,18 +56,11 @@ pub fn run_external_command(
     if names.is_empty() {
         anyhow::bail!("missing command name");
     }
-    // Single- and multi-command invocations share `run_commands` with a
-    // one-element slice. Earlier the two had independent
-    // destructure/build_runner/dry-run/raw branches that drifted.
     run_commands(config, &names, opts)
 }
 
 /// `ops explain <cmd>... [--json]`: resolve each name exactly as
-/// `ops <cmd>...` would — the same runner, extensions and
-/// [`plans_for_names`] expansion — and print the plan. No step is ever
-/// executed, whatever the command: this path has no call into the
-/// executor, so `run-before-commit` / `run-before-push` are explained like
-/// any other composite.
+/// `ops <cmd>...` would and print the plan. No step is ever executed.
 ///
 /// # Errors
 ///
@@ -105,14 +81,12 @@ enum ExplainOutput {
     Text,
     /// The versioned JSON document. Spawns nothing.
     Json,
-    /// The JSON document with each tool's `installedVersion`, probed by
-    /// running its `--version` (`--tool-versions`).
+    /// The JSON document with each tool's `installedVersion` (`--tool-versions`).
     JsonWithToolVersions,
 }
 
 impl ExplainOutput {
-    /// From the `--json` / `--tool-versions` flags; clap rejects
-    /// `--tool-versions` without `--json`.
+    /// clap rejects `--tool-versions` without `--json`.
     const fn from_flags(json: bool, tool_versions: bool) -> Self {
         match (json, tool_versions) {
             (false, _) => Self::Text,
@@ -141,18 +115,11 @@ fn run_explain_to(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Take an `Arc<Config>` shared with `main`/`dispatch` rather than
-/// deep-cloning the Config per invocation. The runner shares
-/// the same allocation as the early-loaded config — every nested
-/// `IndexMap`, `String`, theme block is allocated exactly once per CLI run.
+/// Shares the `Arc<Config>` from `main` rather than deep-cloning it.
 fn build_runner(
     config: std::sync::Arc<ops_core::config::Config>,
     cwd_escape_policy: ops_runner::command::CwdEscapePolicy,
 ) -> anyhow::Result<ops_runner::command::CommandRunner> {
-    // build_runner used to accept a `verbose: bool` that it never read
-    // (verbose is owned by ProgressDisplay downstream). The slot was a
-    // swap-bug footgun adjacent to other bools that RunOptions was
-    // introduced to eliminate.
     let cwd = crate::cwd()?;
     let mut runner = ops_runner::command::CommandRunner::from_arc_config(config, cwd);
     runner.set_cwd_escape_policy(cwd_escape_policy);
@@ -161,31 +128,18 @@ fn build_runner(
 }
 
 /// Create a tokio Runtime, run the async closure on it, and return the result.
-///
-/// Wraps `Runtime::new()` with `.context(...)` so resource-limit failures
-/// (EMFILE, ENOMEM, epoll init errors) surface with a message explaining
-/// *why* the runtime is being started, rather than a bare
-/// `Too many open files (os error 24)` that the user cannot correlate back
-/// to `ops run …`.
+/// The context ties EMFILE/ENOMEM startup failures back to the `ops` run.
 fn run_with_runtime<F, T>(f: F) -> anyhow::Result<T>
 where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
-    // Conservative default: paths that have not analysed the plan keep the
-    // multi-thread runtime so a composite that fans out internally still has
-    // worker threads available. Callers that have proved the plan is purely
-    // sequential pass [`RuntimeKind::Sequential`] explicitly.
+    // Paths that have not analysed the plan keep the multi-thread runtime;
+    // callers that proved the plan sequential pass `Sequential`.
     run_with_runtime_kind(RuntimeKind::MultiThread, f)
 }
 
-/// Which runtime flavour the run path needs.
-///
-/// Sequential CLI invocations don't fan out to a worker pool, so paying
-/// to spin up `worker_thread × CPU` for a single short command is pure
-/// startup overhead. The parallel orchestrator does need real worker
-/// parallelism — `spawn_parallel_tasks` schedules each child on the
-/// runtime — so callers that take the parallel path must use
-/// [`RuntimeKind::MultiThread`].
+/// Which runtime flavour the run path needs. Sequential runs skip the
+/// worker pool's startup cost; the parallel path needs `MultiThread`.
 #[derive(Clone, Copy)]
 enum RuntimeKind {
     Sequential,
@@ -214,10 +168,7 @@ fn run_commands(
     let RunOptions { dry_run, verbose, tap, junit, raw, cwd_escape_policy } = opts;
     let runner = build_runner(config, cwd_escape_policy)?;
 
-    // A command's own `raw = true` promotes the whole invocation to raw
-    // mode, exactly as the `--raw` flag does. Raw mode is a property of the
-    // run (inherited stdio, no display), not of a single step, so any raw
-    // command in any named tree promotes every named plan.
+    // A command's own `raw = true` makes the whole invocation raw, as `--raw` does.
     let config_raw = names.iter().any(|n| command_tree_is_raw(&runner, n));
     if config_raw && !raw {
         tracing::debug!(
@@ -226,14 +177,8 @@ fn run_commands(
     }
 
     if dry_run {
-        // Extend the execute path's `emit_raw_warnings` contract to dry-run
-        // so users invoking `ops <cmd> --dry-run --raw --tap=path` see that
-        // --raw/--tap have no effect, instead of a silent override. The
-        // warning keys off the CLI flag alone: `config_raw` is deliberately
-        // not folded in yet, because the user who did not type `--raw`
-        // should not be told their (unsupplied) flag was ignored — the
-        // config flag needs no warning, it simply does not apply to a
-        // preview that executes nothing.
+        // A preview ignores --raw/--tap/--verbose; say so. Keyed off the CLI flag
+        // only: a config `raw = true` was not typed, so there is nothing to warn about.
         emit_dry_run_warnings(raw, tap.is_some(), verbose);
         if junit.is_some() {
             tracing::warn!(
@@ -242,9 +187,7 @@ fn run_commands(
             );
         }
         for name in names {
-            // Each preview prints its own rendering; the per-command
-            // `ExitCode` is uniformly `SUCCESS` here and deliberately
-            // dropped in favour of the loop's single success return below.
+            // The per-command `ExitCode` is always `SUCCESS` here.
             let _ = run_command_dry_run(&runner, name)?;
         }
         return Ok(ExitCode::SUCCESS);
@@ -263,11 +206,7 @@ fn run_commands(
 }
 
 /// Visit every command spec reachable from `name` through composite
-/// children, cycle-safe: `name` itself first, then each composite's
-/// children (depth-first, order unspecified). `visit` returns `Break` to
-/// stop the walk early. One walker serves every tree scan — the raw-mode
-/// check below and the scheduling-flag scan the dry-run tests pin — so the
-/// traversal shape (visited set, child push) exists once.
+/// children, cycle-safe; `visit` returns `Break` to stop early.
 fn walk_command_tree(
     runner: &ops_runner::command::CommandRunner,
     name: &str,
@@ -297,14 +236,8 @@ fn walk_command_tree(
     }
 }
 
-/// Whether `name`, or any command reachable through its composite tree,
-/// sets `raw = true` — the config-side twin of the `--raw` flag (see
-/// [`ops_core::config::ExecCommandSpec::raw`]).
-///
-/// Walks the tree rather than the expanded plan because raw mode is decided
-/// before planning: a matrix command's cell labels do not resolve, but the
-/// named command's own spec does. Cycle-safe through the visited set, though
-/// the planner rejects cycles before a run ever starts.
+/// Whether `name` or any command in its composite tree sets `raw = true`.
+/// Walks the tree, not the expanded plan: raw mode is decided before planning.
 fn command_tree_is_raw(runner: &ops_runner::command::CommandRunner, name: &str) -> bool {
     let mut raw = false;
     walk_command_tree(runner, name, |spec| {
@@ -320,21 +253,10 @@ fn command_tree_is_raw(runner: &ops_runner::command::CommandRunner, name: &str) 
 
 /// Run each named command as its own plan, one after another.
 ///
-/// Scheduling flags are per-name and never merged: a parallel `verify`
-/// followed by a sequential `qax` runs verify's stages concurrently, then
-/// the `qax` steps one at a time. `raw` selects the runner's raw
-/// orchestration (inherited child stdio, no events) over the captured /
-/// display path; inside the display path each plan still picks `parallel`
-/// vs sequential from its own flags.
-///
-/// Sequence-level fail-fast mirrors the step-level flag: a plan whose steps
-/// failed and whose effective `fail_fast` is true stops the names after it,
-/// while a `fail_fast = false` name keeps the sequence going — exactly as
-/// the flag keeps later steps going inside a single plan. That is one
-/// rule for every ordered run: a sequential group's entries stop
-/// the same way inside `run_plan_tree`.
-// Same `!Send` reasoning as `run_plan_parallel`: the `on_event` sink is
-// backed by non-`Send` `indicatif` state (docs/clippy.md layer 3).
+/// Scheduling flags are per-name and never merged. A failed plan whose
+/// effective `fail_fast` is true stops the names after it, the same rule as
+/// steps inside one plan.
+// `on_event` holds non-`Send` `indicatif` state (docs/clippy.md layer 3).
 #[allow(clippy::future_not_send)]
 async fn run_name_plans(
     runner: &ops_runner::command::CommandRunner,
@@ -354,19 +276,10 @@ async fn run_name_plans(
     runner.run_named_plans(plans.iter().map(|p| &p.plan), raw, on_event).await
 }
 
-/// One display lifecycle for the whole named sequence.
-///
-/// `run_plan` / `run_plan_parallel` emit their own `PlanStarted` /
-/// `RunFinished` bookends per stage; forwarded straight to the shared
-/// display, those reset the display between stages and finalize a per-stage
-/// summary. This wrapper drops the per-stage bookends from the event stream
-/// and emits one outer pair instead — `PlanStarted` naming every leaf of
-/// every plan before the first step, `RunFinished` with the aggregate
-/// success after the last — so the shared display and its final summary
-/// see a single run, not one per name — still one display
-/// and one summary when a sequential group fans out into several stages.
-// Same `!Send` reasoning as `run_name_plans`: the `on_event` sink is
-// backed by non-`Send` `indicatif` state (docs/clippy.md layer 3).
+/// One display lifecycle for the whole named sequence: each stage's own
+/// `PlanStarted` / `RunFinished` are dropped and one outer pair is emitted, so
+/// the display and its summary see a single run.
+// `on_event` holds non-`Send` `indicatif` state (docs/clippy.md layer 3).
 #[allow(clippy::future_not_send)]
 async fn run_named_sequence_lifecycle(
     runner: &ops_runner::command::CommandRunner,
@@ -407,11 +320,8 @@ fn run_commands_raw(
         has_junit,
         verbose,
     });
-    // Raw mode has no EchoGuard to restore, but a
-    // SIGTERM still has to cancel the plan rather than leave its children
-    // behind. Ctrl-C additionally reaches raw children through the tty
-    // (they deliberately stay in the runner's process group); `SIGTERM`
-    // does not, and this is what covers it.
+    // Raw mode has no EchoGuard, but SIGTERM must still cancel the plan: unlike
+    // Ctrl-C it does not reach raw children through the tty.
     let outcome = run_with_runtime(async {
         Ok(run_until_signal(run_name_plans(runner, plans, true, &mut |_| {})).await)
     })?;
@@ -424,15 +334,8 @@ fn run_commands_raw(
     }
 }
 
-/// Messages emitted when `--dry-run` is combined with
-/// otherwise-incompatible flags. The dry-run path materialises a preview
-/// without consulting `--raw` or `--tap`; without this contract, a user
-/// invoking `ops <cmd> --dry-run --raw --tap=path` saw no indication that
-/// those flags had no effect, mirroring the silent-override bug the
-/// execute-path `emit_raw_warnings` was introduced to fix.
-///
-/// Returns the static messages a caller would log so a unit test can
-/// assert the contract without intercepting a tracing subscriber.
+/// Messages for `--dry-run` combined with flags a preview ignores; returned
+/// rather than logged so tests can assert them.
 fn dry_run_overrides_messages(raw: bool, has_tap: bool, verbose: bool) -> Vec<&'static str> {
     let mut msgs = Vec::new();
     if raw {
@@ -447,13 +350,7 @@ fn dry_run_overrides_messages(raw: bool, has_tap: bool, verbose: bool) -> Vec<&'
              so no tap file will be written",
         );
     }
-    // `--verbose` documents itself as "Show full stderr
-    // output on failure (overrides stderr_tail_lines config)". Dry-run never
-    // executes children, so there is no stderr to enhance — silently
-    // ignoring the flag mirrors the same trust-eroding shape that
-    // `emit_raw_warnings` covers for the execute path. Warn so the user
-    // sees that combining the flags is a no-op rather than wondering for
-    // minutes why `-v` had no effect.
+    // Dry-run spawns nothing, so `--verbose` has no stderr to show.
     if verbose {
         msgs.push(
             "--verbose is ignored under --dry-run; the dry-run preview never executes children, \
@@ -469,8 +366,7 @@ fn emit_dry_run_warnings(raw: bool, has_tap: bool, verbose: bool) {
     }
 }
 
-/// The flag combinations raw mode can contradict, as one value instead of
-/// four positional bools a call site could swap.
+/// The flag combinations raw mode can contradict.
 #[derive(Debug, Clone, Copy, Default)]
 struct RawFlagConflicts {
     any_parallel: bool,
@@ -479,41 +375,25 @@ struct RawFlagConflicts {
     verbose: bool,
 }
 
-/// Warnings emitted when raw mode (`--raw`, or a command's `raw = true`) is
-/// combined with otherwise-incompatible flags. Extracted from
-/// `run_commands_raw` so the warning logic itself can be unit-tested without
-/// spinning up a full runner.
-///
-/// `--junit` needs this runtime guard as well as clap's `conflicts_with`:
-/// the CLI-level conflict only catches the `--raw` flag, while a command's
-/// own `raw = true` reaches this path with `--junit` untouched by clap.
+/// Warnings for raw mode (`--raw`, or a command's `raw = true`) combined with
+/// incompatible flags. `--junit` needs this as well as clap's `conflicts_with`,
+/// which cannot see a config `raw = true`.
 fn emit_raw_warnings(c: RawFlagConflicts) {
-    // Raw mode forces sequential execution; `parallel = true` composites
-    // are ignored.
     if c.any_parallel {
         tracing::warn!("--raw forces sequential execution; composite `parallel = true` is ignored");
     }
-    // There is no stream to tap in raw mode (child stdio is
-    // inherited directly). Warn so users combining the flags see the
-    // contradiction rather than getting a silent no-op or an empty file
-    // somewhere.
+    // Child stdio is inherited, so there is no stream to tap.
     if c.has_tap {
         tracing::warn!(
             "--tap is ignored under --raw because raw mode inherits child stdio; no tap file will be written"
         );
     }
-    // Same shape as `--tap`: no report can be written from inherited
-    // stdio.
     if c.has_junit {
         tracing::warn!(
             "--junit is ignored under --raw because raw mode inherits child stdio; no JUnit report will be written"
         );
     }
-    // `--verbose` controls the stderr-tail rendering on
-    // failure (see `args.rs::Cli::verbose` documentation). Raw mode
-    // inherits child stdio directly and never buffers stderr, so the flag
-    // has nothing to act on. Warn for parity with the `--tap`/`--parallel`
-    // branches above so the user is not left guessing why `-v` was a no-op.
+    // Raw mode never buffers stderr, so `-v` has nothing to act on.
     if c.verbose {
         tracing::warn!(
             "--verbose is ignored under --raw because raw mode inherits child stdio directly; \
@@ -522,8 +402,7 @@ fn emit_raw_warnings(c: RawFlagConflicts) {
     }
 }
 
-/// Outcome of a plan raced against the shutdown
-/// signals.
+/// Outcome of a plan raced against the shutdown signals.
 enum PlanOutcome<T> {
     Completed(T),
     /// The run was cut short by `signo`; the plan future has been dropped.
@@ -532,35 +411,9 @@ enum PlanOutcome<T> {
 
 /// Run `plan` until it finishes or the process is asked to stop.
 ///
-/// # Why this exists
-///
-/// Both of the runner's cleanup mechanisms are `Drop`-based — `EchoGuard`
-/// restores the terminal's `ECHO` bit in its destructor, and a running child
-/// is torn down when its spawn future is dropped (the drop signals
-/// the child's whole process group from there). `Drop` does not run when the
-/// process is terminated by a signal, so before this existed a `SIGTERM` (a
-/// cancelled CI job, a `kill`, a container stop) killed `ops` outright:
-/// every in-flight child survived the runner that spawned it, and a Ctrl-C'd
-/// interactive run could leave the user in a shell with `ECHO` cleared.
-///
-/// Racing the plan against the signals converts both into ordinary
-/// cancellation: the losing `select!` branch **drops the plan future**,
-/// which cancels the `JoinSet` and runs the runner's own kill path, and the
-/// caller then drops the `EchoGuard` and returns a `128 + signo` exit code
-/// the way a shell expects.
-///
-/// `SignalKind::interrupt()` is the same signal `tokio::signal::ctrl_c()`
-/// listens for on unix; it is used directly so the signal number is
-/// available for the exit code.
-///
-/// ## Manual verification (signal cancels the plan)
-///
-/// ```text
-/// $ ops build &            # a plan with a long step
-/// $ kill -TERM %1          # or Ctrl-C in the foreground
-/// $ pgrep -P 1 -f rustc    # no orphaned descendants remain
-/// $ echo $?                # 143 for SIGTERM, 130 for SIGINT
-/// ```
+/// The runner's cleanup (`EchoGuard`, child process-group kill) is `Drop`-based
+/// and a signal death skips `Drop`; racing the plan against SIGINT/SIGTERM drops
+/// the plan future instead, and the caller exits `128 + signo`.
 async fn run_until_signal<F, T>(plan: F) -> PlanOutcome<T>
 where
     F: std::future::Future<Output = T>,
@@ -568,9 +421,7 @@ where
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        // A failure to register (no runtime signal driver, a sandbox that
-        // blocks it) must not take the run down with it: fall back to
-        // simply awaiting the plan.
+        // If registration fails, fall back to simply awaiting the plan.
         let handlers = signal(SignalKind::terminate()).and_then(|term| {
             let int = signal(SignalKind::interrupt())?;
             Ok((term, int))
@@ -586,10 +437,8 @@ where
                 return PlanOutcome::Completed(plan.await);
             }
         };
-        // The restore runs inside the signal arms, not
-        // after the `select!`, because `select!` drops the losing futures
-        // only once the whole expression finishes — and dropping the plan
-        // future *is* the teardown we need to stay escapable.
+        // Restore inside the arms: `select!` drops the losing plan future only once
+        // the whole expression finishes.
         tokio::select! {
             value = plan => PlanOutcome::Completed(value),
             _ = term.recv() => {
@@ -610,65 +459,28 @@ where
 
 /// Restore the kernel's default disposition for `SIGINT` / `SIGTERM`.
 ///
-/// Installing a tokio signal handler replaces the default disposition for
-/// the rest of the process's life. Without this, every signal delivered
-/// *after* [`run_until_signal`] has taken its shutdown arm is consumed by a
-/// stream nobody reads any more — so a second Ctrl-C does nothing while the
-/// teardown is slow or wedged (a child ignoring `SIGTERM` through its
-/// `GROUP_TERM_GRACE` window, a capture drain still running, the runtime
-/// parked on a blocking-pool task). This restore is that escape hatch: the
-/// first signal requests a graceful cancel, the second one exits hard.
-///
-/// The second signal then terminates the process the way it would have
-/// before any handler existed, which shells report as `128 + signo` — 130
-/// for `SIGINT`, 143 for `SIGTERM` — matching the graceful path's exit code.
-///
-/// **Trade-off.** Dying from the second signal bypasses
-/// unwinding, so [`EchoGuard`]'s `Drop` does not run and an interactive
-/// terminal keeps `ECHO` cleared; `reset` is the remedy. That exposure is
-/// recorded in the `Drop`-paths table on `EchoGuard` itself. Restoring the
-/// terminal from a
-/// signal-death path is not possible without an async-signal-safe handler,
-/// which is a strictly larger change than the escape hatch is worth.
-///
-/// ## Manual verification (second signal exits hard)
-///
-/// ```text
-/// $ ops <a plan with a step that ignores SIGTERM>
-/// ^C                       # first: graceful cancel begins
-/// ^C                       # second: exits immediately
-/// $ echo $?                # 130
-/// ```
+/// So a second signal exits hard while teardown is slow instead of feeding a
+/// stream nobody reads. That death skips `EchoGuard`'s `Drop`, so the terminal
+/// may keep `ECHO` cleared.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "libc::signal FFI; see the SAFETY comment")]
 fn restore_default_shutdown_dispositions() {
-    // SAFETY: `signal(2)` with `SIG_DFL` only rewrites this process's
-    // disposition for the two named signals. It dereferences nothing, and
-    // `SIG_DFL` is the documented sentinel for "kernel default"; the
-    // returned previous handler is deliberately discarded because this path
-    // never reinstalls one.
+    // SAFETY: `signal(2)` with `SIG_DFL` only resets this process's disposition
+    // for two signals and dereferences nothing; the old handler is never reinstalled.
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
 }
 
-/// POSIX signal numbers, spelled out as literals: they are the values the
-/// exit code is derived from, and writing them here keeps the mapping
-/// readable next to [`crate::shell_exit_code_for_signal`].
-///
-/// Both are read only from the `#[cfg(unix)]` arm of [`run_until_signal`],
-/// so they are compiled for Unix only — otherwise a non-Unix build carries
-/// two constants nothing can reference and warns as dead code.
+/// POSIX signal numbers the `128 + signo` exit code is derived from.
 #[cfg(unix)]
 const SIGINT_SIGNO: i32 = 2;
 #[cfg(unix)]
 const SIGTERM_SIGNO: i32 = 15;
 
 /// Turn an interrupted run into the error `main` renders, carrying the
-/// `128 + signo` exit code (130 for SIGINT, 143 for SIGTERM) through the
-/// existing [`ExitCodeOverride`] channel rather than collapsing to a
-/// generic failure.
+/// `128 + signo` exit code via [`ExitCodeOverride`].
 fn interrupted_error(signo: i32) -> anyhow::Error {
     anyhow::anyhow!("run interrupted by signal {signo}; in-flight commands were cancelled")
         .context(ExitCodeOverride(shell_exit_code_for_signal(signo)))
@@ -681,12 +493,7 @@ fn run_commands_with_display(
     junit: Option<PathBuf>,
     verbose: bool,
 ) -> anyhow::Result<Vec<StepResult>> {
-    // One display covering every named command's steps:
-    // the map is built over all leaves across all plans and
-    // `run_named_sequence_lifecycle` emits one outer `PlanStarted` /
-    // `RunFinished` pair around the sequence, so the progress display and
-    // the final summary see a single run, not one per name — including when
-    // a sequential group fans out into several stages.
+    // One display for every name's steps: the map covers all leaves of all plans.
     let all_leaf_ids: Vec<ops_core::config::CommandId> =
         plans.iter().flat_map(|p| p.plan.leaf_ids()).collect();
     // A matrix cell's row id is its label (`name [key=value]`), which
@@ -704,19 +511,13 @@ fn run_commands_with_display(
     )?;
 
     let echo_guard = EchoGuard::disable_echo();
-    // Parallel orchestration only pays off with >=2 leaves;
-    // a 1-leaf parallel stage shortcuts to `run_plan` in
-    // `run_plan_parallel` (parallel.rs), so picking MultiThread here would
-    // pay worker-thread spin-up for nothing. `needs_worker_threads` encodes
-    // that same threshold over the whole plan tree.
+    // Worker threads only pay off for a parallel stage with >= 2 leaves.
     let kind = if plans.iter().any(|p| p.plan.needs_worker_threads()) {
         RuntimeKind::MultiThread
     } else {
         RuntimeKind::Sequential
     };
-    // The plan runs *inside* the signal race, so a
-    // SIGTERM/SIGINT drops it and the runner's own cancellation path
-    // (process-group teardown) runs.
+    // Inside the signal race, so a signal drops the plan and its process-group teardown runs.
     let outcome = run_with_runtime_kind(kind, async {
         Ok(run_until_signal(run_named_sequence_lifecycle(runner, plans, &mut |event| {
             display.handle_event(event);
@@ -755,10 +556,7 @@ fn setup_extensions(runner: &mut ops_runner::command::CommandRunner) -> anyhow::
     Ok(())
 }
 
-/// Thin wrapper that delegates to `run_commands` with a one-element slice
-/// so dry-run/raw/display branching lives in exactly one place. Was
-/// previously a parallel implementation of the same shape that drifted
-/// from the multi-command path.
+/// Delegates to `run_commands` with a one-element slice.
 #[cfg(test)]
 fn run_command(
     config: std::sync::Arc<ops_core::config::Config>,
@@ -768,9 +566,7 @@ fn run_command(
     run_commands(config, &[name], opts)
 }
 
-/// Test-only helper retained so the raw-mode parallel-warning tests can
-/// exercise the single-leaf path in isolation. Production code goes
-/// through `run_commands_raw` via the `run_commands` shared core.
+/// Lets the raw-mode parallel-warning tests exercise the single-leaf path.
 #[cfg(test)]
 fn run_command_raw(
     runner: &ops_runner::command::CommandRunner,
@@ -778,10 +574,6 @@ fn run_command_raw(
     has_tap: bool,
     verbose: bool,
 ) -> anyhow::Result<bool> {
-    // Route both raw-mode warnings through `emit_raw_warnings` so the
-    // message strings live in exactly one place. Earlier the tap warning
-    // was inlined here while parallel-detection went through a separate
-    // helper, leaving the two raw paths free to drift.
     emit_raw_warnings(RawFlagConflicts {
         any_parallel: composite_tree_has_parallel(runner, name),
         has_tap,
@@ -801,15 +593,8 @@ pub fn composite_tree_has_parallel(
     composite_tree_flags(runner, name).0
 }
 
-/// Walk the composite tree rooted at `name` and report whether any node has
-/// `parallel = true` or `fail_fast = false`.
-///
-/// The plan builder (`plan::plans_for_names`) previously inspected only the
-/// top-level composite for these
-/// flags, dropping nested parallelism / fail-fast aggregation silently. The
-/// raw single-command path already walked the tree for its `parallel`
-/// warning; callers that need the same semantics for `fail_fast` use the
-/// second tuple element.
+/// Whether any node in the composite tree rooted at `name` has
+/// `parallel = true` (first) or `fail_fast = false` (second).
 #[cfg(test)]
 pub fn composite_tree_flags(
     runner: &ops_runner::command::CommandRunner,

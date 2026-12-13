@@ -1,7 +1,5 @@
 //! The `.gitignore` baseline `ops init --rust` writes. It is taste, not
-//! policy, so nothing checks it: the scaffold only appends the template's
-//! entries the file lacks (`cargo new` already writes one with `/target`)
-//! and never removes or reorders a line.
+//! policy: nothing checks it, and the scaffold only appends missing entries.
 
 use std::path::Path;
 
@@ -11,13 +9,11 @@ use crate::{append_block, Outcome, Written};
 
 const GITIGNORE: &str = ".gitignore";
 
-/// The entries a Rust repo ignores: build output at any depth, local
-/// environment files, editor and OS debris, coverage data and reports.
+/// The entries a Rust repo ignores.
 pub const GITIGNORE_TEMPLATE: &str = include_str!("../templates/gitignore");
 
-/// `text` with the template's missing entries appended under one comment,
-/// or `None` when every entry is already there. Entries compare as trimmed
-/// lines, so `/target` and `target/` are different entries.
+/// `text` with the template's missing entries appended, or `None` if none
+/// are; entries compare as trimmed lines.
 fn merge(text: &str) -> Option<String> {
     let have: Vec<&str> = text.lines().map(str::trim).collect();
     let missing: Vec<&str> = GITIGNORE_TEMPLATE
@@ -43,9 +39,7 @@ fn merge(text: &str) -> Option<String> {
 
 /// Write `.gitignore` from the template, or append the entries it lacks.
 ///
-/// # Errors
-///
-/// If `.gitignore` exists but cannot be read, or the write fails.
+/// If `.gitignore` cannot be read or written.
 pub fn scaffold(root: &Path) -> anyhow::Result<Written> {
     let path = root.join(GITIGNORE);
     let (text, existed) = match std::fs::read_to_string(&path) {

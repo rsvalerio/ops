@@ -1,28 +1,15 @@
 //! Renders the component specimens of the theme design systems in
 //! `docs/design-system/<theme>/` through the real [`ConfigurableTheme`].
 //!
-//! Every specimen line is produced by the renderer itself (`render`,
-//! `render_plan_header`, `render_error_detail`, `render_report`, the boxed
-//! borders and `wrap_step_line`); running rows are drawn by indicatif from the
-//! theme's own `running_template`, the way the runner draws them. The only
-//! thing this example adds is colour: the renderer emits SGR codes only when
-//! stderr is a terminal, so the specimens are rendered plain and each part is
-//! tagged with the CSS classes of the SGR codes its colour spec compiles to
-//! (`precompute_sgr_prefix`, the renderer's own parser).
-//!
-//! Themes come from the embedded `.default.ops.toml`, so a theme change
-//! shows up in the specimens on the next run:
+//! The renderer emits SGR only on a terminal, so specimens are rendered plain
+//! and each part is tagged with the CSS classes of its colour spec's SGR codes.
 //!
 //! ```text
 //! cargo run -p ops-theme --example design_specimens [-- <out-dir>]
 //! ```
 //!
-//! `<out-dir>` defaults to `docs/design-system`. For each theme it writes
-//! `<theme>/project/components/<Component>/preview.html` and copies the
-//! shared `bundle.css` to `<theme>/project/components/bundle.css`. It fails,
-//! writing nothing for that theme, if a line exceeds the column budget, if a
-//! running row's layout disagrees with its template, or if the theme uses a
-//! colour its `tokens.json` does not define.
+//! Fails, writing nothing for a theme, if a line exceeds the column budget, a
+//! running row disagrees with its template, or a colour is missing from `tokens.json`.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -77,14 +64,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// `docs/design-system` in this checkout.
 fn default_out_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design-system")
 }
 
-/// Every file the generator writes under `out_dir`, with its contents:
-/// each theme's previews and its copy of the shared `bundle.css`. Writes
-/// nothing; fails on the first theme that does not pass its checks.
+/// Every file the generator writes under `out_dir`, with its contents. Writes nothing itself.
 fn render_all(out_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     let bundle_css = fs::read_to_string(out_dir.join("bundle.css"))
         .map_err(|e| format!("reading {}: {e}", out_dir.join("bundle.css").display()))?;
@@ -105,10 +89,7 @@ fn render_all(out_dir: &Path) -> Result<Vec<(PathBuf, String)>> {
     Ok(files)
 }
 
-// ---------------------------------------------------------------- lines
-
-/// One terminal cell of a specimen line: its glyph and the CSS classes of the
-/// SGR codes in effect, plus whether it is the animated spinner cell.
+/// One terminal cell: its glyph, the CSS classes in effect, and whether it is the spinner.
 #[derive(Clone, Debug, Default)]
 struct Cell {
     ch: char,
@@ -137,7 +118,6 @@ impl Line {
         self.0.iter().map(|c| c.ch).collect()
     }
 
-    /// Char index of `needle` at or after `from`.
     fn find(&self, needle: &str, from: usize) -> Option<usize> {
         let needle: Vec<char> = needle.chars().collect();
         if needle.is_empty() {
@@ -151,8 +131,7 @@ impl Line {
             .map(|(i, _)| i)
     }
 
-    /// Set the classes of `len` cells starting at `start` (a later paint wins,
-    /// as a later SGR sequence does).
+    /// A later paint wins, as a later SGR sequence does.
     fn paint(&mut self, start: usize, len: usize, classes: &str) {
         for cell in self.0.iter_mut().skip(start).take(len) {
             cell.classes = classes.to_string();
@@ -189,10 +168,8 @@ impl Line {
     }
 }
 
-/// A glyph as HTML. Every non-ASCII glyph is pinned to its terminal width
-/// (`ops-c` one cell, `ops-c2` two): browsers draw box-drawing, braille and
-/// emoji from fallback faces whose advances would otherwise drift a line off
-/// the column grid.
+/// Non-ASCII glyphs are pinned to their terminal width: browsers draw them from
+/// fallback faces whose advances would drift the line off the column grid.
 fn cell_html(ch: char) -> String {
     if ch.is_ascii() {
         return escape(&ch.to_string());
@@ -205,8 +182,7 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// CSS classes for a colour spec: one `sgr-<code>` per SGR code the theme's
-/// own parser produces (`"bold green"` → `"sgr-1 sgr-32"`).
+/// One `sgr-<code>` class per SGR code the theme's own parser produces.
 fn classes(spec: &str) -> String {
     precompute_sgr_prefix(spec).map_or_default(|prefix| {
         prefix
@@ -223,16 +199,12 @@ fn chars(s: &str) -> usize {
     s.chars().count()
 }
 
-// ------------------------------------------------------------ specimens
-
-/// Renders the specimens of one theme.
 struct Specimens {
     name: String,
     config: ThemeConfig,
     theme: ConfigurableTheme,
 }
 
-/// One component's preview document.
 struct Card {
     component: &'static str,
     group: &'static str,
@@ -287,15 +259,9 @@ impl Specimens {
         Ok(cards)
     }
 
-    // ----- line builders
-
-    /// Where the label and the separator run of a `render_slot` line sit, as
-    /// `(label_start, sep_start, sep_end, trailing_start)` char indices.
-    ///
-    /// `render_slot` composes `{pad}{indent}{icon}{pad} {label}{sep}` then
-    /// ` {trailing}` when there is one; the separator run is ` ` + glyphs,
-    /// plus a closing ` ` only when the trailing slot is empty. Running rows
-    /// carry neither the left pad nor the indent.
+    /// `(label_start, sep_start, sep_end, trailing_start)` char indices of a `render_slot` line.
+    /// The separator run is ` ` + glyphs, plus a closing ` ` only when the trailing
+    /// slot is empty; running rows carry neither the left pad nor the indent.
     fn slot_layout(
         &self,
         line: &Line,
@@ -327,13 +293,10 @@ impl Specimens {
         while sep_start > label_start && text.get(sep_start.saturating_sub(1)) == Some(&sep_char) {
             sep_start = sep_start.saturating_sub(1);
         }
-        // The run's leading space.
         let sep_start = sep_start.saturating_sub(1).max(label_start);
         (label_start, sep_start, sep_end, trailing_start)
     }
 
-    /// Colour a completed or pending row's parts the way `render_slot` does:
-    /// label, separator run (with its spaces), trailing slot.
     fn paint_slot(&self, line: &mut Line, icon: &str, trailing: &str, trailing_classes: &str) {
         let (label_start, sep_start, sep_end, trailing_start) =
             self.slot_layout(line, icon, trailing, RowState::Finished);
@@ -352,7 +315,6 @@ impl Specimens {
         }
     }
 
-    /// A completed or pending step row, framed when the layout is boxed.
     fn step(&self, status: StepStatus, label: &str, elapsed: Option<f64>) -> Line {
         let budget = COLUMNS.saturating_sub(self.theme.step_column_reserve());
         let step = StepLine::new(status, label, elapsed);
@@ -379,8 +341,7 @@ impl Specimens {
         }
     }
 
-    /// A running row, drawn by indicatif from the theme's `running_template`
-    /// exactly as the runner builds its running style.
+    /// Drawn by indicatif from `running_template`, as the runner builds its style.
     fn running(&self, label: &str, elapsed: Duration) -> Result<Line> {
         let template = self.theme.running_template();
         let padded = format!("{}{template}", self.theme.left_pad_str());
@@ -402,7 +363,6 @@ impl Specimens {
         let drawn = term.last_line().ok_or("indicatif drew no running row")?;
         let mut line = Line::plain(&drawn);
 
-        // Walk the template to place each placeholder, then colour it.
         let mut pos = chars(self.theme.left_pad_str());
         let msg = strip_ansi(&msg);
         for token in parse_template(template) {
@@ -419,8 +379,7 @@ impl Specimens {
                     };
                     line.paint(pos, len, &classes(&style));
                     if name == "spinner" {
-                        // Start on the first frame whatever tick indicatif
-                        // drew, so the output is the same on every run.
+                        // Pin the first frame so every run renders the same output.
                         let first = self.config.tick_chars.chars().next();
                         if let Some(cell) = line.0.get_mut(pos) {
                             cell.spin = true;
@@ -446,11 +405,8 @@ impl Specimens {
         Ok(line)
     }
 
-    /// Colour the theme's message inside a running row. The template's msg
-    /// style opens first; the label and separator then emit their own SGR
-    /// sequence, each ending in a reset, so a coloured part wins and
-    /// whatever follows it falls back to the default until the next part
-    /// sets a colour again.
+    /// The msg style opens first; each coloured part ends in a reset, so what
+    /// follows it falls back to the default until the next part sets a colour.
     fn paint_running_msg(&self, line: &mut Line, at: usize, msg: &str, msg_classes: &str) {
         let msg_line = Line::plain(msg);
         let (label_start, sep_start, sep_end, _) =
@@ -487,9 +443,8 @@ impl Specimens {
             return vec![line];
         }
         let rendered = self.theme.render_plan_header(&ids, COLUMNS);
-        // Every line between the leading blank and the closing line carries
-        // the header colour: the first from the left pad, a continuation from
-        // its first id (past the left pad, the `Tree` rail and the indent).
+        // Every line but the leading blank and the closing one carries the header
+        // colour: the first from the left pad, a continuation from its first id.
         let last = rendered.len().saturating_sub(1);
         rendered
             .iter()
@@ -570,8 +525,6 @@ impl Specimens {
             })
             .collect()
     }
-
-    // ----- cards
 
     fn box_frame(&self) -> Card {
         let ids: Vec<String> = COMMAND_IDS.iter().take(2).map(ToString::to_string).collect();
@@ -904,18 +857,15 @@ impl Card {
     }
 }
 
-/// The run states the boxed borders are shown in.
 #[derive(Clone, Copy)]
 enum Outcome {
     /// The plan just started: nothing has finished.
     Started,
-    /// Every step succeeded.
     Passed,
     /// The last of the steps failed.
     Failed,
 }
 
-/// The live snapshot the boxed borders render, for `ids` in `outcome`.
 const fn snapshot(ids: &[String], outcome: Outcome) -> BoxSnapshot<'_> {
     let total = ids.len();
     let (completed, failed, outcome, elapsed_secs) = match outcome {
@@ -935,15 +885,12 @@ const fn snapshot(ids: &[String], outcome: Outcome) -> BoxSnapshot<'_> {
     }
 }
 
-// ------------------------------------------------------------- template
-
 enum Token {
     Literal(String),
     Placeholder { name: String, width: usize, style: String },
 }
 
-/// Split an indicatif template into literal text and `{name[:spec]}`
-/// placeholders, reading the alignment width and the `.`-separated style.
+/// Split an indicatif template into literal text and `{name[:spec]}` placeholders.
 fn parse_template(template: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut rest = template;
@@ -1019,11 +966,8 @@ impl TermLike for RecordingTerm {
     }
 }
 
-// --------------------------------------------------------------- tokens
-
-/// Every colour a theme's specimens use must exist in its `tokens.json`, and
-/// `bundle.css` must have a rule that reads that token, or the published page
-/// would fall back to the default foreground silently.
+/// Every colour must exist in `tokens.json` and be read by a `bundle.css` rule,
+/// or the published page silently falls back to the default foreground.
 fn check_tokens(name: &str, cards: &[Card], tokens: &str, bundle_css: &str) -> Result<()> {
     let mut used: Vec<String> = cards
         .iter()
@@ -1113,9 +1057,7 @@ mod tests {
         }
     }
 
-    /// The committed previews are what the generator renders from the
-    /// current themes, so a theme or renderer change cannot land without
-    /// its specimens.
+    /// A theme or renderer change cannot land without regenerated specimens.
     #[test]
     fn committed_previews_are_up_to_date() {
         let files = render_all(&default_out_dir()).unwrap();
@@ -1127,8 +1069,7 @@ mod tests {
         }
     }
 
-    /// A running row fills the budget exactly in every built-in theme, from
-    /// a fresh step to an hour-long one.
+    /// From a fresh step to an hour-long one.
     #[test]
     fn running_rows_fill_the_column_budget() {
         let config: Config = toml::from_str(default_ops_toml()).unwrap();
@@ -1221,7 +1162,6 @@ mod tests {
         assert!(check_tokens("t", &[card], tokens, css).is_ok());
     }
 
-    /// `bundle.css` draws every colour `token_for` can ask for, plain and dim.
     #[test]
     fn bundle_css_has_a_rule_for_every_colour_and_dim_pair() {
         let css = fs::read_to_string(default_out_dir().join("bundle.css")).unwrap();

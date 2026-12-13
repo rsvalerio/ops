@@ -1,76 +1,29 @@
 //! Process-group ownership for captured and raw spawns.
 //!
-//! `kill_on_drop(true)` — the runner's original and only cancellation
-//! mechanism — sends `SIGKILL` to the **direct child pid**. Every step this
-//! tool runs is a program that itself forks (`cargo build` → `rustc` × N,
-//! `npm run` → node → subprocesses, `sh -c "…"` → whatever it launched), so
-//! killing the direct child leaves the expensive part of the tree running,
-//! unowned and unreaped, after a timeout or a `fail_fast` cancellation.
+//! `kill_on_drop(true)` signals only the direct child, but steps fork
+//! (`cargo` → `rustc`, `sh -c` → …), so cancellation must reach the tree.
+//! Each captured spawn leads its own group ([`configure_process_group`]) and
+//! [`ChildGroup`] tears the group down: `SIGTERM` first so tools can release
+//! locks (`.cargo-lock`), then `SIGKILL` after a bounded grace.
 //!
-//! The fix is to own the tree. Every captured spawn is made its own process
-//! **group leader** ([`configure_process_group`]), and cancellation signals
-//! the whole group through [`ChildGroup`] rather than the leader alone:
-//! `SIGTERM` first — so `cargo` can release its `.cargo-lock` and `docker`
-//! its layers, which a bare `SIGKILL` never allows — then `SIGKILL` after a
-//! bounded grace period.
+//! Raw steps ([`super::exec::exec_command_raw`]) get the same ownership via
+//! [`spawn_raw_group_and_wait`], plus a terminal foreground hand-off; see
+//! [`raw_foreground`].
 //!
-//! # Raw steps: the foreground hand-off
-//!
-//! Raw steps ([`super::exec::exec_command_raw`]) get the same group
-//! ownership through [`spawn_raw_group_and_wait`], plus the terminal
-//! choreography a group of their own requires: a raw child must hold the
-//! terminal's *foreground* process group for Ctrl-C / Ctrl-Z to reach it, so
-//! the runner hands the foreground to the child for the duration of the step
-//! (`tcsetpgrp`, with `SIGTTOU` neutralised), relays a Ctrl-C or a closed
-//! terminal that killed the child back onto itself so the run still ends
-//! the way it would have, implements just enough
-//! job control to stop with a stopped child and continue it after the
-//! shell's `fg` or `bg`, and takes the terminal back on every exit path —
-//! a timeout's teardown included, synchronously. When the runner itself is
-//! not the foreground group (`ops … &`), the child keeps the legacy shared
-//! group and a timeout kills only it; with no controlling terminal at all,
-//! the child gets its own group and nothing else — see [`raw_foreground`]'s
-//! docs for the split.
-//!
-//! # Non-unix
-//!
-//! Process groups are a unix concept. On other targets every function here
-//! is a no-op and `kill_on_drop(true)` (set in
-//! [`super::build::build_command_with`]) remains the cancellation mechanism,
-//! with its documented limitation of reaching only the direct child.
-//!
-//! # Miri coverage
-//!
-//! The `killpg` calls in this module cannot run under Miri: they are
-//! direct foreign calls into libc, for which Miri provides no shims, and
-//! the signals they deliver only mean something against a real process
-//! table. The substitute evidence is the per-block
-//! `// SAFETY:` prose (the pid-reservation argument for the pre-grace
-//! signal; the probe-then-kill narrowing for the post-grace escalation)
-//! plus the cancellation tests that run this code against real child
-//! processes under the ordinary Test job. The runner crate's
-//! Miri-runnable unsafe (the `EchoGuard` non-TTY construction path) is
-//! covered by the `miri` job in `.github/workflows/ci.yml`; see
-//! `terminal.rs`'s module docs for the termios exemption. The pty-driven
-//! foreground tests in `tests/raw_mode.rs` likewise require a real terminal
-//! and run only under the ordinary Test job.
+//! On non-unix targets every function here is a no-op and `kill_on_drop(true)`
+//! (set in [`super::build::build_command_with`]) remains the mechanism.
 
 use std::time::Duration;
 
-/// Grace period between the `SIGTERM` and the `SIGKILL` sent to a cancelled
-/// step's process group. Long enough for a compiler or container build to
-/// unwind its own temporary state, short enough that a cancelled run does
-/// not feel wedged.
+/// Grace between `SIGTERM` and `SIGKILL` for a cancelled step's group: long
+/// enough for a build to unwind its temp state, short enough not to feel wedged.
 pub const GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 
-/// Configure `cmd` so the spawned child becomes its own process-group
-/// leader, making its whole descendant tree addressable via `killpg`.
-///
-/// Must be called before `spawn`.
+/// Make the spawned child its own process-group leader so `killpg` reaches
+/// its whole tree. Must be called before `spawn`.
 #[cfg(unix)]
 pub fn configure_process_group(cmd: &mut tokio::process::Command) {
-    // `0` means "use the child's own pid as the group id", i.e. the child
-    // is the group leader and every process it forks inherits the group.
+    // `0`: the child's own pid becomes the group id.
     cmd.process_group(0);
 }
 
@@ -80,16 +33,10 @@ pub fn configure_process_group(_cmd: &mut tokio::process::Command) {}
 
 /// An armed handle on a spawned child's process group.
 ///
-/// While armed, dropping the handle tears the group down (`SIGTERM`, then
-/// `SIGKILL` after [`GROUP_TERM_GRACE`]). That is what makes the two
-/// drop-driven cancellation paths — `tokio::time::timeout` dropping the
-/// spawn future, and `JoinSet::abort_all` dropping the whole task — reach
-/// the tree instead of only its root.
-///
-/// Call [`ChildGroup::disarm`] once the child has exited *and* its output
-/// has been collected: at that point the step completed normally and any
-/// surviving descendant was deliberately backgrounded by the step itself,
-/// which is not the runner's to kill.
+/// Dropping it armed tears the group down (`SIGTERM`, then `SIGKILL` after
+/// [`GROUP_TERM_GRACE`]), so timeout and `abort_all` drops reach the tree.
+/// [`ChildGroup::disarm`] once the child exited and output was drained: any
+/// survivor was deliberately backgrounded and is not the runner's to kill.
 pub struct ChildGroup {
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
@@ -97,11 +44,8 @@ pub struct ChildGroup {
 }
 
 impl ChildGroup {
-    /// Take ownership of `child`'s process group.
-    ///
-    /// The child was spawned with `process_group(0)`, so its group id equals
-    /// its pid. A `None` pid means the child has already been reaped by an
-    /// earlier `wait`, in which case there is no group left to own.
+    /// Take ownership of `child`'s process group (its pgid equals its pid). A
+    /// `None` pid means the child was already reaped.
     #[cfg(unix)]
     pub fn new(child: &tokio::process::Child) -> Self {
         let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
@@ -114,50 +58,36 @@ impl ChildGroup {
         Self { armed: false }
     }
 
-    /// Take ownership of a process group by its id, armed for the
-    /// `Drop` teardown.
-    ///
-    /// The raw path waits for its child on a dedicated thread with
-    /// `waitpid(WUNTRACED)` (tokio's wait cannot report stops), so the group
-    /// id arrives as a bare pid rather than inside a `tokio::process::Child`.
-    /// The pid is a child this process spawned as a group leader, so the
-    /// [`ChildGroup::new`] reservation argument carries over unchanged.
+    /// Take ownership of a process group by its id, armed for teardown. The raw
+    /// path waits with `waitpid(WUNTRACED)`, so it holds a bare pid.
     #[cfg(unix)]
     #[must_use]
     pub const fn from_pgid(pgid: libc::pid_t) -> Self {
         Self { armed: true, pgid: Some(pgid) }
     }
 
-    /// Stop the destructor from signalling the group. Use after a normal,
-    /// fully-drained completion.
+    /// Stop the destructor signalling the group, after a drained completion.
     pub const fn disarm(&mut self) {
         self.armed = false;
     }
 
-    /// Send `signal` to the whole group. Returns `false` when there is no
-    /// group to signal or the group is already gone (`ESRCH`).
+    /// Send `signal` to the whole group; `false` if there is none or it is gone.
     #[cfg(unix)]
     #[expect(unsafe_code, reason = "libc::killpg FFI; see the SAFETY comment")]
     fn signal(&self, signal: libc::c_int) -> bool {
         let Some(pgid) = self.pgid else {
             return false;
         };
-        // SAFETY: `killpg` is a plain libc call with no memory operands.
-        // `pgid` is the pid of a child this process spawned as a group
-        // leader; Linux keeps a pid reserved while it is still in use as a
-        // process-group id, so the id cannot have been recycled by an
-        // unrelated group while any member of ours survives. A group that
-        // has fully exited yields `ESRCH`, which is reported as `false`
-        // rather than treated as an error.
+        // SAFETY: `killpg` has no memory operands. `pgid` is our child's group;
+        // the kernel keeps a pid reserved while it is in use as a pgid, so it
+        // cannot be recycled while any member survives. A gone group yields
+        // `ESRCH`, reported as `false`.
         let ret = unsafe { libc::killpg(pgid, signal) };
         ret == 0
     }
 
-    /// Immediately `SIGKILL` the whole group, without the `SIGTERM` grace.
-    ///
-    /// Used on the post-exit drain deadline: the leader has already exited,
-    /// so anything still holding the inherited pipe write end is an orphan
-    /// that will otherwise block the step forever.
+    /// `SIGKILL` the whole group now, skipping the grace: at the post-exit drain
+    /// deadline, orphans still holding the pipe would block the step forever.
     #[cfg(unix)]
     pub fn kill_now(&self) -> bool {
         self.signal(libc::SIGKILL)
@@ -182,36 +112,19 @@ impl Drop for ChildGroup {
                 return;
             }
             let Some(pgid) = self.pgid else { return };
-            // The escalation cannot be awaited: this runs in `Drop`, on the
-            // cancellation path, where the surrounding task has already been
-            // aborted and no future of ours will be polled again. A detached
-            // OS thread is therefore the only carrier that survives long
-            // enough to deliver the `SIGKILL`, and it is independent of the
-            // tokio runtime, which may itself be shutting down. It lives for
-            // `GROUP_TERM_GRACE` and only on the (rare) cancellation path.
+            // `Drop` cannot await and the runtime may be shutting down, so a
+            // detached OS thread carries the delayed `SIGKILL` (cancellation only).
             std::thread::spawn(move || {
                 std::thread::sleep(GROUP_TERM_GRACE);
-                // SEC: unlike the pre-grace signal in `ChildGroup::signal`,
-                // the pid reservation argument does *not* carry across the
-                // sleep. The reservation only holds while the group still has
-                // a member; if the `SIGTERM` above was obeyed and the leader
-                // was reaped during the grace window, `pgid` is free and the
-                // kernel may already have handed it to an unrelated process
-                // group. Probe with signal 0 first and bail on `ESRCH` so the
-                // escalation can only ever land on a group that is still
-                // live.
-                //
-                // SAFETY: `killpg` is a plain libc call with no memory
-                // operands; signal 0 performs the permission/existence check
-                // without delivering anything.
+                // SAFETY: `killpg` has no memory operands. The pid reservation
+                // does not hold across the sleep (the group may have exited and
+                // `pgid` been recycled), so probe with signal 0 and bail on
+                // `ESRCH` before escalating.
                 if unsafe { libc::killpg(pgid, 0) } != 0 {
                     return;
                 }
-                // SAFETY: same call as above. The probe narrows — but cannot
-                // close — the reuse window: the group could still exit and
-                // its pgid be recycled between the probe and this line. That
-                // residual race is inherent to signalling by pid and is the
-                // same one every `kill`-after-check carries.
+                // SAFETY: as above. The probe narrows but cannot close the
+                // reuse window; that residual race is inherent to signal-by-pid.
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
             });
         }
@@ -223,54 +136,24 @@ pub use raw_foreground::spawn_raw_group_and_wait;
 
 /// The raw-step foreground hand-off.
 ///
-/// A raw step's child is spawned as its own process-group leader so a
-/// timeout can tear the whole tree down through [`ChildGroup`] — the same
-/// ownership the captured path has. Group leadership alone would break the
-/// terminal contract, though: the tty delivers Ctrl-C / Ctrl-Z to its
-/// *foreground* group, which a freshly created group is not. The three
-/// terminal situations therefore get three different treatments, decided
-/// before the spawn in `classify_terminal`:
+/// A raw child leads its own group so a timeout can tear its tree down, but
+/// the tty delivers Ctrl-C / Ctrl-Z only to its *foreground* group, so
+/// `classify_terminal` picks one of three treatments before the spawn:
 ///
-/// - **The runner holds the foreground** (the normal interactive `ops …`
-///   invocation): the child gets the terminal for the duration of the step
-///   and the runner takes it back on every exit path — the "foreground
-///   hand-off". The child claims the terminal itself between fork and exec
-///   and the parent repeats the claim after the spawn, the way job-control
-///   shells do, so the step's program never runs a single instruction
-///   without the terminal. A Ctrl-C, or the hangup of a terminal that
-///   closed, then reaches only the child's group, so after a child that
-///   died of `SIGINT` or `SIGHUP` the wait re-raises that signal on the
-///   runner itself, ending the run the way the shared-group design did for
-///   free. Whenever the child's group stops —
-///   a Ctrl-Z, or a terminal read after the user `bg`'d the run — the
-///   runner stops with it the way a job-control job does, so the user's
-///   shell sees the whole run stopped, and on resume the child is continued,
-///   with the terminal when the resume brought it (`fg`) and without it
-///   when it did not (`bg`).
-/// - **No controlling terminal** (piped stdio, CI): nothing to hand over or
-///   stop, but also nothing that can break — the child keeps its own group
-///   and a timeout tears the tree down. This is the case a raw step runs in
-///   under the test harness.
-/// - **Another group holds the foreground** (`ops … &`): the runner may not
-///   take the terminal from the shell, and a child in its own group would
-///   only earn itself `SIGTTIN`/`SIGTTOU` stops on terminal reads/writes,
-///   so the child stays in the runner's group. `killpg` cannot single that
-///   child out, so a timeout `SIGKILL`s the direct child only — the legacy
-///   `kill_on_drop` behaviour, with its documented limitation.
+/// - **Runner holds the foreground**: the child gets the terminal for the
+///   step (claimed in the child before exec and again by the parent, as
+///   job-control shells do) and it is taken back on every exit path. A child
+///   killed by `SIGINT`/`SIGHUP` has that signal re-raised on the runner; a
+///   stopped child stops the runner too and is continued on `fg`/`bg`.
+/// - **No controlling terminal** (pipes, CI): own group, nothing to hand over.
+/// - **Another group holds the foreground** (`ops … &`): the child stays in
+///   the runner's group (an own group would only earn `SIGTTIN`/`SIGTTOU`
+///   stops), so a timeout `SIGKILL`s the direct child only.
 ///
-/// Terminal ownership lives in one `RawState`, shared under one lock by
-/// the wait thread and the async side's `RawStepGuard`, so a hand-off and
-/// a teardown can never interleave. A timeout's teardown takes the terminal
-/// back synchronously, before the timed-out step even returns, so the next
-/// step always classifies against a terminal the runner holds; and the wait
-/// thread never hands the terminal to, or takes it back from, a step whose
-/// teardown has already run.
-///
-/// Everything else runs on one dedicated blocking thread
-/// ([`spawn_raw_group_and_wait`]): the `WUNTRACED` wait and the job-control
-/// stops share one signal environment, and the async side's only job is to
-/// arm the `RawStepGuard` whose `Drop` is the timeout/cancellation
-/// teardown.
+/// Terminal ownership lives in one `RawState` under one lock shared by the
+/// wait thread and `RawStepGuard`, so a hand-off and a teardown never
+/// interleave; a timeout's teardown reclaims the terminal synchronously, so
+/// the next step classifies against a terminal the runner holds.
 #[cfg(unix)]
 mod raw_foreground {
     use super::{configure_process_group, ChildGroup};
@@ -278,48 +161,34 @@ mod raw_foreground {
     use std::process::ExitStatus;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    /// How the raw child relates to the controlling terminal. Decided before
-    /// the spawn, because it decides whether the child gets its own group.
+    /// How the raw child relates to the controlling terminal; decided pre-spawn.
     #[derive(Clone, Copy)]
     enum TerminalHandoff {
-        /// The runner holds the terminal's foreground: hand it to the child
-        /// for the duration of the step. The payload is an fd (one of
-        /// 0/1/2) referring to the controlling terminal.
+        /// Runner holds the foreground; the fd (0/1/2) is the controlling terminal.
         Foreground(libc::c_int),
-        /// No fd among 0/1/2 is a terminal (pipes, CI): the child leads its
-        /// own group with no terminal to hand over. A timeout still tears
-        /// the whole tree down; nothing can stop or interrupt.
+        /// No fd among 0/1/2 is a terminal (pipes, CI): own group, nothing to hand.
         NoControllingTty,
-        /// A terminal exists but its foreground is another group (`ops … &`):
-        /// the child stays in the runner's group, because an own-group child
-        /// would only collect `SIGTTIN`/`SIGTTOU` stops on terminal I/O.
+        /// Another group holds the foreground (`ops … &`): stay in the runner's
+        /// group, since an own group would only collect `SIGTTIN`/`SIGTTOU` stops.
         Background,
     }
 
-    /// What the wait thread and the async side's guard share, under one
-    /// lock.
+    /// Shared by the wait thread and the async side's guard, under one lock.
     struct RawState {
         /// Set by the guard on timeout / run cancellation.
         cancelled: bool,
-        /// The live child: set right after the spawn, cleared once the wait
-        /// thread has reaped it or by the teardown, which therefore runs at
-        /// most once.
+        /// The live child; taken on reap or teardown, so teardown runs at most once.
         pid: Option<libc::pid_t>,
         /// How the child relates to the terminal; set together with `pid`.
         handoff: TerminalHandoff,
-        /// Whether the child's group holds the terminal on the runner's
-        /// behalf. Set when the runner hands the terminal over; cleared when
-        /// the runner takes it back, and when the runner resumes from a stop
-        /// without it (the user's `bg`). While set, the terminal is the
-        /// runner's to reclaim; while clear it belongs to the user's shell
-        /// and is never touched.
+        /// Whether the child's group holds the terminal on the runner's behalf.
+        /// While clear (e.g. after `bg`) the terminal is the shell's; never touched.
         holding_terminal: bool,
     }
 
     impl RawState {
-        /// The timeout / cancellation teardown: take the terminal back if
-        /// the child holds it for us, then signal the child. Runs at most
-        /// once, because it takes `pid`.
+        /// Timeout / cancellation teardown: reclaim the terminal if held, then
+        /// signal the child. Runs at most once (it takes `pid`).
         fn teardown(&mut self) {
             let Some(pid) = self.pid.take() else { return };
             if self.holding_terminal {
@@ -330,8 +199,7 @@ mod raw_foreground {
             }
             match self.handoff {
                 TerminalHandoff::Background => kill_direct_child(pid),
-                // Constructed armed and dropped immediately: the Drop runs
-                // the SIGTERM + delayed-SIGKILL escalation on the group.
+                // Dropped armed: runs the SIGTERM + delayed-SIGKILL escalation.
                 TerminalHandoff::Foreground(_) | TerminalHandoff::NoControllingTty => {
                     drop(ChildGroup::from_pgid(pid));
                 }
@@ -352,21 +220,15 @@ mod raw_foreground {
         }
 
         fn lock(&self) -> MutexGuard<'_, RawState> {
-            // Every critical section is a handful of non-panicking syscalls,
-            // so the lock cannot poison in practice; the fallback keeps a
-            // panicking sibling thread from failing an unrelated step.
+            // Critical sections are non-panicking syscalls; recovering from poison
+            // keeps a panicking sibling from failing an unrelated step.
             self.0.lock().unwrap_or_else(PoisonError::into_inner)
         }
     }
 
-    /// Armed by the async side for the lifetime of the raw-step future.
-    ///
-    /// Dropping it while armed is the timeout / run-cancellation teardown
-    /// (`RawState::teardown`). The wait thread observes the dying child and
-    /// exits without reporting. [`Self::disarm`] on a normal completion
-    /// matches the captured path's contract: a descendant that outlives a
-    /// *successfully completed* step was deliberately backgrounded by the
-    /// step and is not the runner's to kill.
+    /// Armed by the async side for the raw-step future's lifetime; dropping it
+    /// armed is the timeout / cancellation teardown. [`Self::disarm`] on normal
+    /// completion, as for `ChildGroup`.
     struct RawStepGuard {
         shared: Arc<RawShared>,
         armed: bool,
@@ -385,27 +247,19 @@ mod raw_foreground {
             }
             let mut state = self.shared.lock();
             state.cancelled = true;
-            // No pid yet: the wait thread re-checks `cancelled` under this
-            // lock right after the spawn, and runs the teardown itself.
+            // No pid yet: the wait thread re-checks `cancelled` after the spawn.
             state.teardown();
         }
     }
 
-    /// Decide how this raw step relates to the controlling terminal.
-    ///
-    /// The first of stdin/stdout/stderr that is a terminal identifies the
-    /// controlling terminal; its foreground group decides the arm. No
-    /// waiting is needed for a previous raw step's terminal to come back:
-    /// every exit path of a raw step, the timeout teardown included, has
-    /// returned the terminal before the step's future completes.
+    /// Decide how this raw step relates to the controlling terminal: the first
+    /// of fds 0/1/2 that is a terminal decides, by its foreground group.
     #[expect(unsafe_code, reason = "tcgetpgrp/getpgrp FFI; see the SAFETY comment")]
     fn classify_terminal() -> TerminalHandoff {
-        // SAFETY: getpgrp takes no arguments and only reads the caller's
-        // process-group membership; there is no memory to validate.
+        // SAFETY: getpgrp takes no arguments and only reads kernel state.
         let ours = unsafe { libc::getpgrp() };
         for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-            // SAFETY: tcgetpgrp only inspects the descriptor's terminal; it
-            // dereferences nothing, and a non-terminal fd is reported as -1.
+            // SAFETY: tcgetpgrp dereferences nothing; a non-tty fd yields -1.
             let fg = unsafe { libc::tcgetpgrp(fd) };
             if fg < 0 {
                 continue;
@@ -422,33 +276,17 @@ mod raw_foreground {
     /// A no-op `SIGTTOU` disposition, installed once per process.
     const extern "C" fn sigttou_noop(_signo: libc::c_int) {}
 
-    /// Neutralise `SIGTTOU` for the whole process, once.
-    ///
-    /// Every `tcsetpgrp` here runs with `SIGTTOU` blocked on the calling
-    /// thread ([`set_foreground`]), which is what lets a background caller
-    /// change the foreground without the kernel raising `SIGTTOU` at all.
-    /// The disposition is the backstop for anything that slips past a
-    /// per-thread mask: the signal's default action stops the process —
-    /// including tokio worker threads that have nothing to do with the
-    /// hand-off. A *caught* disposition is also the safe kind to keep:
-    /// `exec` resets caught dispositions to the default in the new image,
-    /// so spawned children never inherit it (an `SIG_IGN` would survive
-    /// `exec` and silently change a child's own terminal behaviour).
+    /// Neutralise `SIGTTOU` for the whole process, once: a backstop for anything
+    /// slipping past [`set_foreground`]'s per-thread mask. A *caught* disposition
+    /// is reset by `exec` (unlike `SIG_IGN`), so children never inherit it.
     fn neutralise_sigttou_once() {
         use std::sync::Once;
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             #[expect(unsafe_code, reason = "libc::signal FFI; see the SAFETY comment")]
-            // SAFETY: `signal(2)` rewrites only this process's SIGTTOU
-            // disposition; the handler body is empty and therefore
-            // async-signal-safe. The returned previous disposition is
-            // deliberately discarded: the kernel default is what any
-            // non-raw code path already runs with, and this install never
-            // unwinds.
-            //
-            // The `as` cast is the sanctioned way to name a handler for
-            // `sighandler_t` (a plain integer alias — no `From` impl exists
-            // for fn pointers).
+            // SAFETY: `signal(2)` only rewrites this process's SIGTTOU
+            // disposition, and the empty handler is async-signal-safe. The `as`
+            // cast is how a handler is named as the integer `sighandler_t`.
             #[expect(
                 clippy::as_conversions,
                 reason = "sighandler_t is an integer alias for the handler address"
@@ -459,8 +297,7 @@ mod raw_foreground {
         });
     }
 
-    /// Block the given signals on this thread, restoring the previous mask
-    /// on drop.
+    /// Block signals on this thread, restoring the previous mask on drop.
     struct SigMaskGuard {
         previous: libc::sigset_t,
     }
@@ -473,17 +310,15 @@ mod raw_foreground {
         fn block(signals: &[libc::c_int]) -> Self {
             unsafe {
                 let mut set: libc::sigset_t = std::mem::zeroed();
-                // SAFETY: `set` is a fully-formed (zeroed) sigset_t owned by
-                // this frame; sigemptyset/sigaddset only write through the
-                // pointer.
+                // SAFETY: `set` is a zeroed sigset_t owned by this frame; these
+                // calls only write through the pointer.
                 libc::sigemptyset(&raw mut set);
                 for &signo in signals {
                     libc::sigaddset(&raw mut set, signo);
                 }
                 let mut previous: libc::sigset_t = std::mem::zeroed();
-                // SAFETY: both pointers are fully-formed sigset_t values
-                // owned by this frame; pthread_sigmask writes `previous`
-                // completely on success.
+                // SAFETY: both are sigset_t values owned by this frame;
+                // pthread_sigmask fully writes `previous` on success.
                 libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut previous);
                 Self { previous }
             }
@@ -493,8 +328,7 @@ mod raw_foreground {
     impl Drop for SigMaskGuard {
         #[expect(unsafe_code, reason = "pthread_sigmask FFI; see the SAFETY comment")]
         fn drop(&mut self) {
-            // SAFETY: `previous` was written by the matching pthread_sigmask
-            // call in `block` and only ever read here.
+            // SAFETY: `previous` was written by `block`'s pthread_sigmask.
             unsafe {
                 libc::pthread_sigmask(
                     libc::SIG_SETMASK,
@@ -505,20 +339,14 @@ mod raw_foreground {
         }
     }
 
-    /// Make `pgid` the foreground group of the terminal `fd` refers to.
-    ///
-    /// `SIGTTOU` is blocked on the calling thread for the call: a caller in
-    /// a background group — the runner after it handed the terminal away,
-    /// or a teardown running on a tokio worker — would otherwise have the
-    /// kernel raise `SIGTTOU` and refuse the change. A blocked `SIGTTOU`
-    /// counts as ignored, so the change goes through and nothing is raised.
-    /// Returns whether the change succeeded.
+    /// Make `pgid` the foreground group of the terminal `fd` refers to;
+    /// returns whether it succeeded. `SIGTTOU` is blocked for the call so a
+    /// caller in a background group is not refused.
     #[expect(unsafe_code, reason = "tcsetpgrp FFI; see the SAFETY comment")]
     fn set_foreground(fd: libc::c_int, pgid: libc::pid_t) -> bool {
         let _ttou_blocked = SigMaskGuard::block(&[libc::SIGTTOU]);
-        // SAFETY: tcsetpgrp only writes the terminal's foreground-group
-        // attribute; fd refers to our controlling terminal and `pgid` is a
-        // group in our session.
+        // SAFETY: tcsetpgrp only writes the terminal's foreground group; `fd`
+        // is our controlling terminal and `pgid` a group in our session.
         unsafe { libc::tcsetpgrp(fd, pgid) == 0 }
     }
 
@@ -535,17 +363,13 @@ mod raw_foreground {
         }
     }
 
-    /// `SIGKILL` the background arm's child. It shares the runner's group,
-    /// so `killpg` cannot single it out; this is the legacy `kill_on_drop`
-    /// behaviour, reaching the direct child only.
+    /// `SIGKILL` the background arm's child, which shares the runner's group
+    /// so `killpg` cannot single it out.
     #[expect(unsafe_code, reason = "libc::kill FFI; see the SAFETY comment")]
     fn kill_direct_child(pid: libc::pid_t) {
-        // SAFETY: kill(2) has no memory operands. `pid` is a child of this
-        // process that the wait thread has not reaped yet: the wait thread
-        // clears the shared pid under the same lock right after reaping, so
-        // the pid cannot have been recycled — short of the few instructions
-        // between the kernel's reap and that clear, the residual every
-        // signal-by-pid carries.
+        // SAFETY: kill(2) has no memory operands. `pid` is our unreaped child:
+        // the wait thread clears the shared pid under the lock right after
+        // reaping, leaving only the residual recycle race of any signal-by-pid.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
@@ -553,29 +377,18 @@ mod raw_foreground {
 
     /// Have the child claim the terminal itself, between fork and exec.
     ///
-    /// The parent's `tcsetpgrp` lands only after the spawn returns, by
-    /// which time the step's program is already running in a group that
-    /// does not hold the terminal: a program that reads the terminal at
-    /// once would stop on `SIGTTIN`, which the wait could not tell from a
-    /// Ctrl-Z. Claiming in the child closes that window; the parent repeats
-    /// the claim after the spawn — the way job-control shells hand the
-    /// terminal to a new job — so the hand-off holds whichever side gets
-    /// there first, and a failed child-side claim (say, a platform that
-    /// sets up the process group after the pre-exec hook) is still covered.
+    /// Otherwise a program reading the terminal at once would stop on
+    /// `SIGTTIN` before the parent's claim lands. The parent still repeats the
+    /// claim, as job-control shells do, in case the child-side one fails.
     #[expect(
         unsafe_code,
         reason = "pre_exec hook with sigprocmask/tcsetpgrp FFI; see the SAFETY comment"
     )]
     fn claim_terminal_in_child(cmd: &mut tokio::process::Command, fd: libc::c_int) {
-        // SAFETY: the hook runs in the forked child before exec, where only
-        // async-signal-safe functions may be called. It calls sigemptyset,
-        // sigaddset, sigprocmask, getpid and tcsetpgrp — all
-        // async-signal-safe — on stack values it owns; it allocates nothing
-        // and takes no lock. Blocking SIGTTOU lets the child, still in a
-        // background group, change the foreground without stopping; the
-        // previous mask is restored so the step's program starts with the
-        // mask it would have had. A failed claim is deliberately ignored:
-        // the parent's claim follows.
+        // SAFETY: runs between fork and exec, calling only async-signal-safe
+        // functions (sigemptyset, sigaddset, sigprocmask, getpid, tcsetpgrp) on
+        // stack values, with no allocation or locks. The prior mask is restored;
+        // a failed claim is ignored because the parent's claim follows.
         unsafe {
             cmd.pre_exec(move || {
                 let mut set: libc::sigset_t = std::mem::zeroed();
@@ -590,40 +403,21 @@ mod raw_foreground {
         }
     }
 
-    /// Stop this process the way a job-control shell's foreground job stops,
-    /// and return once a `SIGCONT` resumed it.
-    ///
-    /// `SIGSTOP`, not a raised `SIGTSTP`: a stop signal cannot be blocked or
-    /// intercepted here (so the runner stops even when it inherited an
-    /// ignored `SIGTSTP` from a background launch), and — unlike the
-    /// `SIGTSTP`/`SIGTTIN`/`SIGTTOU` family, whose default stop action
-    /// POSIX *discards* for an orphaned process group — it stops even when
-    /// the runner's group has no parent in its session to notice. The
-    /// user's `fg`/`bg` resume a `SIGSTOP`'d job exactly like a `SIGTSTP`'d
-    /// one: `SIGCONT`, plus the terminal for `fg`.
+    /// Stop this process like a job-control job until `SIGCONT`. `SIGSTOP`, not
+    /// `SIGTSTP`: it cannot be blocked or ignored, and POSIX does not discard it
+    /// for an orphaned process group.
     #[expect(unsafe_code, reason = "raise FFI; see the SAFETY comment")]
     fn stop_self_until_cont() {
-        // SAFETY: raise(2) sends the signal to the calling process only;
-        // SIGSTOP's stop happens in the kernel and the call returns after
-        // the SIGCONT resumes it. Nothing is dereferenced.
+        // SAFETY: raise(2) signals only the calling process.
         unsafe {
             libc::raise(libc::SIGSTOP);
         }
     }
 
-    /// The child's group stopped on the foreground arm: stop with it, and
-    /// continue it on resume.
-    ///
-    /// This covers both ways the child can stop. On a Ctrl-Z the child held
-    /// the terminal, so the runner takes it back before stopping, and the
-    /// user's shell regains the prompt. After the user resumed the run with
-    /// `bg`, the child no longer holds the terminal and a terminal read
-    /// stops it on `SIGTTIN`; the runner then stops without touching the
-    /// terminal — it is the shell's — so the shell reports the run stopped,
-    /// exactly as it would for any background job that reads the terminal.
-    /// Either way the user's next `fg` resumes the runner's own job with
-    /// the terminal, and that resume is what continues the child — with the
-    /// terminal handed back first, so it never runs without it.
+    /// The child's group stopped on the foreground arm: stop with it, continue it
+    /// on resume. On Ctrl-Z the runner reclaims the terminal first; after `bg`, a
+    /// `SIGTTIN` stop leaves it to the shell. On resume the child gets the
+    /// terminal back (if the resume brought it) before it continues.
     #[expect(unsafe_code, reason = "tcgetpgrp/getpgrp/killpg FFI; see the SAFETY comments")]
     fn stop_with_child(shared: &RawShared, pid: libc::pid_t, fd: libc::c_int) {
         {
@@ -649,14 +443,9 @@ mod raw_foreground {
                 state.holding_terminal = true;
             }
         }
-        // The terminal (if the resume brought it) is the child's before it
-        // runs again. A teardown racing this continue is harmless: it only
-        // helps the teardown's signals reach a group that would otherwise
-        // sit stopped until the SIGKILL.
-        //
-        // SAFETY: killpg has no memory operands; `pid` leads a group this
-        // process spawned and has not reaped. SIGCONT to a group that has
-        // since died yields ESRCH, which is fine to ignore.
+        // SAFETY: killpg has no memory operands; `pid` leads our unreaped group
+        // (ESRCH if it died is fine). A racing teardown is harmless: SIGCONT
+        // only helps its signals reach a stopped group.
         unsafe {
             libc::killpg(pid, libc::SIGCONT);
         }
@@ -673,10 +462,8 @@ mod raw_foreground {
         use std::os::unix::process::ExitStatusExt;
         loop {
             let mut raw: libc::c_int = 0;
-            // SAFETY: waitpid writes a complete wait status through `raw`,
-            // which is owned by this frame; the child is this process's own
-            // and is never waited on by anyone else (tokio's reaper only
-            // knows children it spawned itself).
+            // SAFETY: waitpid fully writes `raw`, owned by this frame; no one
+            // else waits on this child (tokio only reaps children it spawned).
             let waited = unsafe { libc::waitpid(pid, &raw mut raw, libc::WUNTRACED) };
             if waited == -1 {
                 let err = io::Error::last_os_error();
@@ -687,35 +474,26 @@ mod raw_foreground {
                 return Err(err);
             }
             if waited != pid {
-                // A blocking waitpid without WNOHANG returns either the pid
-                // or -1; anything else is not a status to act on.
+                // Blocking waitpid returns the pid or -1; ignore anything else.
                 continue;
             }
             if libc::WIFSTOPPED(raw) {
                 if let TerminalHandoff::Foreground(fd) = handoff {
                     stop_with_child(shared, pid, fd);
                 }
-                // The other arms have no terminal of the runner's to manage:
-                // with no controlling terminal nothing stops the child but an
-                // explicit signal, and a background-arm child shares the
-                // runner's group, so the shell's job control reaches both.
+                // Other arms have no runner-owned terminal; shell job control reaches them.
                 continue;
             }
             if libc::WIFEXITED(raw) || libc::WIFSIGNALED(raw) {
-                // `raw` is a complete wait status for one child, as
-                // documented for ExitStatusExt::from_raw.
+                // `raw` is a complete wait status, as from_raw requires.
                 return Ok(ExitStatusExt::from_raw(raw));
             }
-            // Without WCONTINUED only stops and terminal statuses can be
-            // reported; anything else is a kernel oddity not worth acting
-            // on, so keep waiting.
+            // Without WCONTINUED nothing else is reported; keep waiting.
         }
     }
 
-    /// The blocking side of [`spawn_raw_group_and_wait`]: classify the
-    /// terminal, spawn under the process-wide spawn lock, hand the
-    /// foreground over, wait with job control, take the terminal back, and
-    /// relay a Ctrl-C or a closed terminal that killed the child.
+    /// The blocking side of [`spawn_raw_group_and_wait`]: spawn, hand over the
+    /// foreground, wait with job control, reclaim, relay a fatal SIGINT/SIGHUP.
     #[expect(unsafe_code, reason = "libc FFI for the terminal hand-off; see the SAFETY comments")]
     fn spawn_and_wait_blocking(
         shared: &RawShared,
@@ -732,14 +510,10 @@ mod raw_foreground {
             TerminalHandoff::NoControllingTty => configure_process_group(cmd),
             TerminalHandoff::Background => {}
         }
-        // spawn_child_locked is the sanctioned locked spawn; the child's
-        // stdio is whatever exec_command_raw configured (all inherited).
         let child = match ops_core::subprocess::spawn_child_locked(cmd.as_std_mut()) {
             Ok(child) => child,
             Err(err) => {
-                // An exec failure is reported after the child's own claim of
-                // the terminal may have landed; the terminal was the
-                // runner's before the spawn, so take it back.
+                // The child's own claim may have landed before exec failed.
                 if let TerminalHandoff::Foreground(fd) = handoff {
                     reclaim_terminal(fd);
                 }
@@ -748,8 +522,7 @@ mod raw_foreground {
         };
         let pid = libc::pid_t::try_from(child.id())
             .map_err(|_| io::Error::other("raw child pid does not fit pid_t"))?;
-        // Dropping the std Child is safe: it reaps nothing and kills
-        // nothing; the waitpid below is the only reaper this pid has.
+        // A std Child neither reaps nor kills on drop; waitpid below reaps.
         drop(child);
         {
             let mut state = shared.lock();
@@ -758,14 +531,10 @@ mod raw_foreground {
             // The child's own claim may already hold the terminal.
             state.holding_terminal = matches!(handoff, TerminalHandoff::Foreground(_));
             if state.cancelled {
-                // The future was dropped between the spawn and this lock, so
-                // the guard never saw a pid. Tear the child down here and
-                // reap it, so no zombie and no orphan survive the cancelled
-                // step.
+                // Cancelled before the guard saw a pid: tear down and reap here.
                 state.teardown();
                 drop(state);
-                // SAFETY: reaping our own child; a null status pointer is
-                // allowed and nothing else is written.
+                // SAFETY: reaping our own child; a null status pointer is allowed.
                 unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -773,11 +542,8 @@ mod raw_foreground {
                 ));
             }
             if let TerminalHandoff::Foreground(fd) = handoff {
-                // The parent half of the hand-off, only if the child's own
-                // claim has not landed yet: once the child holds the
-                // terminal it may already have passed it on to a job of its
-                // own, which this must not take back.
-                //
+                // Parent half of the hand-off, only if the child's claim has not
+                // landed: by then it may have passed the terminal to its own job.
                 // SAFETY: getpgrp/tcgetpgrp only read kernel state.
                 let still_ours = unsafe { libc::tcgetpgrp(fd) == libc::getpgrp() };
                 if still_ours && !set_foreground(fd, pid) {
@@ -796,11 +562,8 @@ mod raw_foreground {
                 // Reaped: the pid is no longer this process's to signal.
                 state.pid = None;
             }
-            // Every exit path lands here: take the terminal back before the
-            // status escapes, so the next step (or the shell, once the run
-            // ends) never fights a dead group for the foreground. A
-            // cancelled step's teardown already took it back, and must not
-            // have it taken again from whatever runs next.
+            // Every exit path reclaims before the status escapes; a cancelled
+            // step's teardown already did and must not reclaim it again.
             if state.holding_terminal {
                 if let TerminalHandoff::Foreground(fd) = handoff {
                     reclaim_terminal(fd);
@@ -810,58 +573,34 @@ mod raw_foreground {
             state.cancelled
         };
         let status = waited?;
-        // The terminal-signal relay. While the child held the foreground,
-        // the signals the terminal sends its foreground group reached only
-        // the child's group: a Ctrl-C's SIGINT, and the SIGHUP of a terminal
-        // that closed. Without this re-raise the runner would never learn of
-        // either: the run would carry on past a Ctrl-C, and survive a closed
-        // terminal headless. Re-raising on ourselves reaches exactly the
-        // handler the shared-group design used to hit directly (the
-        // run-level SIGINT race, or the kernel default, which for SIGHUP
-        // ends the run as the terminal closing always did).
-        //
-        // A step that catches the signal and exits normally is not relayed:
-        // it decided the signal's meaning itself, as it would have under the
-        // shared group. The cost of relaying by exit cause is that a
-        // `kill -INT` / `kill -HUP` aimed at the step's own pid ends the run
-        // too.
+        // While the child held the foreground, a Ctrl-C's SIGINT or a closed
+        // terminal's SIGHUP reached only its group; re-raise on ourselves so the
+        // run still ends. A step that catches the signal and exits is not relayed;
+        // a `kill -INT`/`-HUP` aimed at the step's pid ends the run too.
         if let Some(signal) = status.signal().filter(|signal| RELAYED_SIGNALS.contains(signal)) {
             if !cancelled && matches!(handoff, TerminalHandoff::Foreground(_)) {
-                // SAFETY: kill(2) to ourselves; the signal is one of
-                // RELAYED_SIGNALS and the disposition is whatever the
-                // process already runs with.
+                // SAFETY: kill(2) to ourselves with a RELAYED_SIGNALS member.
                 unsafe { libc::kill(libc::getpid(), signal) };
             }
         }
         Ok(status)
     }
 
-    /// The signals the terminal delivers to its foreground group that must
-    /// still reach the runner while a raw step holds the foreground: Ctrl-C
-    /// (`SIGINT`) and a closed terminal (`SIGHUP`). Ctrl-Z is handled by
-    /// the job-control stop instead, and the `SIGCONT` that accompanies a
-    /// closed terminal's `SIGHUP` needs no relay.
+    /// Terminal signals to the foreground group that must still reach the
+    /// runner. Ctrl-Z is handled by the job-control stop instead.
     const RELAYED_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGHUP];
 
     /// Spawn a raw step's `cmd` and wait for it, owning the child's whole
     /// process group.
     ///
-    /// On unix the child is spawned as its own process-group leader; when
-    /// the runner holds the terminal's foreground, the child is handed the
-    /// foreground for the duration of the step and the terminal returns on
-    /// every exit path (see the [module docs](self)). Dropping the returned
-    /// future is the timeout / cancellation path: the terminal comes back
-    /// at once, and the group is torn down through [`ChildGroup`]'s
-    /// `SIGTERM` → grace → `SIGKILL` escalation, so a timed-out raw step
-    /// leaves no descendants running. When the runner is a background job
-    /// the child shares the runner's group and only it is killed.
+    /// Dropping the future is the timeout / cancellation path: the terminal
+    /// comes back at once and the group gets [`ChildGroup`]'s `SIGTERM` →
+    /// grace → `SIGKILL` escalation (direct child only for a background runner).
     ///
     /// # Errors
     ///
-    /// Returns the spawn error when the child cannot be spawned, or the
-    /// `waitpid` error when the wait itself fails. A step killed by a signal
-    /// (including a relayed Ctrl-C or terminal hangup) is *not* an error
-    /// here; it is reported through the returned `ExitStatus`.
+    /// Returns the spawn or `waitpid` error. A step killed by a signal is not
+    /// an error; it is reported through the returned `ExitStatus`.
     pub async fn spawn_raw_group_and_wait(
         cmd: &mut tokio::process::Command,
     ) -> io::Result<ExitStatus> {
@@ -877,17 +616,13 @@ mod raw_foreground {
             Ok((owned, result)) => {
                 *cmd = owned;
                 if result.is_ok() {
-                    // The child was reaped: any surviving group member was
-                    // deliberately backgrounded by a completed step.
+                    // Reaped: survivors were deliberately backgrounded.
                     guard.disarm();
                 }
                 result
             }
             Err(join_err) => {
-                // The wait thread panicked; the guard stays armed and its
-                // Drop tears the child down from the published pid and takes
-                // the terminal back. The owned command is lost with the
-                // thread, same as a panicking spawn in spawn_locked_on_pool.
+                // Wait thread panicked: the armed guard's Drop tears down and reclaims.
                 tracing::error!(
                     error = %join_err,
                     "raw wait thread panicked; converting to step failure"

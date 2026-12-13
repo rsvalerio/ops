@@ -1,17 +1,8 @@
-//! `JUnit` XML report for [`super::ProgressDisplay`].
+//! `JUnit` XML report for [`super::ProgressDisplay`] (`--junit <file>`): one
+//! `<testcase>` per plan step.
 //!
-//! `--junit <file>` writes one `<testcase>` per plan step when the run
-//! finishes, so CI test-report consumers (dorny/test-reporter, GitLab's
-//! `artifacts:reports:junit`, Jenkins, …) can show which `ops verify` / `qa`
-//! steps failed without scraping the log. A failed step carries a
-//! `<failure>` whose `message` is the runner's failure message and whose body
-//! is the tail of the step's captured output; a step that never ran is
-//! `<skipped/>`.
-//!
-//! Step output is untrusted text and routinely carries ANSI escapes, which are
-//! not legal XML 1.0 characters. Every value is escaped, and characters XML
-//! cannot represent are replaced with U+FFFD, so a hostile or merely colourful
-//! step cannot produce a report that consumers reject.
+//! Step output is untrusted and often carries ANSI escapes, which XML 1.0 cannot
+//! represent; every value is escaped and illegal characters become U+FFFD.
 
 use super::github::StepOutcome;
 use ops_core::output::StepStatus;
@@ -36,8 +27,7 @@ struct Failure {
     tail: Vec<Box<str>>,
 }
 
-/// Collects step results while a plan runs and writes the `JUnit` report when
-/// it finishes.
+/// Collects step results while a plan runs and writes the `JUnit` report.
 pub(super) struct JunitReport {
     path: PathBuf,
     output: HashMap<String, VecDeque<Box<str>>>,
@@ -55,8 +45,7 @@ impl JunitReport {
         self.cases.clear();
     }
 
-    /// Retain one output line (stdout or stderr) of step `id`, keeping only
-    /// the most recent [`FAILURE_TAIL_LINES`].
+    /// Retain one output line of step `id`, keeping only the last [`FAILURE_TAIL_LINES`].
     pub(super) fn record_output(&mut self, id: &str, line: &str) {
         let ring = self.output.entry(id.to_string()).or_default();
         if ring.len() == FAILURE_TAIL_LINES {
@@ -65,8 +54,7 @@ impl JunitReport {
         ring.push_back(line.into());
     }
 
-    /// Record a step that reached a terminal state; `outcome.failure` is
-    /// the runner's message, `Some` only for a failed step.
+    /// Record a step that reached a terminal state.
     pub(super) fn step_finished(&mut self, display: &str, outcome: &StepOutcome<'_>) {
         let tail = self.output.remove(outcome.id).unwrap_or_default();
         self.cases.push(Case {
@@ -133,8 +121,7 @@ impl JunitReport {
     ///
     /// # Errors
     ///
-    /// The underlying write error; the caller reports it without failing the
-    /// run the report describes.
+    /// The underlying write error.
     pub(super) fn write(&self, duration_secs: f64) -> std::io::Result<()> {
         std::fs::write(&self.path, self.render(duration_secs))
     }
@@ -144,11 +131,8 @@ impl JunitReport {
     }
 }
 
-/// Escape `s` for use in XML text or a double-quoted attribute. Characters
-/// XML 1.0 cannot carry at all (C0 controls other than tab/LF/CR, such as the
-/// ESC that starts an ANSI colour sequence) become U+FFFD. CR and LF are
-/// written as character references so attribute values keep them instead of
-/// having them normalised to spaces.
+/// Escape `s` for XML text or a double-quoted attribute. Illegal C0 controls
+/// become U+FFFD; CR/LF are character references so attributes keep them.
 fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

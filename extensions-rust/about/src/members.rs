@@ -1,18 +1,7 @@
 //! Workspace-member glob resolution and member-path safety.
 //!
-//! Everything here is a pure function over a parsed [`CargoToml`] and a
-//! workspace-root path — no cache, no `Context`, no IO beyond the `read_dir`
-//! the glob expander needs.
-//!
-//! ## Why not `MetadataProvider`?
-//!
-//! `cargo metadata` is the canonical source for resolved workspace members,
-//! but invoking it requires running `cargo` (slow, network-touching, and
-//! requires a fully-resolvable lockfile). The about/identity/units/coverage
-//! providers run on every `ops about` invocation and need to be cheap and
-//! offline-tolerant. They therefore parse `Cargo.toml` directly and resolve
-//! workspace globs with the static expander below. `MetadataProvider` is used
-//! by `deps_provider` where dependency graph data is unavoidable.
+//! Parses `Cargo.toml` directly rather than via `cargo metadata`, which is slow,
+//! may touch the network, and needs a resolvable lockfile.
 
 use ops_cargo_toml::CargoToml;
 use std::path::Path;
@@ -20,33 +9,9 @@ use std::path::Path;
 /// Resolve `[workspace].members` globs to concrete member paths, honoring
 /// `[workspace].exclude`.
 ///
-/// Resolved members come back in one canonical
-/// spelling — a leading `./`, repeated separators and interior `.` segments
-/// are collapsed — so `./crates/foo` and `crates/foo` are the same member and
-/// the `dedup` below sees them as one. A literal naming the workspace root in
-/// any spelling (`.`, `./`, `.//`) is emitted as [`ROOT_MEMBER`]. A literal
-/// that exists on disk but resolves outside the workspace root (a symlinked
-/// member directory) is dropped with a warn, as glob expansions are. An
-/// *unsupported* glob shape is the one
-/// exception and still passes through verbatim (see below), because the point
-/// of emitting it is to show the operator the text their manifest holds.
-///
-/// `exclude` entries carry globs too, and are matched with
-/// the same single-`*` semantics as `members` globs.
-///
-/// Supports the simple `prefix/*` shape Cargo workspaces use in practice.
-/// More elaborate patterns (`prefix/*/suffix`, `**`, `?`, character classes)
-/// are not expanded — they are passed through unchanged and a `tracing::warn!`
-/// is emitted so the unsupported shape is visible in logs rather than silently
-/// producing a wrong member list.
-///
-/// `workspace_root` must be the *resolved* workspace root,
-/// not the process cwd: glob expansion `read_dir`s `workspace_root/prefix`, and
-/// passing a subdirectory silently expands every glob to nothing.
-///
-/// Public so sibling Rust-stack extension crates (e.g.
-/// create-review-tasks-rust) can enumerate the same member view the about
-/// providers use, instead of each maintaining a glob expander.
+/// Members come back in one canonical spelling, the root as [`ROOT_MEMBER`]. Only
+/// `prefix/*` globs are expanded; other shapes pass through verbatim with a warn.
+/// `workspace_root` must be the resolved workspace root, not the process cwd.
 pub fn resolved_workspace_members(manifest: &CargoToml, workspace_root: &Path) -> Vec<String> {
     let Some(ws) = manifest.workspace.as_ref() else {
         return Vec::new();
@@ -57,23 +22,13 @@ pub fn resolved_workspace_members(manifest: &CargoToml, workspace_root: &Path) -
 
     let mut resolved = Vec::new();
     for member in &ws.members {
-        // SEC-14 / TASK-1246 AC #2: reject absolute and `..`-traversal
-        // member entries before they reach any join. DUP-1 / TASK-2160:
-        // the reject-and-warn wrapper is shared with the units provider
-        // and the display-name resolver so the breadcrumb shape cannot
-        // drift between them.
+        // Reject absolute and `..`-traversal entries before any join.
         if !member_path_is_workspace_safe_or_warn(member, "resolved_workspace_members") {
             continue;
         }
         match classify_member(member) {
-            // PATTERN-1 / TASK-2065: canonicalise the *output* spelling.
-            // `ExcludeSet::excludes` normalises a leading `./` on both sides
-            // (TASK-2055), but the `dedup` below compares the resolved list
-            // as raw strings, so a workspace listing both `./crates/foo` and
-            // `crates/foo` (or a glob that also expands to one of them) must
-            // see both collapse to one spelling or the crate double-counts.
-            // Glob expansion already emits the canonical form — it derives its
-            // strings from a `canonicalize`d path — so only literals need this.
+            // Literals need canonicalising so the `dedup` below sees one spelling;
+            // glob expansion already emits the canonical form.
             MemberShape::Literal => {
                 if containment.admits(member) {
                     resolved.push(normalize_member(member));
@@ -97,26 +52,15 @@ pub fn resolved_workspace_members(manifest: &CargoToml, workspace_root: &Path) -
 
     resolved.retain(|m| !exclude.excludes(m));
     resolved.sort();
-    // PATTERN-1 (TASK-1042): dedup the resolved member list. Cargo treats
-    // `[workspace].members` with set semantics — overlapping entries like
-    // `members = ["crates/foo", "crates/*"]` resolve to a single `crates/foo`
-    // crate. Without this dedup the about pipeline would double-count a member
-    // in `module_count` (identity provider) and emit duplicate `ProjectUnit`s
-    // in the units / coverage providers, diverging from `cargo metadata`.
+    // Cargo treats members with set semantics; overlapping entries must not
+    // double-count.
     resolved.dedup();
     resolved
 }
 
-/// Containment check for *literal* `[workspace].members` entries, the
-/// counterpart of the one [`resolve_glob_entry`] applies to glob expansions.
-///
-/// A literal member that exists on disk is canonicalized and must resolve
-/// inside the canonical workspace root, so a member directory that is a
-/// symlink out of the checkout is dropped before any manifest under it is
-/// read. A member that does not exist (`NotFound`, which includes a dangling
-/// symlink) is kept: nothing is there to follow, and downstream reads treat an
-/// absent member manifest as expected. Any other resolution failure is
-/// rejected, failing closed.
+/// Containment check for literal `[workspace].members` entries: an existing
+/// member must resolve inside the canonical root, a `NotFound` one is kept, and
+/// any other resolution failure is rejected.
 struct LiteralContainment<'a> {
     workspace_root: &'a Path,
     /// The canonical workspace root, resolved on the first literal that
@@ -129,7 +73,6 @@ impl<'a> LiteralContainment<'a> {
         Self { workspace_root, canonical_root: std::cell::OnceCell::new() }
     }
 
-    /// Whether the literal `member` may be emitted as a resolved member.
     fn admits(&self, member: &str) -> bool {
         let joined = self.workspace_root.join(member);
         let canonical = match std::fs::canonicalize(&joined) {
@@ -174,45 +117,16 @@ impl<'a> LiteralContainment<'a> {
     }
 }
 
-/// `[workspace].exclude` entries, matched with the same single-`*` semantics
-/// `[workspace].members` entries get.
-///
-/// Cargo accepts glob shapes in `exclude` exactly as it does in `members`, so
-/// a glob exclude must drop every resolved member it names; otherwise
-/// `module_count` (identity provider) and the `ProjectUnit` list (units /
-/// coverage providers) over-count and diverge from `cargo metadata`.
-///
-/// Patterns are matched against the already-resolved member strings rather
-/// than expanded on disk. An excluded path is by definition *not* a workspace
-/// member, so `read_dir`-ing it would add IO and a second family of
-/// unreadable-path failure modes without telling us anything the resolved list
-/// does not already say.
-///
-/// Literal entries match by *path segment*, not by string equality, and a
-/// leading `./` on either side is ignored. Cargo excludes a path together with
-/// everything under it — `exclude = ["crates/foo"]` also drops a member listed
-/// as `crates/foo/bar` — and accepts a `./` prefix in both lists.
+/// `[workspace].exclude` entries, matched with the same single-`*` semantics as
+/// `members`. Patterns match the resolved member strings rather than being
+/// expanded on disk; literals match by path segment, so an entry also drops
+/// members nested under it.
 struct ExcludeSet<'a> {
-    /// Entries with no expandable `*`: matched as a path prefix, so the entry
-    /// excludes itself and every member nested beneath it. Stored as a `Vec`
-    /// rather than a set because matching is not an equality test and exclude
-    /// lists are a handful of entries.
+    /// Entries with no `*`: matched as a path prefix, segment by segment.
     literals: Vec<&'a str>,
-    /// The text before the `*` of a single-`*` pattern. A member matches when
-    /// it extends the prefix by exactly one path segment, which is what the
-    /// `read_dir(prefix)` expansion means for `members` — so `crates/*`
-    /// excludes `crates/foo` but not `crates/foo/bar`, and `crates/gen-*`
-    /// excludes `crates/gen-a`. Unlike `members`, a partial-segment prefix is
-    /// supported here: matching is string work, so it needs no directory to
-    /// `read_dir`.
-    ///
-    /// Owned, because this arm matches by *string* prefix and so
-    /// is the one place that has to spell separators the same way the resolved
-    /// members do. Members are emitted in one canonical spelling (see
-    /// [`normalize_member`]), so the prefixes are canonicalised to meet them —
-    /// otherwise `crates//*` (or, on a platform whose separator is not `/`,
-    /// any `/`-spelled exclude) would not match the members it names. The
-    /// literal arm above needs none of this: it compares segment by segment.
+    /// The text before the `*`; a member matches when it extends the prefix by
+    /// exactly one segment. Canonicalised (see [`normalize_member`]) because this
+    /// arm matches by raw string prefix.
     prefixes: Vec<String>,
 }
 
@@ -225,12 +139,8 @@ impl<'a> ExcludeSet<'a> {
                 Some((prefix, after_star)) if !is_unsupported_glob(entry, after_star) => {
                     prefixes.push(normalize_exclude_prefix(prefix));
                 }
-                // A shape we cannot expand (`**`, `?`, `[…]`, `{…}`) is kept
-                // as a literal and announced, mirroring the
-                // `MemberShape::Unsupported` passthrough rather than dropping
-                // the entry on the floor. ERR-7 (TASK-0941):
-                // Debug-format the manifest-controlled pattern so embedded
-                // newlines / ANSI escapes cannot forge log records.
+                // An unexpandable shape is kept as a literal and announced; Debug-format the
+                // manifest-controlled pattern so it cannot forge log records.
                 Some(_) => {
                     tracing::warn!(
                         pattern = ?entry,
@@ -252,8 +162,6 @@ impl<'a> ExcludeSet<'a> {
         Self { literals, prefixes }
     }
 
-    /// Whether `member` — a resolved, workspace-relative member path — is
-    /// excluded.
     fn excludes(&self, member: &str) -> bool {
         let member = strip_dot_prefix(member);
         if self.literals.iter().any(|entry| path_is_at_or_under(entry, member)) {
@@ -267,10 +175,7 @@ impl<'a> ExcludeSet<'a> {
     }
 }
 
-/// Drop any leading `./` segments so `./crates/foo` and `crates/foo` compare
-/// equal. Cargo accepts either spelling in both `[workspace].members` and
-/// `[workspace].exclude`, and this module compares the two lists as strings,
-/// so an unnormalised `./` on one side alone would defeat the match.
+/// Drop leading `./` segments so `./crates/foo` and `crates/foo` compare equal.
 fn strip_dot_prefix(path: &str) -> &str {
     let mut rest = path;
     while let Some(after_dot) = rest.strip_prefix('.') {
@@ -283,22 +188,10 @@ fn strip_dot_prefix(path: &str) -> &str {
     rest
 }
 
-/// The [`normalize_member`] spelling for the text before the `*` of
-/// an exclude glob, which [`ExcludeSet::excludes`] matches as a raw string
-/// prefix against already-normalised members.
-///
-/// Only the directory part goes through [`path_segments`]. The text after the
-/// last separator is a **partial** segment — the `gen-` of `crates/gen-*` — and
-/// must survive verbatim, including when it is a bare `.` (`exclude = [".*"]`,
-/// a hidden-directory glob). `path_segments` filters `.` segments out, so the
-/// partial segment must stay clear of it: a `.` collapsed to the empty prefix
-/// would be read by [`ExcludeSet::excludes`] as the bare-`*` wildcard and drop
-/// *every* single-segment member. The empty prefix means exactly one thing:
-/// the `*` that legitimately produced it.
-///
-/// A trailing separator is load-bearing too and survives as the empty partial
-/// segment: `crates/` must stay `crates/` so `strip_prefix` leaves `foo`, the
-/// single segment the glob stands for.
+/// The [`normalize_member`] spelling for an exclude glob's prefix. The text
+/// after the last separator is a partial segment and survives verbatim, so `.*`
+/// never collapses to the empty prefix that means bare `*`; a trailing separator
+/// survives too.
 fn normalize_exclude_prefix(prefix: &str) -> String {
     let (directories, partial_segment) =
         prefix.rsplit_once(std::path::is_separator).unwrap_or(("", prefix));
@@ -311,28 +204,13 @@ fn normalize_exclude_prefix(prefix: &str) -> String {
     normalized
 }
 
-/// The one spelling [`resolved_workspace_members`] uses for a member that
-/// names the workspace root itself.
-///
-/// Every literal entry with no meaningful path segments (`"."`, `"./"`,
-/// `".//"`, `""`) resolves to exactly this string, so a consumer asking "does
-/// the member list name the root?" compares against this constant rather than
-/// guessing at the spellings a manifest may use.
+/// The spelling [`resolved_workspace_members`] uses for a member naming the
+/// workspace root itself (`.`, `./`, `""`, ...).
 pub const ROOT_MEMBER: &str = ".";
 
-/// One canonical spelling for a resolved member path.
-///
-/// Cargo accepts `crates/foo`, `./crates/foo` and `crates//foo` as the same
-/// member, and the glob expander emits the canonical form (it derives its
-/// strings from a `canonicalize`d path). Literal entries are normalised to the
-/// same form here, so the `sort` + `dedup` in [`resolved_workspace_members`]
-/// compares paths rather than spellings.
-///
-/// Rebuilds the path from [`path_segments`], which is where the `./`, `.` and
-/// repeated-separator handling lives, joined with the platform
-/// separator so the output matches what the glob expander produces. An entry
-/// with no meaningful segments at all names the workspace root and is emitted
-/// as [`ROOT_MEMBER`], never as the empty string.
+/// One canonical spelling for a resolved member path, matching what the glob
+/// expander emits, so `sort` + `dedup` compares paths rather than spellings.
+/// A member with no meaningful segments is emitted as [`ROOT_MEMBER`].
 fn normalize_member(member: &str) -> String {
     let normalized = path_segments(member).collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR);
     if normalized.is_empty() {
@@ -342,20 +220,13 @@ fn normalize_member(member: &str) -> String {
     }
 }
 
-/// Split a workspace-relative path into its meaningful segments, discarding
-/// empty ones (repeated or trailing separators) and `.` segments.
+/// Meaningful segments of a path: no empty or `.` segments.
 fn path_segments(path: &str) -> impl Iterator<Item = &str> {
     path.split(std::path::is_separator).filter(|segment| !segment.is_empty() && *segment != ".")
 }
 
-/// Whether `path` *is* `ancestor` or is nested beneath it,
-/// compared segment by segment. `cargo` excludes a listed path together with
-/// everything under it, so `crates/foo` must also drop `crates/foo/bar` —
-/// while never letting a partial segment match (`crates/foo` does not drop
-/// `crates/foobar`, which whole-string prefix matching would).
-///
-/// An `ancestor` with no segments at all (`""`, `"."`, `"/"`) matches nothing:
-/// treating it as the root would silently exclude the entire workspace.
+/// Whether `path` is `ancestor` or nested beneath it, compared by whole segment.
+/// An `ancestor` with no segments matches nothing, so it cannot exclude the root.
 fn path_is_at_or_under(ancestor: &str, path: &str) -> bool {
     let mut ancestor_segments = path_segments(ancestor).peekable();
     if ancestor_segments.peek().is_none() {
@@ -365,30 +236,20 @@ fn path_is_at_or_under(ancestor: &str, path: &str) -> bool {
     ancestor_segments.all(|segment| candidate.next() == Some(segment))
 }
 
-/// Classified shape of one `[workspace].members` entry,
-/// dispatched as a state machine in [`resolved_workspace_members`].
+/// Classified shape of one `[workspace].members` entry.
 enum MemberShape<'a> {
     /// Pass through verbatim (no glob characters).
     Literal,
-    /// Pass through verbatim and emit a warn — shape isn't supported.
+    /// Not a supported glob shape: pass through verbatim with a warn.
     Unsupported,
     /// Expand via `read_dir(workspace_root.join(prefix))`.
     Glob { prefix: &'a str },
 }
 
-/// Classify a `[workspace].members` entry into a [`MemberShape`]. Centralises
-/// the metacharacter scan so [`resolved_workspace_members`] reads as a flat
-/// dispatch instead of a nested-if state machine.
+/// Classify a `[workspace].members` entry into a [`MemberShape`].
 fn classify_member(member: &str) -> MemberShape<'_> {
-    // ERR-5 / TASK-1491: split on the first `*` with `let-else` so the
-    // happy path falls through without an `is_none()` + `.expect()`
-    // round-trip whose "checked above" invariant a future edit could
-    // silently invalidate. `split_once` also hands both halves out
-    // directly, so no byte index is ever sliced back into `member`.
     let Some((prefix, after_star)) = member.split_once('*') else {
-        // PATTERN-1 (TASK-0803): detect glob shapes that lack `*` but still
-        // contain class/alternation metacharacters (`crates/{core,cli}`,
-        // `crates/[abc]`).
+        // Glob shapes without `*` (`crates/{core,cli}`, `crates/[abc]`).
         return if contains_unsupported_glob_meta(member) {
             MemberShape::Unsupported
         } else {
@@ -398,13 +259,8 @@ fn classify_member(member: &str) -> MemberShape<'_> {
     if is_unsupported_glob(member, after_star) {
         return MemberShape::Unsupported;
     }
-    // The `*` must stand for a whole path segment: `expand_member_glob`
-    // `read_dir`s `workspace_root.join(prefix)` and treats every child
-    // directory as a match, which is only what Cargo means when the prefix is
-    // empty (`*`) or ends at a separator (`crates/*`). A partial-segment
-    // pattern like `crates/f*` would otherwise `read_dir` the non-existent
-    // path `crates/f` and be reported as an unreadable prefix; classify it as
-    // unsupported so the warn names the real problem.
+    // The `*` must stand for a whole path segment: `crates/f*` would `read_dir` the
+    // missing `crates/f` and be misreported as an unreadable prefix.
     if prefix.is_empty() || prefix.ends_with(std::path::is_separator) {
         MemberShape::Glob { prefix }
     } else {
@@ -414,12 +270,8 @@ fn classify_member(member: &str) -> MemberShape<'_> {
 
 /// Expand a `prefix/*` glob by walking `parent` and returning UTF-8
 /// workspace-relative paths to each subdirectory containing a `Cargo.toml`.
-///
-/// An unresolvable root, an unreadable `parent` and an unreadable entry are
-/// each warned about and skipped rather than failing the expansion.
 pub fn expand_member_glob(member: &str, parent: &Path, workspace_root: &Path) -> Vec<String> {
-    // SEC-14: resolve the workspace root once so each directory entry can be
-    // tested for containment against a fully resolved anchor.
+    // Resolve the root once so each entry is checked for containment against it.
     let canonical_root = match std::fs::canonicalize(workspace_root) {
         Ok(root) => root,
         Err(e) => {
@@ -435,9 +287,7 @@ pub fn expand_member_glob(member: &str, parent: &Path, workspace_root: &Path) ->
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(e) => {
-            // ERR-7: Debug-format pattern / parent / error so embedded
-            // newlines / ANSI escapes in attacker-controlled
-            // `[workspace].members` entries cannot forge log records.
+            // Debug-format so manifest-controlled text cannot forge log records.
             tracing::warn!(
                 pattern = ?member,
                 parent = ?parent.display(),
@@ -462,16 +312,9 @@ pub fn expand_member_glob(member: &str, parent: &Path, workspace_root: &Path) ->
         .collect()
 }
 
-/// The member path one `read_dir(parent)` entry stands for: `path` resolved,
-/// relative to `canonical_root`, when it is a directory inside the workspace
-/// holding a `Cargo.toml`. `None` — with a warn unless the entry simply is not
-/// a crate directory — otherwise.
-///
-/// `read_dir` hands back entries that may be symlinks pointing
-/// anywhere on the filesystem, so a member reached through one must still
-/// resolve inside `canonical_root`. The directory / `Cargo.toml` probes and
-/// the returned string all use the *resolved* path, so every downstream
-/// manifest read follows the path that was validated rather than the symlink.
+/// The member path one `read_dir(parent)` entry stands for, if it is a crate
+/// directory inside the workspace. Probes and the returned string use the
+/// resolved path, so every downstream read follows the validated path.
 fn resolve_glob_entry(path: &Path, parent: &Path, canonical_root: &Path) -> Option<String> {
     let canonical = match std::fs::canonicalize(path) {
         Ok(c) => c,
@@ -498,7 +341,7 @@ fn resolve_glob_entry(path: &Path, parent: &Path, canonical_root: &Path) -> Opti
         return None;
     }
     let rel = canonical.strip_prefix(canonical_root).ok()?;
-    // READ-5: a non-UTF-8 member path must not be lossily collapsed to U+FFFD.
+    // A non-UTF-8 member path must not be lossily collapsed to U+FFFD.
     let Some(relpath) = rel.to_str() else {
         tracing::warn!(
             parent = ?parent.display(),
@@ -510,15 +353,9 @@ fn resolve_glob_entry(path: &Path, parent: &Path, canonical_root: &Path) -> Opti
     Some(relpath.to_string())
 }
 
-/// Returns true if the glob shape goes beyond a single trailing `*` after
-/// the prefix — anything we cannot expand correctly with the simple
-/// `read_dir(prefix)` approach.
-///
-/// Also flag character-class closers (`]`) and brace
-/// alternation (`{`, `}`). A pattern like `crates/{core,cli}` lacks `*`,
-/// `?`, and `[`, so without these checks it would slip through as
-/// "supported" and silently produce an empty member list when `read_dir`
-/// failed on the literal-as-directory path.
+/// Whether the glob shape goes beyond a single trailing `*` after the prefix.
+/// Also flags `]`, `{`, `}`: `crates/{core,cli}` would otherwise read as a
+/// literal directory and yield an empty member list.
 fn is_unsupported_glob(member: &str, after_star: &str) -> bool {
     if !after_star.is_empty() {
         return true;
@@ -532,14 +369,8 @@ fn contains_unsupported_glob_meta(member: &str) -> bool {
 
 /// Whether a `[workspace].members` entry is safe to join onto the root.
 ///
-/// a workspace member must be a relative path with
-/// no `..` segments. `Path::join` discards the root when the operand is
-/// absolute and walks parents on `..`, so a hostile root `Cargo.toml`
-/// could otherwise drive `read_capped_to_string` and tracing
-/// breadcrumbs at any filesystem location reachable from the workspace
-/// root. Rejecting those shapes up front matches the
-/// `append_tree_directory` and `scrub_path_segments`
-///  policies on the rendering side.
+/// It must be relative with no `..` segments: `Path::join` discards the root on
+/// an absolute operand and walks parents on `..`.
 #[must_use]
 pub fn member_path_is_workspace_safe(member: &str) -> bool {
     use std::path::Component;
@@ -547,27 +378,12 @@ pub fn member_path_is_workspace_safe(member: &str) -> bool {
     if p.is_absolute() {
         return false;
     }
-    // Reject any segment equal to `..`. We accept `.` segments because
-    // they are inert under `Path::join` and Cargo itself emits them in
-    // some manifests (e.g. `members = ["./crates/foo"]`).
+    // `.` segments are inert under `Path::join`, and Cargo emits them.
     !p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-/// Shared reject-and-warn wrapper around
-/// [`member_path_is_workspace_safe`].
-///
-/// Every call site that drops an unsafe member routes through this helper,
-/// so what rejection means and how it is reported is defined once. It emits
-/// one breadcrumb shape: `site` names the caller (so an operator can tell
-/// which surface dropped the member) and `member` is **Debug-formatted**, per
-/// the policy the sibling breadcrumbs in these files follow —
-/// a `[workspace].members` entry is the same attacker-controlled surface as
-/// an `[workspace].exclude` pattern, and it is precisely the rejected
-/// (hostile-shaped) entries that reach this warn.
-///
-/// Returns `true` when the member is safe, so the defence-in-depth shape is
-/// unchanged: each call site still rejects independently rather than
-/// relying on an upstream filter.
+/// [`member_path_is_workspace_safe`] that also warns on rejection, naming the
+/// caller `site` and Debug-formatting the attacker-controlled `member`.
 pub fn member_path_is_workspace_safe_or_warn(member: &str, site: &'static str) -> bool {
     if member_path_is_workspace_safe(member) {
         return true;
@@ -584,14 +400,8 @@ pub fn member_path_is_workspace_safe_or_warn(member: &str, site: &'static str) -
 mod tests {
     use super::*;
 
-    /// The glob expander's
-    /// unreadable-prefix breadcrumb must Debug-format the attacker-controlled
-    /// `[workspace].members` pattern, so embedded newlines / ANSI escapes
-    /// cannot forge log records.
-    ///
-    /// This drives `expand_member_glob` itself and asserts on the *captured*
-    /// log line: swapping `pattern = ?member` for `pattern = %member` makes it
-    /// fail.
+    /// The unreadable-prefix warn must Debug-format the pattern so newlines / ANSI
+    /// escapes cannot forge log records.
     #[test]
     fn glob_prefix_warn_debug_escapes_control_characters() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -647,10 +457,7 @@ mod tests {
         assert_eq!(resolved, vec!["crates/bar".to_string(), "crates/foo".to_string()]);
     }
 
-    /// Unsupported glob shapes (brace alternation,
-    /// character classes, `?`) must pass through unchanged so downstream
-    /// rendering surfaces them as-is rather than producing a silently-empty
-    /// member list.
+    /// Unsupported shapes pass through unchanged rather than yielding an empty list.
     #[test]
     fn unsupported_glob_shapes_pass_through() {
         let root = std::path::Path::new("/nonexistent");
@@ -665,13 +472,8 @@ mod tests {
         }
     }
 
-    /// A `*` that stands for only part of a path segment (`crates/f*`) is not
-    /// the `prefix/*` shape `expand_member_glob` implements: treated as a glob
-    /// it would `read_dir` the non-existent directory `crates/f` and report
-    /// an "unreadable prefix" that misnames the problem and drops the entry.
-    /// It must be classified as an unsupported shape and pass through
-    /// unchanged instead — while the whole-segment shapes `crates/*` and `*`
-    /// stay globs.
+    /// A partial-segment `*` (`crates/f*`) is unsupported, not a glob that would
+    /// `read_dir` the missing `crates/f`.
     #[test]
     fn partial_segment_glob_is_unsupported_and_passes_through() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -692,7 +494,6 @@ mod tests {
             );
         }
 
-        // Whole-segment shapes still expand.
         for pattern in ["crates/*", "*"] {
             assert!(
                 matches!(classify_member(pattern), MemberShape::Glob { .. }),
@@ -756,11 +557,7 @@ mod tests {
         assert_eq!(resolved, vec!["crates/bar".to_string(), "crates/foo".to_string()]);
     }
 
-    /// A glob `exclude` must drop exactly the members it
-    /// names — whole-segment (`vendor/*`) and partial-segment
-    /// (`crates/generated-*`) prefixes alike — and leave everything else in
-    /// place; matching only literal entries would silently keep the members
-    /// the manifest asked to exclude.
+    /// Glob excludes drop exactly the members they name, whole- and partial-segment.
     #[test]
     fn exclude_globs_drop_the_members_they_match() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -784,9 +581,7 @@ mod tests {
         );
     }
 
-    /// The exclude prefix must consume exactly one path segment, so a glob
-    /// exclude cannot reach members it does not name: `crates/*` excludes
-    /// `crates/foo` but neither `crates/foo/nested` nor `crates-extra/foo`.
+    /// `crates/*` excludes `crates/foo` but not `crates/foo/nested` or `crates-extra/foo`.
     #[test]
     fn exclude_glob_matches_one_segment_only() {
         let exclude = vec!["crates/*".to_string()];
@@ -799,11 +594,7 @@ mod tests {
         assert!(!set.excludes("crates"));
     }
 
-    /// Cargo excludes a literal path *and everything
-    /// under it*, so `exclude = ["crates/foo"]` must also drop a member listed
-    /// as `crates/foo/bar`. Whole-segment comparison is what makes that safe:
-    /// a sibling whose name merely starts with the entry (`crates/foobar`)
-    /// stays a member.
+    /// A literal exclude drops nested members but not `crates/foobar`.
     #[test]
     fn literal_exclude_drops_nested_members() {
         let exclude = vec!["crates/foo".to_string()];
@@ -817,9 +608,7 @@ mod tests {
         assert!(!set.excludes("other/foo"));
     }
 
-    /// End to end: the nested member must be gone from
-    /// the resolved list `module_count` and the `ProjectUnit` providers read,
-    /// not merely from `ExcludeSet::excludes`.
+    /// End to end through the resolved list, not just `ExcludeSet::excludes`.
     #[test]
     fn nested_member_under_literal_exclude_is_resolved_away() {
         let manifest = manifest_with_members_and_exclude(
@@ -832,11 +621,6 @@ mod tests {
         );
     }
 
-    /// Cargo treats `./crates/foo` and
-    /// `crates/foo` as the same member, so the resolved list must contain it
-    /// once. Both spellings must normalise to the same string before the
-    /// `sort` + `dedup`, or the crate double-counts in `module_count` and
-    /// the units / coverage providers emit two `ProjectUnit`s for it.
     #[test]
     fn dot_slash_and_plain_spellings_of_one_member_resolve_once() {
         let manifest = manifest_with_members(&["./crates/foo", "crates/foo"]);
@@ -846,11 +630,6 @@ mod tests {
         );
     }
 
-    /// The glob half: a `./`-prefixed literal
-    /// that a sibling glob also expands to must not survive as a second
-    /// member. The glob expander derives its strings from a `canonicalize`d
-    /// path and so already emits the plain spelling; only the literal needed
-    /// normalising to meet it.
     #[test]
     fn dot_slash_literal_and_the_glob_that_expands_to_it_resolve_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -862,31 +641,18 @@ mod tests {
         assert_eq!(resolved_workspace_members(&manifest, root), vec!["crates/foo".to_string()],);
     }
 
-    /// The emitted spelling is the canonical one
-    /// — repeated separators and interior `.` segments are collapsed — so
-    /// sibling consumers (`create-review-tasks-rust` uses these strings as
-    /// target identity) and the `workspace_root.join(member)` call sites
-    /// downstream see one form per crate.
     #[test]
     fn resolved_members_are_emitted_in_one_canonical_spelling() {
         let sep = std::path::MAIN_SEPARATOR_STR;
         let manifest = manifest_with_members(&["./crates//foo", "crates/./bar"]);
         let resolved = resolved_workspace_members(&manifest, std::path::Path::new("/nonexistent"));
         assert_eq!(resolved, vec![format!("crates{sep}bar"), format!("crates{sep}foo")]);
-        // And the canonical spelling still names the same directory once
-        // joined against the workspace root, which is how every consumer
-        // reads it.
         let root = std::path::Path::new("/ws");
         assert_eq!(root.join(&resolved[1]), std::path::Path::new("/ws/crates/foo"));
     }
 
-    /// `exclude = [".*"]` is a hidden-directory glob
-    /// whose prefix is a bare `.` — a *partial* segment, not a path segment.
-    /// Canonicalising it through `path_segments` — which drops `.` segments —
-    /// would collapse it to the empty string, and `ExcludeSet::excludes`
-    /// reads an empty prefix as the bare-`*` wildcard: every single-segment
-    /// member silently excluded. The empty prefix must stay unique to the `*`
-    /// that earns it.
+    /// `.*`'s prefix is a partial segment; collapsing it to empty would make it the
+    /// bare-`*` wildcard and exclude every single-segment member.
     #[test]
     fn a_dot_exclude_glob_does_not_become_the_bare_wildcard() {
         let exclude = vec![".*".to_string()];
@@ -895,7 +661,6 @@ mod tests {
         assert!(!set.excludes("crates"), "`.*` must not swallow every top-level member");
         assert!(!set.excludes("crates/core"));
 
-        // The member list agrees, not just the matcher.
         let manifest = manifest_with_members_and_exclude(&[".hidden", "crates/core"], &[".*"]);
         assert_eq!(
             resolved_workspace_members(&manifest, std::path::Path::new("/nonexistent")),
@@ -909,11 +674,7 @@ mod tests {
         assert!(star_set.excludes(".hidden"));
     }
 
-    /// Normalisation applies to *literal* members
-    /// only. An unsupported glob shape is documented as passing through
-    /// unchanged so downstream rendering can surface the manifest's own text —
-    /// canonicalising it would rewrite the very string the warn is telling the
-    /// operator to go and fix.
+    /// Unsupported glob shapes are not normalised: the warn shows the manifest's own text.
     #[test]
     fn an_unsupported_shape_is_not_canonicalised() {
         let manifest = manifest_with_members(&["./crates//{core,cli}"]);
@@ -924,11 +685,6 @@ mod tests {
         );
     }
 
-    /// Members and exclude globs must agree on one
-    /// spelling. Once resolved members are canonicalised, a glob exclude
-    /// written with repeated separators has to be canonicalised too — it
-    /// matches by raw string prefix, so `crates//` would no longer strip from
-    /// `crates/foo` and the member it names would survive.
     #[test]
     fn a_repeated_separator_exclude_glob_still_matches_the_member_it_names() {
         let exclude = vec!["crates//*".to_string()];
@@ -944,9 +700,6 @@ mod tests {
         );
     }
 
-    /// Canonicalising the prefix must not collapse the
-    /// trailing separator that makes `crates/*` a whole-segment glob, nor the
-    /// partial-segment prefixes supported on purpose.
     #[test]
     fn normalising_an_exclude_prefix_preserves_its_matching_shape() {
         let sep = std::path::MAIN_SEPARATOR_STR;
@@ -956,9 +709,6 @@ mod tests {
         // A bare `*` has no prefix to canonicalise and must stay empty, or it
         // would gain a separator and match nothing.
         assert_eq!(normalize_exclude_prefix(""), "");
-        // …and the empty prefix must stay unique to `*`. A bare `.` is a
-        // *partial segment*, not a path segment, so canonicalising it away
-        // would hand `.*` the bare-`*` wildcard's meaning.
         assert_eq!(normalize_exclude_prefix("."), ".");
         assert_eq!(normalize_exclude_prefix("./."), ".");
 
@@ -968,9 +718,6 @@ mod tests {
         assert!(!set.excludes("crates/core"), "and does not over-match");
     }
 
-    /// An entry with no meaningful segments names the workspace root, and
-    /// every spelling of it is emitted as the single [`ROOT_MEMBER`] string
-    /// consumers compare against — never the empty string.
     #[test]
     fn every_spelling_of_the_root_member_normalises_to_root_member() {
         for spelling in [".", "./", ".//", "././", ""] {
@@ -983,10 +730,7 @@ mod tests {
         );
     }
 
-    /// A literal member that is a symlink to a directory outside the
-    /// workspace is dropped, with a Debug-formatted warn, exactly as a glob
-    /// expansion through the same symlink is — and its out-of-tree manifest
-    /// never reaches a consumer. Its ordinary sibling still resolves.
+    /// A literal member symlinked outside the workspace is dropped like a glob expansion.
     #[cfg(unix)]
     #[test]
     fn literal_member_symlinked_outside_the_workspace_is_dropped() {
@@ -1019,9 +763,6 @@ mod tests {
         );
     }
 
-    /// The unsupported-glob passthrough warn Debug-formats the raw
-    /// `[workspace].members` entry: a hostile manifest reaching this arm with
-    /// a newline or ESC in the pattern must not forge a log record.
     #[test]
     fn unsupported_glob_warn_debug_escapes_control_characters() {
         let member = "crates/{a,b}\nforged\u{1b}[31m";
@@ -1043,9 +784,6 @@ mod tests {
         );
     }
 
-    /// Cargo accepts a `./` prefix in both `members`
-    /// and `exclude`, so a leading `./` on either side must not defeat the
-    /// match — including for glob entries, which match by string prefix.
     #[test]
     fn leading_dot_slash_does_not_prevent_a_match() {
         let literal = vec!["./crates/foo".to_string()];
@@ -1065,9 +803,6 @@ mod tests {
         assert!(!set.excludes("./crates/foo/nested"), "still one segment");
     }
 
-    /// An exclude entry that normalises away to nothing (`.`, `./`, an empty
-    /// string) must exclude *nothing*. Read as "the workspace root" it would
-    /// silently drop every member.
     #[test]
     fn an_empty_exclude_entry_excludes_nothing() {
         for entry in ["", ".", "./", "/"] {
@@ -1080,9 +815,6 @@ mod tests {
         }
     }
 
-    /// An exclude shape the expander cannot interpret (`**`, `?`, `[…]`,
-    /// `{…}`) is matched literally and says so, instead of being silently
-    /// reinterpreted as a prefix that would over-exclude.
     #[test]
     fn unsupported_exclude_shapes_stay_literal_and_warn() {
         let exclude = vec![
@@ -1108,9 +840,6 @@ mod tests {
         );
     }
 
-    /// Suffix-after-`*` (e.g. `crates/*/sub`) is not supported by the simple
-    /// expander. The pattern is passed through unchanged with a warn-log
-    /// rather than silently producing a wrong member list.
     #[test]
     fn unsupported_suffix_after_star_passes_through() {
         let manifest = manifest_with_members(&["crates/*/sub"]);
@@ -1118,11 +847,6 @@ mod tests {
         assert_eq!(resolved, vec!["crates/*/sub".to_string()]);
     }
 
-    /// Overlapping `[workspace].members` entries
-    /// (literal + glob covering the same crate) must collapse to a single
-    /// resolved member. Cargo itself dedups, so the about pipeline must too —
-    /// otherwise `module_count` and the units / coverage providers would
-    /// double-count the duplicated crate.
     #[test]
     fn duplicate_member_from_literal_and_glob_is_deduped() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1144,11 +868,8 @@ mod tests {
         assert_eq!(resolved, vec!["crates/**".to_string()]);
     }
 
-    /// Extended case: a glob member that is a symlink out of
-    /// the workspace must be dropped, while its ordinary sibling still
-    /// resolves. `..`-rejection only covers the *textual* member entries; a
-    /// `crates/*` expansion never sees them, so containment has to be
-    /// enforced on the resolved directory instead.
+    /// `..`-rejection only covers textual entries, so a glob expansion needs
+    /// containment enforced on the resolved directory.
     #[cfg(unix)]
     #[test]
     fn glob_member_symlinked_outside_the_workspace_is_skipped() {
@@ -1177,8 +898,6 @@ mod tests {
         );
     }
 
-    /// Absolute and `..`-traversal member entries are
-    /// dropped before any join.
     #[test]
     fn member_path_safety_rejects_absolute_and_traversal() {
         assert!(member_path_is_workspace_safe("crates/foo"));

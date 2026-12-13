@@ -6,10 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Compute the ingest data directory from a DB path (appends `.ingest`).
 ///
-/// An in-memory handle has no staging area: its path is the `SQLite`
-/// connection string `:memory:`, not a filesystem path, and appending
-/// `.ingest` to it would name a relative directory inside the process working
-/// directory. It is rejected rather than redirected.
+/// An in-memory handle has no staging area, so `:memory:` is rejected.
 ///
 /// # Errors
 ///
@@ -25,44 +22,19 @@ pub fn data_dir_for_db(db_path: &Path) -> DbResult<PathBuf> {
 
 /// Create the ingest data directory with restrictive permissions.
 ///
-/// The ingest dir holds workspace-root sidecars and JSON staging files that
-/// the database trusts on load, so on Unix the leaf is created with mode
-/// `0o700` — and re-stamped to it when it already exists — keeping other
-/// local users from tampering with staged data between collect and load.
+/// The leaf is created (or re-stamped) `0o700` on Unix so other local users cannot
+/// tamper with staged data between collect and load. A pre-existing leaf is
+/// `lstat`ed, refused unless a real directory, and chmodded through a handle whose
+/// `(dev, ino)` matches, so a planted symlink cannot have its target chmodded.
 ///
-/// Only the leaf belongs to ops. Its parent is the database's own directory,
-/// which may be the workspace root or any directory the user configured, so
-/// the parent chain is created at the platform default when missing and its
-/// mode is never changed nor used as a reason to refuse staging. The defence
-/// against a principal who can create names in that parent is [`IngestDir`],
-/// which verifies and anchors the leaf itself.
-///
-/// A pre-existing `data_dir` is not trusted: `mkdir` reporting
-/// `AlreadyExists` says only that the name is taken. The path is `lstat`ed,
-/// anything that is not a real directory is refused, and the mode is stamped
-/// through an open handle whose `(dev, ino)` matches the `lstat`, so a planted
-/// symlink cannot have its target chmodded.
-///
-/// The immediate parent is *not* policed: it may be a symlink (a `target/ops`
-/// relocated to another disk, a configured `data.path` through a link), which
-/// `Sqlite::open` follows for the database file itself, so refusing it for
-/// staging would only make ingest fail where the database already works. The
-/// symlink is followed for the leaf too, and the leaf anchor — not the
-/// parent's shape — is what defends staging: [`IngestDir`] verifies the leaf's
-/// owner, mode and identity and stages through `*at` syscalls on that
-/// descriptor, so a parent swapped for a symlink redirects nothing after the
-/// handle is taken.
-///
-/// Non-Unix platforms have no portable mode to stamp, so they keep the
-/// rejection half only: a symlink or reparse point at `data_dir` is refused
-/// (see [`reject_untrusted_ingest_dir`]) and a fresh dir is created at the
-/// platform default.
+/// The parent belongs to the user and may be a symlink; it is not policed, since
+/// [`IngestDir`] anchors and verifies the leaf itself. Off Unix only the symlink /
+/// reparse-point rejection applies.
 ///
 /// # Errors
 ///
-/// If a directory cannot be created, inspected or restricted, or if
-/// `data_dir` is a symlink or not a directory. Every error names the path it
-/// concerns.
+/// If a directory cannot be created, inspected or restricted, or `data_dir` is a
+/// symlink or not a directory.
 pub(super) fn create_ingest_dir(data_dir: &Path) -> std::io::Result<()> {
     if let Some(parent) = data_dir.parent() {
         if !parent.as_os_str().is_empty() {
@@ -85,10 +57,7 @@ pub(super) fn create_ingest_dir(data_dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        // `create_dir_all` succeeds silently when the name is already taken
-        // by a symlink or a directory junction, so the pre-existing path is
-        // inspected first; otherwise every staged write would land wherever
-        // the reparse point points.
+        // `create_dir_all` succeeds silently on a symlink or junction, so inspect first.
         match reject_untrusted_ingest_dir(data_dir) {
             Ok(Some(_)) => Ok(()),
             Ok(None) => std::fs::create_dir_all(data_dir)
@@ -118,11 +87,8 @@ fn changed_identity(dir: &Path) -> std::io::Error {
 
 /// `lstat` `data_dir` and refuse anything that is not a real directory.
 ///
-/// Returns `Ok(Some(lstat))` when the path exists and is a plain directory,
-/// `Ok(None)` when nothing is there, and an error when the name is taken by
-/// a symlink (or, on Windows, any other reparse point — `FileType::is_symlink`
-/// covers junctions too), or by a non-directory. Following whatever already
-/// holds the name is the whole attack this refuses.
+/// `Ok(None)` when absent; an error for a symlink (on Windows any reparse point)
+/// or a non-directory.
 fn reject_untrusted_ingest_dir(data_dir: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
     use std::io::{Error, ErrorKind};
 
@@ -156,26 +122,16 @@ fn reject_untrusted_ingest_dir(data_dir: &Path) -> std::io::Result<Option<std::f
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "libc::geteuid FFI; see the SAFETY comment")]
 fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments, dereferences nothing, and is
-    // defined to always succeed, so there are no preconditions to uphold and
-    // no error case to handle.
+    // SAFETY: `geteuid` takes no arguments, dereferences nothing and always succeeds.
     unsafe { libc::geteuid() }
 }
 
-/// Stamp `0o700` on an ingest dir that already exists on disk, refusing to
-/// act on anything that is not a real directory.
-///
-/// `std::fs::set_permissions` is path-based and follows symlinks, so a planted
-/// symlink would have its *target* chmodded. Instead the path is `lstat`ed,
-/// symlinks and non-directories are rejected outright, and the mode is applied
-/// through a handle confirmed to be the very inode that was inspected
-/// (`File::set_permissions` is `fchmod`, not `chmod`).
+/// Stamp `0o700` on an existing ingest dir via `fchmod` on a handle verified to
+/// be the `lstat`ed inode; path-based `set_permissions` would follow a symlink.
 #[cfg(unix)]
 fn harden_existing_ingest_dir(data_dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    // Shared with the non-Unix branch so the two platforms cannot drift on
-    // what counts as an untrusted pre-existing ingest dir.
     let Some(lstat) = reject_untrusted_ingest_dir(data_dir)? else {
         return Err(vanished(data_dir));
     };
@@ -196,54 +152,25 @@ fn harden_existing_ingest_dir(data_dir: &Path) -> std::io::Result<()> {
 
 /// A verified, anchored handle on the ingest staging directory.
 ///
-/// Owns a directory descriptor that was confirmed to be the private directory
-/// `create_ingest_dir` hardened: the same `(dev, ino)` as an `lstat` of the
-/// path, owned by this user, and closed to group and other. Every staged
-/// write, read, rename and unlink goes through `*at(2)` syscalls anchored on
-/// that descriptor, so replacing the directory's *name* after the handle is
-/// open redirects nothing — the kernel resolves each staged entry relative to
-/// the inode held here, not to the path the handle was opened from.
+/// Every staged write, read, rename and unlink goes through `*at(2)` syscalls on a
+/// descriptor verified to match an `lstat` of the path, owned by this user and
+/// closed to group/other, so swapping the directory's name after open redirects
+/// nothing. The owner check refuses a directory another principal swapped in
+/// before open; a same-uid process is only guarded against swaps after open.
 ///
-/// The owner and mode check is what makes the anchor independent of the
-/// permissions of the directory the database lives in. Another principal who
-/// can create names there can swap in a directory of their own before the
-/// handle is taken, but cannot make it owned by this user, so the swap is
-/// refused instead of staged into. A process running as the same uid is not
-/// bound by any directory mode; against it the anchor guarantees only that a
-/// swap *after* [`IngestDir::open`] changes nothing.
-///
-/// # Paths are labels
-///
-/// [`IngestDir::path`] and [`IngestDir::entry_path`] hand out paths for the
-/// `data_sources` provenance row and log breadcrumbs, which record a name for
-/// a human to find later. No staged entry is opened by name: staged JSON is
-/// read through [`IngestDir::open_read`] and reaches the engine as a bound
-/// parameter.
-///
-/// # Platform
-///
-/// The anchoring is Unix-only: there is no portable `*at` family, so non-Unix
-/// targets resolve entries by name and keep the symlink / reparse-point
-/// rejection in `reject_untrusted_ingest_dir`.
+/// [`IngestDir::path`] and [`IngestDir::entry_path`] are labels for provenance and
+/// logs, never for opening. Non-Unix targets resolve entries by name.
 #[derive(Debug)]
 pub struct IngestDir {
     path: PathBuf,
-    /// The verified directory descriptor every anchored operation resolves
-    /// against. Held open for the whole staging lifetime: the guarantee lasts
-    /// only as long as the descriptor does.
+    /// The guarantee lasts only as long as this descriptor is held open.
     #[cfg(unix)]
     handle: std::fs::File,
 }
 
 impl IngestDir {
-    /// Create (and harden) the ingest directory, then open a verified handle on
-    /// it.
-    ///
-    /// The directory is created and hardened by `create_ingest_dir`, opened
-    /// with `O_DIRECTORY | O_NOFOLLOW`, and the opened inode is checked against
-    /// a fresh `lstat`, its owner and its mode, so the descriptor is provably
-    /// the private directory that was just hardened rather than a name that
-    /// changed in between.
+    /// Create and harden the ingest directory, then open it `O_NOFOLLOW` and verify
+    /// identity, owner and mode against a fresh `lstat`.
     ///
     /// # Errors
     ///
@@ -275,9 +202,7 @@ impl IngestDir {
         if !opened.is_dir() || opened.dev() != lstat.dev() || opened.ino() != lstat.ino() {
             return Err(changed_identity(data_dir));
         }
-        // A directory another principal swapped in after hardening passes the
-        // identity check above (it is self-consistent), but it cannot be owned
-        // by us, and one of ours that was never hardened is not private.
+        // A directory swapped in by another principal is self-consistent but not ours.
         let owner = opened.uid();
         let mode = opened.permissions().mode() & 0o7777;
         if owner != effective_uid() || mode & SHARED_ACCESS != 0 {
@@ -296,9 +221,6 @@ impl IngestDir {
     fn open_verified(data_dir: &Path) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
 
-        // No `*at` family to anchor on; keep the rejection half so a reparse
-        // point at `data_dir` is still refused (same split as
-        // `create_ingest_dir`).
         if reject_untrusted_ingest_dir(data_dir)?.is_none() {
             return Err(Error::new(
                 ErrorKind::NotFound,
@@ -308,32 +230,19 @@ impl IngestDir {
         Ok(Self { path: data_dir.to_path_buf() })
     }
 
-    /// The directory's path, for the `data_sources` provenance row and log
-    /// breadcrumbs.
-    ///
-    /// Never use this to open a file: resolving the directory by name again is
-    /// exactly what the anchor avoids. Use [`IngestDir::write_atomic`],
-    /// [`IngestDir::open_read`], [`IngestDir::rename`], or
-    /// [`IngestDir::remove_file`].
+    /// The directory's path, a label only: never open files through it.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The path a staged entry *would* have, for provenance labels only —
-    /// never for opening. Carries the same "labels only" contract as
-    /// [`IngestDir::path`].
+    /// The path a staged entry would have, a label only.
     #[must_use]
     pub fn entry_path(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
-    /// Wrap `source` as a [`DbError::Io`] naming the operation `op` and the
-    /// staged entry `name` it acted on.
-    ///
-    /// Public so ingestor implementations outside this crate (`ops-metadata`'s
-    /// `MetadataIngestor`) can wrap anchored-entry failures with the same
-    /// message shape and source chain as the walkers in this module.
+    /// Wrap `source` as a [`DbError::Io`] naming operation `op` and entry `name`.
     #[must_use = "return the constructed error; building it reports nothing"]
     pub fn entry_error(&self, op: &str, name: &str, source: std::io::Error) -> DbError {
         DbError::Io(io_context(
@@ -344,9 +253,7 @@ impl IngestDir {
 
     /// Reject a staged entry name that is not a single path component.
     ///
-    /// Anchoring is worth nothing if the name itself can escape the directory:
-    /// `openat(fd, "../elsewhere")` resolves out of the anchor exactly as a
-    /// path join would.
+    /// `openat(fd, "../x")` escapes the anchor just as a path join would.
     fn check_name(name: &str) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
         let is_component = !name.is_empty()
@@ -366,11 +273,7 @@ impl IngestDir {
 
     /// Atomically stage `bytes` as `name` inside the anchored directory.
     ///
-    /// The `ops_core::config::atomic_write` contract (sibling temp → fsync →
-    /// rename → parent fsync) with every step anchored: the temp is created
-    /// with `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` on the verified descriptor
-    /// and published with `renameat` on that same descriptor, so neither the
-    /// temp nor the destination can be redirected by a name swap.
+    /// Temp → fsync → `renameat` → dir fsync, every step anchored on the descriptor.
     ///
     /// # Errors
     ///
@@ -393,15 +296,10 @@ impl IngestDir {
             self.rename_io(&tmp_name, name)
         });
         if published.is_err() {
-            // Best-effort: a leaked temp is disk hygiene, not a correctness
-            // problem, and the original error is the one worth reporting.
             drop(self.remove_file_io(&tmp_name));
             return published;
         }
-        // Persist the directory entry itself, matching `atomic_write`'s
-        // `sync_parent_dir`. Best-effort there, best-effort here: filesystems
-        // that reject `fsync` on a directory must not fail an otherwise
-        // successful stage.
+        // Best-effort dir fsync: some filesystems reject `fsync` on a directory.
         drop(self.handle.sync_all());
         Ok(())
     }
@@ -412,10 +310,8 @@ impl IngestDir {
         ops_core::config::atomic_write(&self.entry_path(name), bytes)
     }
 
-    /// Unique-per-process temp basename for the sibling-temp write. Mirrors
-    /// `ops_core::config::edit::build_tmp_basename`'s shape (leading dot,
-    /// `.tmp.` infix) so the existing "no leftover temp" assertions and any
-    /// operator cleanup script recognise it.
+    /// Temp basename in `build_tmp_basename`'s shape (leading dot, `.tmp.` infix)
+    /// so leftover-temp checks recognise it.
     #[cfg(unix)]
     fn tmp_name(name: &str) -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -425,12 +321,9 @@ impl IngestDir {
         format!(".{name}.tmp.{pid}.{seq}")
     }
 
-    /// `openat(O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW)` on the anchor.
     #[cfg(unix)]
     fn create_exclusive(&self, name: &str) -> std::io::Result<std::fs::File> {
-        // 0o600: the ingest dir is already 0o700, but a staged file that
-        // outlives a crash must not become group/world readable if the
-        // directory mode is later loosened.
+        // 0o600 so a crash-leftover stays private if the dir mode is loosened.
         const TMP_MODE: libc::c_uint = 0o600;
         self.openat(
             name,
@@ -441,8 +334,7 @@ impl IngestDir {
 
     /// Open a staged entry for reading, anchored on the verified descriptor.
     ///
-    /// `O_NOFOLLOW` refuses a symlink planted at `name` rather than reading
-    /// through it.
+    /// `O_NOFOLLOW` refuses a symlink planted at `name`.
     ///
     /// # Errors
     ///
@@ -478,18 +370,13 @@ impl IngestDir {
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
         let cname = std::ffi::CString::new(name)?;
-        // SAFETY: `self.handle` is an open directory descriptor that outlives
-        // this call (borrowed for `&self`), `cname` is a NUL-terminated C
-        // string that outlives the call, and the variadic `mode` argument is
-        // supplied because `flags` may contain `O_CREAT`. `openat` returns a
-        // fresh descriptor or -1; nothing is dereferenced.
+        // SAFETY: `self.handle` is an open dir fd outliving the call, `cname` is
+        // NUL-terminated and outlives it, and `mode` is passed for `O_CREAT`.
         let fd = unsafe { libc::openat(self.handle.as_raw_fd(), cname.as_ptr(), flags, mode) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: `fd` was just returned by a successful `openat`, is not -1,
-        // and is not owned by anything else, so `File` may take exclusive
-        // ownership of it.
+        // SAFETY: `fd` is a fresh, unowned descriptor from a successful `openat`.
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
@@ -518,9 +405,7 @@ impl IngestDir {
         let cfrom = std::ffi::CString::new(from)?;
         let cto = std::ffi::CString::new(to)?;
         let fd = self.handle.as_raw_fd();
-        // SAFETY: `fd` is an open directory descriptor borrowed for the call,
-        // and both C strings are NUL-terminated and outlive it. `renameat`
-        // returns 0 or -1 and dereferences nothing we own.
+        // SAFETY: `fd` is an open dir fd and both C strings outlive the call.
         let rc = unsafe { libc::renameat(fd, cfrom.as_ptr(), fd, cto.as_ptr()) };
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
@@ -553,9 +438,7 @@ impl IngestDir {
 
         Self::check_name(name)?;
         let cname = std::ffi::CString::new(name)?;
-        // SAFETY: the descriptor is open and borrowed for the call, `cname` is
-        // NUL-terminated and outlives it, and the flag argument is 0 (unlink a
-        // non-directory). `unlinkat` returns 0 or -1.
+        // SAFETY: the fd is open, `cname` outlives the call, flag 0 unlinks a file.
         let rc = unsafe { libc::unlinkat(self.handle.as_raw_fd(), cname.as_ptr(), 0) };
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
@@ -587,14 +470,8 @@ pub fn default_db_path(workspace_root: &Path) -> PathBuf {
 
 /// Convert a non-IO external error into [`DbError::External`].
 ///
-/// For callers that return `anyhow::Error` (`collect_tokei`,
-/// `collect_coverage`, `check_metadata_output`, …): their failures are parse
-/// errors, missing tools or timeouts, so reporting them as [`DbError::Io`]
-/// would send an operator looking for a filesystem problem.
-///
-/// The `anyhow::Error` becomes the variant's source, so its whole context
-/// chain stays reachable — for chain-walking printers and for callers that
-/// downcast to a typed cause.
+/// Its failures are parse errors, missing tools or timeouts, not filesystem
+/// problems; the `anyhow` chain stays reachable as the source.
 #[must_use]
 pub const fn external_err(e: anyhow::Error) -> DbError {
     DbError::External(e)
@@ -602,14 +479,8 @@ pub const fn external_err(e: anyhow::Error) -> DbError {
 
 /// Streaming SHA-256 of `source`, as lowercase hex.
 ///
-/// Private on purpose: [`IngestDir::checksum`] is the only entry point, so a
-/// checksum is always taken over a file opened through the anchor and never
-/// over a path resolved by name.
-///
-/// Reads straight into one 64 KiB buffer, so a multi-megabyte ingest
-/// (coverage, tokei) is hashed without a file-sized allocation. There is no
-/// `BufReader`: it bypasses its own buffer whenever the caller's slice is at
-/// least as large, so wrapping `source` would only add a second allocation.
+/// Private so a checksum is only ever taken over a file opened through the anchor.
+/// One 64 KiB buffer, no `BufReader`: it bypasses its buffer for slices this large.
 fn checksum_reader<R: std::io::Read>(mut source: R) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -619,8 +490,6 @@ fn checksum_reader<R: std::io::Read>(mut source: R) -> std::io::Result<String> {
         if n == 0 {
             break;
         }
-        // A `Read` impl never reports more bytes than the buffer holds; surface a
-        // violation as an I/O error instead of panicking on the slice.
         let chunk = buf.get(..n).ok_or_else(|| {
             std::io::Error::other("read reported more bytes than the buffer holds")
         })?;
@@ -635,8 +504,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Ingest dir must be 0o700 on Unix on both fresh
-    /// create and pre-existing dir paths.
     #[cfg(unix)]
     #[test]
     fn create_ingest_dir_uses_restricted_mode_on_unix() {
@@ -662,7 +529,6 @@ mod tests {
         );
     }
 
-    /// Only the leaf ingest dir is 0o700.
     #[cfg(unix)]
     #[test]
     fn create_ingest_dir_does_not_lock_down_intermediate_parents() {
@@ -686,9 +552,7 @@ mod tests {
         }
     }
 
-    /// The ingest dir's parent is the database's own directory —
-    /// possibly the workspace root — so staging must neither change its mode
-    /// nor refuse it for being group- or world-writable.
+    /// The parent is the user's directory: staging must not chmod or refuse it.
     #[cfg(unix)]
     #[test]
     fn ingest_leaves_a_group_writable_database_directory_untouched() {
@@ -712,10 +576,7 @@ mod tests {
         }
     }
 
-    /// The anchor does not lean on the parent's mode, so it must
-    /// itself refuse a directory that is not private — the shape another
-    /// principal's swapped-in directory, or one of ours that was never
-    /// hardened, would have.
+    /// The anchor itself must refuse a non-private directory.
     #[cfg(unix)]
     #[test]
     fn the_anchor_refuses_a_directory_that_is_not_private() {
@@ -734,8 +595,6 @@ mod tests {
         );
     }
 
-    /// `ops` must not chmod a `/tmp`-style sticky directory it
-    /// happens to stage under.
     #[cfg(unix)]
     #[test]
     fn create_ingest_dir_leaves_a_sticky_shared_parent_alone() {
@@ -752,8 +611,6 @@ mod tests {
         assert_eq!(mode, 0o1777, "a sticky shared parent must keep its mode; got {mode:o}");
     }
 
-    /// a symlink planted at the ingest-dir path must be rejected, and
-    /// the symlink's target must keep the mode it had.
     #[cfg(unix)]
     #[test]
     fn create_ingest_dir_rejects_a_planted_symlink_and_leaves_target_mode() {
@@ -779,11 +636,7 @@ mod tests {
         );
     }
 
-    /// a symlink at the staging *parent* is followed, not
-    /// refused — `Sqlite::open` follows the same link for the database file,
-    /// and the leaf anchor (owner, mode, identity, `*at` staging) is the
-    /// defence, not the parent's shape. Ingest through a symlinked parent
-    /// must work and land in the link's target.
+    /// A symlinked parent is followed, as `Sqlite::open` does for the database.
     #[cfg(unix)]
     #[test]
     fn ingest_stages_through_a_symlinked_parent() {
@@ -813,10 +666,7 @@ mod tests {
         );
     }
 
-    /// The pre-existing-path policy is shared by both platform
-    /// branches, so pin it directly. The non-Unix branch of
-    /// `create_ingest_dir` cannot be exercised on this host, but it calls
-    /// exactly this function, so a regression here breaks both.
+    /// Both platform branches call this, so pin it directly.
     #[test]
     fn reject_untrusted_ingest_dir_accepts_only_a_real_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -850,8 +700,6 @@ mod tests {
         }
     }
 
-    /// a plain file occupying the ingest-dir path is a
-    /// hard error rather than something we chmod and write into.
     #[cfg(unix)]
     #[test]
     fn create_ingest_dir_rejects_a_non_directory() {
@@ -873,9 +721,6 @@ mod tests {
         assert_eq!(result, PathBuf::from("/home/proj/target/ops/data.db.ingest"));
     }
 
-    /// The `:memory:` sentinel is a connection string, not a path; deriving
-    /// `:memory:.ingest` from it would name a junk directory in the process
-    /// working directory.
     #[test]
     fn data_dir_for_db_rejects_the_in_memory_sentinel() {
         let err = data_dir_for_db(Path::new(":memory:")).expect_err("sentinel must be rejected");
@@ -899,7 +744,6 @@ mod tests {
         assert!(msg.contains("test error message"), "got: {msg}");
     }
 
-    /// The whole anyhow context chain survives the wrap, each link once.
     #[test]
     fn external_err_preserves_anyhow_context_chain() {
         use anyhow::Context;
@@ -913,8 +757,6 @@ mod tests {
         }
     }
 
-    /// Walking `std::error::Error::source()` on the resulting
-    /// `DbError::External` recovers the wrapped `anyhow::Error` chain.
     #[test]
     fn external_err_preserves_error_source_chain() {
         use anyhow::Context;
@@ -926,8 +768,6 @@ mod tests {
             .unwrap_err();
         let err = external_err(chained);
 
-        // First source = the wrapped anyhow::Error itself; subsequent calls
-        // walk the anyhow context chain down to the leaf cause.
         let mut messages = Vec::new();
         let mut current: Option<&dyn std::error::Error> = err.source();
         while let Some(e) = current {
@@ -941,8 +781,6 @@ mod tests {
         );
     }
 
-    /// The checksum tests below drive the anchored [`IngestDir::checksum`],
-    /// the only surface the streaming implementation is reachable through.
     fn staged_dir(tmp: &tempfile::TempDir) -> IngestDir {
         IngestDir::open(&tmp.path().join("data.db.ingest")).expect("open")
     }
@@ -965,16 +803,7 @@ mod tests {
         assert!(result.is_err(), "should fail for missing file");
     }
 
-    /// Once the
-    /// ingest dir is verified and its handle held, **replacing the directory's
-    /// name cannot redirect a staged write** — and nothing here depends on the
-    /// staging parent's mode.
-    ///
-    /// The attack this models is the same-uid one that no directory mode binds
-    /// (a compromised build script, another tool in the same session): the test
-    /// process itself performs the swap, renaming the verified dir aside and
-    /// putting an attacker-controlled directory at the very path the pipeline
-    /// was given. The parent stays writable throughout.
+    /// Same-uid swap of the ingest dir name after open must not redirect a staged write.
     #[cfg(unix)]
     #[test]
     fn staged_write_is_not_redirected_by_swapping_the_ingest_dir_name() {
@@ -982,8 +811,6 @@ mod tests {
         let staging = tmp.path().join("data.db.ingest");
         let dir = IngestDir::open(&staging).expect("open verified ingest dir");
 
-        // Swap: move the verified directory aside and plant an attacker-owned
-        // one under the name every by-path write would resolve.
         let moved_aside = tmp.path().join("real-ingest-dir");
         std::fs::rename(&staging, &moved_aside).expect("move the verified dir aside");
         let attacker = tmp.path().join("attacker-dir");
@@ -1001,8 +828,6 @@ mod tests {
             !attacker.join("staged.json").exists(),
             "the staged write must not follow the swapped name into the attacker's directory"
         );
-        // And the anchored read path agrees: it still sees the file it wrote,
-        // not whatever the swapped name now resolves to.
         assert_eq!(
             dir.checksum("staged.json").expect("checksum through the anchor"),
             checksum_reader(
@@ -1012,9 +837,6 @@ mod tests {
         );
     }
 
-    /// Anchoring is worthless if the *entry name* can walk
-    /// out of the directory, so a name that is not a single path component is
-    /// refused before it reaches `openat`.
     #[test]
     fn anchored_entry_names_must_be_single_path_components() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1032,9 +854,6 @@ mod tests {
         }
     }
 
-    /// `IngestDir::open` refuses a symlink at the ingest
-    /// path outright, so the anchor is never taken on an attacker-chosen
-    /// directory in the first place.
     #[cfg(unix)]
     #[test]
     fn opening_a_symlinked_ingest_dir_is_refused() {
@@ -1048,9 +867,6 @@ mod tests {
         assert!(matches!(err, DbError::Io(_)), "expected DbError::Io, got {err:?}");
     }
 
-    /// The anchored rename/unlink pair used by
-    /// `cleanup_artifacts` round-trips, and the write is atomic (no `.tmp.`
-    /// sibling survives a successful stage).
     #[test]
     fn anchored_write_rename_and_unlink_round_trip() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1084,8 +900,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = staged_dir(&tmp);
-        // Same byte sequence as `|i| i % 256`, built without a cast: 200 KiB
-        // is an exact multiple of 256, so the cycle ends on a full period.
+        // Same bytes as `|i| i % 256` without a cast; 200 KiB is a multiple of 256.
         let data: Vec<u8> = (0..=u8::MAX).cycle().take(200 * 1024).collect();
         dir.write_atomic("big.bin", &data).expect("stage");
 
@@ -1106,8 +921,6 @@ mod tests {
         assert_eq!(c1, c2, "checksum should be deterministic");
     }
 
-    /// an IO failure on a staged entry names the entry's path and
-    /// keeps the OS error as its source.
     #[test]
     fn staged_entry_io_errors_name_the_path_and_keep_the_os_error() {
         use std::error::Error as _;
@@ -1134,7 +947,6 @@ mod tests {
         }
     }
 
-    /// a failure creating the ingest dir names the directory.
     #[test]
     fn create_ingest_dir_errors_name_the_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");

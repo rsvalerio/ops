@@ -3,12 +3,7 @@
 use super::dir::IngestDir;
 use crate::{DbError, DbResult};
 
-/// Single source of truth for the workspace sidecar filename convention.
-/// All write/read/remove helpers route through here.
-///
-/// Returns the bare **entry name**, not a joined path: every caller feeds it
-/// to an [`IngestDir`] method that resolves it against the verified directory
-/// descriptor.
+/// Workspace sidecar entry name (not a joined path; resolved via [`IngestDir`]).
 #[must_use]
 pub fn sidecar_name(name: &str) -> String {
     format!("{name}_workspace.txt")
@@ -16,18 +11,8 @@ pub fn sidecar_name(name: &str) -> String {
 
 /// Write a workspace root sidecar file alongside collected data.
 ///
-/// Used by ingestors that don't embed `workspace_root` in their JSON output
-/// (e.g., tokei, coverage). The sidecar is read back during `load()` for
-/// `upsert_data_source`.
-///
-/// Persists the path's raw OS bytes (via `as_encoded_bytes`) so that
-/// non-UTF-8 paths round-trip exactly rather than being silently corrupted
-/// to `U+FFFD`.
-///
-/// The path must pass the same checks [`read_workspace_sidecar`] applies;
-/// one that would be refused on read is
-/// refused here, before anything is staged, so the failure names the
-/// workspace path instead of surfacing later as an unreadable sidecar.
+/// Persists raw OS bytes so non-UTF-8 paths round-trip exactly. A path
+/// [`read_workspace_sidecar`] would refuse is refused here, before staging.
 ///
 /// # Errors
 ///
@@ -40,20 +25,13 @@ pub fn write_workspace_sidecar(
     working_directory: &std::path::Path,
 ) -> DbResult<()> {
     check_workspace_path(working_directory)?;
-    // Atomic (temp + fsync + rename), so a crash cannot leave a zero-byte or
-    // torn sidecar, and anchored: the temp is created and renamed through the
-    // verified directory descriptor, so swapping the ingest dir's *name*
-    // after verification cannot redirect the staged sidecar.
+    // Atomic and anchored to the verified dir descriptor, so neither a crash
+    // nor a renamed ingest dir can leave a torn or redirected sidecar.
     dir.write_atomic(&sidecar_name(name), working_directory.as_os_str().as_encoded_bytes())
 }
 
-/// Refuses a workspace path that a sidecar could not carry: one whose bytes
-/// hold an ASCII control byte, or (off Unix) are not valid UTF-8 — the same
-/// rules [`read_workspace_sidecar`] enforces.
-///
-/// Sidecar ingestors call this from their pre-collect check (through
-/// `SidecarIngestorConfig::check_workspace`) so an unrepresentable path is
-/// refused before the external tool runs, not after.
+/// Refuses a workspace path a sidecar could not carry (control byte, or
+/// non-UTF-8 off Unix) — the same rules [`read_workspace_sidecar`] enforces.
 pub fn check_workspace_path(working_directory: &std::path::Path) -> DbResult<()> {
     sidecar_bytes_problem(working_directory.as_os_str().as_encoded_bytes()).map_or(
         Ok(()),
@@ -69,9 +47,7 @@ pub fn check_workspace_path(working_directory: &std::path::Path) -> DbResult<()>
     )
 }
 
-/// The one acceptance rule for sidecar bytes, shared by the writer and the
-/// reader so the two halves of the format cannot disagree. `None` when the
-/// bytes are acceptable, otherwise what is wrong with them.
+/// Acceptance rule shared by writer and reader so they cannot disagree.
 fn sidecar_bytes_problem(bytes: &[u8]) -> Option<String> {
     if let Some(idx) = bytes.iter().position(|b| (*b <= 0x1f) || *b == 0x7f) {
         return Some(format!("contains ASCII control byte at offset {idx}"));
@@ -83,27 +59,19 @@ fn sidecar_bytes_problem(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// Hard cap on workspace sidecar read size.
-///
-/// A real sidecar holds a single filesystem path (kilobytes at most); the
-/// cap bounds the allocation an oversized or `/dev/zero`-backed sidecar
-/// could otherwise force before the content checks run.
+/// Hard cap on workspace sidecar read size; bounds the allocation a hostile
+/// (e.g. `/dev/zero`-backed) sidecar could force before content checks.
 pub const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Read a workspace root sidecar file written during collect.
 ///
-/// The sidecar is opened through the verified directory descriptor (`openat`,
-/// `O_NOFOLLOW`), so neither the directory name nor a symlink at the sidecar's
-/// own name can redirect the read. The read is bounded by
-/// [`MAX_SIDECAR_BYTES`], ASCII control bytes are rejected, and the bytes
-/// become an `OsString` without `unsafe`: verbatim on Unix, as validated
-/// UTF-8 elsewhere.
+/// Opened via `openat` + `O_NOFOLLOW` on the verified dir descriptor, so
+/// neither the dir name nor a symlinked entry can redirect the read.
 ///
 /// # Errors
 ///
-/// [`DbError::Io`] if the sidecar is missing or unreadable. An oversize
-/// sidecar, one holding a control byte, and (off Unix) one that is not UTF-8
-/// also surface as `DbError::Io`, with [`std::io::ErrorKind::InvalidData`].
+/// [`DbError::Io`] if missing or unreadable; [`std::io::ErrorKind::InvalidData`]
+/// if oversize, holding a control byte, or (off Unix) not UTF-8.
 pub fn read_workspace_sidecar(dir: &IngestDir, name: &str) -> DbResult<std::ffi::OsString> {
     use std::io::Read;
     let entry = sidecar_name(name);
@@ -114,9 +82,6 @@ pub fn read_workspace_sidecar(dir: &IngestDir, name: &str) -> DbResult<std::ffi:
         .take(limit)
         .read_to_end(&mut bytes)
         .map_err(|e| dir.entry_error("reading", &entry, e))?;
-    // A length that does not fit in a `u64` is necessarily far above the
-    // 4 MiB cap, so saturating to `u64::MAX` keeps this comparison exact for
-    // every value the check can actually distinguish.
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SIDECAR_BYTES {
         return Err(DbError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -142,7 +107,6 @@ pub fn read_workspace_sidecar(dir: &IngestDir, name: &str) -> DbResult<std::ffi:
     }
     #[cfg(not(unix))]
     {
-        // `sidecar_bytes_problem` already refused non-UTF-8 bytes.
         let s = String::from_utf8(bytes).map_err(|e| {
             DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
         })?;
@@ -151,11 +115,7 @@ pub fn read_workspace_sidecar(dir: &IngestDir, name: &str) -> DbResult<std::ffi:
 }
 
 /// Remove a workspace root sidecar file. Best-effort: a missing file is
-/// fine, but other errors (EACCES, IO) are logged so accumulated stale
-/// sidecars do not silently mask broken cleanup.
-///
-/// Unlinked through the verified directory descriptor (`unlinkat`), for the
-/// same reason the write is anchored.
+/// fine; other errors are logged so broken cleanup is not masked.
 pub fn remove_workspace_sidecar(dir: &IngestDir, name: &str) {
     let entry = sidecar_name(name);
     match dir.remove_file(&entry) {
@@ -176,8 +136,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Every test stages into a fresh verified anchor, exactly as
-    /// `provide_via_ingestor` does.
     fn anchor(tmp: &tempfile::TempDir) -> IngestDir {
         IngestDir::open(&tmp.path().join("data.db.ingest")).expect("open ingest dir")
     }
@@ -214,7 +172,6 @@ mod tests {
         assert_eq!(raw, bytes, "non-UTF-8 bytes preserved verbatim");
     }
 
-    /// Round-trips non-UTF-8 OS bytes via the read helper.
     #[test]
     #[cfg(unix)]
     fn read_workspace_sidecar_round_trips_non_utf8_via_helper() {
@@ -234,7 +191,6 @@ mod tests {
         );
     }
 
-    /// Atomic write leaves no temp sibling.
     #[test]
     fn workspace_sidecar_write_is_atomic_and_leaves_no_temp() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -254,14 +210,10 @@ mod tests {
         assert!(leftover.is_none(), "anchored write left a temp: {leftover:?}");
     }
 
-    /// Oversized sidecar errors out.
     #[test]
     fn read_workspace_sidecar_rejects_oversize_input() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = anchor(&tmp);
-        // The 4 MiB cap fits every `usize` these tests run on; on a narrower
-        // platform `usize::MAX` would itself be below the cap, so the
-        // fallback still yields an allocatable buffer instead of an unwrap.
         let oversize = usize::try_from(MAX_SIDECAR_BYTES.saturating_add(1)).unwrap_or(usize::MAX);
         std::fs::write(dir.entry_path("huge_workspace.txt"), vec![b'a'; oversize])
             .expect("plant oversize sidecar");
@@ -277,8 +229,6 @@ mod tests {
         }
     }
 
-    /// A workspace path the reader would refuse is refused at write time,
-    /// naming the path, and nothing is staged.
     #[test]
     fn write_workspace_sidecar_refuses_a_path_with_a_control_byte() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -292,7 +242,6 @@ mod tests {
         assert!(!dir.entry_path("ctl_workspace.txt").exists(), "nothing may be staged");
     }
 
-    /// Tampered sidecar with control byte rejected.
     #[test]
     fn read_workspace_sidecar_rejects_embedded_newline() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -312,8 +261,6 @@ mod tests {
         }
     }
 
-    /// a symlink planted at the *sidecar's own* name is
-    /// refused rather than read through — `openat` carries `O_NOFOLLOW`.
     #[test]
     #[cfg(unix)]
     fn read_workspace_sidecar_refuses_symlinked_entry() {
@@ -333,8 +280,6 @@ mod tests {
     fn workspace_sidecar_remove_is_best_effort() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = anchor(&tmp);
-        // An unrelated entry must survive a removal that targets a sidecar
-        // which was never written.
         std::fs::write(dir.entry_path("unrelated.json"), b"{}").expect("stage unrelated entry");
         remove_workspace_sidecar(&dir, "missing_name");
         assert!(

@@ -1,17 +1,8 @@
 //! Node `project_units` data provider.
 //!
 //! Enumerates workspace members from `package.json` (`workspaces`) or
-//! `pnpm-workspace.yaml` (pnpm). Glob entries like `packages/*` expand to
-//! directories that contain a `package.json`.
-//!
-//! Precedence: when `package.json` declares any positive `workspaces`
-//! includes, `pnpm-workspace.yaml` is ignored (npm/yarn shadow pnpm). An
-//! `workspaces` array containing only `!`-prefixed exclusions is treated as
-//! "no positive includes" and the pnpm fallback is consulted instead. Both
-//! sources accept `!`-prefixed exclusion entries. Blank and whitespace-only
-//! entries are trimmed away from both sources, so an array of only blank
-//! entries is likewise "no positive includes" and never resolves to the
-//! project root as its own member.
+//! `pnpm-workspace.yaml`. Positive `workspaces` includes shadow pnpm; an
+//! exclude-only or blank-only array falls back to pnpm and never lists the root.
 
 use std::path::Path;
 
@@ -35,14 +26,8 @@ impl DataProvider for NodeUnitsProvider {
     }
 }
 
-/// The resolved workspace member set — npm/yarn `workspaces` and
-/// `pnpm-workspace.yaml` globs expanded to member directories.
-///
-/// Shared with the identity provider so the card's `module_count` and this
-/// provider's unit list count the same members, as they are in the Python and
-/// Go stacks. The root `package.json` read goes through the same
-/// `manifest_cache` entry the identity provider's own parse uses, so
-/// resolving the count adds no second manifest IO.
+/// The resolved workspace members, shared with the identity provider so its
+/// `module_count` counts the same set.
 pub fn resolved_members(cwd: &Path) -> Vec<(String, String)> {
     let (includes, excludes) = workspace_member_globs(cwd);
     ops_about::workspace::resolve_member_globs(&includes, &excludes, cwd, "package.json")
@@ -53,13 +38,9 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
         .into_iter()
         .map(|(member, manifest)| {
             let manifest_path = cwd.join(&member).join("package.json");
-            // The shared `parse_package_metadata` is called directly; the
-            // per-stack `PackageProbe` shape is deserialised by the closure
-            // below.
             let meta =
                 ops_about::workspace::parse_package_metadata(&manifest_path, &manifest, |c| {
-                    // Path-tracking deserialiser: a wrong-typed field is
-                    // reported by name in the shared parse-failure warn.
+                    // Path-tracking deserialiser, so the warn names a wrong-typed field.
                     let mut deserializer = serde_json::Deserializer::from_str(c);
                     serde_path_to_error::deserialize::<_, PackageProbe>(&mut deserializer).map(
                         |p| ops_about::workspace::PackageMetadata {
@@ -69,11 +50,8 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
                         },
                     )
                 });
-            // Trim and drop whitespace-only fields before constructing the
-            // ProjectUnit, matching the policy the identity provider applies:
-            // a whitespace-only `name` must still reach the
-            // `format_unit_name` directory fallback, and a whitespace-only
-            // version or description must not render as a blank bullet.
+            // A whitespace-only `name` must still reach the `format_unit_name`
+            // directory fallback.
             let name = ops_about::text_util::trim_nonempty(meta.name)
                 .unwrap_or_else(|| format_unit_name(&member));
             let version = ops_about::text_util::trim_nonempty(meta.version);
@@ -101,20 +79,12 @@ enum WorkspacesField {
     },
 }
 
-/// Collect (includes, excludes) glob patterns from either
-/// `package.json`.workspaces or `pnpm-workspace.yaml` (naive YAML parse —
-/// packages-list only). `!`-prefixed entries are split into `excludes`. The
-/// pnpm fallback fires only when no positive include is declared in
-/// `package.json` (an exclude-only `workspaces` array still triggers it).
+/// Collect (includes, excludes) globs; the pnpm fallback fires only when
+/// `package.json` declares no positive include.
 fn workspace_member_globs(root: &Path) -> (Vec<String>, Vec<String>) {
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
 
-    // The file is read through the per-process manifest cache: one read and
-    // UTF-8 validation per manifest path, no `Value` tree clone — each
-    // consumer parses its own typed projection (`RawRoot` here). A parse
-    // failure is reported by the shared `deserialize_manifest`, emitting a
-    // single record per manifest path.
     let workspaces = ops_about::manifest_cache::for_filename("package.json")
         .read(root)
         .and_then(|content| {
@@ -136,11 +106,8 @@ fn workspace_member_globs(root: &Path) -> (Vec<String>, Vec<String>) {
             ops_about::manifest_io::read_optional_text(&pnpm_path, root, "pnpm-workspace.yaml")
         {
             let PnpmParse { items, saw_packages_key } = parse_pnpm_workspace_yaml(&content);
-            // Distinguish "no packages: key" from "packages: key matched
-            // but produced 0 entries" — the second case is the symptom of a
-            // YAML shape this parser does not recognise (block scalar,
-            // anchored list, nested mapping), and only a log record makes it
-            // visible.
+            // A matched `packages:` key with no entries means a YAML shape this
+            // parser does not recognise; only a log record makes it visible.
             if items.is_empty() && saw_packages_key {
                 tracing::debug!(
                     path = %pnpm_path.display(),
@@ -154,23 +121,15 @@ fn workspace_member_globs(root: &Path) -> (Vec<String>, Vec<String>) {
     (includes, excludes)
 }
 
-/// Split workspace glob entries into positive includes and `!`-prefixed
-/// excludes.
+/// Split workspace globs into includes and `!`-prefixed excludes.
 ///
-/// Each entry is trimmed and dropped when it is empty after `./` and `!`
-/// stripping — the same trim-and-drop-empty policy the crate applies to every
-/// other externally-sourced string. Dropping blanks is what keeps
-/// `"workspaces": [""]` from resolving to the project root itself and
-/// emitting the root as its own member, and what keeps a blank entry from
-/// counting as a positive include that would suppress the
-/// `pnpm-workspace.yaml` fallback.
+/// Blank entries are dropped so `"workspaces": [""]` neither resolves to the root
+/// nor counts as a positive include that suppresses the pnpm fallback.
 fn split_include_exclude(
     items: Vec<String>,
     includes: &mut Vec<String>,
     excludes: &mut Vec<String>,
 ) {
-    /// Trim surrounding whitespace and any `./` prefix, repeatedly, so
-    /// `" ./ "` and `"./././x"` both reduce to their meaningful body.
     fn clean(raw: &str) -> &str {
         let mut cur = raw.trim();
         while let Some(rest) = cur.strip_prefix("./") {
@@ -192,45 +151,21 @@ fn split_include_exclude(
     }
 }
 
-/// Outcome of `parse_pnpm_workspace_yaml`. `saw_packages_key` distinguishes
-/// "no packages: key in this file" from "key matched but the shape isn't
-/// one we recognise" — the caller emits a debug log on the second case.
 struct PnpmParse {
     items: Vec<String>,
     saw_packages_key: bool,
 }
 
-/// Minimal parser for the `packages:` list in `pnpm-workspace.yaml`.
-/// Handles the common shapes:
-///   packages:
-///     - 'apps/*'
-///     - "libs/*"
-///     - services/api
-///   packages: [apps/*, "libs/*", 'services/api']
-///   packages: ["a,b", 'c,d']  (commas inside quoted scalars preserved)
+/// Minimal parser for the `packages:` list (block or flow form) in `pnpm-workspace.yaml`.
 ///
-/// The YAML 1.2 subset supported here is **flow scalars without escapes**.
-/// Specifically:
-/// * Plain (unquoted) scalars are taken verbatim.
-/// * Single-quoted scalars are unquoted but `''` (an embedded apostrophe per
-///   YAML 1.2) is **not** interpreted — the scalar is consumed as-is.
-/// * Double-quoted scalars are unquoted but escape sequences (`\"`, `\n`,
-///   `\\`, `\uNNNN`, …) are **not** interpreted.
-///
-/// When a scalar contains a backslash escape or a doubled apostrophe, the
-/// parser emits a `tracing::debug!` event so operators can spot the
-/// unsupported shape, avoiding silently-wrong member globs.
+/// Quoted scalars are unquoted but escapes and `''` are not interpreted; those
+/// shapes emit a `tracing::debug!` rather than yield silently-wrong globs.
 fn parse_pnpm_workspace_yaml(content: &str) -> PnpmParse {
     let mut out = Vec::new();
     let mut saw_packages_key = false;
     let mut in_packages = false;
-    // Indentation at which the recognised `packages:`
-    // key itself appeared. The block it opens ends at the first later line
-    // whose indentation is not greater than this — a sibling key at the same
-    // level must end the block, so its list items are never read as
-    // workspace globs. Only a column-0 `packages:` is recognised at all (see
-    // below), so this stays 0 in practice; the comparison is written against
-    // the recorded indent rather than the literal.
+    // The block ends at the first later line indented no deeper than the key, so a
+    // sibling key's list items are never read as workspace globs.
     let mut packages_indent = 0usize;
     for raw_line in content.lines() {
         let line = raw_line.trim_end();
@@ -243,24 +178,15 @@ fn parse_pnpm_workspace_yaml(content: &str) -> PnpmParse {
             && leading_ws <= packages_indent
             && !(leading_ws == packages_indent && is_block_sequence_item(trimmed_start))
         {
-            // A key at or above the `packages:` key's own level ends the
-            // block — the file has moved on to a sibling section. A `- item`
-            // at the key's own column does not: YAML lets a block sequence
-            // sit at the same indentation as the key that owns it.
+            // A `- item` at the key's own column does not end the block: YAML allows it.
             in_packages = false;
         }
-        // Only a **top-level** `packages:` key is the workspace list.
-        // pnpm's workspace file also carries sibling keys whose values are
-        // lists (`catalog:`, `onlyBuiltDependencies:`,
-        // `ignoredBuiltDependencies:`, `overrides:`, …), and a `packages:`
-        // nested under any other mapping is not the workspace list, so the
-        // match is on the raw line's column rather than the trimmed one.
+        // Only a column-0 `packages:` is the workspace list; pnpm's sibling keys
+        // (`catalog:`, `overrides:`, …) also hold lists.
         if leading_ws == 0 && trimmed_start.starts_with("packages:") {
             let rest = trimmed_start.strip_prefix("packages:").unwrap_or_default();
             saw_packages_key = true;
             packages_indent = leading_ws;
-            // A trailing `# comment` after a flow list must not hide the
-            // closing `]`.
             let rest = strip_trailing_yaml_comment(rest.trim()).trim();
             if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 for item in split_inline_list(inner) {
@@ -292,19 +218,13 @@ fn parse_pnpm_workspace_yaml(content: &str) -> PnpmParse {
     PnpmParse { items: out, saw_packages_key }
 }
 
-/// Whether a line (leading whitespace already trimmed) is a YAML block
-/// sequence entry: a `-` followed by whitespace or ending the line. A plain
-/// scalar such as `-foo` is not an entry.
 fn is_block_sequence_item(trimmed_start: &str) -> bool {
     trimmed_start
         .strip_prefix('-')
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
-/// Split a YAML flow-sequence body on `,` while
-/// preserving commas that appear inside single- or double-quoted scalars.
-/// `inner` is the substring between `[` and `]` — quotes are not stripped
-/// here, the caller passes each piece through `unquote`.
+/// Split a YAML flow-sequence body on `,`, keeping commas inside quoted scalars.
 fn split_inline_list(inner: &str) -> Vec<&str> {
     let bytes = inner.as_bytes();
     let mut out = Vec::new();
@@ -316,11 +236,8 @@ fn split_inline_list(inner: &str) -> Vec<&str> {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b',' if !in_single && !in_double => {
-                // `i` is the offset of an ASCII `,` and `start` is either 0 or
-                // one past a previous `,`, so both are char boundaries and
-                // `get` cannot fail; skip the piece rather than panic if that
-                // ever stops holding. `i + 1` is at most `inner.len()`, so
-                // `saturating_add` is exactly `+ 1`.
+                // Both offsets are char boundaries next to an ASCII `,`, so `get`
+                // cannot fail; skip rather than panic if that stops holding.
                 if let Some(piece) = inner.get(start..i) {
                     out.push(piece);
                 }
@@ -342,12 +259,8 @@ fn unquote(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-/// Emit a `tracing::debug!` when a pnpm scalar uses a
-/// YAML feature outside the supported subset (backslash escapes inside a
-/// double-quoted scalar; doubled apostrophes inside a single-quoted scalar).
-/// The hand-rolled parser will produce silently-wrong glob entries for these
-/// shapes — keep the failure visible so operators can spot it. Quote chars
-/// are not stripped before this check, the same way `unquote` sees them.
+/// Emit a `tracing::debug!` when a pnpm scalar uses an unsupported YAML feature
+/// (backslash escapes, doubled apostrophes), which would yield silently-wrong globs.
 fn warn_if_unsupported_pnpm_scalar(s: &str) {
     if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
         if inner.contains('\\') {
@@ -370,37 +283,22 @@ fn warn_if_unsupported_pnpm_scalar(s: &str) {
     }
 }
 
-/// Drop a trailing YAML `# comment` from a list-item value. A `#` only
-/// starts a comment when it follows whitespace AND is not inside a matching
-/// pair of single or double quotes — `'#literal'` and `"#literal"` survive
-/// intact. Walks the string left-to-right tracking quote state; on the first
-/// whitespace-then-`#` outside quotes, truncates.
+/// Drop a trailing YAML `# comment` (whitespace then `#`, outside quotes).
 ///
-/// The walk is over `char_indices`, not raw bytes: a byte-wise loop reads a
-/// UTF-8 continuation byte such as `0xA0` or `0x85` as Latin-1 NBSP / NEL,
-/// both `White_Space=Yes`, so any scalar ending in one of those bytes
-/// (`U+0120`, `U+30A0`, …) would make a following literal `#` look like a
-/// comment and truncate the entry to a glob matching nothing — silently,
-/// since a non-matching glob simply yields no members.
+/// Walks `char_indices`, not bytes: a UTF-8 continuation byte such as `0xA0` read
+/// as NBSP would make a literal `#` look like a comment and silently drop members.
 fn strip_trailing_yaml_comment(s: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
-    // YAML 1.2 separates a trailing comment from content with `s-white` —
-    // space or tab, nothing else. `char::is_whitespace` is the wider Unicode
-    // set, and treating any member of it as a separator repeats the
-    // byte-wise bug one level up: `a\u{a0}#b` is one literal scalar, but
-    // NBSP-as-separator
-    // truncates it to `a`. A leading `#` (no preceding char) still opens a
-    // comment, hence the `true` seed.
+    // YAML 1.2 `s-white` is space or tab only; `char::is_whitespace` would treat
+    // `a\u{a0}#b` as a comment. The `true` seed lets a leading `#` open one.
     let mut prev_ws = true;
     for (i, c) in s.char_indices() {
         match c {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double && prev_ws => {
-                // `i` is a char boundary by construction, so `get` cannot
-                // fail; on the unreachable `None` keep the value intact
-                // rather than slicing (the workspace denies `string_slice`).
+                // `i` is a char boundary; the workspace denies `string_slice`.
                 return s.get(..i).unwrap_or(s).trim_end();
             }
             _ => {}
@@ -421,21 +319,14 @@ struct PackageProbe {
 mod tests {
     use super::*;
 
-    // The fixture-writing helper lives once in `ops_about::test_support`;
-    // alias it so call sites keep the short name.
     use ops_about::test_support::write_file as write;
 
-    /// The `package.json` parse-failure warn Debug-formats the path, so a
-    /// checkout containing newlines or ANSI escapes cannot forge log
-    /// records.
     #[test]
     fn workspace_member_globs_path_debug_escapes_control_characters() {
         let p = Path::new("a\nb\u{1b}[31mc/package.json");
         ops_about::test_support::assert_debug_escapes_control_chars(p.display());
     }
 
-    /// A wrong-typed `workspaces` falls back to "no workspaces", and the
-    /// warn names the field so the operator knows which one to fix.
     #[test]
     fn wrong_typed_workspaces_warn_names_the_field() {
         let dir = tempfile::tempdir().unwrap();
@@ -449,8 +340,6 @@ mod tests {
         assert!(logs.contains("field=workspaces"), "the warn must name the failing field: {logs}");
     }
 
-    /// A member manifest with a wrong-typed field keeps its unit (named
-    /// after the directory) and the warn names the field.
     #[test]
     fn wrong_typed_member_field_warn_names_the_field() {
         let dir = tempfile::tempdir().unwrap();
@@ -493,7 +382,6 @@ mod tests {
             &dir.path().join("packages/beta/package.json"),
             r#"{ "name": "beta", "version": "2.0.0" }"#,
         );
-        // No package.json → not a workspace.
         std::fs::create_dir_all(dir.path().join("packages/not-a-pkg")).unwrap();
 
         let units = collect_units(dir.path());
@@ -504,9 +392,6 @@ mod tests {
         assert_eq!(units[1].name, "beta");
     }
 
-    /// A member whose `name`/`version`/`description` fields are
-    /// whitespace-only trims and drops to `None`, so the directory fallback
-    /// fires and blank fields do not leak into rendered cards.
     #[test]
     fn whitespace_only_metadata_falls_back_and_drops_blank_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -520,7 +405,6 @@ mod tests {
         );
         let units = collect_units(dir.path());
         assert_eq!(units.len(), 1);
-        // Directory fallback must fire when name is whitespace-only.
         assert_ne!(units[0].name, "  ");
         assert!(units[0].version.is_none());
         assert!(units[0].description.is_none());
@@ -545,10 +429,7 @@ mod tests {
 
     #[test]
     fn parse_pnpm_block_scalar_shape_flags_empty_with_packages_key() {
-        // A block-scalar `packages: |\n  apps/*` is not a recognised shape.
-        // The parser must record that `packages:` matched even though no
-        // entries came out, so the caller can emit a debug log
-        // distinguishing it from "no packages: key at all".
+        // Unrecognised shape: `packages:` must still be recorded as seen.
         let yaml = "packages: |\n  apps/*\n";
         let r = parse_pnpm_workspace_yaml(yaml);
         assert!(r.items.is_empty(), "expected empty: {:?}", r.items);
@@ -560,10 +441,6 @@ mod tests {
         assert!(!r.saw_packages_key);
     }
 
-    /// A `packages:` key nested under another
-    /// mapping is not the workspace list. Nothing under it — and nothing
-    /// under its sibling list keys — may become a workspace glob; the parser
-    /// must not even record the key as seen.
     #[test]
     fn nested_packages_key_is_not_the_workspace_list() {
         let yaml = concat!(
@@ -578,10 +455,6 @@ mod tests {
         assert!(!r.saw_packages_key);
     }
 
-    /// The packages block ends at the first
-    /// subsequent line whose indentation is not greater than the `packages:`
-    /// key's own — a sibling top-level list key ends it, so its entries stay
-    /// out of the workspace globs.
     #[test]
     fn packages_block_ends_at_sibling_key_of_equal_indentation() {
         let yaml =
@@ -591,8 +464,6 @@ mod tests {
         assert!(r.saw_packages_key);
     }
 
-    /// A block sequence written at the same column as its `packages:` key is
-    /// valid YAML and yields every item.
     #[test]
     fn packages_block_sequence_at_key_column_yields_every_item() {
         let yaml = "packages:\n- 'apps/*'\n- libs/*\n";
@@ -600,8 +471,6 @@ mod tests {
         assert_eq!(r.items, vec!["apps/*".to_string(), "libs/*".to_string()]);
     }
 
-    /// A sibling top-level key still ends a column-0 sequence, so its own
-    /// column-0 entries stay out of the workspace globs.
     #[test]
     fn column_zero_packages_block_ends_at_sibling_key() {
         let yaml = "packages:\n- apps/*\nignoredBuiltDependencies:\n- esbuild\n";
@@ -609,7 +478,6 @@ mod tests {
         assert_eq!(r.items, vec!["apps/*".to_string()]);
     }
 
-    /// A flow list followed by a trailing comment yields its items.
     #[test]
     fn packages_flow_list_with_trailing_comment_yields_items() {
         let yaml = "packages: [apps/*, libs/*] # members\n";
@@ -617,8 +485,6 @@ mod tests {
         assert_eq!(r.items, vec!["apps/*".to_string(), "libs/*".to_string()]);
     }
 
-    /// A nested `packages:` must not shadow or
-    /// suppress a real top-level one elsewhere in the file.
     #[test]
     fn top_level_packages_wins_over_a_nested_one() {
         let yaml = concat!(
@@ -650,8 +516,6 @@ mod tests {
         assert!(names.contains(&"web"));
     }
 
-    /// `!`-prefixed yarn/npm exclusion entries filter resolved
-    /// members from the `packages/*` glob.
     #[test]
     fn exclusion_pattern_filters_member() {
         let dir = tempfile::tempdir().unwrap();
@@ -698,8 +562,6 @@ mod tests {
         assert_eq!(units[0].name, "Quiet");
     }
 
-    /// pnpm-workspace.yaml `!`-prefixed entries filter resolved
-    /// members the same way npm/yarn `!`-prefixed entries do.
     #[test]
     fn pnpm_exclusion_pattern_filters_member() {
         let dir = tempfile::tempdir().unwrap();
@@ -719,9 +581,6 @@ mod tests {
         assert!(!names.contains(&"internal-thing"));
     }
 
-    /// A `package.json` whose `workspaces` array contains only
-    /// `!`-prefixed exclusions has no positive includes, so the
-    /// pnpm-workspace.yaml fallback still applies.
     #[test]
     fn exclude_only_workspaces_falls_back_to_pnpm() {
         let dir = tempfile::tempdir().unwrap();
@@ -749,9 +608,6 @@ mod tests {
         assert_eq!(pats, vec!["apps/*", "libs/core", "services/api"]);
     }
 
-    /// A trailing `# comment` after a quoted list
-    /// item must be stripped before `unquote` runs — otherwise the value
-    /// retains the closing quote+comment and matches no directory.
     #[test]
     fn pnpm_trailing_comment_after_quoted_item_is_stripped() {
         let yaml = "packages:\n  - 'apps/*' # note\n";
@@ -759,9 +615,6 @@ mod tests {
         assert_eq!(pats, vec!["apps/*"]);
     }
 
-    /// A trailing `# comment` after an unquoted
-    /// list item is also stripped (whitespace-prefixed `#` is the YAML
-    /// comment marker).
     #[test]
     fn pnpm_trailing_comment_after_unquoted_item_is_stripped() {
         let yaml = "packages:\n  - apps/* # note\n";
@@ -769,7 +622,6 @@ mod tests {
         assert_eq!(pats, vec!["apps/*"]);
     }
 
-    /// An inline flow-sequence with bare entries splits on `,`.
     #[test]
     fn pnpm_inline_list_bare_entries_split_on_comma() {
         let yaml = "packages: [apps/*, libs/*]\n";
@@ -777,8 +629,6 @@ mod tests {
         assert_eq!(pats, vec!["apps/*", "libs/*"]);
     }
 
-    /// A `,` inside a double-quoted scalar is part of
-    /// the value, not a separator — `["a,b", "c"]` is two items.
     #[test]
     fn pnpm_inline_list_double_quoted_comma_preserved() {
         let yaml = "packages: [\"a,b\", \"c\"]\n";
@@ -786,8 +636,6 @@ mod tests {
         assert_eq!(pats, vec!["a,b", "c"]);
     }
 
-    /// A `,` inside a single-quoted scalar is part of
-    /// the value, not a separator — `['x', 'y,z']` is two items.
     #[test]
     fn pnpm_inline_list_single_quoted_comma_preserved() {
         let yaml = "packages: ['x', 'y,z']\n";
@@ -795,35 +643,19 @@ mod tests {
         assert_eq!(pats, vec!["x", "y,z"]);
     }
 
-    /// Pin current behaviour on YAML escape shapes the hand-rolled parser
-    /// does not understand. Future migration to a real
-    /// YAML crate is then a controlled change — this test will start failing
-    /// with the corrected interpretation, prompting an explicit update.
-    ///
-    /// Inline flow-sequence is used so `split_inline_list`'s quote tracking
-    /// keeps the embedded `"` and `''` paired, isolating the parsing
-    /// behaviour from line-based tokenisation.
+    /// Pins the hand-rolled parser's non-interpretation of YAML escapes, so moving
+    /// to a real YAML crate is a deliberate change.
     #[test]
     fn pnpm_double_quoted_backslash_escape_is_not_interpreted() {
-        // Real YAML would read `"a\"b"` as a 3-character scalar `a"b`. The
-        // hand-rolled parser leaves the backslash untouched and `unquote`
-        // simply strips the outer quotes.
         let yaml = "packages: [\"a\\\"b\"]\n";
         let pats = parse_pnpm_workspace_yaml(yaml).items;
         assert_eq!(pats, vec!["a\\\"b"]);
     }
 
-    /// YAML 1.2 reads `'it''s'` as `it's` (5 chars).
-    /// The hand-rolled parser does not interpret the doubled apostrophe; pin
-    /// that.
     #[test]
     fn pnpm_single_quoted_doubled_apostrophe_is_not_interpreted() {
         let yaml = "packages: ['it''s']\n";
         let pats = parse_pnpm_workspace_yaml(yaml).items;
-        // The leading `'it'` is unquoted to `it`; the trailing `s'` falls
-        // through. The exact shape is parser-dependent — what matters is
-        // that we round-trip something stable that future migration to a
-        // real YAML parser can replace deliberately.
         assert_eq!(pats.len(), 1);
         assert_ne!(pats[0], "it's");
     }
@@ -835,16 +667,8 @@ mod tests {
         assert_eq!(pats, vec!["#literal-pattern"]);
     }
 
-    /// `U+0120` encodes as `C4 A0` and `U+30A0` as `E3 82 A0`; a parser that
-    /// reads that trailing `A0` as Latin-1 NBSP treats the following literal
-    /// `#` as the start of a comment and truncates the entry.
-    ///
-    /// The scalars are deliberately **unquoted**. Inside quotes
-    /// `strip_trailing_yaml_comment` skips the `#` branch on quote state
-    /// alone, so a quoted fixture would pass under a byte-wise loop too and
-    /// pin nothing. Unquoted, the only thing standing between `#` and a
-    /// comment is whether the preceding scalar byte counts as whitespace —
-    /// which is exactly the property under test.
+    /// The scalars are unquoted on purpose: inside quotes the `#` branch is skipped
+    /// on quote state alone, so a quoted fixture would pin nothing.
     #[test]
     fn pnpm_hash_after_multibyte_scalar_is_not_a_comment() {
         let yaml = "packages:\n  - \u{0120}#literal\n  - \u{30a0}#literal\n";
@@ -852,10 +676,6 @@ mod tests {
         assert_eq!(pats, vec!["\u{0120}#literal", "\u{30a0}#literal"]);
     }
 
-    /// A non-ASCII Unicode space between content and `#` is not a YAML
-    /// comment separator (`s-white` is space or tab only), so the `#` stays
-    /// literal. Same class as the multibyte case above, one level up: there
-    /// the NBSP is a misread byte, here it is a real NBSP character.
     #[test]
     fn pnpm_unicode_space_before_hash_does_not_start_a_comment() {
         let yaml = "packages:\n  - a\u{a0}#b\n";
@@ -863,9 +683,6 @@ mod tests {
         assert_eq!(pats, vec!["a\u{a0}#b"]);
     }
 
-    /// The separator that *does* count: a plain ASCII space (and a tab)
-    /// opens a trailing comment, so the narrow rule above is not the same as
-    /// disabling comment stripping.
     #[test]
     fn pnpm_ascii_space_and_tab_before_hash_still_start_a_comment() {
         let space = parse_pnpm_workspace_yaml("packages:\n  - pkgs/* # comment\n").items;
@@ -875,9 +692,6 @@ mod tests {
         assert_eq!(tab, vec!["pkgs/*"]);
     }
 
-    /// An empty `workspaces` entry must not resolve to the project root
-    /// itself (`root.join("")`) and list the root as its own member with an
-    /// empty path.
     #[test]
     fn blank_workspaces_entry_yields_no_units() {
         let dir = tempfile::tempdir().unwrap();
@@ -885,8 +699,6 @@ mod tests {
         assert!(collect_units(dir.path()).is_empty());
     }
 
-    /// A whitespace-only entry must not count as a
-    /// positive include, so the `pnpm-workspace.yaml` fallback still fires.
     #[test]
     fn whitespace_only_workspaces_entry_falls_back_to_pnpm() {
         let dir = tempfile::tempdir().unwrap();
@@ -902,8 +714,6 @@ mod tests {
         assert_eq!(units[0].name, "alpha");
     }
 
-    /// The same guard applies to the pnpm source, whose
-    /// entries flow through the same splitter.
     #[test]
     fn blank_pnpm_packages_entry_yields_no_root_unit() {
         let dir = tempfile::tempdir().unwrap();
@@ -919,25 +729,16 @@ mod tests {
         assert_eq!(units[0].name, "alpha");
     }
 
-    /// `PROVIDER_NAME` is the key the registry indexes
-    /// this provider under (`lib.rs`'s `register_data_providers`), so a typo
-    /// there silently unregisters the units card.
     #[test]
     fn units_provider_name() {
         assert_eq!(NodeUnitsProvider.name(), "project_units");
     }
 
-    /// Unlike `NodeIdentityProvider`, the units provider
-    /// deliberately keeps the default (empty) `about_fields` — its payload is
-    /// a list rendered by the workspace card, not a set of About bullets.
     #[test]
     fn units_provider_declares_no_about_fields() {
         assert!(NodeUnitsProvider.about_fields().is_empty());
     }
 
-    /// Drive the registered provider end to end, so the
-    /// `serde_json::to_value` step and the emitted JSON shape consumers read
-    /// are pinned, not just the `collect_units` free function.
     #[test]
     fn units_provider_serialises_workspace_members() {
         let dir = tempfile::tempdir().unwrap();
@@ -961,8 +762,6 @@ mod tests {
         assert_eq!(units[0].description.as_deref(), Some("A"));
     }
 
-    /// A project with no workspaces must serialise to an
-    /// empty JSON array — not `null`, and not an error.
     #[test]
     fn units_provider_empty_workspace_is_empty_array() {
         let dir = tempfile::tempdir().unwrap();

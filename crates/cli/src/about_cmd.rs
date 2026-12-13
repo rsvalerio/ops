@@ -9,8 +9,7 @@ use ops_extension::DataRegistry;
 
 use crate::tty::SelectOption;
 
-/// Run `ops about setup`: interactively choose the about card fields and
-/// persist them to `.ops.toml`.
+/// Run `ops about setup`: choose the about card fields and save them to `.ops.toml`.
 pub fn run_about_setup(
     config: &ops_core::config::Config,
     data_registry: &DataRegistry,
@@ -42,9 +41,6 @@ where
         anyhow::bail!("no project_identity provider registered — cannot configure about fields");
     }
 
-    // The Config is threaded from `run()` so the warn-and-default policy
-    // applies to the whole CLI invocation, including the `about setup`
-    // save path.
     let currently_enabled = config.about.fields.as_deref();
 
     let options: Vec<SelectOption> = about_fields
@@ -52,10 +48,6 @@ where
         .map(|f| SelectOption { name: f.id.to_string(), description: f.description.to_string() })
         .collect();
 
-    // Probe the set of currently-enabled field ids in
-    // O(1) per candidate instead of an O(N*M) `Vec::any` scan; field
-    // counts grow with extension count and this path is hit on every render
-    // / re-configure.
     let enabled_set: Option<HashSet<&str>> =
         currently_enabled.map(|fields| fields.iter().map(String::as_str).collect());
 
@@ -80,27 +72,17 @@ where
     write_about_setup_confirmation(w, &field_ids)
 }
 
-/// Post-prompt confirmation rendering split out so unit
-/// tests can drive the message text against a `Vec<u8>` without a TTY. The
-/// public entry threads `std::io::stdout()` through; tests buffer-capture.
 fn write_about_setup_confirmation(w: &mut dyn Write, field_ids: &[String]) -> anyhow::Result<()> {
     writeln!(w, "About card will show: {}", field_ids.join(", "))?;
     Ok(())
 }
 
-/// Anchor the saved `.ops.toml` to the same root the rest
-/// of the CLI threads through (`crate::cwd()` → `Stack::resolve(...)`), so
-/// running `ops about setup` from a subdirectory writes the file alongside
-/// the loaded config rather than next to the user's cwd.
+/// Writes at the workspace root the config was loaded from, not the cwd.
 fn save_about_fields(fields: &[String], workspace_root: &Path) -> anyhow::Result<()> {
     let config_path = workspace_root.join(".ops.toml");
     edit_ops_toml(&config_path, |doc| {
         let about = ensure_table(doc, "about")?;
-        // When `fields` already exists, mutate the
-        // existing Array in place (clear + push) so the user's inline
-        // comments and trailing decor survive a re-save. The
-        // wholesale-replace path (insert) is reserved for the fresh-array
-        // case where there is no prior decor to preserve.
+        // Mutate the existing array in place so the user's inline comments survive a re-save.
         if let Some(existing) = about
             .get_mut("fields")
             .and_then(toml_edit::Item::as_value_mut)
@@ -137,11 +119,6 @@ mod tests {
         assert!(buf.is_empty(), "non-TTY path must not write anything");
     }
 
-    /// Pin the post-prompt confirmation message. The
-    /// `inquire::MultiSelect` picker requires a TTY, but the confirmation
-    /// rendering is deterministic format-and-write — exercising
-    /// `write_about_setup_confirmation` directly covers the happy-path
-    /// message without emulating a terminal.
     #[test]
     fn write_about_setup_confirmation_renders_joined_fields() {
         let mut buf = Vec::new();
@@ -196,10 +173,6 @@ mod tests {
         assert!(content.contains("repository"), "got: {content}");
     }
 
-    /// A trailing comment on the `fields` array must
-    /// survive a re-save. Pre-fix, `save_about_fields` did
-    /// `about.insert("fields", toml_edit::value(arr))`, replacing the entry
-    /// wholesale and dropping any inline comments/decor on the prior array.
     #[test]
     fn save_about_fields_preserves_fields_array_decor() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -243,9 +216,6 @@ mod tests {
         assert!(content.contains("fields = []"), "got: {content}");
     }
 
-    /// When the user runs `ops about setup`
-    /// from a subdirectory but the workspace root is one level up, the saved
-    /// `.ops.toml` must land at the workspace root — not in the cwd.
     #[test]
     fn save_about_fields_writes_to_workspace_root_from_subdir() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -264,9 +234,6 @@ mod tests {
         );
     }
 
-    /// Esc / Ctrl-C at this command's picker is a user cancel — it must
-    /// reach `main` as the shared cancellation error (exit 130, no
-    /// `ops: error:` frame), not as a plain anyhow failure exiting 1.
     #[test]
     fn about_setup_cancel_exits_130_without_an_error_frame() {
         for err in

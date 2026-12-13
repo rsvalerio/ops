@@ -20,18 +20,14 @@ impl Default for OpsTable {
 }
 
 impl OpsTable {
-    /// Create a new table, auto-detecting TTY from stdout.
-    ///
-    /// TTY probe routes through the shared
-    /// `style::stdout_is_terminal` cache so repeated constructions reuse
-    /// a single `isatty` syscall per process and cannot disagree with
-    /// `style::color_enabled` mid-render after a redirect.
+    /// Create a new table, using the shared `style::stdout_is_terminal` cache so it
+    /// cannot disagree with `style::color_enabled`.
     #[must_use]
     pub fn new() -> Self {
         Self::with_tty(crate::style::stdout_is_terminal())
     }
 
-    /// Create a new table with explicit TTY control (useful for tests).
+    /// Create a new table with explicit TTY control.
     #[must_use]
     pub fn with_tty(is_tty: bool) -> Self {
         let mut inner = Table::new();
@@ -47,12 +43,8 @@ impl OpsTable {
         self.is_tty
     }
 
-    /// Create a cell that is colored only when outputting to a TTY.
-    ///
-    /// `value` is sanitised by [`sanitise_table_text`],
-    /// so this constructor is safe for untrusted text. Colour is applied by
-    /// comfy-table via `fg`, never as escape bytes inside `value`, so
-    /// stripping controls here cannot swallow a caller's styling.
+    /// A cell coloured only on a TTY. `value` is sanitised by [`sanitise_table_text`];
+    /// colour is applied via `fg`, so sanitising cannot strip it.
     #[must_use]
     pub fn cell(&self, value: &str, color: Color) -> Cell {
         let cell = Self::text_cell(value);
@@ -63,15 +55,9 @@ impl OpsTable {
         }
     }
 
-    /// The documented way to render untrusted text into a table: an
-    /// uncoloured cell whose contents have been run through
-    /// [`sanitise_table_text`].
-    ///
-    /// `comfy_table::Cell::new` is re-exported from this
-    /// module and writes whatever bytes it is handed straight into a cell.
-    /// Anything that reaches a table from outside the process — a plan
-    /// document, a config value, a subprocess's stdout — must come through
-    /// here (or through [`OpsTable::cell`], which delegates to it) instead.
+    /// An uncoloured cell sanitised by [`sanitise_table_text`]. Untrusted text (plan
+    /// documents, config values, subprocess output) must come through here, not the
+    /// re-exported `comfy_table::Cell::new`.
     #[must_use]
     pub fn text_cell(value: &str) -> Cell {
         Cell::new(sanitise_table_text(value))
@@ -98,37 +84,13 @@ impl OpsTable {
     }
 }
 
-/// Strip every character that a terminal or
-/// comfy-table would act on rather than draw, so untrusted text can be put
-/// in a table cell.
+/// Strip every character a terminal or comfy-table would act on rather than draw.
 ///
-/// Table cells are the widest untrusted-input surface the CLI paints:
-/// terraform plan documents (`--json-file` accepts an arbitrary path, and
-/// even the default path carries names from third-party registry modules),
-/// config values, and tool output. A value carrying an ESC-bracket CSI
-/// sequence — erase-line plus cursor-up, say — can wipe rows already printed
-/// and redraw fabricated ones on exactly the screen an operator reads before
-/// approving an apply. A bare carriage return does the same more crudely, and
-/// either desynchronises comfy-table's width accounting.
-///
-/// The dropped set *is*
-/// [`crate::text::is_unsafe_display_char`] — the whole-codepoint
-/// display-safety policy shared with every other operator-facing surface.
-/// That covers the `Cc` controls (`U+0000..=U+001F` with ESC, CR, LF and TAB
-/// included, plus DEL and the C1 range), the exhaustive `Cf` format category
-/// (the bidi overrides / isolates that reverse the rendered order of a name
-/// or path, the zero-width family and BOM that forge alignment or split a
-/// recognizable token such as `aws_db_instance`, and the script-specific
-/// format controls), and the `Zl` / `Zp` line and paragraph separators.
-/// Deriving the set from the shared predicate keeps this drop-based consumer
-/// in lockstep with the escape-based [`crate::ui::sanitise_line`] channel,
-/// which escapes the same set: a codepoint newly added to the policy can no
-/// longer reach table cells while every other surface already rejects it.
-///
-/// The drop-versus-escape decision stays local, as it was before: stripping
-/// is right for a fixed-width table cell whose width budget comes from the
-/// string it is handed, while the stderr channel escapes offenders into
-/// visible `\xNN` / `\u{NNNN}` text so an operator can see they were there.
+/// Table cells carry untrusted text (terraform plans, config, tool output) on
+/// the screen an operator reads before approving; a CSI sequence or bare CR can
+/// erase and redraw rows. The dropped set is [`crate::text::is_unsafe_display_char`],
+/// the same set [`crate::ui::sanitise_line`] escapes; cells drop rather than
+/// escape because their width budget comes from the string.
 #[must_use]
 pub fn sanitise_table_text(value: &str) -> String {
     value.chars().filter(|c| !crate::text::is_unsafe_display_char(*c)).collect()
@@ -181,13 +143,9 @@ mod tests {
     fn set_max_width_constrains_rendered_column() {
         let mut table = OpsTable::with_tty(false);
         table.set_header(vec!["Col"]);
-        // A long cell value that would otherwise expand the column well past 10.
         table.add_row(vec![Cell::new("a".repeat(200))]);
         table.set_max_width(0, 10);
         let rendered = table.to_string();
-        // Every rendered line must respect the 10-column upper bound (plus
-        // two border chars). Finding a line with 150 `a`s would prove the
-        // constraint was not applied.
         assert!(
             !rendered.contains(&"a".repeat(50)),
             "column width constraint not applied: {rendered}"
@@ -205,23 +163,8 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    /// `OpsTable::new` must obtain
-    /// its TTY state from the shared `style::stdout_is_terminal` cache rather
-    /// than issuing its own `stdout().is_terminal()`.
-    ///
-    /// The previous version of this test read a counter incremented *inside*
-    /// `OnceLock::get_or_init`, which caps it at 1 per process by
-    /// construction — so `after - before <= 1` held no matter what
-    /// `OpsTable::new` did, including the pre-TASK-1439 direct `isatty` call
-    /// it named as the regression. The counter now advances once per call to
-    /// the shared accessor, so a construction that bypasses the cache
-    /// contributes nothing and the assertion below fails.
-    ///
-    /// `>=` rather than `==`: other tests in this binary run in parallel
-    /// threads and legitimately consult the same accessor (every
-    /// `style::color_enabled` call does), so an exact delta would be flaky.
-    /// The direction that matters is the floor — a bypass drops the delta to
-    /// zero.
+    /// The counter advances on every accessor call, so a bypass drops the delta to
+    /// zero. `>=` because parallel tests use the same accessor.
     #[test]
     fn new_routes_tty_probe_through_shared_cache() {
         const CONSTRUCTIONS: usize = 16;
@@ -238,10 +181,6 @@ mod tests {
         );
     }
 
-    /// a control-sequence-bearing value rendered
-    /// through the table must leave no byte a terminal acts on. `OpsTable`
-    /// is the shared sink for every table in the workspace, so this is the
-    /// one place the guarantee has to hold.
     #[test]
     fn rendered_cells_carry_no_control_bytes() {
         let hostile = "aws_db\u{1b}[2J\u{1b}[1A_instance\rforged";
@@ -263,8 +202,6 @@ mod tests {
         );
     }
 
-    /// The coloured constructor delegates to the
-    /// sanitising one, so a caller cannot pick colour and lose the defence.
     #[test]
     fn cell_sanitises_on_both_tty_paths() {
         for is_tty in [false, true] {
@@ -276,9 +213,6 @@ mod tests {
         }
     }
 
-    /// Printable text and
-    /// non-ASCII scripts survive untouched — this is a control-character
-    /// filter, not a charset restriction.
     #[test]
     fn sanitise_table_text_preserves_printable_and_unicode() {
         assert_eq!(
@@ -289,9 +223,7 @@ mod tests {
         assert_eq!(sanitise_table_text(""), "");
     }
 
-    /// The `Cf` format
-    /// characters are invisible to width accounting but change what the
-    /// operator reads, so they are stripped alongside the `Cc` controls.
+    /// `Cf` characters are invisible to width accounting but change what is read.
     #[test]
     fn sanitise_table_text_strips_bidi_and_zero_width() {
         assert_eq!(

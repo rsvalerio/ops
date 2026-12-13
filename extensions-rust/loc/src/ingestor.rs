@@ -38,8 +38,6 @@ impl DataIngestor for RustLocIngestor {
 mod tests {
     use super::*;
 
-    /// A workspace path the sidecar cannot carry is refused by
-    /// `precheck`, before `collect` would run the external tool.
     #[test]
     fn precheck_refuses_unrepresentable_workspace_path() {
         let ctx = ops_extension::Context::test_context(std::path::PathBuf::from("/tmp/bad\npath"));

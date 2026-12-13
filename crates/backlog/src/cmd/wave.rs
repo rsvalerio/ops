@@ -1,20 +1,13 @@
 //! `wave`: the code-review wave convention as first-class commands.
 //!
-//! A wave is a parent task that groups the findings a review run fixes
-//! together. The convention it is expressed in used to overload `assignee` —
-//! the wave parent carried the literal assignee `code-review-wave`, and each
-//! member's assignee was its wave's task id — which left no room for a real
-//! assignee on either side. It is now structural:
-//!
 //! | Concept | Representation |
 //! |---|---|
 //! | a wave | task carrying the marker label (`code-review-wave`) |
 //! | wave → members | the wave's `dependencies:` list |
 //! | member → wave | the member's `parent_task_id` |
 //!
-//! [`run_wave_migrate`] converts a tree written the old way; `list` and
-//! `members` read either shape, so a half-migrated tree still answers
-//! correctly.
+//! `list` and `members` also read the legacy assignee shape, so a
+//! half-migrated tree still answers correctly.
 
 use std::io::Write;
 
@@ -32,7 +25,6 @@ pub const DEFAULT_WAVE_MARKER: &str = "code-review-wave";
 /// Filters for `wave list`.
 #[derive(Debug, Clone)]
 pub struct WaveListOptions {
-    /// The marker label identifying a wave.
     pub marker: String,
     /// Statuses to keep (case-insensitive); empty = all.
     pub statuses: Vec<String>,
@@ -49,7 +41,6 @@ pub struct WaveMembersOptions {
 /// Arguments of `wave migrate`.
 #[derive(Debug, Clone)]
 pub struct WaveMigrateOptions {
-    /// The marker to migrate off the assignee field and onto the label.
     pub marker: String,
     /// Report what would change without writing anything.
     pub dry_run: bool,
@@ -57,20 +48,12 @@ pub struct WaveMigrateOptions {
 
 /// List wave parents, grouped by status like `task list`.
 ///
-/// A task counts as a wave when it carries the marker as a label **or** as
-/// an assignee — the pre-migration shape — so this answers correctly before
-/// and after [`run_wave_migrate`].
-///
-/// In the plain listing, waves in the terminal status (the last configured
-/// column) collapse to a one-line total — a tree accumulates finished review
-/// waves far faster than open ones, and listing them buries the work left to
-/// do. Asking for the terminal status explicitly (`--status Done`) lists
-/// them again; the JSON output always carries every row.
+/// Waves in the terminal status collapse to a one-line total in the plain
+/// listing, since finished waves pile up and bury open work.
 ///
 /// # Errors
 ///
-/// A task file in `tasks/` does not parse (the error names the file), or
-/// writing `out` failed.
+/// A task file in `tasks/` does not parse, or writing `out` failed.
 pub fn run_wave_list<W: Write>(
     store: &Store,
     cfg: &BacklogConfig,
@@ -92,8 +75,7 @@ pub fn run_wave_list<W: Write>(
     if opts.json {
         return render::list_json(out, &waves, &cfg.statuses).context("writing wave list JSON");
     }
-    // Done waves are collapsed unless the terminal status was asked for by
-    // name — an explicit filter means the user wants those rows after all.
+    // An explicit filter for the terminal status lists those rows after all.
     let terminal = super::cleanup::terminal_status(&cfg.statuses)
         .filter(|t| !opts.statuses.iter().any(|wanted| wanted.eq_ignore_ascii_case(t)));
     let (done, open): (Vec<TaskEntry>, Vec<TaskEntry>) = match terminal {
@@ -114,22 +96,15 @@ pub fn run_wave_list<W: Write>(
     Ok(())
 }
 
-/// List one wave's members: the union of its `dependencies:`, every task
-/// whose `parent_task_id` names it, and every task still carrying the wave's
-/// id as an assignee, grouped by status like `task list`.
+/// List one wave's members.
 ///
-/// The union is deliberate — the links are written at different times
-/// (dependencies at wave creation, `parent_task_id` per member) and the
-/// assignee is the pre-migration form of the same link, so any one of them
-/// alone under-reports on a partly written or unmigrated wave. Reading all
-/// three is what lets a runner work a tree [`run_wave_migrate`] has not
-/// touched yet.
+/// Members are the union of its `dependencies:`, tasks whose `parent_task_id`
+/// names it, and tasks still carrying its id as assignee. Any one link alone under-reports on a partly written or unmigrated wave.
 ///
 /// # Errors
 ///
-/// The wave id resolves to nothing (the error names the id), a lookup or scan
-/// directory cannot be read, a task file does not parse, or writing `out`
-/// failed.
+/// The wave id resolves to nothing, a directory cannot be read, a task file
+/// does not parse, or writing `out` failed.
 pub fn run_wave_members<W: Write>(
     store: &Store,
     cfg: &BacklogConfig,
@@ -155,8 +130,6 @@ pub fn run_wave_members<W: Write>(
     } else {
         render::list_plain(out, &members, &cfg.statuses).context("writing wave members")?;
         if !missing.is_empty() {
-            // A dependency naming a task that is not in `tasks/` any more:
-            // reported, never silently dropped.
             writeln!(out, "Missing dependencies: {}", missing.join(", "))
                 .context("printing the missing-dependency line")?;
         }
@@ -164,12 +137,7 @@ pub fn run_wave_members<W: Write>(
     Ok(())
 }
 
-/// Is `entry` a member of the wave `wave`? Any of the three links counts:
-/// listed in the wave's `dependencies:`, a `parent_task_id` naming the wave,
-/// or — the pre-migration link — the wave's id as an assignee.
-///
-/// Ids compare with [`same_task_id`], so a link written in a bare or
-/// differently padded form still counts.
+/// Is `entry` a member of `wave` through any of the three links?
 pub(crate) fn is_member(entry: &TaskEntry, wave: &TaskDoc) -> bool {
     let fm = &entry.doc.frontmatter;
     let wave_id = &wave.frontmatter.id;
@@ -185,23 +153,15 @@ pub(crate) fn is_member(entry: &TaskEntry, wave: &TaskDoc) -> bool {
 pub struct WaveOverlapOptions {
     /// Waves to report on; empty = every open wave.
     pub wave_ids: Vec<String>,
-    /// The marker label identifying a wave.
     pub marker: String,
     pub json: bool,
 }
 
-/// Report each wave's file scope (the union of the wave parent's own
-/// `modified_files` and its members'), the paths it shares with every other open wave, and a
-/// suggested merge order.
+/// Report each wave's file scope, the paths it shares with every other open
+/// wave, and a suggested merge order.
 ///
-/// "Open" is any status but the terminal one (the last configured column).
-/// A wave named explicitly is reported whatever its status, and is compared
-/// against every open wave plus the other named ones.
-///
-/// The merge order puts the least-overlapping wave first — fewest shared
-/// paths summed over every other wave — so the waves most likely to
-/// conflict land last, onto a base that already carries their neighbours.
-/// Ties break on the task id's numeric order, so the order is deterministic.
+/// The least-overlapping wave goes first so the waves most likely to conflict
+/// land last, onto a base that already carries their neighbours.
 ///
 /// # Errors
 ///
@@ -224,15 +184,8 @@ pub fn run_wave_overlap<W: Write>(
     }
 }
 
-/// The waves to report (`selected`) and the waves they are compared against
-/// (`compared`): every named wave whatever its status, plus every open wave;
-/// with no names given, the open waves are the selection too. Deduplication
-/// is by entry identity, so a wave named explicitly and also open appears
-/// once.
-///
-/// # Errors
-///
-/// A named wave id resolves to no task in `tasks/`.
+/// The waves to report and the waves they are compared against: every named
+/// wave whatever its status, plus every open wave.
 fn select_waves<'a>(
     entries: &'a [TaskEntry],
     wave_ids: &[String],
@@ -263,10 +216,8 @@ fn select_waves<'a>(
     Ok((selected, compared))
 }
 
-/// One row per selected wave: its file scope, the paths shared with each
-/// other compared wave (ordered by task id), and the total shared-path count
-/// as the row's merge-order weight — least-overlapping first, ties on the
-/// numeric task id, so the order is deterministic.
+/// One row per selected wave, ordered least-overlapping first, ties on the
+/// numeric task id.
 fn overlap_rows<'a>(
     entries: &'a [TaskEntry],
     selected: &[&'a TaskEntry],
@@ -309,16 +260,12 @@ fn overlap_rows<'a>(
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-/// Is the entry open — any status but the terminal one (the last configured
-/// column)?
 fn is_open(entry: &TaskEntry, terminal: Option<&str>) -> bool {
     terminal.is_none_or(|t| !entry.doc.frontmatter.status.eq_ignore_ascii_case(t))
 }
 
-/// The union of the wave parent's own `modified_files` (the scope triage
-/// records with `wave create --modified-file`) and its members'
-/// `modified_files`, trimmed, blanks dropped. The parent's list counts so a
-/// wave whose members carry no file list still has a scope to compare.
+/// The union of the wave parent's own `modified_files` and its members'. The
+/// parent's list counts so a wave whose members list no files still has a scope.
 fn file_scope<'a>(
     entries: &'a [TaskEntry],
     wave: &'a TaskDoc,
@@ -333,9 +280,8 @@ fn file_scope<'a>(
         .collect()
 }
 
-/// Task ids in numeric order (the number, so 999 before 1000, then the
-/// dotted subtask), by the [`task_id_key`] shape; ids without one sort
-/// after every numeric id, case-insensitively.
+/// Task ids in numeric order (999 before 1000, then subtask); ids without a
+/// [`task_id_key`] sort last.
 fn id_order(a: &str, b: &str) -> std::cmp::Ordering {
     fn key(id: &str) -> (Option<(u32, Option<u32>)>, String) {
         (task_id_key(id), id.to_ascii_lowercase())
@@ -349,13 +295,11 @@ fn id_order(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// One task the migration rewrites.
 struct PendingWrite {
     path: std::path::PathBuf,
     doc: TaskDoc,
 }
 
-/// What one wave's migration changes.
 #[derive(PartialEq, Eq)]
 struct WavePlan {
     id: String,
@@ -365,25 +309,16 @@ struct WavePlan {
     members: Vec<String>,
 }
 
-/// Retire the assignee overload: move the marker onto the wave's labels and
-/// each member's wave link into `parent_task_id`, leaving `assignee` free
-/// for real people.
-///
-/// Idempotent — a tree that is already migrated reports nothing to do.
+/// Move the marker from assignee onto the wave's labels and each member's
+/// wave link into `parent_task_id`. Idempotent.
 ///
 /// # Errors
 ///
-/// A task file does not parse, or a member cannot be relinked safely — it
-/// already carries a *different* `parent_task_id`, names a wave that does not
-/// exist, or is claimed by two waves at once. Those three abort before
-/// anything is written, naming the tasks involved. Also when the clock is
-/// unreadable, the confirmation answer cannot be read, the allocation lock
-/// cannot be taken, the plan changed between the preview and the locked
-/// re-read (nothing is written then), or a write failed — the error names
-/// the failing path and every path already written before it.
-///
-/// The writes run under the store's allocation lock, the one `task edit`
-/// holds, re-planned from the tasks as they are once it is held.
+/// A task file does not parse; a member already has a different
+/// `parent_task_id`, names a missing wave, or is claimed by two waves (all
+/// checked before any write); the clock, the answer or the lock is
+/// unavailable; the plan changed under the lock; or a write failed (the
+/// error names every path already written).
 pub fn run_wave_migrate<W: Write>(
     store: &Store,
     opts: &WaveMigrateOptions,
@@ -392,18 +327,11 @@ pub fn run_wave_migrate<W: Write>(
     let stamp = UtcStamp::now()?;
     let mut input = std::io::stdin().lock();
     let result = migrate_with(store, opts, &stamp, &mut input, out);
-    // Release the stdin lock before returning, as cleanup does.
     drop(input);
     result
 }
 
-/// [`run_wave_migrate`] against an explicit input stream and a clock
-/// `stamp` read once at the command edge; the seam the confirmation and
-/// fixed-clock tests drive.
-///
-/// # Errors
-///
-/// As [`run_wave_migrate`], except the clock, which the caller already read.
+/// [`run_wave_migrate`] with an explicit input stream and clock `stamp`.
 fn migrate_with<W: Write>(
     store: &Store,
     opts: &WaveMigrateOptions,
@@ -425,11 +353,8 @@ fn migrate_with<W: Write>(
         return Ok(());
     }
 
-    // The plan above was read without the lock so the prompt never blocks
-    // other writers. Re-plan under the lock `task edit` holds, from the
-    // tasks' current content, and write only if it is still the confirmed
-    // plan: a member edited meanwhile is rewritten with that edit, never
-    // from the stale copy.
+    // The plan was read unlocked so the prompt never blocks other writers;
+    // re-plan under the lock and write only if it is still the confirmed plan.
     let _lock = store.lock_allocation()?;
     let (locked_plans, mut writes) = scan_and_plan(store, &opts.marker)?;
     anyhow::ensure!(
@@ -443,11 +368,6 @@ fn migrate_with<W: Write>(
     Ok(())
 }
 
-/// Scan `tasks/`, preflight it and plan the migration.
-///
-/// # Errors
-///
-/// A task file does not parse, or [`preflight`] refuses the tree.
 fn scan_and_plan(
     store: &Store,
     marker: &str,
@@ -459,20 +379,14 @@ fn scan_and_plan(
         .map(|entry| entry.doc.frontmatter.id.clone())
         .collect();
 
-    // Preflight every failure mode over the whole tree before planning any
-    // write: a half-applied migration would leave membership split across
-    // two conventions with no record of which tasks were done.
+    // Preflight the whole tree first: a half-applied migration would split
+    // membership across two conventions.
     preflight(&entries, &wave_ids, marker)?;
     Ok(plan_migration(&entries, &wave_ids, marker))
 }
 
-/// Gate the migration on its preview modes: a dry run reports the plan and
-/// stops; a live run asks for confirmation (default No) and says so when
-/// declined.
-///
-/// # Errors
-///
-/// Writing `out` failed, or the confirmation answer could not be read.
+/// A dry run reports the plan and stops; a live run asks for confirmation
+/// (default No).
 fn migration_confirmed<W: Write>(
     plans: &[WavePlan],
     member_count: usize,
@@ -495,16 +409,8 @@ fn migration_confirmed<W: Write>(
     Ok(true)
 }
 
-/// Apply every queued write, stamping `updated_date` on each. The first
-/// failure stops the migration and reports exactly which files already
-/// landed: every file is swapped in whole or not at all, so a stopped
-/// migration is a clean split the report makes repairable — the preflight
-/// exists to prevent the split, this reports it.
-///
-/// # Errors
-///
-/// A write failed; the error names the failing path and every path already
-/// written before it.
+/// Apply every queued write, stamping `updated_date`. Each file is swapped in
+/// whole, so the first failure reports exactly which files already landed.
 fn write_migrations(writes: &mut [PendingWrite], updated: &str) -> anyhow::Result<()> {
     let total = writes.len();
     let mut written: Vec<std::path::PathBuf> = Vec::new();
@@ -525,8 +431,6 @@ fn write_migrations(writes: &mut [PendingWrite], updated: &str) -> anyhow::Resul
     Ok(())
 }
 
-/// The paths a stopped migration already wrote, for its error message:
-/// `none`, or a comma-separated list.
 fn already_written_summary(written: &[std::path::PathBuf]) -> String {
     if written.is_empty() {
         "none".to_string()
@@ -535,12 +439,8 @@ fn already_written_summary(written: &[std::path::PathBuf]) -> String {
     }
 }
 
-/// Build every rewrite the migration would apply, without touching disk:
-/// the wave parents whose marker moves from assignee to label, and the
-/// members whose wave link moves from assignee to `parent_task_id`.
-///
-/// A wave with nothing left to change is left out, which is what makes a
-/// second run a no-op.
+/// Build every rewrite the migration would apply, without touching disk. A
+/// wave with nothing left to change is left out, so a second run is a no-op.
 fn plan_migration(
     entries: &[TaskEntry],
     wave_ids: &[String],
@@ -569,9 +469,8 @@ fn plan_migration(
             let mut member_doc = entry.doc.clone();
             member_doc.frontmatter.set_extra_scalar("parent_task_id", wave_id);
             member_doc.frontmatter.assignees.retain(|assignee| !same_task_id(assignee, wave_id));
-            // Keep both directions in agreement: a member discovered through
-            // the assignee overload but absent from the wave's dependency
-            // list would vanish from `wave members` once the assignee goes.
+            // A member found only through the assignee must join the dependency list,
+            // or it would vanish from `wave members` once the assignee goes.
             let deps = &mut wave_doc.frontmatter.dependencies;
             if !deps.iter().any(|dep| same_task_id(dep, member_id)) {
                 deps.push(member_id.clone());
@@ -595,12 +494,6 @@ fn plan_migration(
     (plans, writes)
 }
 
-/// Narrate the plan, one row per wave — the same "list, then confirm" shape
-/// `cleanup` uses.
-///
-/// # Errors
-///
-/// Writing `out` failed.
 fn report_plan<W: Write>(plans: &[WavePlan], out: &mut W) -> anyhow::Result<()> {
     writeln!(out, "Found {} waves to migrate:", plans.len()).context("printing the wave count")?;
     for plan in plans {
@@ -619,11 +512,6 @@ fn report_plan<W: Write>(plans: &[WavePlan], out: &mut W) -> anyhow::Result<()> 
 }
 
 /// Abort before any write when a member cannot be relinked safely.
-///
-/// # Errors
-///
-/// A task carrying a wave id as its assignee already has a different
-/// `parent_task_id`, or names an id that is not a wave in this tree.
 fn preflight(entries: &[TaskEntry], wave_ids: &[String], marker: &str) -> anyhow::Result<()> {
     for entry in entries {
         let fm = &entry.doc.frontmatter;
@@ -650,10 +538,8 @@ fn preflight(entries: &[TaskEntry], wave_ids: &[String], marker: &str) -> anyhow
             }
             claimed_by.push(wave_id);
         }
-        // `parent_task_id` holds one wave, so a member claimed by two cannot
-        // be expressed after the migration. Planning it anyway would queue two
-        // writes to the same file: the later one wins, and the earlier wave's
-        // assignee survives on a task now parented elsewhere.
+        // `parent_task_id` holds one wave; planning two claims would queue two
+        // writes to the same file and the later would win.
         if claimed_by.len() > 1 {
             anyhow::bail!(
                 "{} is assigned to {} waves ({}) — a member can belong to one wave, so \
@@ -667,14 +553,11 @@ fn preflight(entries: &[TaskEntry], wave_ids: &[String], marker: &str) -> anyhow
     Ok(())
 }
 
-/// Does this look like a task id rather than a person? A `<prefix>-`
-/// form carrying a [`task_id_key`] — dotted subtask ids included.
+/// Does this look like a task id rather than a person?
 fn looks_like_task_id(value: &str) -> bool {
     value.contains('-') && task_id_key(value).is_some()
 }
 
-/// A wave carries the marker as a label (migrated) or as an assignee (the
-/// pre-migration overload).
 pub(crate) fn is_wave(entry: &TaskEntry, marker: &str) -> bool {
     has_label(&entry.doc, marker) || has_assignee(&entry.doc, marker)
 }
@@ -683,8 +566,6 @@ fn has_label(doc: &TaskDoc, marker: &str) -> bool {
     doc.frontmatter.labels.iter().any(|label| label.eq_ignore_ascii_case(marker))
 }
 
-/// Does `doc` carry the task id `task_id` as an assignee — the
-/// pre-migration member → wave link? Compared with [`same_task_id`].
 fn assigned_to_task(doc: &TaskDoc, task_id: &str) -> bool {
     doc.frontmatter.assignees.iter().any(|assignee| same_task_id(assignee, task_id))
 }
@@ -703,11 +584,7 @@ mod tests {
 
     use std::fmt::Write as _;
 
-    /// A wave in the pre-migration shape: assignee marker, members carrying
-    /// the wave id as their assignee.
     fn task(id: &str, assignees: &[&str], labels: &[&str], deps: &[&str]) -> String {
-        // Block lists when non-empty, `[]` when empty — the only two shapes
-        // the parser accepts, and the ones the backlog CLI writes.
         fn list(src: &mut String, key: &str, items: &[&str]) {
             if items.is_empty() {
                 let _ = writeln!(src, "{key}: []");
@@ -752,7 +629,6 @@ mod tests {
         TaskDoc::parse(&std::fs::read_to_string(path).expect("read")).expect("parse")
     }
 
-    /// 2026-03-04 05:06 UTC: every migration test runs on this fixed clock.
     fn fixed_stamp() -> UtcStamp {
         UtcStamp::from_unix_secs(1_772_600_760).expect("stamp")
     }
@@ -770,14 +646,11 @@ mod tests {
         Ok(String::from_utf8(out).expect("utf8"))
     }
 
-    /// The old shape: wave parent marked by assignee, one member pointing
-    /// back through its own assignee.
     fn old_shape() -> Vec<(&'static str, String)> {
         vec![
             ("task-0119 - wave.md", task("TASK-0119", &["code-review-wave"], &[], &["TASK-0120"])),
             ("task-0120 - member.md", task("TASK-0120", &["TASK-0119"], &[], &[])),
-            // A member linked to the wave but missing from its dependency
-            // list — migration must add it, or it would vanish.
+            // Missing from the dependency list: migration must add it.
             ("task-0121 - stray.md", task("TASK-0121", &["TASK-0119"], &[], &[])),
         ]
     }
@@ -861,16 +734,11 @@ mod tests {
         );
     }
 
-    /// A write that fails mid-migration reports exactly which files already
-    /// landed: every write is atomic, so the listed files are whole and the
-    /// unlisted ones are untouched.
     #[test]
     fn a_failing_write_reports_what_already_landed() {
         let (dir, store) = scratch(&old_shape());
-        // Writes run member-first: task-0120, task-0121, then the wave. A
-        // directory squatting on the second write's staging path — the
-        // predictable `.<name>.<pid>.tmp` this process stages under — makes
-        // its exclusive `create_new` fail after the first member landed.
+        // Writes run member-first. A directory squatting on the second write's
+        // staging path makes its `create_new` fail after the first member landed.
         let staging_squat = format!(".task-0121 - stray.md.{}.tmp", std::process::id());
         std::fs::create_dir(dir.path().join(".backlog/tasks").join(staging_squat))
             .expect("block the staging path");
@@ -885,7 +753,6 @@ mod tests {
             message.contains("task-0120 - member.md"),
             "the first member is named as written, got: {message}"
         );
-        // The named file landed whole; the blocked and later ones did not.
         let member = doc_of(&dir, "task-0120 - member.md");
         assert_eq!(member.frontmatter.extra_scalar("parent_task_id"), Some("TASK-0119"));
         assert!(
@@ -937,9 +804,6 @@ mod tests {
         assert!(after.contains("TASK-0119"), "post-migration: {after}");
     }
 
-    /// The plain listing totals done waves instead of listing them; an
-    /// explicit `--status Done` asks for the rows back, and JSON always
-    /// carries every row.
     #[test]
     fn list_collapses_done_waves_to_a_total() {
         let (_dir, store) = scratch(&[
@@ -999,9 +863,6 @@ mod tests {
             String::from_utf8(out).expect("utf8")
         };
 
-        // Before migration TASK-0120 is a dependency and TASK-0121 is linked
-        // only by the legacy assignee: both are members, and a runner working
-        // an unmigrated tree must see both.
         let before = render(&store);
         assert!(before.contains("TASK-0120"), "{before}");
         assert!(before.contains("TASK-0121"), "{before}");
@@ -1011,10 +872,6 @@ mod tests {
         assert!(after.contains("TASK-0120") && after.contains("TASK-0121"));
     }
 
-    /// `parent_task_id` holds one wave, so a member two waves claim through
-    /// the assignee overload cannot be migrated: without this check both
-    /// waves queue a write to the same file, the later one wins, and the
-    /// earlier wave's assignee survives on a task parented elsewhere.
     #[test]
     fn member_claimed_by_two_waves_aborts_before_any_write() {
         let tasks = vec![
@@ -1076,10 +933,6 @@ mod tests {
         assert!(err.to_string().contains("TASK-9999"));
     }
 
-    /// Membership links and named waves match by `same_task_id`: a wave
-    /// listing a member lowercase and padded differently still has that
-    /// member and reports nothing missing, and `wave
-    /// overlap` resolves a bare wave id.
     #[test]
     fn members_and_overlap_match_padded_and_bare_ids() {
         let tasks = vec![
@@ -1102,7 +955,6 @@ mod tests {
         assert!(text.contains("TASK-0119"), "{text}");
     }
 
-    /// Ids order numerically, subtasks after their parent, odd ids last.
     #[test]
     fn id_order_is_numeric_with_subtasks_and_odd_ids_last() {
         let mut ids = vec!["TASK-1000", "foo", "TASK-999", "TASK-999.02", "TASK-999.1"];
@@ -1118,13 +970,11 @@ mod tests {
         assert!(!looks_like_task_id("rodrigo"));
     }
 
-    /// A wave (marker label, members as dependencies) with a status.
     fn wave(id: &str, status: &str, members: &[&str]) -> String {
         task(id, &[], &["code-review-wave"], members)
             .replace("status: To Do", &format!("status: {status}"))
     }
 
-    /// A member task touching `files`.
     fn member(id: &str, files: &[&str]) -> String {
         let mut src = task(id, &[], &[], &[]);
         src.truncate(src.len().saturating_sub("---\n".len()));
@@ -1146,7 +996,6 @@ mod tests {
             ("task-2 - m.md", member("TASK-2", &["b.rs", "c.rs"])),
             ("task-3 - m.md", member("TASK-3", &["c.rs", "d.rs"])),
             ("task-4 - m.md", member("TASK-4", &["z.rs"])),
-            // A closed wave's scope is never compared against.
             ("task-5 - m.md", member("TASK-5", &["a.rs"])),
         ])
     }
@@ -1167,9 +1016,6 @@ mod tests {
         String::from_utf8(out).expect("utf8")
     }
 
-    /// AC #1 and #2: every open wave's scope, the shared paths with each
-    /// other open wave (closed waves ignored), and a least-overlapping-first
-    /// merge order with ties broken by numeric id.
     #[test]
     fn overlap_reports_scope_shared_paths_and_merge_order() {
         let (_dir, store) = overlap_tree();
@@ -1184,8 +1030,6 @@ mod tests {
         );
     }
 
-    /// An explicitly named wave is reported alone but still compared with
-    /// every open wave.
     #[test]
     fn overlap_of_a_named_wave_compares_against_all_open_waves() {
         let (_dir, store) = overlap_tree();
@@ -1195,7 +1039,6 @@ mod tests {
         assert!(text.ends_with("Suggested merge order: TASK-11\n"), "got: {text}");
     }
 
-    /// AC #3: the JSON envelope is versioned and parses.
     #[test]
     fn overlap_json_carries_a_schema_version() {
         let (_dir, store) = overlap_tree();
@@ -1211,9 +1054,6 @@ mod tests {
         );
     }
 
-    /// A wave whose scope is recorded only on the parent (members carry no
-    /// `modified_files`) still has that scope, unioned with any member files,
-    /// and overlaps on it.
     #[test]
     fn overlap_unions_the_parent_scope_with_the_members() {
         let mut parent_only = wave("TASK-20", "To Do", &["TASK-2"]);
@@ -1253,7 +1093,6 @@ mod tests {
         assert_eq!(id_order("task-2", "TASK-2"), std::cmp::Ordering::Equal);
     }
 
-    /// Appends `note` to the old-shape member.
     fn append_member_note(store: &Store, note: &str) {
         let edit = crate::cmd::edit::EditOptions {
             task_id: "TASK-0120".to_string(),
@@ -1264,8 +1103,8 @@ mod tests {
             .expect("edit");
     }
 
-    /// A confirmation answer that runs `edit` before answering yes: an edit
-    /// landing between the migration's preview and its writes.
+    /// A confirmation answer that runs `edit` first: an edit landing between
+    /// the migration's preview and its writes.
     struct EditThenYes<F: FnMut()> {
         edit: Option<F>,
         answer: &'static [u8],
@@ -1303,8 +1142,6 @@ mod tests {
         assert!(notes.contains(note), "the edit was lost: {notes}");
     }
 
-    /// A member edited after the preview is rewritten from its current
-    /// content: the migration and the edit both survive.
     #[test]
     fn edit_between_preview_and_write_survives_the_migration() {
         let (dir, store) = scratch(&old_shape());
@@ -1312,7 +1149,6 @@ mod tests {
         assert_member_migrated_with_note(&dir, "late note");
     }
 
-    /// A plan that changed while confirming writes nothing.
     #[test]
     fn plan_changed_while_confirming_writes_nothing() {
         let (dir, store) = scratch(&old_shape());
@@ -1333,8 +1169,6 @@ mod tests {
         assert_eq!(member.frontmatter.extra_scalar("parent_task_id"), None);
     }
 
-    /// The migration and a member edit racing: whichever goes first, both
-    /// changes land.
     #[test]
     fn racing_member_edit_and_migration_both_survive() {
         for _ in 0..20 {

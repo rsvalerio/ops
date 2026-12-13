@@ -1,16 +1,9 @@
 //! Permission-based test fixtures, shared by the module tests.
 //!
-//! Every helper here returns `None` when the current process can defeat the
-//! permission it is trying to set — i.e. when the tests run as root, which is
-//! the default in many CI containers. Callers treat `None` as "this hazard
-//! cannot be simulated here" and skip, rather than asserting something the
-//! environment cannot make true.
-//!
-//! No skip here is silent. Bail-outs surface a `skip:` line via
-//! [`skip_precondition`] (re-exported below), and the git helpers distinguish
-//! "git is absent here" (surfaced skip) from "git ran and refused" (panic — a
-//! broken fixture, not a missing capability), so a green run cannot hide that
-//! its safety assertions never executed.
+//! Each helper returns `None` when the process can defeat the permission (root
+//! in CI containers); callers skip. Skips are surfaced via [`skip_precondition`],
+//! and a git that runs and fails panics, so a green run cannot hide that its
+//! safety assertions never executed.
 
 use std::path::{Path, PathBuf};
 
@@ -20,18 +13,12 @@ pub use ops_core::test_utils::skip_precondition;
 
 /// Create a git repository at `dir`.
 ///
-/// `false` means exactly one thing — this environment
-/// has no git binary — and the skip has already been surfaced on stderr, so
-/// a caller's `return` is visible in the test output instead of a vacuous
-/// pass. A git that *runs* and fails panics here.
+/// `false` only when git is absent (skip already surfaced); a failing git panics.
 pub fn git_init(dir: &Path) -> bool {
     fixture("git fixture", dir, &["init", "-q"])
 }
 
 /// Stage `paths` in the repository at `dir`.
-///
-/// Same contract as [`git_init`]; on success there is nothing to assert —
-/// staging either worked or this helper already failed the test.
 pub fn git_add(dir: &Path, paths: &[&Path]) {
     let mut args: Vec<&std::ffi::OsStr> = vec!["add".as_ref(), "--".as_ref()];
     args.extend(paths.iter().map(|p| p.as_os_str()));
@@ -40,21 +27,13 @@ pub fn git_add(dir: &Path, paths: &[&Path]) {
 
 /// Whether a usable `git` is on `PATH` at all.
 ///
-/// [`is_inside_repo`] cannot distinguish "not a repository" from "git is
-/// missing" — both are `false` — so fixtures that assert on a git-derived
-/// outcome need this second guard before they run. `false` is returned only
-/// for an absent binary (surfaced as a skip); a `git --version` that runs and
-/// fails panics.
+/// Needed because [`is_inside_repo`] cannot tell "not a repository" from
+/// "git missing".
 pub fn git_available() -> bool {
     fixture("git availability probe", Path::new("."), &["--version"])
 }
 
-/// Whether `dir` is inside a git worktree. Used to skip the
-/// "not a repository" fixtures when `TMPDIR` happens to live inside one.
-///
-/// A non-zero `rev-parse` is its expected "not a repository" answer, so —
-/// unlike the mutating helpers — a refused command is `false`, not a panic;
-/// callers that need the distinction guard with [`git_available`] first.
+/// Whether `dir` is inside a git worktree (a refused command is `false`).
 pub fn is_inside_repo(dir: &Path) -> bool {
     git_fixture(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok()
 }
@@ -155,8 +134,7 @@ impl Drop for UnreadableFile {
     }
 }
 
-/// Makes a directory unsearchable (and unreadable) for the lifetime of the
-/// guard, so a walk of its parent hits a per-entry error.
+/// Makes a directory unsearchable for the lifetime of the guard.
 pub struct UnsearchableDir {
     path: PathBuf,
     original: std::fs::Permissions,

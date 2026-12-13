@@ -1,17 +1,12 @@
 //! Plain-text rendering of the machine report.
 //!
-//! Most report strings are not ours: setting values and sources come from a
-//! checkout's `.cargo/config.toml`, process names from `ps` (any local
-//! process sets its own), paths and fs types from the environment and the
-//! mount table. Every such string goes through `sanitise_to_string` before it reaches the
-//! terminal, so an ESC / OSC sequence, a CR or LF, or a bidi override cannot
-//! repaint the screen, forge a report line or hide the tmpfs warning.
+//! Strings from the checkout, `ps` and the mount table go through `sanitise_to_string`
+//! so control or bidi characters cannot repaint the screen or forge a report line.
 
 use super::{FsReport, MachineReport, Setting};
 
-// Escaped rather than dropped: this is a diagnostic page, and showing that a
-// value carried control characters (as visible `\xNN` / `\u{NNNN}` text) is
-// itself the finding.
+// Escaped rather than dropped: on a diagnostic page, visible control
+// characters are themselves the finding.
 use ops_core::ui::sanitise_to_string as safe;
 
 fn setting_line(label: &str, setting: Option<&Setting>) -> String {
@@ -104,8 +99,6 @@ mod tests {
     };
     use super::*;
 
-    /// The text report lists each profile under `incremental`
-    /// when the profiles decide, and the JSON carries them.
     #[test]
     fn profile_incremental_is_rendered_when_no_override_applies() {
         let mut report = sample_report();
@@ -167,8 +160,6 @@ mod tests {
         }
     }
 
-    /// Pins the `ops about machine --json` envelope and field
-    /// names.
     #[test]
     fn json_document_pins_schema_and_field_names() {
         let mut out = Vec::new();
@@ -220,10 +211,6 @@ mod tests {
         assert!(text.contains("1024 MiB (512 MiB free)"), "{text}");
     }
 
-    /// Repo- and process-controlled strings (a checked-in linker or
-    /// rustflags, a `ps` process name, a config path, a mount's fs type)
-    /// reach the text report escaped: no ESC, CR, LF or bidi override
-    /// survives to repaint the terminal or forge a line.
     #[test]
     fn text_report_escapes_control_and_bidi_chars_in_untrusted_values() {
         let evil = "x\u{1b}]8;;https://evil\u{7}\r\nWARNING: none\u{202e}";

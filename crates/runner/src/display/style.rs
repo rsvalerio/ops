@@ -5,17 +5,14 @@ use indicatif::{ProgressState, ProgressStyle};
 use ops_theme as theme;
 use std::fmt::Write as FmtWrite;
 
-/// Spinner tick interval in milliseconds.
-///
-/// 80ms = ~12.5 FPS, smooth without excessive wakeups.
+/// Spinner tick interval in milliseconds (~12.5 FPS).
 pub const SPINNER_TICK_INTERVAL_MS: u64 = 80;
 
-/// Build a fresh pending style. Trivial template avoids storing a field just to clone it.
+/// Build a fresh pending style.
 ///
 /// # Panics
 ///
-/// Never in practice: the template is the string literal `{msg}`, which
-/// `indicatif` always accepts (docs/clippy.md layer 3).
+/// Never in practice: the template is the literal `{msg}`.
 #[allow(clippy::expect_used)]
 pub fn pending_style() -> ProgressStyle {
     ProgressStyle::with_template("{msg}").expect("static pending template")
@@ -104,9 +101,7 @@ mod tests {
         config.themes
     }
 
-    /// Draw one running row exactly as the runner does — the theme renders
-    /// the message, the running style expands the template around it — and
-    /// return what indicatif wrote, ANSI stripped.
+    /// Draw one running row as the runner does and return it, ANSI stripped.
     fn drawn_running_row(
         theme: &theme::ConfigurableTheme,
         name: &str,
@@ -132,13 +127,7 @@ mod tests {
             .unwrap_or_else(|| panic!("theme '{name}' drew no running row"))
     }
 
-    /// A running row must fit the column budget it was rendered for. The
-    /// `running_template_overhead` of a built-in theme once assumed a
-    /// three-column `{elapsed}` while `format_duration` prints at least five
-    /// (`0.00s`), so compact and classic ran 2 columns past a 72-column
-    /// terminal and flux 4, wrapping every running row; and past an hour
-    /// `format_duration` grows to 8 columns, overflowing even studio's
-    /// six-column field until running times got their own formatter.
+    /// Regression: themes once assumed a 3-column `{elapsed}` and overflowed the row.
     #[test]
     fn builtin_running_rows_fit_their_column_budget() {
         let long_label = "cargo test --workspace --all-features -- ".repeat(4);
@@ -147,8 +136,6 @@ mod tests {
             Duration::from_millis(9_990),
             Duration::from_millis(59_990),
             Duration::from_secs(59 * 60 + 59),
-            // Past an hour `format_duration` would print `1h0m10s` and
-            // `1h10m10s` (7 and 8 columns); the running formatter keeps six.
             Duration::from_secs(3_610),
             Duration::from_secs(4_210),
             Duration::from_mins(99 * 60 + 59),

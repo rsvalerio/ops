@@ -52,11 +52,8 @@ async fn run_plan_parallel_verify_event_content() {
     }
 }
 
-/// a parallel plan with a single command must produce
-/// the same observable event stream as the sequential `run_plan` — the
-/// fast-path delegates instead of spinning up the parallel infrastructure,
-/// so the order `PlanStarted` → `StepStarted` → … → `StepFinished` → `RunFinished`
-/// must be identical.
+/// A single-command parallel plan takes the sequential fast path and emits
+/// the same event stream as `run_plan`.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_parallel_singleton_matches_sequential_event_order() {
     let mut commands = HashMap::new();
@@ -84,10 +81,8 @@ async fn run_plan_parallel_singleton_matches_sequential_event_order() {
     assert!(kinds.contains(&"StepStarted") && kinds.contains(&"StepFinished"), "got: {kinds:?}");
 }
 
-/// Every step that emitted `StepStarted` must also see a
-/// terminal event in the stream. Under `fail_fast` the runner aborts in-flight
-/// siblings, and previously their `StepStarted` had no matching terminal —
-/// JSON consumers were left waiting forever for a step that never finished.
+/// Every `StepStarted` must get a terminal event, including siblings aborted
+/// under `fail_fast`.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_parallel_fail_fast_emits_terminal_for_every_started_step() {
     let mut commands = HashMap::new();
@@ -123,13 +118,8 @@ async fn run_plan_parallel_fail_fast_emits_terminal_for_every_started_step() {
     }
 }
 
-/// a parallel plan that names the same leaf id
-/// twice (legal — `expand_to_leaves` only guards cycles) must still
-/// pair every `StepStarted` with a terminal event when fail-fast aborts
-/// both occurrences. The previous `HashSet`-based synthesizer collapsed
-/// the second visit and emitted only one synthetic `StepSkipped`,
-/// leaving a `StepStarted` orphaned in JSON event consumers and the
-/// display.
+/// A leaf id listed twice must still pair each `StepStarted` with a terminal
+/// event when fail-fast aborts both occurrences.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_plan_parallel_duplicate_id_pairs_every_started_with_terminal_under_fail_fast() {
     let mut commands = HashMap::new();
@@ -137,8 +127,6 @@ async fn run_plan_parallel_duplicate_id_pairs_every_started_with_terminal_under_
     commands.insert("slow_dup".to_string(), CommandSpec::Exec(exec_spec("sh", &["-c", "sleep 5"])));
     let runner = test_runner(commands);
     let mut events = Vec::new();
-    // Plan: fast_fail trips fail_fast; the duplicate `slow_dup` slots
-    // both get aborted. Both must surface a terminal event.
     let _ = runner
         .run_plan_parallel(
             &["fast_fail".into(), "slow_dup".into(), "slow_dup".into()],
@@ -220,9 +208,8 @@ async fn run_parallel_composite() {
     assert_eq!(events.iter().filter(|e| matches!(e, RunnerEvent::StepFinished { .. })).count(), 2);
 }
 
-/// `exec_standalone` delivers the terminal event with an awaited
-/// `tx.send`, after every output line, so the display can never orphan a
-/// progress bar under a noisy command.
+/// `exec_standalone` sends the terminal event after every output line, so the
+/// display never orphans a progress bar.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_standalone_delivers_terminal_event_under_high_volume_load() {
@@ -299,11 +286,8 @@ async fn exec_standalone_aborts_forwarder_on_outer_cancellation() {
     );
 }
 
-/// a failing step that prints far more lines than the event
-/// channel holds must deliver every one of them, in order, so the display's
-/// stderr tail is the real end of the output. The receiver stalls first so
-/// the producer is parked on a full channel, the case where lines used to be
-/// dropped.
+/// A failing step that floods past the channel capacity must deliver every
+/// line in order; the receiver stalls first so the producer parks.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_standalone_delivers_every_output_line_of_a_noisy_failed_step() {
@@ -349,9 +333,8 @@ async fn exec_standalone_delivers_every_output_line_of_a_noisy_failed_step() {
     );
 }
 
-/// Lines abandoned because abort fired while the channel
-/// was full are counted, and the count is logged at `warn` (visible at the
-/// default log level) when the display cannot be told either.
+/// Lines abandoned on abort while the channel was full are counted and
+/// logged at `warn`.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_standalone_reports_lines_dropped_under_abort() {
@@ -401,28 +384,18 @@ async fn exec_standalone_reports_lines_dropped_under_abort() {
     );
 }
 
-/// When the outer receiver has been torn down (display
-/// shutdown race, `fail_fast` tear-down) before `exec_standalone` flushes its
-/// `StepOutputDropped` event, the count must not vanish silently. The send
-/// fails with `SendError`, and the function logs a structured `tracing::warn!`
-/// carrying both the step id and the dropped count so the count survives in
-/// the operator's logs even when the display can no longer render it.
+/// If the receiver is gone before `StepOutputDropped` is sent, the dropped
+/// count is logged via `tracing::warn!` instead of vanishing.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_standalone_logs_dropped_count_when_outer_receiver_closed() {
     use tracing::instrument::WithSubscriber;
 
-    // DUP-3 / TASK-2069: the work runs on a spawned tokio task, so the scoped
-    // `capture_tracing` cannot see it — but the detached form is the same
-    // subscriber over the same sink, and it pins the global dispatcher (which
-    // the hand-built one here did not).
+    // The work runs on a spawned task, which scoped `capture_tracing` cannot see.
     let (dispatch, buf) = ops_core::test_utils::capture_dispatch(tracing::Level::WARN);
 
-    // Outer channel capacity 1, receiver held but never read: the task
-    // delivers at most one event and then parks on `tx.send`. Dropping the
-    // rx closes the channel, the parked send fails, the remaining lines are
-    // counted as dropped, and the `StepOutputDropped` send that follows is
-    // the failing send whose warning the assertion below inspects.
+    // Capacity 1, never read: the task parks on `tx.send`; dropping rx makes
+    // the `StepOutputDropped` send fail, which is the warning asserted below.
     let (tx, rx) = mpsc::channel::<RunnerEvent>(1);
     let abort = Arc::new(AbortSignal::new());
     let spec = Arc::new(exec_spec("sh", &["-c", "for i in $(seq 1 5000); do echo line_$i; done"]));
@@ -450,11 +423,8 @@ async fn exec_standalone_logs_dropped_count_when_outer_receiver_closed() {
     );
 }
 
-/// When the outer mpsc receiver stalls (display pump
-/// hung) and the abort flag is tripped (a sibling `fail_fast`'d),
-/// `exec_standalone` must abandon its terminal-event send instead of
-/// blocking on a full outer channel. Previously the task would hang
-/// indefinitely on `tx.send`, defeating `fail_fast`'s promise.
+/// With a stalled receiver and abort tripped, `exec_standalone` must abandon
+/// its terminal-event send instead of blocking.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_standalone_terminal_send_aborts_on_full_outer_channel() {
@@ -464,8 +434,7 @@ async fn exec_standalone_terminal_send_aborts_on_full_outer_channel() {
     let abort = Arc::new(AbortSignal::new());
     let spec = Arc::new(exec_spec("sh", &["-c", "echo line; echo line; exit 0"]));
 
-    // Fill the outer channel before the task can deliver a terminal event
-    // by sending a placeholder. Capacity is 1 so the next send blocks.
+    // Fill the capacity-1 channel so the next send blocks.
     tx.send(RunnerEvent::PlanStarted { command_ids: vec![] }).await.unwrap();
 
     let abort_clone = Arc::clone(&abort);
@@ -475,14 +444,10 @@ async fn exec_standalone_terminal_send_aborts_on_full_outer_channel() {
         ExecTaskCtx { env: test_exec_env(), tx, abort: abort_clone },
     ));
 
-    // Give the task a moment to reach the terminal-send.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    // Trip fail_fast.
     abort.set();
 
-    // The task must complete promptly even though the outer channel is
-    // still full and the receiver is parked. Tight 1s budget so a
-    // regression hangs the test.
+    // Tight 1s budget so a regression hangs the test.
     let outcome = timeout(std::time::Duration::from_secs(1), handle)
         .await
         .expect("exec_standalone must abandon terminal send under abort, not hang");
@@ -501,7 +466,7 @@ async fn exec_standalone_skips_when_abort_set() {
     let result =
         exec_standalone("skipped".into(), spec, ExecTaskCtx { env: test_exec_env(), tx, abort })
             .await;
-    // TASK-0408: cancellation (abort flag set on entry) is now success=false.
+    // Abort set on entry counts as a failure.
     assert!(!result.success);
     assert_eq!(result.duration, Duration::ZERO);
     let event = rx.recv().await.expect("should receive one event");
@@ -522,7 +487,7 @@ async fn run_plan_parallel_resolution_failure() {
     assert!(events.iter().any(|e| matches!(e, RunnerEvent::RunFinished { success: false, .. })));
 }
 
-/// TQ-013: Verify parallel execution actually runs commands concurrently.
+/// Parallel execution actually runs commands concurrently.
 #[cfg(unix)]
 mod parallel_timing_tests {
     use super::*;
@@ -778,8 +743,7 @@ mod after_tests {
             .any(|e| matches!(e, RunnerEvent::StepSkipped { id, .. } if id.as_str() == name))
     }
 
-    /// AC #1: the dependent starts only once its dependency finished, even
-    /// when listed first, with a sibling free to run meanwhile.
+    /// A dependent waits for its dependency even when listed first.
     #[tokio::test(flavor = "multi_thread")]
     async fn step_starts_after_its_dependency_completes() {
         let dir = tempfile::tempdir().unwrap();
@@ -798,8 +762,7 @@ mod after_tests {
         assert!(results.iter().all(|r| r.success), "next must see build's output: {results:?}");
     }
 
-    /// `after` blocks only the step that declares it: unrelated steps still
-    /// overlap the dependency, which an exclusive barrier would forbid.
+    /// `after` blocks only the declaring step; unrelated steps still overlap.
     #[tokio::test(flavor = "multi_thread")]
     async fn after_does_not_serialize_unrelated_steps() {
         let dir = tempfile::tempdir().unwrap();
@@ -834,8 +797,7 @@ mod after_tests {
         assert!(results.iter().all(|r| r.success), "{results:?}");
     }
 
-    /// AC #2: under `fail_fast` a failed dependency skips its dependents,
-    /// through a chain too, and neither one ever spawns.
+    /// Under `fail_fast` a failed dependency skips its dependents, transitively.
     #[tokio::test(flavor = "multi_thread")]
     async fn fail_fast_failed_dependency_skips_dependents() {
         let dir = tempfile::tempdir().unwrap();
@@ -857,8 +819,7 @@ mod after_tests {
         assert!(!dir.path().join("ran").exists(), "a dependent ran");
     }
 
-    /// Without `fail_fast` every step runs: the dependent still waits, then
-    /// runs although the dependency failed.
+    /// Without `fail_fast` the dependent waits, then runs despite the failure.
     #[tokio::test(flavor = "multi_thread")]
     async fn without_fail_fast_dependent_runs_after_failed_dependency() {
         let dir = tempfile::tempdir().unwrap();
@@ -892,8 +853,7 @@ mod after_tests {
         assert!(results.iter().all(|r| r.success), "{results:?}");
     }
 
-    /// `after` composes with exclusive stages: a dependency in an earlier
-    /// stage has already finished, and ordering works inside each stage.
+    /// `after` composes with exclusive stages.
     #[tokio::test(flavor = "multi_thread")]
     async fn after_composes_with_exclusive_stages() {
         let dir = tempfile::tempdir().unwrap();

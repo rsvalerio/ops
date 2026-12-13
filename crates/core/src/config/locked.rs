@@ -1,27 +1,13 @@
-//! `[cargo] locked = true`: run every lockfile-resolving cargo command with
-//! `--locked`.
-//!
-//! CI must build against the committed `Cargo.lock`, never one cargo resolved
-//! on the fly. Without a switch, every repo that wants that re-declares each
-//! stack default (or writes one `[extend.<name>] args = ["--locked"]` per
-//! command) and has to keep the list current as the defaults grow. This is
-//! the one switch instead:
+//! `[cargo] locked = true`: run every lockfile-resolving cargo command with `--locked`, so CI
+//! builds against the committed `Cargo.lock`:
 //!
 //! ```toml
 //! [cargo]
 //! locked = true
 //! ```
 //!
-//! or `OPS__CARGO__LOCKED=true` in a CI job, so local runs keep resolving
-//! freely. It is opt-in rather than the default because `--locked` refuses
-//! to *create* a lockfile, so it would break every workspace that does not
-//! commit one.
-//!
-//! [`apply`] runs after `[extend]` and adds `--locked` (before any `--`
-//! separator, like an `[extend]` arg) to every exec command whose program is
-//! `cargo` and whose cargo subcommand resolves the lockfile — config
-//! commands in place, stack defaults materialized into `Config::commands`
-//! the way `[extend]` materializes them. Commands that already pass
+//! Opt-in (or `OPS__CARGO__LOCKED=true` in CI) because `--locked` refuses to create a lockfile.
+//! [`apply`] runs after `[extend]` and adds `--locked` before any `--`; commands already passing
 //! `--locked` or `--frozen` are left alone.
 
 use std::path::Path;
@@ -29,13 +15,10 @@ use std::path::Path;
 use super::{CommandSpec, Config, ExecCommandSpec};
 
 /// Cargo subcommands that resolve the lockfile and accept `--locked`.
-/// `fmt`, `clean` and third-party tools that do not (or whose flag means
-/// something else) are deliberately absent.
 const LOCKFILE_SUBCOMMANDS: &[&str] =
     &["build", "check", "clippy", "doc", "test", "nextest", "run", "bench"];
 
-/// Whether `spec` is a cargo invocation this switch applies to and does not
-/// already carry `--locked` / `--frozen` among its cargo flags.
+/// Whether `spec` is a cargo invocation this switch applies to that lacks `--locked` / `--frozen`.
 fn needs_locked(spec: &ExecCommandSpec) -> bool {
     if spec.program != "cargo" {
         return false;

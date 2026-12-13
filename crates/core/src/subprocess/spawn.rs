@@ -1,63 +1,29 @@
 //! The process-wide spawn lock.
 //!
-//! On targets without `pipe2` (macOS among them) `std` creates a child's
-//! capture pipes with `pipe()` and only then sets `FD_CLOEXEC` on them. A
-//! child spawned on another thread inside that window inherits the write
-//! end, and so do all of *its* descendants. The pipe then reaches EOF only
-//! once that unrelated holder exits: a 0.02 s `ops check-json` step stayed
-//! "open" for as long as a concurrently spawned `cargo build` ran, and the
-//! holder sat outside the step's process group, where killing the group
-//! could not reach it.
-//!
-//! A spawn that creates no pipes is exposed too: whichever thread forks
-//! inside another thread's window inherits the write end, piped or not. So
-//! every spawn in the workspace takes [`spawn_locked`] around the spawn call
-//! itself, and no two of them can overlap that window. The workspace
-//! `clippy.toml` bans the bare `Command::spawn`, `output` and `status`
-//! methods, so an unlocked spawn fails the lint gate; [`spawn_child_locked`],
-//! [`status_locked`] and [`output_locked`] are the locked replacements.
-//! The lock covers the spawn only, never the wait: holding it across a
-//! child's lifetime would serialize the children themselves. On `pipe2`
-//! targets (Linux) pipe creation is already atomic and the lock costs one
-//! uncontended acquire per spawn.
+//! Without `pipe2` (macOS), `std` sets `FD_CLOEXEC` on capture pipes only after
+//! creating them, so a child forked on another thread in that window inherits the
+//! write end and holds the pipe open. Every spawn therefore takes [`spawn_locked`]
+//! (`clippy.toml` bans the bare `Command` spawners). It covers the spawn, never the wait.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 
-/// The lock [`spawn_locked`] holds. One per process: every copy of this
-/// crate linked into a binary is the same version, and a second copy would
-/// only reopen the window between the two.
+/// The lock [`spawn_locked`] holds; one per process, as a second would reopen the window.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// Run `spawn` while holding the process-wide spawn lock.
-///
-/// `spawn` should do nothing but spawn the child: everything it does runs
-/// under the lock and delays every other spawn in the process.
-///
-/// # Blocking
-///
-/// Waits for the lock on the calling thread. Async callers must call this
-/// from `tokio::task::spawn_blocking`, never on a runtime worker thread.
+/// Run `spawn` while holding the process-wide spawn lock. `spawn` should do nothing
+/// but spawn: it delays every other spawn. Async callers use `spawn_blocking`.
 ///
 /// # Panics
 ///
-/// Panics when the lock is poisoned, under the shared
-/// [`crate::sync::lock`] policy. The guarded section is a single spawn
-/// call, so a poisoned lock means a spawn panicked.
+/// Panics when the lock is poisoned, under the [`crate::sync::lock`] policy.
 pub fn spawn_locked<T>(spawn: impl FnOnce() -> T) -> T {
     let _serialized = crate::sync::lock(&SPAWN_LOCK, "spawn serialization lock");
     spawn()
 }
 
 /// [`Command::spawn`] under [`spawn_locked`].
-///
-/// The child's stdio is whatever `cmd` configured; like `spawn()`, unset
-/// streams are inherited.
-///
-/// # Blocking
-///
-/// Waits for the lock; see [`spawn_locked`] for async callers.
 ///
 /// # Errors
 ///
@@ -67,15 +33,8 @@ pub fn spawn_child_locked(cmd: &mut Command) -> io::Result<Child> {
     spawn_locked(|| cmd.spawn())
 }
 
-/// [`Command::status`] with the spawn taken under [`spawn_locked`].
-///
-/// Unset streams are inherited, as with `status()`. The wait runs after the
-/// lock is released.
-///
-/// # Blocking
-///
-/// Blocks until the child exits, like `status()`; see [`spawn_locked`] for
-/// async callers.
+/// [`Command::status`] with the spawn taken under [`spawn_locked`]; the wait runs
+/// after the lock is released.
 ///
 /// # Errors
 ///
@@ -84,22 +43,12 @@ pub fn status_locked(cmd: &mut Command) -> io::Result<ExitStatus> {
     spawn_child_locked(cmd)?.wait()
 }
 
-/// [`Command::output`] with the spawn taken under [`spawn_locked`].
-///
-/// Pins stdin to `/dev/null` and pipes stdout and stderr, which is what
-/// `output()` does for a command that set none of them. A caller that needs
-/// a different wiring (stderr inherited, say) sets it and calls
-/// [`spawn_child_locked`] followed by `wait_with_output` itself.
-///
-/// # Blocking
-///
-/// Blocks until the child exits, like `output()`; see [`spawn_locked`] for
-/// async callers.
+/// [`Command::output`] with the spawn taken under [`spawn_locked`]: stdin is
+/// `/dev/null`, stdout and stderr are piped.
 ///
 /// # Errors
 ///
-/// The child cannot be spawned, or reading its output or waiting for it
-/// fails.
+/// The child cannot be spawned, or reading its output or waiting for it fails.
 pub fn output_locked(cmd: &mut Command) -> io::Result<Output> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     spawn_child_locked(cmd)?.wait_with_output()
@@ -114,8 +63,6 @@ mod tests {
         assert_eq!(spawn_locked(|| 7), 7);
     }
 
-    /// The lock is released when the closure returns, so a second spawn on
-    /// another thread is not left waiting.
     #[test]
     fn spawn_locked_releases_the_lock_after_the_spawn() {
         spawn_locked(|| ());
@@ -123,9 +70,6 @@ mod tests {
         assert_eq!(joined.expect("second spawn must not panic"), 1);
     }
 
-    /// Two closures never overlap: while one thread is held inside the lock,
-    /// another thread's closure does not start, and it runs once the first
-    /// returns.
     #[test]
     fn spawn_locked_closures_on_two_threads_never_overlap() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -202,8 +146,6 @@ mod tests {
         assert_eq!(out.stdout, b"piped\n");
     }
 
-    /// stdin is `/dev/null`, so a child that reads it sees EOF at once
-    /// instead of blocking on the test runner's terminal.
     #[cfg(unix)]
     #[test]
     fn output_locked_gives_the_child_an_empty_stdin() {

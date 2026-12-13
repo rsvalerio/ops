@@ -1,81 +1,35 @@
-//! Git directory discovery.
-//!
-//! Walks up from a starting path to locate a repo's `.git` directory,
-//! resolving worktree pointer files and rejecting symlinked `.git` entries
-//! (supply-chain risk for callers that write into the returned path).
+//! Git directory discovery: walks up to a repo's `.git`, resolving worktree
+//! pointer files and refusing symlinked `.git` entries callers would write into.
 
 use std::path::{Component, Path, PathBuf};
 
 use ops_core::text::{read_capped_bytes, read_capped_bytes_following, CappedReadError};
 
-/// Maximum number of parent directories to walk while searching for `.git`.
-/// Bounds the loop so a hostile cwd cannot force us to ascend to `/` repeatedly.
+/// Bounds the upward `.git` walk.
 const FIND_GIT_DIR_MAX_DEPTH: usize = 64;
 
-/// Maximum net `..` traversal allowed in a relative `gitdir:` pointer.
+/// Maximum `..` traversal allowed in a relative `gitdir:` pointer.
 ///
-/// Real worktree pointers either use absolute paths or step up at most one or
-/// two directories to reach the parent repo's `.git/worktrees/<name>`.
-/// A pointer with deeper `..` traversal (e.g. `../../../../../etc`) is the
-/// shape of a redirection attack against the hook installer, which writes
-/// into the resolved path.
-///
-/// "Absolute pointers are what git writes" is not a
-/// reason to trust them — the parser cannot tell a pointer git wrote from one
-/// someone else dropped into the walk. Absolute targets are validated too;
-/// see [`resolve_absolute_gitdir`] for the rule they must satisfy.
+/// Real pointers step up at most one or two directories; deeper traversal is
+/// a redirection attack on the hook installer, which writes into the result.
 const MAX_GITDIR_PARENT_TRAVERSAL: usize = 2;
 
-/// Name of the back-reference file git writes inside a worktree gitdir,
-/// holding the absolute path of the worktree's own `.git` pointer file.
+/// Back-reference file git writes inside a worktree gitdir, naming its `.git` file.
 const GITDIR_BACKREFERENCE: &str = "gitdir";
 
-/// Byte cap for the back-reference file read.
-///
-/// The file git writes holds a single absolute path, so 64 KiB is orders of
-/// magnitude above any legitimate content while keeping a hostile (or
-/// device-backed) `gitdir` file from being slurped into memory unbounded.
+/// Byte cap for the back-reference read; git writes a single path.
 const MAX_GITDIR_BACKREFERENCE_BYTES: u64 = 64 * 1024;
 
-/// Byte cap for the `.git` pointer file read.
-///
-/// Git writes a single `gitdir: <path>` line, so 64 KiB loses nothing real,
-/// while a planted multi-gigabyte `.git` file anywhere in the ancestor walk
-/// can no longer be slurped into memory by every `find_git_dir` caller.
+/// Byte cap for the `.git` pointer read; git writes a single `gitdir:` line.
 const MAX_GITDIR_POINTER_BYTES: u64 = 64 * 1024;
 
-/// Find the `.git` directory by walking up from the given path.
+/// Find the `.git` directory by walking up from `from`.
 ///
-/// Handles three cases:
-/// 1. Plain repos: `.git` is a real directory (symlinked `.git` is rejected).
-/// 2. Worktrees / submodules: `.git` is a regular file with body
-///    `gitdir: <path>`. The path is resolved relative to the working copy root
-///    and returned.
-/// 3. No `.git` entry at all: walks up to the parent, up to
-///    `FIND_GIT_DIR_MAX_DEPTH` times.
-///
-/// The walk **stops at the first `.git` entry it finds**, like git itself.
-/// An entry that exists but is refused — a symlink, an unreadable, oversize
-/// or malformed pointer file, a pointer whose target fails containment, or
-/// any other file type — ends the search with `None`. It never ascends past
-/// it, because the enclosing repository does not own a nested checkout, and
-/// callers such as the hook installer would otherwise write into an
-/// unrelated repository.
-///
-/// A relative input (including `"."`) is normalised to an absolute path
-/// first, via [`std::path::absolute`] — a pure lexical join onto the current
-/// directory with no filesystem access and no symlink resolution — because
-/// `PathBuf::pop` cannot ascend past the process working directory, so a
-/// walk over the relative path itself would stop after one probe.
-///
-/// Symlinked `.git` entries are deliberately refused: callers like the hook
-/// installer write into this directory and a redirected symlink is a
-/// supply-chain risk. The returned path is canonicalised so downstream
-/// consumers see a stable, real location.
-///
-/// There is no caller-supplied root ceiling — the depth limit serves as the
-/// bound. Pass an already-canonicalised input if the caller has a stricter
-/// containment requirement.
+/// A `.git` directory is returned canonicalised; a `.git` file is resolved as
+/// a `gitdir:` pointer. The walk stops at the first `.git` entry, like git: a
+/// refused entry (symlink, bad pointer, other file type) returns `None` rather
+/// than ascending, since the enclosing repo does not own a nested checkout and
+/// the hook installer would write into the wrong repository.
 #[must_use]
 pub fn find_git_dir(from: &Path) -> Option<PathBuf> {
     // `pop` returns false once a relative path has no parent, so without
@@ -102,9 +56,7 @@ pub fn find_git_dir(from: &Path) -> Option<PathBuf> {
 /// What one level of the [`find_git_dir`] walk found at `<dir>/.git`.
 #[derive(Debug, PartialEq, Eq)]
 enum GitEntry {
-    /// No `.git` entry at this level: keep walking up.
     Absent,
-    /// A `.git` entry resolved to this gitdir.
     Found(PathBuf),
     /// A `.git` entry exists here but was refused: the walk stops.
     Refused,
@@ -147,52 +99,19 @@ fn probe_git_entry(candidate: &Path) -> GitEntry {
 
 /// Resolve a `.git` pointer file (worktrees / submodules) to the real gitdir.
 ///
-/// Accepted shape: a single line of the form
-/// `gitdir: <path>\n`, with no leading whitespace before the `gitdir:` token
-/// — exactly the format git itself writes. This installer is the path-
-/// resolution oracle for hook writes, so the parser must not be wider than
-/// the format git produces:
-///
-/// * Leading whitespace before `gitdir:` is rejected (an indented pointer is
-///   not legal git output).
-/// * A file with more than one `gitdir:` line is rejected (picking one
-///   would silently ignore the other, and git never writes two; the operator
-///   has to fix the file).
-///
-/// # Containment
-///
-/// Both spellings of the target are held to a containment rule, because the
-/// resolved path feeds a write primitive that produces an executable file git
-/// runs on every commit: a *relative* target has to survive the
-/// [`MAX_GITDIR_PARENT_TRAVERSAL`] cap plus a symlink-aware anchor check, and
-/// an *absolute* one is never returned verbatim.
-///
-/// * **Relative**: textual `..` cap, then the canonical result must sit under
-///   the anchor at most [`MAX_GITDIR_PARENT_TRAVERSAL`] levels above the
-///   pointer's parent — floored below the filesystem root, see
-///   [`anchor_ancestor`].
-/// * **Absolute**: the canonical result must sit under that same anchor, carry
-///   git's own back-reference, or be a substantive separate git directory —
-///   see [`resolve_absolute_gitdir`].
-///
-/// Returns `None` (and emits a `tracing::debug!`) for any other shape.
+/// Only the exact single-line `gitdir: <path>` shape git writes is accepted
+/// (no indentation, no second `gitdir:` line): the result feeds a write of an
+/// executable hook. A relative target must pass the
+/// [`MAX_GITDIR_PARENT_TRAVERSAL`] cap and then sit under [`canonical_anchor`];
+/// an absolute one goes through [`resolve_absolute_gitdir`].
 fn read_gitdir_pointer(file: &Path) -> Option<PathBuf> {
-    // The pointer is reached by walking up from the caller's starting
-    // directory, which is not canonicalized: a symlinked ancestor (`/tmp` on
-    // macOS, a symlinked home or projects directory) is ordinary, so the
-    // strict no-symlink walk would refuse legitimate checkouts. The final
-    // component was already `lstat`ed as a regular file by the probe, and the
-    // following open still refuses a FIFO swapped in since then.
+    // A symlinked ancestor (`/tmp` on macOS) is ordinary, so follow symlinks;
+    // the probe already lstat'ed the final component and the open refuses a FIFO.
     let content = match capped_utf8(read_capped_bytes_following(file, MAX_GITDIR_POINTER_BYTES)) {
         Ok(c) => c,
         Err(err) => {
-            // A `.git` pointer file we can't read (EACCES, EISDIR, mid-write,
-            // over the byte cap, not UTF-8) is worth a diagnostic — the walk
-            // would otherwise stop silently. debug! keeps it out of normal
-            // logs while letting `RUST_LOG=ops_hook_common=debug` surface it.
-            // Debug-format path/error so an
-            // attacker-controlled `.git` pointer path cannot inject
-            // newlines/ANSI escapes into operator-facing logs.
+            // Debug-format: an attacker-controlled path must not inject
+            // newlines/ANSI escapes into logs.
             tracing::debug!(
                 path = ?file.display(),
                 error = %err,
@@ -201,10 +120,7 @@ fn read_gitdir_pointer(file: &Path) -> Option<PathBuf> {
             return None;
         }
     };
-    // Require the strict single-line shape git itself
-    // writes — no leading whitespace, no second `gitdir:` line. Trim *trailing*
-    // whitespace per line (covers `\r` from CRLF endings) but reject any line
-    // whose pre-`gitdir:` portion is non-empty.
+    // Strict shape: trim only trailing whitespace (CRLF), reject indentation.
     let mut hits = content.lines().filter_map(|l| {
         let trimmed_end = l.trim_end();
         let rest = trimmed_end.strip_prefix("gitdir:")?;
@@ -230,8 +146,6 @@ fn read_gitdir_pointer(file: &Path) -> Option<PathBuf> {
     let anchor = canonical_anchor(parent)?;
     let canonical_target = canonicalize_gitdir_target(&joined)?;
     if !canonical_target.starts_with(&anchor) {
-        // Debug-format paths to neutralize control
-        // characters and ANSI escapes in worktree-root rejection logs.
         tracing::debug!(
             anchor = ?anchor.display(),
             target = ?canonical_target.display(),
@@ -242,22 +156,11 @@ fn read_gitdir_pointer(file: &Path) -> Option<PathBuf> {
     Some(canonical_target)
 }
 
-/// The textual `max_parent_escape` cap is symlink-blind.
-/// A pointer like `link/../../etc` has peak textual escape = 1 (well within
-/// the cap of 2), but if `link` is a symlink, `canonicalize` follows it and
-/// can land the resolved gitdir anywhere on disk. Anchor the canonical
-/// resolved path to the ancestor that the textual cap permits — exactly
-/// [`MAX_GITDIR_PARENT_TRAVERSAL`] levels above the pointer's parent — so any
-/// canonical result that escapes that anchor (via symlink redirection) is
-/// refused before downstream code writes into it.
-/// The ancestor is picked with [`anchor_ancestor`], which floors the walk
-/// below the filesystem root. An unconditional `nth` would make the anchor `/`
-/// for any pointer whose parent is two or fewer components deep
-/// (`/srv/checkout/.git`), and `starts_with("/")` holds for every path on the
-/// machine — a containment gate that proves nothing.
-/// A canonical anchor that is still rootlike (a shallow ancestor that
-/// canonicalizes to `/`) is refused outright with a breadcrumb rather than
-/// waved through as a vacuous check.
+/// Canonical containment anchor for a resolved gitdir.
+///
+/// The textual `..` cap is symlink-blind (`link/../../etc`), so the canonical
+/// result must also stay under this anchor. A rootlike anchor is refused:
+/// `starts_with("/")` would admit everything.
 fn canonical_anchor(parent: &Path) -> Option<PathBuf> {
     let Some(anchor_raw) = anchor_ancestor(parent) else {
         tracing::debug!(
@@ -266,11 +169,8 @@ fn canonical_anchor(parent: &Path) -> Option<PathBuf> {
         );
         return None;
     };
-    // Emit a per-site breadcrumb on canonicalize failure
-    // so operators chasing "ops did nothing in this repo" can distinguish
-    // (a) no `.git` upstream, (b) escape rejection, and (c) a real
-    // canonicalize syscall error. Without this the three failure modes
-    // collapsed to the same silent `None`. Debug-format paths/errors.
+    // Breadcrumb tells a canonicalize error apart from no `.git` and from an
+    // escape rejection.
     match std::fs::canonicalize(anchor_raw) {
         Ok(p) if p.parent().is_none() => {
             tracing::debug!(
@@ -292,17 +192,9 @@ fn canonical_anchor(parent: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The lexical ancestor the containment check anchors to: at most
-/// [`MAX_GITDIR_PARENT_TRAVERSAL`] levels above the pointer's parent, but
-/// never the filesystem root itself.
-///
-/// Flooring here is what keeps the anchor discriminating for a shallow
-/// pointer. `/srv/checkout/.git` anchors at `/srv`, not `/`, which still
-/// admits every layout the cap was written for
-/// (a sibling gitdir, a submodule next to the repo) while refusing a symlink
-/// that jumps elsewhere on the machine. `None` means every permitted ancestor
-/// *is* the root — the caller refuses to resolve rather than applying a check
-/// that admits everything.
+/// The lexical ancestor at most [`MAX_GITDIR_PARENT_TRAVERSAL`] levels above
+/// `parent`, floored below the filesystem root so `/srv/checkout/.git` anchors
+/// at `/srv`, not `/`. `None` when only the root is available.
 fn anchor_ancestor(parent: &Path) -> Option<&Path> {
     let mut anchor = None;
     for candidate in parent.ancestors().take(MAX_GITDIR_PARENT_TRAVERSAL + 1) {
@@ -332,49 +224,17 @@ fn canonicalize_gitdir_target(target: &Path) -> Option<PathBuf> {
 
 /// Validate an **absolute** `gitdir:` target.
 ///
-/// An absolute target cannot be trusted verbatim. A `.git` *file* planted
-/// anywhere in the walk `find_git_dir` performs — an unpacked archive, a
-/// vendored or generated tree, a scratch directory some tool wrote — would
-/// otherwise redirect the whole install, and `install_hook` writes an
-/// executable script into `<resolved>/hooks/<hook>` that git runs on every
-/// commit. `paths::is_accepted_git_dir` does not stand in the way: any real
-/// repository on the machine satisfies it; it is a shape check, not a
-/// containment boundary.
+/// A planted `.git` file anywhere in the walk could otherwise redirect the
+/// hook install. The canonical target is accepted when it:
 ///
-/// An absolute target is accepted when, after canonicalization, it satisfies
-/// **either**:
+/// 1. sits under the same anchor a relative pointer would ([`canonical_anchor`]);
+/// 2. has a `<target>/gitdir` back-reference naming this pointer, as
+///    `git worktree add` writes for distant worktrees; or
+/// 3. is a substantive git dir, as `git init --separate-git-dir` makes, which
+///    writes no reverse link at all.
 ///
-/// 1. **The same anchor as a relative pointer** — it sits under the ancestor
-///    [`MAX_GITDIR_PARENT_TRAVERSAL`] levels above the pointer's parent. This
-///    covers submodules and worktrees living next to the repo, and gives the
-///    absolute spelling exactly the scrutiny the relative one already got.
-/// 2. **Git's own back-reference** — `<target>/gitdir` exists and names this
-///    very pointer file. `git worktree add` writes that pair in both
-///    directions, so a target that points back at us is one git linked to
-///    this worktree, not one somebody redirected us to. This keeps genuinely
-///    distant worktrees (`git worktree add /elsewhere/wt`) working, which a
-///    containment rule alone would break.
-/// 3. **The `--separate-git-dir` layout** — the target is a substantive git
-///    directory in its own right (`HEAD` regular file plus `objects/` and
-///    `refs/` directories). `git init --separate-git-dir=/elsewhere/repo.git`
-///    writes an absolute pointer and, unlike `git worktree add`, writes **no**
-///    reverse link at all (verified against git 2.53): there is nothing in
-///    either direction to prove the pair beyond the target being a real
-///    repository. Rules 1 and 2 both reject that layout, so without this
-///    branch `find_git_dir` returns `None` for every separate-git-dir
-///    checkout whose gitdir sits more than [`MAX_GITDIR_PARENT_TRAVERSAL`]
-///    levels away.
-///
-/// Rule 3 is a substance check, not a containment proof — an attacker who can
-/// plant a `.git` file in the walk can point it at any real repository on the
-/// machine. What still stands behind it is
-/// `paths::canonical_git_dir`, which the installer runs on the resolved path
-/// and which additionally requires the directory be named `.git` or sit at
-/// `<repo>/.git/worktrees/<name>`.
-///
-/// Impact stays bounded by filesystem permissions — the redirect can only
-/// land where the invoking user could already write — so these rules are
-/// defence in depth on top of them.
+/// Rule 3 is a substance check, not containment; `paths::canonical_git_dir`
+/// still requires the `.git` / `.git/worktrees/<name>` shape downstream.
 fn resolve_absolute_gitdir(pointer: &Path, parent: &Path, target: &Path) -> Option<PathBuf> {
     let canonical_target = canonicalize_gitdir_target(target)?;
     if canonical_anchor(parent).is_some_and(|anchor| canonical_target.starts_with(&anchor)) {
@@ -386,8 +246,6 @@ fn resolve_absolute_gitdir(pointer: &Path, parent: &Path, target: &Path) -> Opti
     if is_separate_git_dir(&canonical_target) {
         return Some(canonical_target);
     }
-    // Debug-format paths, matching the relative-pointer
-    // refusal paths.
     tracing::debug!(
         pointer = ?pointer.display(),
         target = ?canonical_target.display(),
@@ -396,30 +254,19 @@ fn resolve_absolute_gitdir(pointer: &Path, parent: &Path, target: &Path) -> Opti
     None
 }
 
-/// True when `dir` has the substance of a repository git directory: a `HEAD`
-/// regular file plus `objects/` and `refs/` directories.
-///
-/// This is what `git init --separate-git-dir=<dir>` produces, and it is the
-/// only signal available for that layout — git writes no reverse link for it.
-/// A directory that merely *exists* at the pointed-to path does not qualify.
+/// True when `dir` has `HEAD` plus `objects/` and `refs/`: the only signal a
+/// `--separate-git-dir` layout offers.
 fn is_separate_git_dir(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-/// Decode a capped read as strict UTF-8, mirroring the bounded-read posture
-/// of `MAX_GIT_CONFIG_BYTES` in `ops-git`.
-///
-/// Every failure mode — unreadable, a FIFO or other non-regular file, over
-/// the cap, not valid UTF-8 — comes back typed so each caller can leave a
-/// breadcrumb naming its own file. Both opens are `O_NONBLOCK` with a
-/// regular-file check on the handle, so a named pipe planted at either path
-/// is refused instead of hanging the walk.
+/// Decode a capped read as strict UTF-8, keeping every failure typed so each
+/// caller can log its own file.
 fn capped_utf8(read: Result<Vec<u8>, CappedReadError>) -> Result<String, CappedReadError> {
     String::from_utf8(read?).map_err(|e| CappedReadError::InvalidUtf8(e.utf8_error()))
 }
 
-/// True when `gitdir/gitdir` names `pointer` — the reverse link `git worktree
-/// add` writes alongside the forward `gitdir:` pointer.
+/// True when `gitdir/gitdir` names `pointer`: git worktree's reverse link.
 fn has_gitdir_backreference(gitdir: &Path, pointer: &Path) -> bool {
     let backreference = gitdir.join(GITDIR_BACKREFERENCE);
     // `gitdir` is canonical, so its prefix holds no symlink, and git writes the
@@ -443,15 +290,10 @@ fn has_gitdir_backreference(gitdir: &Path, pointer: &Path) -> bool {
         .is_some_and(|recorded| recorded == canonical_pointer)
 }
 
-/// Peak number of directories `path` ascends above its starting point
-/// while being walked component-by-component. `a/../../b` peaks at 1 above
-/// start, `../../etc` peaks at 2.
+/// Peak number of directories `path` ascends above its start: `a/../../b`
+/// peaks at 1, `../../etc` at 2.
 ///
-/// `peak` is tracked as a `usize` directly, so no conversion sits between
-/// the walk and the traversal cap: a signed peak converted with a
-/// fallback (`usize::try_from(...).unwrap_or(0)`) would report "no escape"
-/// if the "peak is non-negative" invariant were ever broken — the worst
-/// possible failure mode for a security gate.
+/// `peak` stays `usize` so no fallible conversion can report "no escape".
 fn max_parent_escape(path: &Path) -> usize {
     let mut depth: i64 = 0;
     let mut peak: usize = 0;
@@ -467,7 +309,6 @@ fn max_parent_escape(path: &Path) -> usize {
                     }
                 }
             }
-            // One step per path component, so the `i64` cannot saturate.
             Component::Normal(_) => depth = depth.saturating_add(1),
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
@@ -479,10 +320,7 @@ fn max_parent_escape(path: &Path) -> usize {
 mod tests {
     use super::*;
 
-    /// Tracing fields for git-pointer paths flow through
-    /// the `?` formatter so embedded newlines or ANSI escapes cannot forge
-    /// log lines. Pin the value-level escape without a tracing-subscriber
-    /// dev-dep — mirrors `manifest_io::path_display_debug_escapes_*`.
+    /// Pins `?`-formatting of pointer paths against log-line injection.
     #[test]
     fn git_pointer_path_debug_escapes_control_characters() {
         let p = Path::new("a\nb\u{1b}[31mc/.git");
@@ -519,11 +357,7 @@ mod tests {
         assert!(result.is_none());
     }
 
-    /// A relative input is normalised to absolute before the walk
-    /// (`PathBuf::pop` returns false once a relative path has no parent), so
-    /// `find_git_dir(Path::new("."))` finds the repository from a
-    /// subdirectory. Driven through a cwd guard from several levels below
-    /// the repo root.
+    /// A relative input is made absolute first, or `pop` would end the walk early.
     #[test]
     #[serial_test::serial]
     fn find_git_dir_walks_up_from_a_relative_starting_path() {
@@ -537,9 +371,6 @@ mod tests {
         let expected = std::fs::canonicalize(&git).unwrap();
 
         let _cwd = CwdGuard::new(&deep).expect("CwdGuard");
-        // "." must walk from the cwd, and a bare subdirectory name must walk
-        // from the cwd-relative subdirectory — both several levels below the
-        // repo root.
         assert_eq!(find_git_dir(Path::new(".")), Some(expected.clone()));
         std::fs::create_dir_all("a/b/c").unwrap();
         assert_eq!(
@@ -580,9 +411,7 @@ mod tests {
         assert_eq!(find_git_dir(&workspace), None);
     }
 
-    /// A refused `.git` entry in a nested directory stops the walk: it must
-    /// never ascend to the real repository enclosing it, or the hook
-    /// installer writes into a repository the operator did not ask about.
+    /// A refused nested `.git` stops the walk rather than using the enclosing repo.
     #[test]
     fn find_git_dir_stops_at_a_refused_entry_instead_of_using_the_enclosing_repo() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -590,8 +419,7 @@ mod tests {
         std::fs::create_dir(&outer_git).unwrap();
         let outer_git = std::fs::canonicalize(&outer_git).unwrap();
 
-        // A malformed pointer, and one whose relative target escapes the
-        // traversal cap: both are refused at the nested level.
+        // A malformed pointer and an over-cap traversal: both refused.
         let malformed = dir.path().join("malformed");
         std::fs::create_dir(&malformed).unwrap();
         std::fs::write(malformed.join(".git"), "not a pointer\n").unwrap();
@@ -620,8 +448,7 @@ mod tests {
         assert_eq!(find_git_dir(&plain), Some(outer_git));
     }
 
-    /// A `.git` pointer file over [`MAX_GITDIR_POINTER_BYTES`] is refused with
-    /// a debug breadcrumb instead of being read whole.
+    /// An oversize pointer file is refused with a breadcrumb.
     #[test]
     fn oversize_gitdir_pointer_is_refused_with_a_breadcrumb() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -641,28 +468,18 @@ mod tests {
         assert!(logged.contains("byte cap"), "got: {logged}");
     }
 
-    /// A relative `gitdir:` pointer that traverses several parents to
-    /// land on something like `/etc/passwd` must be rejected, even if the
-    /// attacker plants a HEAD file in the resolved target so `looks_like_git_dir`
-    /// would otherwise accept it.
     #[test]
     fn find_git_dir_rejects_excessive_parent_traversal_in_pointer() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Build a deep-enough chain so `../../../<target>` actually resolves
-        // to a real planted directory inside the tempdir.
         let chain = dir.path().join("a/b/c");
         std::fs::create_dir_all(&chain).unwrap();
         let target = dir.path().join("etc_passwd");
         std::fs::create_dir(&target).unwrap();
-        // Plant a HEAD file so a downstream looks_like_git_dir check would
-        // otherwise accept the redirected target.
+        // HEAD so a downstream `looks_like_git_dir` would accept the target.
         std::fs::write(target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let pointer = chain.join(".git");
         std::fs::write(&pointer, "gitdir: ../../../etc_passwd\n").unwrap();
 
-        // No real .git anywhere in the ancestor chain — only the planted
-        // pointer. With the traversal bound the pointer is refused
-        // and the walk stops with None.
         assert_eq!(find_git_dir(&chain), None);
     }
 
@@ -684,7 +501,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let pointer = dir.path().join(".git");
         std::fs::write(&pointer, "gitdir: /tmp/whatever\n").unwrap();
-        // Make the pointer unreadable by the current user.
         std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let (logged, ()) = ops_core::test_utils::capture_tracing(tracing::Level::DEBUG, || {
@@ -702,86 +518,53 @@ mod tests {
         );
     }
 
-    /// A relative pointer using the Normal-then-ParentDir
-    /// cancellation pattern (`link/../../target`) has peak textual escape = 1
-    /// and slips past `MAX_GITDIR_PARENT_TRAVERSAL`. If `link` is a symlink to
-    /// a sibling directory outside the worktree-root anchor, `canonicalize`
-    /// follows it and the resolved gitdir lands outside the anchor. The
-    /// post-canonicalize containment check rejects the pointer before the
-    /// hook installer would write into the redirected target.
+    /// `link/../../target` passes the textual cap; if `link` is a symlink, only
+    /// the post-canonicalize containment check catches the redirect.
     #[cfg(unix)]
     #[test]
     fn find_git_dir_rejects_symlink_redirect_through_cancellation_pattern() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Pointer is nested deep enough that nth(MAX_GITDIR_PARENT_TRAVERSAL)
-        // anchors *inside* the tempdir rather than at /tmp, so a symlink that
-        // jumps to a tempdir-level sibling provably escapes the anchor.
+        // Deep enough that the anchor (`<tempdir>/w/a/b`) is inside the tempdir.
         let pointer_parent = dir.path().join("w/a/b/c/d");
         std::fs::create_dir_all(&pointer_parent).unwrap();
-        // Sibling escape target one level below tempdir root, outside the
-        // anchor (which is `<tempdir>/w/a/b`).
         let escape_target = dir.path().join("escape_target");
         std::fs::create_dir(&escape_target).unwrap();
-        // Plant a HEAD so a downstream `looks_like_git_dir` check would
-        // otherwise accept the redirected target.
         std::fs::write(escape_target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        // Symlink that, once followed by canonicalize, redirects upward
-        // through the cancellation pattern.
         let symlink = pointer_parent.join("sym");
         std::os::unix::fs::symlink(dir.path(), &symlink).unwrap();
 
         let pointer = pointer_parent.join(".git");
-        // Peak textual escape: sym→depth 1, ..→0, escape_target→1 (peak 0).
-        // Passes the cap; only the canonicalize-aware containment check can
-        // refuse it.
+        // Peak textual escape is 0: only the containment check can refuse it.
         std::fs::write(&pointer, "gitdir: sym/../escape_target\n").unwrap();
 
-        // No real .git anywhere up the chain — only the planted pointer. The
-        // walk must reject the pointer and stop with None.
         assert_eq!(find_git_dir(&pointer_parent), None);
     }
 
-    /// The anchor must never degenerate to a path that
-    /// contains every candidate target. Pinned lexically because the
-    /// degenerate layouts (`/srv/checkout`, `/repo`, `/`) are not ones a test
-    /// can create on a real filesystem.
+    /// The anchor never degenerates to `/`; pinned lexically because those
+    /// layouts cannot be created in a test.
     #[test]
     fn anchor_ancestor_is_floored_below_the_filesystem_root() {
-        // Deep enough: the full MAX_GITDIR_PARENT_TRAVERSAL climb applies.
         assert_eq!(anchor_ancestor(Path::new("/a/b/c/d")), Some(Path::new("/a/b")));
-        // Shallow: the unfloored climb would land on `/`, which contains
-        // everything. Floor at the deepest non-root ancestor instead.
+        // Shallow: floor at the deepest non-root ancestor, not `/`.
         assert_eq!(anchor_ancestor(Path::new("/srv/checkout")), Some(Path::new("/srv")));
         assert_eq!(anchor_ancestor(Path::new("/repo")), Some(Path::new("/repo")));
-        // Nothing but the root is available — refuse rather than admit
-        // every path on the machine.
         assert_eq!(anchor_ancestor(Path::new("/")), None);
     }
 
-    /// A pointer sitting directly at the tempdir root has a shallow
-    /// parent (`/tmp/.tmpXXXX`): an unfloored anchor
-    /// `parent.ancestors().nth(2)` would be `/`, and
-    /// `canonical_target.starts_with("/")` holds for every path on the
-    /// machine — a containment gate that proves nothing. The floored
-    /// anchor refuses a symlink jumping clean out of the temp tree.
+    /// A shallow pointer (`/tmp/.tmpXXXX/.git`) must not get a vacuous `/` anchor.
     #[cfg(unix)]
     #[test]
     fn find_git_dir_rejects_out_of_tree_redirect_from_a_shallow_pointer() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // Sanity: this fixture really is the shallow shape the finding
-        // describes — without the floor the anchor would be the root.
         let unfloored =
             dir.path().ancestors().nth(MAX_GITDIR_PARENT_TRAVERSAL).unwrap_or_else(|| dir.path());
         if unfloored.parent().is_some() {
-            // TMPDIR is nested deeper than /tmp on this machine, so the
-            // degenerate case cannot be reproduced here. The lexical test
-            // above still pins the floor.
+            // TMPDIR is too deep here to reproduce the degenerate case.
             return;
         }
 
-        // A real git directory well outside the temp tree: the crate's own
-        // source directory stands in for "somewhere else on the machine".
+        // Any real directory outside the temp tree will do.
         let out_of_tree = Path::new(env!("CARGO_MANIFEST_DIR"));
         let symlink = dir.path().join("sym");
         std::os::unix::fs::symlink(out_of_tree, &symlink).unwrap();
@@ -797,8 +580,7 @@ mod tests {
         );
     }
 
-    /// An indented `gitdir:` line is not the shape git writes, so a leading
-    /// tab or space is refused rather than trimmed away.
+    /// A leading tab or space is refused, not trimmed.
     #[test]
     fn read_gitdir_pointer_rejects_indented_line() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -811,9 +593,6 @@ mod tests {
         assert!(read_gitdir_pointer(&pointer2).is_none());
     }
 
-    /// A pointer with multiple `gitdir:` lines must be rejected: resolving
-    /// it would silently use one line and ignore the other. Refusing forces
-    /// the operator to fix the file.
     #[test]
     fn read_gitdir_pointer_rejects_multiple_gitdir_lines() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -822,8 +601,6 @@ mod tests {
         assert!(read_gitdir_pointer(&pointer).is_none());
     }
 
-    /// A single well-formed pointer resolves: the strict-shape contract
-    /// admits the happy path.
     #[test]
     fn read_gitdir_pointer_accepts_single_well_formed_line() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -835,17 +612,12 @@ mod tests {
         assert!(resolved.ends_with("real_gitdir"));
     }
 
-    /// An absolute `gitdir:` target that is neither
-    /// anchored near the pointer nor back-referenced by git must be refused,
-    /// even though the planted target is a perfectly convincing repository
-    /// (named `.git`, carrying a `HEAD` regular file) that
-    /// `paths::is_accepted_git_dir` would wave through — the hook installer
-    /// would otherwise write an executable script into it.
+    /// An unanchored, un-back-referenced absolute target is refused even when it
+    /// looks like a repository.
     #[test]
     fn find_git_dir_rejects_unanchored_absolute_pointer() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // The pointer sits deep enough that its canonical anchor
-        // (`<tmp>/work/a/b`) does not contain the planted target.
+        // Anchor is `<tmp>/work/a/b`, which does not contain the planted target.
         let worktree = dir.path().join("work/a/b/c/checkout");
         std::fs::create_dir_all(&worktree).unwrap();
         let planted = dir.path().join("elsewhere/.git");
@@ -856,20 +628,14 @@ mod tests {
         let absolute = std::fs::canonicalize(&planted).unwrap();
         std::fs::write(&pointer, format!("gitdir: {}\n", absolute.display())).unwrap();
 
-        // No real `.git` anywhere up the chain — only the planted pointer.
         assert_eq!(find_git_dir(&worktree), None);
     }
 
-    /// `git init --separate-git-dir=<dir>` writes an
-    /// absolute pointer and **no** reverse link (verified against git 2.53),
-    /// so neither the anchor rule nor the back-reference rule accepts it. The
-    /// substance of the target — `HEAD` plus `objects/` and `refs/` — is the
-    /// only proof the layout offers, and it is enough to resolve.
+    /// `--separate-git-dir` writes no reverse link (git 2.53); `HEAD` plus
+    /// `objects/` and `refs/` is enough.
     #[test]
     fn find_git_dir_accepts_external_separate_git_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Deep enough that the canonical anchor (`<tmp>/work/a/b`) cannot
-        // contain the external gitdir.
         let worktree = dir.path().join("work/a/b/c/checkout");
         std::fs::create_dir_all(&worktree).unwrap();
         let external = dir.path().join("elsewhere/repo.git");
@@ -889,9 +655,7 @@ mod tests {
         assert_eq!(find_git_dir(&worktree), Some(canonical_external));
     }
 
-    /// The separate-git-dir allowance is a *substance* check, not an open
-    /// door: an out-of-scope absolute target that is merely a directory (or a
-    /// directory carrying a lone `HEAD`) still fails all three rules.
+    /// A directory with only `HEAD` fails all three rules.
     #[test]
     fn find_git_dir_rejects_out_of_scope_absolute_target_without_git_substance() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -909,11 +673,8 @@ mod tests {
         assert_eq!(find_git_dir(&worktree), None);
     }
 
-    /// The shape `git worktree add` writes for a worktree
-    /// far from its repository — an absolute forward pointer plus the
-    /// `<gitdir>/gitdir` back-reference — still resolves. A containment rule
-    /// on its own would have broken this, which is why the back-reference is
-    /// the second accepted proof.
+    /// What `git worktree add` writes for a distant worktree: an absolute pointer
+    /// plus the back-reference.
     #[test]
     fn find_git_dir_accepts_absolute_pointer_with_git_backreference() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -927,7 +688,6 @@ mod tests {
 
         let canonical_gitdir = std::fs::canonicalize(&gitdir).unwrap();
         std::fs::write(&pointer, format!("gitdir: {}\n", canonical_gitdir.display())).unwrap();
-        // The reverse link git writes at the same time.
         std::fs::write(
             gitdir.join("gitdir"),
             format!("{}\n", std::fs::canonicalize(&pointer).unwrap().display()),
@@ -937,9 +697,7 @@ mod tests {
         assert_eq!(find_git_dir(&worktree), Some(canonical_gitdir));
     }
 
-    /// A named pipe planted as the `<gitdir>/gitdir` back-reference is
-    /// refused at the open, so `find_git_dir` returns instead of blocking
-    /// until a writer appears.
+    /// A FIFO back-reference is refused at the open instead of blocking.
     #[cfg(unix)]
     #[test]
     fn find_git_dir_refuses_fifo_backreference_without_blocking() {
@@ -966,13 +724,10 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("find_git_dir blocked on a FIFO back-reference instead of refusing it");
         handle.join().unwrap();
-        // Neither anchored, back-referenced, nor a separate git dir.
         assert_eq!(outcome, None);
     }
 
-    /// The pointer read follows symlinks (its prefix is the caller's
-    /// unresolved starting directory) but still refuses a FIFO without
-    /// blocking.
+    /// The pointer read follows symlinks but still refuses a FIFO without blocking.
     #[cfg(unix)]
     #[test]
     fn read_gitdir_pointer_refuses_fifo_without_blocking() {
@@ -994,9 +749,7 @@ mod tests {
         assert_eq!(outcome, None);
     }
 
-    /// A back-reference that names *someone else's*
-    /// pointer proves nothing — the planted pointer must not ride another
-    /// worktree's link.
+    /// A back-reference naming another worktree's pointer proves nothing.
     #[test]
     fn find_git_dir_rejects_absolute_pointer_with_foreign_backreference() {
         let dir = tempfile::tempdir().expect("tempdir");

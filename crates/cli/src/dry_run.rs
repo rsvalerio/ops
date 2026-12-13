@@ -1,24 +1,14 @@
 //! How each builtin subcommand treats the global `--dry-run`.
 //!
-//! `--dry-run` promises "preview without executing". A builtin either
-//! honours it (previews, or has no side effect to preview) or is refused
-//! with an explicit error before anything runs — it is never silently
-//! ignored.
+//! A builtin either honours it or is refused before anything runs; never silently ignored.
 
 #[cfg(feature = "stack-rust")]
 use crate::args::InitArgs;
 use crate::args::{AboutAction, CoreSubcommand, ExplainArgs, LockAction, LockArgs, ThemeAction};
 
-/// The builtin `sub` as the user typed it, when it cannot preview and must
-/// refuse `--dry-run`: it writes files or config, or runs external tools
-/// or commands, and has no preview mode. `None` means the builtin honours
-/// the flag — it previews natively (`sec`, `clippy-findings`, the hooks,
-/// config commands, `backlog`, which refuses its own unpreviewable actions)
-/// or neither writes nor executes anything (`check-json`, `explain`, the
-/// list/show/status views).
+/// The builtin `sub` as typed, when it has no preview mode and must refuse `--dry-run`.
 ///
-/// Every variant is matched explicitly, so a new builtin fails to compile
-/// here until it is classified.
+/// Every variant is matched explicitly, so a new builtin fails to compile here until classified.
 pub const fn unpreviewable_builtin(sub: &CoreSubcommand) -> Option<&'static str> {
     match sub {
         // `--rust --check` only reads and compares.
@@ -38,9 +28,7 @@ pub const fn unpreviewable_builtin(sub: &CoreSubcommand) -> Option<&'static str>
             Some(LockAction::Break { .. }) => Some("lock break"),
             Some(LockAction::Status { .. }) => None,
         },
-        // The about collectors run external tools (cargo, git, llvm-cov)
-        // and write the data cache; `setup` writes `.ops.toml`. Only the
-        // backlog overview is a pure read.
+        // The collectors run external tools and write the cache; only the backlog overview is a pure read.
         CoreSubcommand::About { action, .. } => match action {
             Some(AboutAction::Backlog) => None,
             _ => Some("about"),
@@ -97,8 +85,6 @@ mod tests {
     use crate::args::{Cli, CommandFactory, Parser};
     use std::collections::BTreeSet;
 
-    /// One sample invocation per builtin (nested actions where they differ)
-    /// with whether `--dry-run` must be refused.
     fn samples() -> Vec<(&'static [&'static str], bool)> {
         vec![
             (&["init"], true),
@@ -147,9 +133,6 @@ mod tests {
         ]
     }
 
-    /// AC #2: every builtin clap registers must have a sample here, so a
-    /// new builtin fails this test until its `--dry-run` behaviour is
-    /// classified (the exhaustive match above catches it at compile time).
     #[test]
     fn every_builtin_is_classified() {
         let sampled: BTreeSet<&str> = samples().iter().map(|(argv, _)| argv[0]).collect();

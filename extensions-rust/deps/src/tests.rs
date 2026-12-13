@@ -1,32 +1,17 @@
-//! Tests for the deps extension's crate-root surface: extension and data
-//! provider registration, the `has_issues` gate, the reported schema, and
-//! the cargo-tool probe.
-//!
-//! Parser, formatter, and type tests live beside the modules they cover:
-//! `parse/deny/tests.rs`, `parse/upgrade/`, `format/`, `types/tests.rs`.
+//! Tests for the crate-root surface: registration, the `has_issues` gate, schema and
+//! the tool probe.
 
 use super::*;
 
-// -- the `ops deps` command path --
-
-/// Drives `run_deps`, `ensure_tools` and `DepsProvider::provide` end to end
-/// without a real `cargo-edit` / `cargo-deny` installation and without
-/// touching the network.
-///
-/// The seam is the one `check_tool_in_times_out_on_hung_probe` already uses:
-/// `ops_core::subprocess::run_cargo` resolves the binary through `$CARGO`, so
-/// a shell script on disk stands in for cargo and decides what every probe
-/// and every collection call returns. The other seam is `run_deps`' own
-/// `DataRegistry` parameter, which exists so a stub provider can be
-/// registered under `DATA_PROVIDER_NAME`.
+/// Drives `run_deps`, `ensure_tools` and `DepsProvider::provide` end to end, with a
+/// shell script standing in for `$CARGO` and a stub provider in the registry.
 mod command_path_tests {
     use super::*;
     use crate::test_support::{CwdGuard, EnvVarGuard};
     use ops_extension::{DataProviderSchema, DataRegistry};
     use serial_test::serial;
 
-    /// A `$CARGO` stand-in. `body` is the shell script body; `exit 0` makes
-    /// every `cargo <sub> --version` probe report the tool as installed.
+    /// A `$CARGO` stand-in running `body`; `exit 0` reports every tool installed.
     #[cfg(unix)]
     fn fake_cargo(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -38,9 +23,7 @@ mod command_path_tests {
         path
     }
 
-    /// A provider that yields a caller-supplied JSON payload under the
-    /// `deps` key, and records whether the context it was handed was in
-    /// refresh mode.
+    /// Yields a fixed JSON payload and records whether it ran in refresh mode.
     struct StubProvider {
         payload: serde_json::Value,
         saw_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -94,8 +77,6 @@ mod command_path_tests {
         .expect("serialize advisory report")
     }
 
-    /// The happy path returns `Ok`: the command wiring (config load → theme
-    /// resolve → provider → decode → render) holds together.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -108,11 +89,8 @@ mod command_path_tests {
         run_deps(&registry, &DepsOptions::new(false)).expect("clean report must return Ok");
     }
 
-    /// `ops deps --check` needs neither cargo-edit nor the data
-    /// provider. The fake cargo reports `upgrade` as not installed and logs
-    /// every subcommand it is asked for; the registry carries a payload with
-    /// an actionable advisory, so a check that went through the (cacheable)
-    /// provider instead of running `cargo deny` fresh would fail here.
+    /// `--check` must run `cargo deny` fresh: the stub payload carries an actionable
+    /// advisory, and `upgrade` reports as not installed.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -147,8 +125,7 @@ esac"#,
         );
     }
 
-    /// `[cargo] workspaces` runs the check once per listed workspace, each
-    /// in its own directory.
+    /// One check per `[cargo] workspaces` entry, each in its own directory.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -185,8 +162,7 @@ esac"#,
         assert_eq!(dirs, [root.clone(), root.join("fuzz")]);
     }
 
-    /// Every workspace is reported before the gate fails, and the failure
-    /// names each workspace with issues.
+    /// Every workspace is reported before the gate fails naming those with issues.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -204,10 +180,7 @@ esac"#,
         assert_eq!(err.to_string(), "dependency issues found in ., fuzz");
     }
 
-    /// The product's contract: `ops deps` fails CI when there are dependency
-    /// issues. `has_issues` → `bail!` is the only place "fail loudly" becomes
-    /// a non-zero exit, so without this test a refactor that rendered the
-    /// report and returned `Ok(())` regardless would pass the whole suite.
+    /// Guards the only path from `has_issues` to a non-zero exit.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -225,9 +198,7 @@ esac"#,
         );
     }
 
-    /// `opts.refresh` must reach `ctx.refresh` and therefore the provider —
-    /// otherwise `ops deps --refresh` silently serves the cached payload it
-    /// was asked to discard.
+    /// Without this, `--refresh` would silently serve the cached payload.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -251,11 +222,8 @@ esac"#,
         );
     }
 
-    /// `get_or_provide` serves a persisted payload when one exists, and
-    /// `DepsReport` keeps gaining fields, so a cache written by an older
-    /// `ops` is a live failure mode. The decode error must name the report
-    /// and the `--refresh` remedy rather than surfacing serde's own
-    /// missing-field `upgrades` error, which reads as a bug in ops.
+    /// A cache from an older `ops` must fail naming the `--refresh` remedy, not with
+    /// serde's missing-field error.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -264,8 +232,7 @@ esac"#,
         let _cargo = EnvVarGuard::set("CARGO", fake_cargo(dir.path(), "exit 0"));
         let _cwd = CwdGuard::new(dir.path()).expect("CwdGuard");
 
-        // A payload an older `ops` could plausibly have persisted: the
-        // `upgrades` section had not been added yet.
+        // Persisted before `upgrades` existed.
         let stale = serde_json::json!({ "deny": DenyResult::default() });
         let (registry, _) = stub_registry(stale);
 
@@ -287,8 +254,7 @@ esac"#,
         );
     }
 
-    /// A provider-registry failure must name the provider being resolved
-    /// rather than surfacing bare.
+    /// A registry failure names the provider being resolved.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -308,14 +274,8 @@ esac"#,
         );
     }
 
-    /// `ensure_tools` reports a missing tool with the
-    /// `cargo install <crate>` hint. A non-zero probe exit is what
-    /// "not installed" looks like to `check_tool_in`.
-    ///
-    /// No `CwdGuard` here: the probe directory is an argument, so the test
-    /// points `ensure_tools` at a tempdir without chdir-ing the whole
-    /// process. `#[serial]` covers only the process-global `$CARGO`
-    /// override.
+    /// A non-zero probe exit reports the tool missing with its `cargo install` hint.
+    /// The probe dir is an argument, so no `CwdGuard` is needed.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -333,10 +293,8 @@ esac"#,
         assert!(msg.contains("cargo install cargo-edit"), "must carry the install hint: {msg}");
     }
 
-    /// The probe is spawned in the directory the caller named, not in the
-    /// process CWD. The two are deliberately kept apart — the process stays
-    /// in the crate directory while the probe is pointed at a tempdir — so a
-    /// probe that silently resolved against the CWD would fail here.
+    /// The process stays in the crate dir while the probe targets a tempdir, so a probe
+    /// resolved against the CWD fails here.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -360,20 +318,14 @@ esac"#,
         );
     }
 
-    /// Closes the provider-to-consumer round trip. `types/tests.rs` builds a
-    /// `DepsReport` by hand, so it cannot catch a provider emitting a shape
-    /// `run_deps` then fails to decode. This drives the real
-    /// `DepsProvider::provide` against a fake cargo that emits a parseable
-    /// upgrade table and a clean `cargo deny`, then decodes its JSON exactly
-    /// as `run_deps` does.
+    /// The real `DepsProvider::provide` output must decode as `run_deps` decodes it,
+    /// which hand-built reports in `types/tests.rs` cannot check.
     #[cfg(unix)]
     #[test]
     #[serial]
     fn deps_provider_output_round_trips_into_a_deps_report() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // `cargo upgrade --dry-run` prints the table on stdout; `cargo deny
-        // check` exits 0 with no diagnostics. Dispatch on the subcommand,
-        // which `run_cargo` passes as the first argument.
+        // Dispatch on the subcommand, which `run_cargo` passes first.
         let script = r#"case "$1" in
   upgrade)
     printf 'name   old req compatible latest  new req note\n'
@@ -418,9 +370,7 @@ esac"#;
         assert!(!has_issues(&report), "a clean deny run must pass the gate, unused deps included");
     }
 
-    /// cargo-machete is optional: a failing probe records the check as
-    /// skipped instead of failing the provider, and `cargo machete` itself
-    /// is never spawned.
+    /// A failing machete probe records the check as skipped and never spawns it.
     #[cfg(unix)]
     #[test]
     #[serial]
@@ -469,14 +419,10 @@ fn external_tools_mirror_the_probed_tool_table() {
     assert_eq!(upgrade.install, "cargo install cargo-edit");
 }
 
-// -- Extension trait tests --
-
 mod extension_tests {
     use super::*;
 
-    /// The registered command spawns an absolute
-    /// `current_exe()`-derived program, never a bare PATH-resolved `"ops"`,
-    /// and renders as `ops deps`. It only reads, so it stays non-exclusive.
+    /// Spawns the absolute `current_exe()` binary, renders as `ops deps`, non-exclusive.
     #[test]
     fn registered_deps_spawns_absolute_ops_and_displays_as_ops() {
         use ops_core::config::CommandSpec;
@@ -505,31 +451,19 @@ mod extension_tests {
     );
 }
 
-// -- user config reaches DepsProvider context --
-
 mod user_config_tests {
     use super::*;
     use serial_test::serial;
 
-    /// `build_user_context` must read the user's `.ops.toml` rather than
-    /// falling back to `Config::empty()`. We chdir to a tempdir that
-    /// contains a config file with a recognizable `stack` and confirm the
-    /// resulting Context carries that value through to the data provider
-    /// boundary (i.e. `ctx.config().stack`).
+    /// `build_user_context` must read the user's `.ops.toml`, not `Config::empty()`.
     #[test]
     #[serial]
     fn build_user_context_loads_stack_from_local_ops_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(".ops.toml"), "stack = \"rust\"\n")
             .expect("write .ops.toml");
-        // The restore lives in a `Drop` guard so the panic this test can
-        // produce cannot leave the whole binary running in a tempdir that
-        // `TempDir::drop` then deletes.
         let _cwd = crate::test_support::CwdGuard::new(dir.path()).expect("CwdGuard");
-        // `merge_env_vars` overlays any `OPS__*` variable on top of
-        // the on-disk config, so an ambient `OPS__STACK` would decide this
-        // assertion instead of the `.ops.toml` the test just wrote. Clear it
-        // for the call and restore whatever the developer had.
+        // An ambient `OPS__STACK` would override the written `.ops.toml`.
         let _stack = crate::test_support::EnvVarGuard::unset("OPS__STACK");
 
         let ctx = build_user_context().expect("build_user_context");
@@ -542,13 +476,7 @@ mod user_config_tests {
     }
 }
 
-// -- has_issues tests --
-
-/// A `warning` severity is actionable on the strict gate (advisories /
-/// licenses / sources) and non-actionable on the relaxed gate (bans). Both
-/// route through the same `severity_is_actionable(severity, relax_warning)`
-/// helper, so this pins the contract by exercising both modes through the
-/// same `DepsReport` shape.
+/// `warning` is actionable on the strict gate and not on the relaxed bans gate.
 #[test]
 fn has_issues_warning_is_actionable_only_on_strict_gate() {
     // Strict gate (advisories): warning => actionable.
@@ -581,13 +509,8 @@ fn has_issues_warning_is_actionable_only_on_strict_gate() {
     assert!(!has_issues(&relaxed), "relaxed gate (bans): warning must be informational");
 }
 
-/// The gate (`severity_is_actionable`) and the renderer (`SeverityClass`)
-/// must not be able to disagree. Both classify through the same
-/// `SeverityClass::classify`, so this walks every severity string the crate
-/// can produce — the five cargo-deny values, the `<missing-severity>`
-/// sentinel, and an unknown one — and asserts the gate decision matches the
-/// rendered status. A one-sided edit to either module fails here rather than
-/// shipping a red report on a zero exit, or the reverse.
+/// Gate and renderer must agree for every severity the crate can produce, including
+/// the `<missing-severity>` sentinel and an unknown value.
 #[test]
 fn gate_and_renderer_agree_on_every_severity() {
     use crate::format::SeverityClass;
@@ -622,9 +545,7 @@ fn gate_and_renderer_agree_on_every_severity() {
             status,
             "renderer disagreed for severity {severity:?}"
         );
-        // The load-bearing invariant: anything the renderer paints as an
-        // error must fail the strict gate, and anything it paints as info
-        // must not.
+        // Rendered error must fail the strict gate; rendered info must not.
         if status == ReportStatus::Error {
             assert!(
                 severity_is_actionable(severity, false, &mut false),
@@ -697,10 +618,7 @@ fn has_issues_advisory_info_not_actionable() {
     assert!(!has_issues(&report));
 }
 
-/// An unknown severity (e.g. cargo-deny adding a `critical` severity in a
-/// future release) must fail the gate, not slip through silently. Together
-/// with the `<missing-severity>` sentinel `parse_deny_output` substitutes,
-/// this keeps schema drift on the "fail CI" side of the gate.
+/// An unknown severity (e.g. a future `critical`) fails the gate.
 #[test]
 fn has_issues_unknown_severity_fails_closed() {
     let report = DepsReport {
@@ -718,10 +636,7 @@ fn has_issues_unknown_severity_fails_closed() {
     assert!(has_issues(&report), "unknown severities must be treated as actionable");
 }
 
-/// Schema drift leaves one breadcrumb per gate evaluation, not one per
-/// finding. A report whose advisories, licenses, bans and sources all carry
-/// an unrecognised severity must still produce a single warn line — the same
-/// one-per-pass behaviour `format::severity_section_row` gives the renderer.
+/// Drift across all four sections still yields a single warn line.
 #[test]
 fn has_issues_warns_once_across_unknown_severities() {
     let unknown = |package: &str| DenyEntry {
@@ -790,9 +705,7 @@ fn has_issues_license_warning() {
     assert!(has_issues(&report));
 }
 
-/// Unused `[licenses]` allowances at the default `warning` are config
-/// hygiene and must not fail `ops deps --check`; set to `deny` they arrive as
-/// `error` and must.
+/// Unused `[licenses]` allowances fail `--check` only at `error`.
 #[test]
 fn has_issues_unused_license_allowance_fails_only_at_error() {
     let report_at = |severity: &str| DepsReport {
@@ -842,9 +755,7 @@ fn has_issues_ban_warning_not_actionable() {
     assert!(!has_issues(&report));
 }
 
-/// A ban with an unknown severity (e.g. `critical`) is actionable even on
-/// the relaxed bans gate: only `warning` is relaxed there, not everything
-/// that is not `error`.
+/// On the relaxed bans gate only `warning` is relaxed; unknown severities still fail.
 #[test]
 fn has_issues_ban_critical_severity_fails_closed() {
     let report = DepsReport {
@@ -893,8 +804,6 @@ fn has_issues_source_warning() {
     assert!(has_issues(&report));
 }
 
-// -- Schema tests --
-
 #[test]
 fn schema_has_expected_fields() {
     use ops_extension::DataProvider;
@@ -927,10 +836,7 @@ fn has_issues_ignores_unused_dependencies() {
     assert!(!has_issues(&report));
 }
 
-/// `check_tool_in` surfaces a clear timeout error when the cargo probe
-/// hangs, rather than blocking the process indefinitely.
-/// Drive the timeout path via `OPS_SUBPROCESS_TIMEOUT_SECS=1` plus a fake
-/// `$CARGO` that sleeps far past the deadline.
+/// A hung probe times out with a clear error instead of blocking.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -939,10 +845,8 @@ fn check_tool_in_times_out_on_hung_probe() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let fake = dir.path().join("cargo");
-    // `exec` so SIGKILL on the script reaches the underlying sleep process;
-    // otherwise sleep keeps the inherited stdout/stderr pipes open and the
-    // drain threads block until sleep finishes naturally, masking the
-    // timeout firing.
+    // `exec` so SIGKILL reaches sleep; otherwise it holds the pipes open and masks the
+    // timeout.
     std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
     let mut perms = std::fs::metadata(&fake).unwrap().permissions();
     perms.set_mode(0o755);
@@ -955,18 +859,9 @@ fn check_tool_in_times_out_on_hung_probe() {
         strip_env: &[],
     };
 
-    // The env mutations are reverted by `Drop`, which runs on the unwind
-    // path too. Without that, an assertion failure here would leak a
-    // `$CARGO` pointing at `exec sleep 30` plus a 1-second subprocess
-    // timeout into every later test in the binary, turning one clear failure
-    // into a cascade of unrelated timeout errors. The `unsafe`/SAFETY
-    // argument lives on the guard itself and covers restore-on-unwind, not
-    // just the `#[serial]` concurrency point.
     let _cargo = crate::test_support::EnvVarGuard::set("CARGO", &fake);
     let _timeout = crate::test_support::EnvVarGuard::set(ops_core::subprocess::TIMEOUT_ENV, "1");
 
-    // Assertions sit directly after the call: cleanup is the guards' job,
-    // not the end of the body's.
     let err =
         check_tool_in(&tool, dir.path()).expect_err("hung probe must error rather than block");
     let msg = format!("{err}");
@@ -975,8 +870,6 @@ fn check_tool_in_times_out_on_hung_probe() {
         "expected timeout-shaped error, got: {msg}"
     );
 }
-
-// -- error source chain preserved through .context() --
 
 #[test]
 fn provide_error_preserves_source_chain() {

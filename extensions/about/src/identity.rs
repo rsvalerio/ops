@@ -1,10 +1,4 @@
 //! Shared `project_identity` builder used by stack `*IdentityProvider`s.
-//!
-//! Centralises the parse-then-build-`ProjectIdentity` skeleton every stack
-//! provider shares. Stacks parse their own manifest
-//! shape, project the result onto [`ParsedManifest`], and call
-//! [`build_identity_value`] which fills in the canonical fields, applies
-//! the git-remote repository fallback, and serialises to JSON.
 
 use std::path::Path;
 
@@ -12,15 +6,8 @@ use ops_core::project_identity::{LanguageStat, ProjectIdentity};
 use ops_core::text::dir_name;
 use ops_extension::DataProviderError;
 
-/// Stack-agnostic projection of a parsed manifest, ready to be turned into
-/// a [`ProjectIdentity`] via [`build_identity_value`].
-///
-/// Fields with no equivalent in a given stack should remain at their
-/// `Default` value.
-///
-/// `#[non_exhaustive]`: out-of-crate construction must go through
-/// [`ParsedManifest::build`] so new identity fields can be added without
-/// breaking existing stack providers.
+/// Stack-agnostic projection of a parsed manifest; fields a stack lacks stay `Default`.
+/// `#[non_exhaustive]`: out-of-crate providers construct it via [`ParsedManifest::build`].
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct ParsedManifest {
@@ -62,10 +49,6 @@ pub struct ParsedManifest {
 
 impl ParsedManifest {
     /// Build a `ParsedManifest` by mutating a default value through a closure.
-    ///
-    /// Out-of-crate stack providers cannot use struct-literal syntax once the
-    /// type is `#[non_exhaustive]`, so this helper provides a stable
-    /// construction path that ignores fields the stack does not populate.
     pub fn build(f: impl FnOnce(&mut Self)) -> Self {
         let mut m = Self::default();
         f(&mut m);
@@ -76,20 +59,10 @@ impl ParsedManifest {
 /// Run a stack's manifest parser against the working directory and serialise
 /// the result via [`build_identity_value`].
 ///
-/// Captures the `let cwd = ...; let parsed = parser(&cwd);
-/// build_identity_value(parsed, &cwd)` scaffold every stack
-/// `*IdentityProvider::provide` shares.
-///
-/// Stack providers that need to merge data from multiple manifests (e.g. the
-/// Go provider, which combines `go.mod` and `go.work`) can still call
-/// [`build_identity_value`] directly; this helper covers the common
-/// single-parser case.
-///
 /// # Errors
 ///
-/// [`DataProviderError`] if the project root is not valid UTF-8 (SEC:
-/// rejected rather than lossily rendered), or if the identity fails to
-/// serialize.
+/// [`DataProviderError`] if the project root is not valid UTF-8, or if the
+/// identity fails to serialize.
 pub fn provide_identity_from_manifest<F>(
     cwd: &Path,
     parser: F,
@@ -100,26 +73,13 @@ where
     build_identity_value(parser(cwd), cwd)
 }
 
-/// Build a [`ProjectIdentity`] JSON value from a [`ParsedManifest`].
-///
-/// Falls back to the working-directory name when `name` is absent and
-/// applies the git-remote repository fallback when no manifest-supplied
-/// repository URL is present.
-///
-/// Rejects a non-UTF-8 `cwd` with a typed
-/// [`DataProviderError::ComputationMessage`] rather than letting
-/// `Path::display` smuggle `U+FFFD` replacement bytes into the
-/// `project_root` JSON field. This mirrors the strict
-/// [`ops_sqlite::DbError::NonUtf8Path`] policy for
-/// `upsert_data_source`: any path persisted into a downstream consumer
-/// (`SQLite` row, JSON identity payload, audit log) must round-trip
-/// faithfully, so the two paths share the same fail-fast contract.
+/// Build a [`ProjectIdentity`] JSON value from a [`ParsedManifest`], falling back
+/// to the cwd name and the git-remote repository URL.
 ///
 /// # Errors
 ///
-/// [`DataProviderError`] if the project root is not valid UTF-8 (SEC:
-/// rejected rather than lossily rendered), or if the identity fails to
-/// serialize.
+/// [`DataProviderError`] if the project root is not valid UTF-8, or if the
+/// identity fails to serialize.
 pub fn build_identity_value(
     manifest: ParsedManifest,
     cwd: &Path,
@@ -168,18 +128,13 @@ pub fn build_identity_value(
     serde_json::to_value(&identity).map_err(DataProviderError::from)
 }
 
-/// `cwd` as the UTF-8 `project_root` string every [`ProjectIdentity`] carries.
-///
-/// The one non-UTF-8 policy for `project_root`, shared by
-/// [`build_identity_value`] and the about card's no-provider fallback: a
-/// non-UTF-8 path is rejected rather than rendered through `Path::display`,
-/// which would replace each invalid byte with `U+FFFD`.
+/// `cwd` as the UTF-8 `project_root` string every [`ProjectIdentity`] carries;
+/// non-UTF-8 is rejected rather than rendered lossily with `U+FFFD`.
 ///
 /// # Errors
 ///
-/// [`DataProviderError::ComputationMessage`] when `cwd` is not valid UTF-8.
-/// The message renders the path through `Debug`, so invalid bytes appear
-/// escaped as `\xNN` rather than replaced.
+/// [`DataProviderError::ComputationMessage`] when `cwd` is not valid UTF-8; the
+/// message escapes invalid bytes via `Debug`.
 #[allow(clippy::unnecessary_debug_formatting)]
 pub(crate) fn project_root_str(cwd: &Path) -> Result<&str, DataProviderError> {
     cwd.to_str().ok_or_else(|| {
@@ -194,11 +149,6 @@ pub(crate) fn project_root_str(cwd: &Path) -> Result<&str, DataProviderError> {
 mod tests {
     use super::*;
 
-    /// A non-UTF-8 `cwd` must fail fast with a typed
-    /// [`DataProviderError::ComputationMessage`] rather than silently
-    /// shipping `U+FFFD`-mangled bytes into the `project_root` JSON
-    /// field. Mirrors the `upsert_data_source` `NonUtf8Path` test in
-    /// `ops-sqlite`.
     #[test]
     #[cfg(unix)]
     fn build_identity_value_rejects_non_utf8_cwd() {
@@ -213,13 +163,9 @@ mod tests {
 
         let err = build_identity_value(manifest, bad_cwd)
             .expect_err("non-UTF-8 cwd must yield a typed error");
-        // `computation_failed` carries the message
-        // directly instead of fabricating a `std::io::Error` to hold it.
         assert!(matches!(err, DataProviderError::ComputationMessage(_)));
         let msg = err.to_string();
-        // The rendered message must NOT smuggle U+FFFD
-        // (Path::display's lossy substitute) and must encode the offending
-        // byte faithfully (Debug escapes invalid UTF-8 as `\xff` or similar).
+        // No U+FFFD; the offending byte is escaped faithfully.
         assert!(!msg.contains('\u{FFFD}'), "error message embedded U+FFFD: {msg}");
         assert!(
             msg.to_ascii_lowercase().contains("\\xff"),

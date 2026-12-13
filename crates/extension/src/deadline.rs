@@ -1,9 +1,4 @@
-//! The provider dispatch budget: [`Deadline`] and
-//! [`DEFAULT_PROVIDER_BUDGET`].
-//!
-//! The budget type and its config resolution form a cohesive unit distinct
-//! from both the registry surface (`crate::data`) and the per-invocation
-//! state ([`crate::context::Context`]) that installs it.
+//! The provider dispatch budget: [`Deadline`] and [`DEFAULT_PROVIDER_BUDGET`].
 
 use crate::error::DataProviderError;
 use ops_core::config::Config;
@@ -11,64 +6,29 @@ use std::time::{Duration, Instant};
 
 /// Default wall-clock budget for one provider dispatch.
 ///
-/// [`crate::data::DataProvider::provide`] is synchronous, so this is a *cooperative*
-/// bound, not a preemptive one: it is enforced by
-/// [`crate::context::Context::check_deadline`] inside providers that poll it and, for
-/// providers that do not, by [`crate::data::DataRegistry::provide`] refusing to return a
-/// value produced after the deadline. It exists so that no provider dispatch
-/// is unbounded by construction; it cannot interrupt a thread already blocked
-/// in a syscall.
+/// Cooperative, not preemptive: it cannot interrupt a blocked syscall. Generous
+/// because providers range up to `cargo llvm-cov` over a whole workspace; it is
+/// an upper bound on a stall, not a latency target.
 ///
-/// The value is deliberately generous. Providers here range from a
-/// sub-millisecond `Cargo.toml` read to `cargo llvm-cov` over a whole
-/// workspace, and a budget tight enough to be interesting for the first would
-/// turn the second into a spurious failure. Twenty minutes is an *upper bound
-/// on a stall*, not a latency target. Callers that know their own tolerance
-/// narrow it with [`crate::context::Context::with_provider_budget`].
-///
-/// The budget must stay **above every subprocess timeout a provider can wait
-/// on**, or it fires first and reports a run still within its own limit as a
-/// failure. The binding subprocess wait, `ops-test-coverage`'s
-/// `CARGO_LLVM_COV_TIMEOUT` (15 minutes), therefore sizes itself from
-/// [`crate::context::Context::deadline`], so the two agree by construction at
-/// whatever value this budget (or `[data] provider_budget_secs`) takes. The
-/// twenty minutes buy headroom over that fifteen for the workspace walk and
-/// parsing either side of the subprocess. A provider that hands work to
-/// something with its own timeout knob should size it from
-/// [`crate::context::Context::deadline`] rather than assume a floor here.
+/// It must stay above every subprocess timeout a provider waits on, or it fires
+/// first; such providers size their timeout from [`crate::context::Context::deadline`].
 pub const DEFAULT_PROVIDER_BUDGET: Duration = Duration::from_mins(20);
 
 /// The budget installed for the provider dispatch currently in flight.
 ///
-/// Held by [`crate::context::Context`] for the duration of the outermost
-/// [`crate::data::DataRegistry::provide`] call and inherited by every provider that one
-/// composes, so a provider graph cannot multiply its budget by nesting.
-///
-/// Public and detachable ([`crate::context::Context::deadline_handle`])
-/// because the providers that most need to poll it are tree walkers whose
-/// walk lives in a free function — sometimes, as in `rust-loc`, one that runs
-/// on worker threads that cannot borrow `&Context` at all. A `Deadline` is
-/// `Clone + Send + Sync` and carries everything [`Deadline::check`] needs to
-/// build the same error [`crate::context::Context::check_deadline`] would, so threading it
-/// into a walker does not weaken the failure an operator sees.
+/// Inherited by nested dispatches, so nesting cannot multiply the budget.
+/// `Clone + Send + Sync` so walkers on worker threads can poll it without `&Context`.
 #[derive(Debug, Clone)]
 pub struct Deadline {
-    /// The provider that owns the budget — the outermost one, which is the
-    /// one an operator asked for and the one worth naming in the failure.
+    /// The outermost provider, the one worth naming in the failure.
     provider: String,
     budget: Duration,
     expires_at: Instant,
-    /// Where [`Deadline::is_expired`] and [`Deadline::check`] read "now".
-    /// Carried by the deadline itself so a detached handle keeps reading
-    /// the same clock as the context that installed it.
+    /// Carried so a detached handle reads the same clock as its context.
     clock: Clock,
 }
 
-/// The source of "now" for deadline arithmetic.
-///
-/// Production always reads the monotonic system clock. Under the
-/// `test-support` feature a `ManualClock` can stand in, so dispatch-level
-/// budget tests advance time explicitly instead of sleeping past it.
+/// The source of "now" for deadline arithmetic; the system clock in production.
 #[derive(Debug, Clone, Default)]
 pub enum Clock {
     /// [`Instant::now`].
@@ -91,13 +51,7 @@ impl Clock {
 }
 
 /// A shareable test clock that only moves when [`ManualClock::advance`] is
-/// called.
-///
-/// Install it with [`crate::context::Context::with_clock`]; every deadline
-/// the context installs, and every detached handle cloned from one, then
-/// measures its budget against this clock rather than the wall clock. Clones
-/// share one reading, so a provider holding a clone can advance the time
-/// its own dispatch observes.
+/// called; clones share one reading.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone)]
 pub struct ManualClock {
@@ -141,9 +95,7 @@ impl Default for ManualClock {
 }
 
 impl Deadline {
-    /// Construct from parts. `pub(crate)` — the fields stay private to
-    /// this module so external code cannot forge an already-expired or
-    /// mis-attributed budget.
+    /// Private fields so external code cannot forge an expired or mis-attributed budget.
     pub(crate) const fn from_parts(
         provider: String,
         budget: Duration,
@@ -160,40 +112,31 @@ impl Deadline {
     }
 
     /// Whether the budget has already run out.
-    ///
-    /// Reads the clock once and delegates to [`Deadline::is_expired_at`].
     #[must_use]
     pub fn is_expired(&self) -> bool {
         self.is_expired_at(self.clock.now())
     }
 
-    /// Whether the budget has run out as of `now`.
-    ///
-    /// The deadline is expired from [`Deadline::expires_at`] onwards,
-    /// inclusive.
+    /// Whether the budget has run out as of `now`, inclusive of [`Deadline::expires_at`].
     #[must_use]
     pub fn is_expired_at(&self, now: Instant) -> bool {
         now >= self.expires_at
     }
 
-    /// The cooperative cancellation point, for code that holds a detached
-    /// deadline rather than a `&Context`.
+    /// The cooperative cancellation point for code holding a detached deadline.
     ///
     /// # Errors
     ///
-    /// [`DataProviderError::TimedOut`], naming the provider that owns the
-    /// budget, once the deadline has passed.
+    /// [`DataProviderError::TimedOut`] once the deadline has passed.
     pub fn check(&self) -> Result<(), DataProviderError> {
         self.check_at(self.clock.now())
     }
 
-    /// [`Deadline::check`] evaluated as of `now` rather than the current
-    /// clock reading.
+    /// [`Deadline::check`] evaluated as of `now`.
     ///
     /// # Errors
     ///
-    /// [`DataProviderError::TimedOut`], naming the provider that owns the
-    /// budget, when `now` is at or past the deadline.
+    /// [`DataProviderError::TimedOut`] when `now` is at or past the deadline.
     pub fn check_at(&self, now: Instant) -> Result<(), DataProviderError> {
         if self.is_expired_at(now) {
             return Err(DataProviderError::TimedOut {
@@ -205,14 +148,10 @@ impl Deadline {
     }
 }
 
-/// Resolve the dispatch budget an operator configured, falling back to
-/// [`DEFAULT_PROVIDER_BUDGET`].
+/// Resolve the configured dispatch budget, defaulting to [`DEFAULT_PROVIDER_BUDGET`].
 ///
-/// `[data] provider_budget_secs = 0` is the documented opt-out and maps to
-/// `None` (unbounded), which is the one value that must not be confused with
-/// "unset": a zero-length budget would time every dispatch out instantly, so
-/// reading it literally would turn a knob meant to *remove* the bound into
-/// one that makes every provider fail.
+/// `provider_budget_secs = 0` means unbounded, not a zero budget that would
+/// time every dispatch out instantly.
 pub const fn configured_provider_budget(config: &Config) -> Option<Duration> {
     match config.data.provider_budget_secs {
         None => Some(DEFAULT_PROVIDER_BUDGET),

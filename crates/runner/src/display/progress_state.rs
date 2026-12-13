@@ -1,66 +1,26 @@
 //! Per-plan progress bookkeeping for [`super::ProgressDisplay`].
-//!
-//! [`ProgressState`] owns the data the event-routing layer mutates as a
-//! plan executes:
-//!
-//! - `bars` — one `indicatif::ProgressBar` per step row in display order
-//! - `steps` — `(id, display_label)` pairs in plan order
-//! - `step_stderr` — captured stderr lines per step id, used by error-detail rendering
-//! - `display_map` — caller-supplied id → display-string overrides (read-only after construction)
-//! - `plan_command_ids` — flat list of plan command ids, used by header/footer rendering
-//!
-//! The split keeps these tightly-coupled fields together (they are
-//! always indexed in lock-step) and shrinks the surface of
-//! `ProgressDisplay`, which still owns rendering config, IO/tap, and the
-//! footer/header bars whose lifecycle is run-plan-scoped, not step-scoped.
 
 use indicatif::ProgressBar;
 use ops_core::config::CommandId;
 use std::collections::{HashMap, VecDeque};
 
-/// Per-plan progress state: step bars, captured stderr, and id → display
-/// mapping. Lifecycle is run-plan-scoped: filled by `on_plan_started`,
-/// drained on `RunFinished`.
+/// Per-plan progress state, filled by `on_plan_started` and drained on `RunFinished`.
 ///
-/// `step_stderr` is a bounded ring per id sized by the caller-supplied cap
-/// in `record_stderr`: only the configured tail (`stderr_tail_lines`,
-/// default 5) is ever rendered, so nothing beyond it is retained.
-///
-/// The ring stores **owned** `Box<str>` lines, not `OutputLine` views.
-/// An `OutputLine` is `{ buf: Arc<str>, range }` over the step's *entire*
-/// capture buffer, so retaining five tail lines of it would keep the whole
-/// buffer — up to `OPS_OUTPUT_BYTE_CAP`, 4 MiB by default — resident until
-/// the next `reset_for_plan`, once per step that wrote stderr. Copying at
-/// record time costs one small allocation per *retained* line — the tail is
-/// stringified for rendering anyway (`extract_stderr_tail`) — and releases
-/// the megabyte-scale buffer as soon as the step's events are processed.
+/// The stderr ring stores owned lines, not `OutputLine` views: a view pins the
+/// step's whole capture buffer (up to `OPS_OUTPUT_BYTE_CAP`) until the next plan.
 pub struct ProgressState {
     pub bars: Vec<ProgressBar>,
     pub steps: Vec<(String, String)>,
     pub step_stderr: HashMap<String, VecDeque<Box<str>>>,
     pub display_map: HashMap<String, String>,
     pub plan_command_ids: Vec<String>,
-    /// O(1) `id -> steps` index. Populated by [`Self::reset_for_plan`]
-    /// alongside `steps` and queried by [`Self::step_index`], so the
-    /// per-`RunnerEvent` lookup does not linearly scan a 32-step plan with
-    /// thousands of stderr lines per step.
-    ///
-    /// The value is a queue of *remaining* step positions for that id, not a
-    /// single position, because a composite may legally fan the same leaf
-    /// twice — the parallel orchestrator counts occurrences rather than
-    /// dedup'ing by `HashSet`. A single position would last-write-win on
-    /// duplicate ids, leaving the first bar permanently pending while the
-    /// second received doubled `StepStarted`/`StepFinished` updates.
-    /// [`Self::step_index`] peeks the front of the queue (for non-terminal
-    /// events like `StepStarted`/`StepOutput`) and
-    /// [`Self::consume_step_index`] pops it (from the terminal `finish_step`
-    /// path, so the next occurrence routes to the next bar).
+    /// `id -> steps` index. A queue per id because a composite may fan the
+    /// same leaf twice: `step_index` peeks, `consume_step_index` pops on terminal events.
     pub index_by_id: HashMap<String, VecDeque<usize>>,
 }
 
 impl ProgressState {
     /// Construct a state seeded with caller-supplied id → display overrides.
-    /// All other collections start empty; they are populated when a plan starts.
     pub fn new(display_map: HashMap<String, String>) -> Self {
         Self {
             bars: Vec::new(),
@@ -72,45 +32,22 @@ impl ProgressState {
         }
     }
 
-    /// Look up the bar/step row index for a given command id. Returns
-    /// `None` if no step with that id is registered (e.g. an event arrived
-    /// after the plan finished, or every occurrence of a duplicated id has
-    /// already reached a terminal state and been consumed).
-    ///
-    /// O(1): hits `index_by_id` directly. The map is rebuilt on every
-    /// `reset_for_plan`; tests that mutate `steps` outside that path must
-    /// also update `index_by_id` for `step_index` to stay consistent.
-    ///
-    /// Peeks at the front of the per-id queue. For duplicate ids the
-    /// *current* (oldest still-running) occurrence is returned; a subsequent
-    /// terminal event must call [`Self::consume_step_index`] to advance to
-    /// the next occurrence.
+    /// Bar/step row index for the current occurrence of `id`, if any.
     pub fn step_index(&self, id: &str) -> Option<usize> {
         self.index_by_id.get(id).and_then(|q| q.front().copied())
     }
 
-    /// Pop the next step row index for a command id. Called from the
-    /// terminal-event path (`finish_step` for `Succeeded` / `Failed` /
-    /// `Skipped`) so duplicate ids advance to the next bar instead of
-    /// last-write-wins'ing onto a single row.
-    ///
-    /// Returns the index that was active *before* the pop (i.e. the same
-    /// value the prior `step_index` call would have returned), or `None`
-    /// if the id has no remaining occurrences.
+    /// Pop the current row index for `id` so a duplicate id advances to its next bar.
     pub fn consume_step_index(&mut self, id: &str) -> Option<usize> {
         let q = self.index_by_id.get_mut(id)?;
         let idx = q.pop_front()?;
         if q.is_empty() {
-            // Keep the map tidy so `step_index` returns None promptly for
-            // ids whose every occurrence has finished.
             self.index_by_id.remove(id);
         }
         Some(idx)
     }
 
-    /// Resolve a `CommandId` to its `(id_string, display_string)` pair,
-    /// applying the configured `display_map` override and falling back to
-    /// the id itself.
+    /// Resolve a `CommandId` to `(id, display)`, applying the `display_map` override.
     pub fn resolve_step_display(&self, id: &CommandId) -> (String, String) {
         let id_str = id.to_string();
         let display = self.display_map.get(id.as_str()).cloned().unwrap_or_else(|| {
@@ -120,29 +57,12 @@ impl ProgressState {
         (id_str, display)
     }
 
-    /// Append a stderr line for the given step, bounded by `cap` so peak
-    /// memory is O(tail) rather than O(captured stderr). Used by
-    /// `on_step_output` to accumulate the tail that error-detail rendering
-    /// consumes on failure. `cap == 0` records nothing.
-    ///
-    /// Takes `&str` and copies deliberately: the caller holds an
-    /// `OutputLine` borrowing the step's whole capture buffer, and storing
-    /// that view would pin the buffer for the rest of the plan (see the
-    /// type-level docs). The copying is bounded by the ring cap, not by the
-    /// number of lines streamed through it.
+    /// Append a stderr line for `id`, keeping at most `cap` lines (`0` records nothing).
+    /// Copies the text so the ring does not pin the step's capture buffer.
     pub fn record_stderr(&mut self, id: &str, line: &str, cap: usize) {
         if cap == 0 {
             return;
         }
-        // PATTERN-1 (TASK-1178 / TASK-0998): single Entry lookup so each call
-        // probes the map exactly once. The previous shape did two probes on
-        // the cold-id path (`get_mut` miss, then `entry(...).or_default()`),
-        // matching the dual-lookup bug TASK-0998 already cleaned up in
-        // `merge_alias_for`. The trade-off: on the hit path we now always
-        // allocate `id.to_string()` for the key. That allocation is bounded
-        // by the per-line stderr work (one short id per output line) and the
-        // pattern parity with the rest of the crate is the higher-value
-        // invariant.
         let buf = self.step_stderr.entry(id.to_string()).or_default();
         if buf.len() == cap {
             buf.pop_front();
@@ -150,25 +70,16 @@ impl ProgressState {
         buf.push_back(Box::from(line));
     }
 
-    /// Replace the per-plan `steps` list and the parallel `plan_command_ids`
-    /// from a fresh `command_ids` array. Clears any previous run's state.
+    /// Reseed `steps`, `plan_command_ids` and the id index; clears the previous run.
     pub fn reset_for_plan(&mut self, command_ids: &[CommandId]) {
         self.steps = command_ids.iter().map(|id| self.resolve_step_display(id)).collect();
         self.plan_command_ids = command_ids.iter().map(std::string::ToString::to_string).collect();
         self.index_by_id.clear();
         self.index_by_id.reserve(self.steps.len());
         for (idx, (sid, _)) in self.steps.iter().enumerate() {
-            // PATTERN-1 (TASK-1109): append to a per-id queue rather than
-            // overwriting. A naive `insert(sid, idx)` would silently
-            // last-write-wins when a plan repeats an id (legal in parallel
-            // composites — see TASK-0997), routing every event for that id
-            // to the *last* row and leaving the first bar permanently
-            // pending. We log a warn breadcrumb on each duplicate so
-            // operators can correlate display oddities with plan shape.
+            // Duplicate ids (legal in parallel composites) get one bar per occurrence.
             let entry = self.index_by_id.entry(sid.clone()).or_default();
             if !entry.is_empty() {
-                // The occurrence number is bounded by `self.steps.len()`, an
-                // in-memory `Vec`, so this is exactly equal to `+ 1`.
                 tracing::warn!(
                     id = ?sid.as_str(),
                     occurrence = entry.len().saturating_add(1),
@@ -195,11 +106,6 @@ mod tests {
         assert_eq!(s.step_index("missing"), None);
     }
 
-    /// `step_index` resolves through the O(1) `HashMap` index rather than a
-    /// linear scan of `steps`. The scan itself is not observable, so this
-    /// pins behavioural equivalence under a 32-step plan with many repeated
-    /// lookups: every id resolves correctly, and unknown ids return `None`
-    /// even with the index populated.
     #[test]
     fn step_index_resolves_via_o1_map_for_large_plan() {
         let ids: Vec<CommandId> = (0..32).map(|i| CommandId::from(format!("step{i}"))).collect();
@@ -211,8 +117,6 @@ mod tests {
             }
         }
         assert_eq!(s.step_index("missing"), None);
-        // After reset for a smaller plan, the index does not retain entries
-        // from the previous plan (would otherwise leak across runs).
         s.reset_for_plan(&[CommandId::from("solo")]);
         assert_eq!(s.step_index("step0"), None);
         assert_eq!(s.step_index("solo"), Some(0));
@@ -253,8 +157,7 @@ mod tests {
     #[test]
     fn record_stderr_bounded_ring_keeps_only_tail() {
         let mut s = ProgressState::new(HashMap::new());
-        // PERF-1 regression: stream 100k lines through a small ring and
-        // confirm peak memory stays at the cap and only the tail is kept.
+        // Peak memory stays at the cap; only the tail is kept.
         let cap = 5;
         for i in 0..100_000 {
             s.record_stderr("noisy", &format!("line {i}"), cap);
@@ -274,16 +177,7 @@ mod tests {
         );
     }
 
-    /// Production feeds `record_stderr` lines that are all views onto
-    /// **one** `Arc<str>` capture buffer per step, so a ring of `OutputLine`
-    /// would keep the entire buffer alive for as long as any tail line
-    /// survived. `record_stderr_bounded_ring_keeps_only_tail` cannot see
-    /// that, because it allocates a fresh one-line buffer per call; this
-    /// test pins the shared-buffer case.
-    ///
-    /// This test reproduces the production shape — one shared buffer, many
-    /// lines — and asserts the ring releases it. `Arc::strong_count` back at
-    /// 1 means only this test still holds the buffer.
+    /// Production lines all view one shared `Arc<str>` buffer; the ring must not retain it.
     #[test]
     fn record_stderr_does_not_pin_the_shared_capture_buffer() {
         use std::sync::Arc;
@@ -291,8 +185,6 @@ mod tests {
         let buf: Arc<str> = Arc::from("line one\nline two\nline three\nline four\n");
         assert_eq!(Arc::strong_count(&buf), 1);
         for line in buf.lines() {
-            // Exactly what `on_step_output` does: the caller holds an
-            // `OutputLine` over the whole buffer and passes its text.
             s.record_stderr("noisy", line, 2);
         }
         assert_eq!(s.step_stderr["noisy"].len(), 2);
@@ -301,7 +193,6 @@ mod tests {
             1,
             "the ring must not retain a handle on the step's capture buffer"
         );
-        // The retained tail still carries its own bytes.
         let tail: Vec<String> =
             s.step_stderr["noisy"].iter().map(std::string::ToString::to_string).collect();
         assert_eq!(tail, vec!["line three".to_string(), "line four".to_string()]);
@@ -309,7 +200,6 @@ mod tests {
 
     #[test]
     fn record_stderr_high_cap_preserves_full_tail() {
-        // Verbose mode (raised cap) still preserves the full captured stream.
         let mut s = ProgressState::new(HashMap::new());
         for i in 0..1_000 {
             s.record_stderr("verbose", &format!("v{i}"), usize::MAX);
@@ -337,43 +227,27 @@ mod tests {
         assert!(s.bars.is_empty());
     }
 
-    /// A plan with a duplicated command id — legal in parallel composites —
-    /// allocates a distinct bar per occurrence. `step_index` peeks the front
-    /// of a per-id queue and `consume_step_index` pops it, mirroring the
-    /// orchestrator's occurrence counting; a single position per id would
-    /// route every event for "x" to the last bar and leave the first
-    /// "pending" forever.
     #[test]
     fn duplicate_ids_route_to_distinct_bars_via_consume() {
         let mut s = ProgressState::new(HashMap::new());
         s.reset_for_plan(&[CommandId::from("x"), CommandId::from("y"), CommandId::from("x")]);
-        // Both "x" rows exist as separate slots in `steps`.
         assert_eq!(s.steps.len(), 3);
         assert_eq!(s.steps[0].0, "x");
         assert_eq!(s.steps[2].0, "x");
-        // First occurrence: peek then consume (terminal event).
         assert_eq!(s.step_index("x"), Some(0));
         assert_eq!(s.consume_step_index("x"), Some(0));
-        // Second occurrence is now active — would be index 2 with the bug
-        // (first occurrence would have been overwritten and lost).
         assert_eq!(s.step_index("x"), Some(2));
         assert_eq!(s.consume_step_index("x"), Some(2));
-        // Both occurrences consumed → id is no longer routable.
         assert_eq!(s.step_index("x"), None);
         assert_eq!(s.consume_step_index("x"), None);
-        // Untouched id still routes correctly.
         assert_eq!(s.step_index("y"), Some(1));
     }
 
-    /// Consuming a never-registered id is a no-op
-    /// (mirrors the `step_index` contract — events arriving after a plan
-    /// finished must not panic).
     #[test]
     fn consume_step_index_on_unknown_id_returns_none() {
         let mut s = ProgressState::new(HashMap::new());
         s.reset_for_plan(&[CommandId::from("a")]);
         assert_eq!(s.consume_step_index("missing"), None);
-        // The known id is unaffected.
         assert_eq!(s.step_index("a"), Some(0));
     }
 }

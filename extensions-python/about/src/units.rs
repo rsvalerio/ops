@@ -1,7 +1,5 @@
-//! Python `project_units` data provider.
-//!
-//! Reads `[tool.uv.workspace].members` globs from the root `pyproject.toml`
-//! and resolves per-package metadata from each member's `pyproject.toml`.
+//! Python `project_units` data provider: resolves `[tool.uv.workspace].members`
+//! globs from the root `pyproject.toml` and reads each member's metadata.
 
 use std::path::Path;
 
@@ -50,10 +48,8 @@ struct RawWorkspace {
 
 /// One entry of `[tool.uv.workspace].members` / `.exclude`.
 ///
-/// A plain `Vec<String>` would make the whole workspace shape fail on a
-/// single non-string element, zeroing the unit list for a manifest whose
-/// remaining globs are perfectly good. Tolerating the bad element — with a
-/// warn naming the field — degrades that entry alone.
+/// Untagged so one non-string element degrades that entry alone (with a warn)
+/// instead of failing the whole workspace shape.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawGlob {
@@ -68,8 +64,7 @@ fn string_globs(entries: Vec<RawGlob>, field: &str, manifest_path: &Path) -> Vec
         .filter_map(|entry| match entry {
             RawGlob::Pattern(p) => Some(p),
             RawGlob::Unsupported(value) => {
-                // Debug-format the path so embedded newlines / ANSI cannot
-                // forge log records.
+                // Debug-format the path so embedded newlines / ANSI cannot forge log records.
                 tracing::warn!(
                     path = ?manifest_path.display(),
                     field = %format!("tool.uv.workspace.{field}"),
@@ -85,25 +80,16 @@ fn string_globs(entries: Vec<RawGlob>, field: &str, manifest_path: &Path) -> Vec
 
 /// Resolve `[tool.uv.workspace].members` globs to concrete member dirs.
 ///
-/// Crate-visible so the identity provider can set `module_count` from the
-/// *same* resolved member list this provider builds `ProjectUnit`s from: the
-/// card's packages row and the units table must count the same things, as
-/// they do in `extensions-rust/about`.
+/// Shared with the identity provider so `module_count` counts the same members
+/// as the units table.
 pub fn read_workspace_members(root: &Path) -> Vec<(String, String)> {
-    // The manifest text is shared with the identity provider through the
-    // per-process cache rather than re-read, and the workspace shape is
-    // parsed straight from that text with no `toml::Value` intermediate.
     let Some(text) = ops_about::manifest_cache::for_filename("pyproject.toml").read(root) else {
         return Vec::new();
     };
     let raw: RawRoot = match toml::from_str(&text) {
         Ok(r) => r,
         Err(e) => {
-            // The manifest path is included so a multi-root `ops about` run
-            // can attribute the failure, and Debug-formatted so embedded
-            // newlines / ANSI cannot forge log records. `recovery` states the
-            // degradation, as every warn in this crate does, so operators can
-            // filter Python About degradations uniformly.
+            // Debug-format the path so embedded newlines / ANSI cannot forge log records.
             tracing::warn!(
                 path = ?root.join("pyproject.toml").display(),
                 error = %e,
@@ -130,9 +116,6 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
         .into_iter()
         .map(|(member, manifest)| {
             let manifest_path = cwd.join(&member).join("pyproject.toml");
-            // The shared `parse_package_metadata` is called directly, so
-            // the per-stack `PackageProbe` lives next to its deserialiser
-            // rather than behind a parallel shim.
             let meta =
                 ops_about::workspace::parse_package_metadata(&manifest_path, &manifest, |c| {
                     toml::from_str::<PackageProbe>(c).map(|p| {
@@ -143,11 +126,8 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
                         })
                     })
                 });
-            // Trim and drop whitespace-only fields before constructing the
-            // ProjectUnit, matching the policy the identity provider applies:
-            // a whitespace-only `name` must still reach the
-            // `format_unit_name` directory fallback, and a whitespace-only
-            // version or description must not render as a blank bullet.
+            // A whitespace-only `name` must still reach the directory fallback, and blank
+            // version/description must not render as empty bullets.
             let name = ops_about::text_util::trim_nonempty(meta.name)
                 .unwrap_or_else(|| format_unit_name(&member));
             let version = ops_about::text_util::trim_nonempty(meta.version);
@@ -175,14 +155,8 @@ struct ProjectProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The fixture writer is the shared `ops_about::test_support::write_file`
-    // the `lib.rs` test module uses, not a second local spelling of it.
     use ops_about::test_support::write_file;
 
-    /// The workspace-shape parse warn carries the manifest path through the
-    /// `?` formatter, so embedded newlines / ANSI in an attacker-controlled
-    /// checkout path cannot forge log records. The assertion is shared with
-    /// its `lib.rs` sibling, so tightening the helper upgrades both sites.
     #[test]
     fn workspace_pyproject_path_debug_escapes_control_characters() {
         let p = Path::new("a\nb\u{1b}[31mc/pyproject.toml");
@@ -221,7 +195,6 @@ members = ["packages/*"]
             &dir.path().join("packages/beta/pyproject.toml"),
             "[project]\nname = \"beta\"\nversion = \"2.0.0\"\n",
         );
-        // No pyproject.toml → not a unit.
         std::fs::create_dir_all(dir.path().join("packages/not-a-pkg")).unwrap();
 
         let units = collect_units(dir.path());
@@ -282,9 +255,6 @@ exclude = ["packages/internal-*"]
         assert_eq!(units[0].name, "public");
     }
 
-    /// A member whose `name`/`version`/`description` fields are
-    /// whitespace-only trims and drops to `None`, so the directory fallback
-    /// fires and blank fields do not leak into rendered cards.
     #[test]
     fn whitespace_only_metadata_falls_back_and_drops_blank_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -304,17 +274,11 @@ members = ["libs/blank"]
         );
         let units = collect_units(dir.path());
         assert_eq!(units.len(), 1);
-        // Directory fallback must fire when name is whitespace-only.
         assert_ne!(units[0].name, "  ");
         assert!(units[0].version.is_none());
         assert!(units[0].description.is_none());
     }
 
-    /// The crate doc promises that a malformed root manifest degrades to
-    /// *no units* rather than looking like a project without a workspace, and
-    /// says so via `tracing::warn!`. The warn half is asserted here too: it
-    /// must fire, name `pyproject.toml`, and state its recovery, so deleting
-    /// the warn fails this test and not just the doc promise.
     #[test]
     fn invalid_root_pyproject_yields_no_units() {
         let dir = tempfile::tempdir().unwrap();
@@ -333,10 +297,6 @@ members = ["libs/blank"]
         assert!(logs.contains("recovery=\"no-units\""), "the warn must state its recovery: {logs}");
     }
 
-    /// A *member* whose own manifest is unparseable still appears as a unit,
-    /// falling back to the `format_unit_name` directory name — the shared
-    /// `parse_package_metadata` warn-and-default path, exercised from this
-    /// crate.
     #[test]
     fn invalid_member_pyproject_falls_back_to_the_directory_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -362,9 +322,6 @@ members = ["packages/broken"]
         assert!(units[0].version.is_none());
     }
 
-    /// One non-string element in `members` / `exclude` degrades that entry
-    /// only: it must not fail the whole workspace shape and zero a unit list
-    /// whose remaining globs are perfectly good.
     #[test]
     fn non_string_workspace_glob_entry_does_not_zero_the_unit_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -403,7 +360,6 @@ exclude = ["packages/internal-*", { bad = true }]
 members = ["packages/quiet"]
 "#,
         );
-        // Subpackage exists but has no [project] table.
         write_file(
             &dir.path().join("packages/quiet/pyproject.toml"),
             "[tool.something]\nkey = \"v\"\n",
@@ -413,11 +369,6 @@ members = ["packages/quiet"]
         assert_eq!(units[0].name, "Quiet");
     }
 
-    /// Drives `PythonUnitsProvider::provide` against a uv workspace tempdir
-    /// and asserts the deserialised JSON payload, so the
-    /// `serde_json::to_value` step and the shape consumers read are pinned,
-    /// not just the private `collect_units` helper. Mirrors the Node crate's
-    /// `units_provider_serialises_workspace_members`.
     #[test]
     fn units_provider_serialises_workspace_members() {
         let dir = tempfile::tempdir().unwrap();
@@ -447,9 +398,6 @@ members = ["packages/*"]
         assert_eq!(units[0].description.as_deref(), Some("A"));
     }
 
-    /// A project with no `[tool.uv.workspace]` must
-    /// serialise to an empty JSON array — not `null`, and not an error.
-    /// Mirrors the Node crate's `units_provider_empty_workspace_is_empty_array`.
     #[test]
     fn units_provider_no_workspace_is_empty_array() {
         let dir = tempfile::tempdir().unwrap();

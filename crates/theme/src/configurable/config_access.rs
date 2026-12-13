@@ -1,9 +1,4 @@
 //! Config passthrough accessors.
-//!
-//! One- and two-line forwarders over the private `ThemeConfig` held by
-//! [`ConfigurableTheme`]. They carry no logic and live in their own file so
-//! they do not interleave with the column arithmetic in `configurable.rs`,
-//! which most needs careful reading.
 
 use ops_core::output::StepStatus;
 

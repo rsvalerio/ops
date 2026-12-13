@@ -1,14 +1,5 @@
-//! Shared logic for git hook extensions (run-before-commit, run-before-push).
-//!
-//! Both hook crates share identical control flow differing only in constants
-//! (hook filename, env var name, legacy markers, help text). This crate
-//! extracts those common functions behind a [`HookConfig`] descriptor.
-//!
-//! The crate's public surface lives at its root: [`find_git_dir`] (`.git`
-//! directory discovery for plain repos, worktrees, submodules),
-//! [`install_hook`] (hook installation with symlink/out-of-tree defenses),
-//! [`ensure_config_command`] (`.ops.toml` mutation to register the hook's
-//! composite command), and the [`git_state`] module's bounded-wait probe.
+//! Shared logic for git hook extensions (run-before-commit, run-before-push),
+//! parameterised by a [`HookConfig`] descriptor.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -40,12 +31,8 @@ pub use git::find_git_dir;
 #[doc(inline)]
 pub use install::install_hook;
 
-/// Describes one git-hook extension so the shared helpers know which file to
-/// create, which env var to check, etc.
-///
-/// Marked `#[non_exhaustive]`: out-of-crate code must use [`HookConfig::new`]
-/// (or the [`crate::impl_hook_wrappers!`] macro that wraps it) so adding new
-/// fields stays a non-breaking change.
+/// Describes one git-hook extension: which file to create, which env var to check, etc.
+/// `#[non_exhaustive]` so adding fields stays non-breaking; build via [`HookConfig::new`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookConfig {
@@ -55,22 +42,17 @@ pub struct HookConfig {
     pub hook_filename: &'static str,
     /// The full hook script to install.
     pub hook_script: &'static str,
-    /// Environment variable that skips execution when set to a truthy value.
-    /// [`should_skip`] is the source of truth for which values count.
+    /// Environment variable that skips execution when truthy (see [`should_skip`]).
     pub skip_env_var: &'static str,
-    /// Substrings in an existing hook that mark it as a legacy ops hook
-    /// (will be overwritten).
+    /// Substrings marking an existing hook as a legacy ops hook (overwritten).
     pub legacy_markers: &'static [&'static str],
     /// Help text written into the TOML command entry.
     pub command_help: &'static str,
 }
 
 impl HookConfig {
-    /// Build a `HookConfig` from its parts. Use this instead of struct-literal
-    /// construction so adding fields here stays backwards compatible.
-    ///
-    /// One arg per field: the constructor mirrors the struct's shape so the
-    /// macro that drives it stays a flat declarative description.
+    /// Build a `HookConfig` from its parts.
+    /// One arg per field so the driving macro stays a flat declarative description.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
@@ -87,25 +69,11 @@ impl HookConfig {
 
 /// Generate a complete POSIX sh hook script from a crate-specific tail.
 ///
-/// The generated script opens with the bypass-then-probe prologue every ops
-/// hook shares: the skip-var `case` guard, then the `command -v ops`
-/// preflight with its diagnostic. The guard comes first because the
-/// diagnostic advertises the skip variable as the escape hatch, so the bypass
-/// has to work when `ops` is missing from `PATH`. Defining the prologue here,
-/// parameterised by the same fields [`HookConfig`] carries, keeps every hook
-/// crate's copy identical.
+/// The skip-var guard runs before the `command -v ops` probe: the probe's diagnostic
+/// advertises the skip var, so the bypass must work when `ops` is missing.
 ///
-/// Every argument must be a string literal, so the result is a `&'static
-/// str` usable in `const` contexts (`const HOOK_SCRIPT: &str = ...`):
-///
-/// - `name` — the extension name (`"run-before-commit"`), spelled into the
-///   "Installed by" comment and the reinstall advice.
-/// - `hook_filename` — the git hook filename (`"pre-commit"`), used as the
-///   diagnostic prefix and the hook path it names.
-/// - `skip_env_var` — the bypass env var name. Keep it identical to the
-///   calling crate's `SKIP_ENV_VAR` const; pin the two together with a test,
-///   since a macro cannot reference the const and stay `const`-evaluable.
-/// - `tail` — the hook-specific lines that follow the guard.
+/// Arguments must be string literals so the result is `const`-usable. Keep
+/// `skip_env_var` equal to the caller's `SKIP_ENV_VAR` const and pin them with a test.
 #[macro_export]
 macro_rules! hook_script {
     (
@@ -137,24 +105,14 @@ macro_rules! hook_script {
     };
 }
 
-/// Returns `true` if the skip env var is set to a recognized truthy value.
-///
-/// Accepts (case-insensitive): `"1"`, `"true"`, `"yes"`, `"on"`. Anything else
-/// — including the empty string, `"0"`, `"false"`, or arbitrary text — is
-/// treated as "don't skip". This matches how most CLI env-var opt-outs are
-/// commonly typed, so `SKIP_OPS_RUN_BEFORE_COMMIT=true` works as well as
-/// `=1`.
+/// Returns `true` if the skip env var is `1`, `true`, `yes` or `on` (case-insensitive).
 #[must_use]
 pub fn should_skip(config: &HookConfig) -> bool {
     std::env::var(config.skip_env_var)
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// Generate the per-extension hook wrappers (`HOOK_CONFIG`, `should_skip`,
-/// `find_git_dir`, `install_hook`, `ensure_config_command`) from a single
-/// declarative description.
-///
-/// Keeps the two hook extension crates in lockstep.
+/// Generate the per-extension hook wrappers bound to one `HOOK_CONFIG`.
 #[macro_export]
 macro_rules! impl_hook_wrappers {
     (
@@ -165,13 +123,7 @@ macro_rules! impl_hook_wrappers {
         legacy_markers: $legacy_markers:expr,
         command_help: $command_help:expr $(,)?
     ) => {
-        /// The [`ops_hook_common::HookConfig`] descriptor every wrapper
-        /// below is bound to.
-        ///
-        /// This const is the crate's single public path to its hook
-        /// configuration; the generated wrappers read it, and callers that
-        /// need the raw descriptor (e.g. tests pinning its fields) read it
-        /// too.
+        /// The [`ops_hook_common::HookConfig`] descriptor every wrapper below is bound to.
         pub const HOOK_CONFIG: $crate::HookConfig = $crate::HookConfig::new(
             $name,
             $hook_filename,
@@ -182,19 +134,12 @@ macro_rules! impl_hook_wrappers {
         );
 
         /// Config-bound form of [`ops_hook_common::should_skip`].
-        ///
-        /// Returns `true` when this extension's skip env var
-        /// (`HOOK_CONFIG.skip_env_var`) is set to a recognized truthy value.
         #[must_use]
         pub fn should_skip() -> bool {
             $crate::should_skip(&HOOK_CONFIG)
         }
 
         /// Delegates to [`ops_hook_common::find_git_dir`].
-        ///
-        /// Discovers the `.git` directory for plain repos, worktrees and
-        /// submodules, starting at `from` — re-exported so the crate's whole
-        /// hook surface is reachable from its root.
         #[must_use]
         pub fn find_git_dir(from: &::std::path::Path) -> Option<::std::path::PathBuf> {
             $crate::find_git_dir(from)
@@ -202,16 +147,9 @@ macro_rules! impl_hook_wrappers {
 
         /// Config-bound form of [`ops_hook_common::install_hook`].
         ///
-        /// Installs `HOOK_CONFIG.hook_script` as
-        /// `.git/hooks/<HOOK_CONFIG.hook_filename>` under `git_dir`, replacing
-        /// hooks that match a legacy marker. Returns the created hook path.
-        ///
         /// # Errors
         ///
-        /// If the git directory cannot be canonicalized, `.git/hooks` cannot
-        /// be created, the hook file cannot be written or made executable,
-        /// or an existing hook is not a legacy one (refused, not overwritten)
-        /// — see the wrapped function's doc.
+        /// See the wrapped function.
         pub fn install_hook(
             git_dir: &::std::path::Path,
             w: &mut dyn ::std::io::Write,
@@ -221,16 +159,9 @@ macro_rules! impl_hook_wrappers {
 
         /// Config-bound form of [`ops_hook_common::ensure_config_command`].
         ///
-        /// The synthesized `[commands.<name>]` entry hardcodes
-        /// `fail_fast = true`. See the wrapped function's doc for the
-        /// rationale and the operator override path
-        /// (hand-edit `.ops.toml` post-install; the early-exit guard
-        /// preserves the edit on subsequent reinstalls).
-        ///
         /// # Errors
         ///
-        /// If `.ops.toml` cannot be read, parsed, or written back — see the
-        /// wrapped function's doc.
+        /// See the wrapped function.
         pub fn ensure_config_command(
             config_dir: &::std::path::Path,
             selected_commands: &[String],
@@ -255,9 +186,7 @@ mod tests {
         assert!(!should_skip(&cfg));
     }
 
-    /// The accepted-token set is the operator's opt-out
-    /// contract. Pin every documented spelling so a refactor to `v == "1"`
-    /// cannot silently remove the escape hatch.
+    /// Pin every documented spelling of the opt-out.
     #[test]
     #[serial_test::serial]
     fn should_skip_accepts_documented_truthy_tokens() {
@@ -268,7 +197,6 @@ mod tests {
         }
     }
 
-    /// The doc promises case-insensitivity.
     #[test]
     #[serial_test::serial]
     fn should_skip_is_case_insensitive() {
@@ -279,10 +207,7 @@ mod tests {
         }
     }
 
-    /// The rejection half of the contract, which nothing
-    /// covered. A refactor to "set means true" would make `SKIP_...=false` —
-    /// the spelling an operator reaches for to *re-enable* the hook —
-    /// silently disable every pre-commit and pre-push check.
+    /// `SKIP_...=false` is how an operator re-enables the hook; it must not skip.
     #[test]
     #[serial_test::serial]
     fn should_skip_rejects_set_but_falsy_values() {
@@ -293,11 +218,7 @@ mod tests {
         }
     }
 
-    // -- hook_script! prologue --
-
-    /// A stand-in script with no risk of colliding with a real crate's
-    /// identifiers, so these tests pin the *prologue* rather than any one
-    /// crate's tail.
+    /// Stand-in script so these tests pin the prologue, not a real crate's tail.
     macro_rules! probe_script {
         () => {
             crate::hook_script! {
@@ -309,9 +230,7 @@ mod tests {
         };
     }
 
-    /// The generated prologue evaluates the bypass
-    /// *before* the missing-ops probe, and names the hook path, the skip
-    /// var, and the reinstall command in its diagnostic.
+    /// The bypass is evaluated before the missing-ops probe.
     #[test]
     fn hook_script_prologue_honours_the_bypass_before_the_probe() {
         let script = probe_script!();
@@ -324,14 +243,11 @@ mod tests {
             "the bypass must be honoured before the probe, got: {script}"
         );
         assert!(script.contains(".git/hooks/pre-probe"));
-        // Backticks are shell-escaped in the diagnostic, so the script text
-        // carries them as \` — the shell prints bare backticks at runtime.
+        // Backticks are shell-escaped, so the script text carries them as \`.
         assert!(script.contains("rerun \\`ops run-before-probe install\\`"));
     }
 
-    /// The generated script parses under `sh -n`, fails
-    /// closed with `ops` off PATH, and exits 0 for every documented truthy
-    /// bypass token in that same situation.
+    /// Parses under `sh -n`, fails closed without `ops`, and every truthy token bypasses.
     #[cfg(unix)]
     #[test]
     fn hook_script_prologue_passes_sh_n_bypass_and_fails_closed() {
@@ -345,16 +261,12 @@ mod tests {
         .unwrap();
         assert!(parse.success(), "prologue must parse under `sh -n`");
 
-        // PATH deliberately excludes the ambient one so a developer's own
-        // installed `ops` cannot satisfy the probe.
+        // Exclude the ambient PATH so a developer's installed `ops` cannot satisfy the probe.
         let run = |envs: &[(&str, &str)]| {
             let mut cmd = std::process::Command::new("/bin/sh");
             cmd.arg(&script_path).env("PATH", "/usr/bin:/bin");
-            // `Command` inherits the parent environment, so a bypass left
-            // in the test runner's env (`SKIP_OPS_RUN_BEFORE_PROBE=1
-            // cargo test`) would exit the hook before the missing-ops
-            // probe the fail-closed calls below exist to exercise. Explicit
-            // `envs` re-set it where a call chooses the bypass deliberately.
+            // Clear an inherited bypass so the fail-closed calls really reach the probe;
+            // `envs` re-sets it where a call wants it.
             cmd.env_remove("SKIP_OPS_RUN_BEFORE_PROBE");
             for (k, v) in envs {
                 cmd.env(k, v);

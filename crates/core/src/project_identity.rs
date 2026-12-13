@@ -1,12 +1,5 @@
-//! Standardized project identity data model for `ops about`.
-//!
-//! Stack-specific extensions provide a `"project_identity"` data provider
-//! returning a [`ProjectIdentity`] as JSON. The generic about command
-//! deserializes it and converts to an [`AboutCard`] for themed rendering.
-//!
-//! Split for cohesion:
-//! - `format` — emoji and multi-line value composition helpers
-//! - `card`   — `AboutCard` construction and styled rendering
+//! Standardized project identity data model for `ops about`: stack providers return a
+//! [`ProjectIdentity`] as JSON, converted to an [`AboutCard`] for rendering.
 
 mod card;
 mod format;
@@ -17,18 +10,9 @@ pub use card::AboutCard;
 
 use serde::{Deserialize, Serialize};
 
-/// Canonical project identity returned by stack-specific data providers.
-///
-/// Each stack provides its own `"project_identity"` data provider that maps
-/// stack-native manifest fields to this struct. See `docs/components.md` §10
-/// for the full field reference per stack.
-///
-/// Fields like `loc`, `file_count` and `regions` come from the `SQLite`
-/// cache (tokei / `rust-loc`) and are enriched by the generic about command
-/// when the provider doesn't set them.
-// Downstream extensions cannot use struct-literal or `..Default::default()`
-// syntax once this type is `#[non_exhaustive]`; call [`ProjectIdentity::new`]
-// and mutate the returned value via its `pub` fields instead.
+/// Canonical project identity returned by stack-specific data providers; see
+/// `docs/components.md` §10. Unset `loc`, `file_count` and `regions` are filled from the cache.
+// `#[non_exhaustive]`: extensions construct via [`ProjectIdentity::new`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProjectIdentity {
@@ -50,9 +34,9 @@ pub struct ProjectIdentity {
     pub module_count: Option<usize>,
     /// Stack-native label for modules: "crates", "packages", "modules", etc.
     pub module_label: String,
-    /// Total lines of code (from tokei via `DuckDB`).
+    /// Total lines of code (from tokei).
     pub loc: Option<i64>,
-    /// Total source file count (from tokei via `DuckDB`).
+    /// Total source file count (from tokei).
     pub file_count: Option<i64>,
     /// Author list. Rust: `[package].authors`, Node: `author` + `contributors`.
     pub authors: Vec<String>,
@@ -70,24 +54,16 @@ pub struct ProjectIdentity {
     /// Test coverage percentage (0.0–100.0).
     #[serde(default)]
     pub coverage_percent: Option<f64>,
-    /// Languages used in the project, with LOC and file counts plus percentages.
-    /// Ordered by LOC descending.
+    /// Languages used, with LOC, file counts and percentages, by LOC descending.
     #[serde(default)]
     pub languages: Vec<LanguageStat>,
-    /// Production / test / example code split, when the stack models one
-    /// (Rust: from the `rust-loc` provider). Empty for stacks without a
-    /// region model — the card then renders bare totals.
+    /// Production / test / example code split; empty when the stack has no region model.
     #[serde(default)]
     pub regions: Vec<RegionStat>,
 }
 
 impl ProjectIdentity {
-    /// Build a [`ProjectIdentity`] with the four required fields set and
-    /// every other field left at its default. Use direct field assignment to
-    /// populate the rest.
-    ///
-    /// Required to construct [`ProjectIdentity`] from outside `ops-core`
-    /// because the type is `#[non_exhaustive]`.
+    /// Build a [`ProjectIdentity`] with the four required fields set; assign the rest.
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -106,10 +82,6 @@ impl ProjectIdentity {
 }
 
 /// Per-language breakdown entry derived from tokei data.
-///
-/// `#[non_exhaustive]` mirrors `ProjectIdentity` so a
-/// future field (e.g. `comments`) is additive across the extension
-/// boundary. Construct via [`LanguageStat::new`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LanguageStat {
@@ -127,9 +99,6 @@ pub struct LanguageStat {
 
 impl LanguageStat {
     /// Construct a [`LanguageStat`] with all current fields set.
-    ///
-    /// External extensions must use this instead of struct-literal syntax
-    /// because the type is `#[non_exhaustive]`.
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -143,23 +112,13 @@ impl LanguageStat {
 }
 
 /// One region of a project's production / test / example code split.
-///
-/// Carries only the figures the about card renders — `code` for the share
-/// math, `files` for the per-region file count. Fuller per-line-kind counts
-/// live in the `rust_loc_summary` view behind the `about loc` page.
-///
-/// `#[non_exhaustive]` mirrors [`LanguageStat`] so a future field (e.g.
-/// `docs`) is additive across the extension boundary. Construct via
-/// [`RegionStat::new`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RegionStat {
-    /// Raw region key (`main`, `test`, `example`); renderers map it through
-    /// [`region_display`].
+    /// Raw region key (`main`, `test`, `example`); see [`region_display`].
     pub region: String,
-    /// Distinct files with code in this region. Regions overlap within a
-    /// file, so summing this column across regions double-counts a file
-    /// holding both production code and a `#[cfg(test)]` block.
+    /// Distinct files with code in this region; regions overlap within a file, so
+    /// summing across regions double-counts.
     pub files: i64,
     /// Lines of executable code.
     pub code: i64,
@@ -167,22 +126,14 @@ pub struct RegionStat {
 
 impl RegionStat {
     /// Construct a [`RegionStat`] with all current fields set.
-    ///
-    /// External extensions must use this instead of struct-literal syntax
-    /// because the type is `#[non_exhaustive]`.
     #[must_use]
     pub fn new(region: impl Into<String>, files: i64, code: i64) -> Self {
         Self { region: region.into(), files, code }
     }
 }
 
-/// Region keys the `rust-loc` provider emits, in display order.
-///
-/// The provider's own key (`main`) is spelled "production" here because
-/// that is what the split is *for*; the raw key stays the wire format.
-/// A region outside this list still renders — it sorts last, under its
-/// own capitalised name — so a region added upstream shows up instead of
-/// silently vanishing from the totals.
+/// Region keys the `rust-loc` provider emits, in display order (`main` shown as
+/// "production"). Unknown regions still render, sorted last.
 pub const REGION_ORDER: &[(&str, &str)] =
     &[("main", "production"), ("test", "test"), ("example", "example")];
 
@@ -197,14 +148,7 @@ pub fn region_display(region: &str) -> (usize, &str) {
         .map_or((REGION_ORDER.len(), region), |(i, (_, display))| (i, *display))
 }
 
-/// A sub-unit of a project (crate, module, package, workspace member).
-///
-/// Stack-specific extensions provide a `"project_units"` data provider returning
-/// `Vec<ProjectUnit>` as JSON. The generic `about units` subpage renders these
-/// as a grid of cards.
-/// `#[non_exhaustive]` for the same reason as
-/// [`ProjectIdentity`]. Construct via [`ProjectUnit::new`] (required
-/// `name` + `path`); set optional fields directly on the returned value.
+/// A sub-unit of a project (crate, module, package), from the `"project_units"` provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProjectUnit {
@@ -215,10 +159,8 @@ pub struct ProjectUnit {
     /// Semver/version string, if applicable.
     #[serde(default)]
     pub version: Option<String>,
-    /// The unit's own package name (e.g. `[package].name` for a Rust
-    /// crate), when the stack knows it. `name` is a display label and may
-    /// differ; machine-readable output (`ops about crates --json`) reports
-    /// this one so consumers can match it against the build tool's view.
+    /// The unit's own package name, when known; `--json` reports it since `name` is
+    /// only a display label.
     #[serde(default)]
     pub package_name: Option<String>,
     /// Short description.
@@ -233,22 +175,16 @@ pub struct ProjectUnit {
     /// Dependency count.
     #[serde(default)]
     pub dep_count: Option<i64>,
-    /// Build targets (lib, bins, tests, examples, benches, ...) when the
-    /// stack knows them; empty otherwise.
+    /// Build targets when the stack knows them; empty otherwise.
     #[serde(default)]
     pub targets: Vec<UnitTarget>,
 }
 
-/// One build target of a [`ProjectUnit`], as the build tool reports it.
-///
-/// Carries identity only — never a source path — so it does not depend on
-/// where the checkout lives.
+/// One build target of a [`ProjectUnit`]: identity only, never a source path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct UnitTarget {
-    /// Target kinds, as the build tool lists them (for cargo: `lib`, `bin`,
-    /// `test`, `example`, `bench`, `proc-macro`, `custom-build`, ...). A list
-    /// because one target can have several (e.g. `["cdylib", "rlib"]`).
+    /// Target kinds as the build tool lists them; one target can have several.
     pub kind: Vec<String>,
     /// Target name.
     pub name: String,
@@ -263,10 +199,7 @@ impl UnitTarget {
 }
 
 impl ProjectUnit {
-    /// Required-only constructor. Optional fields stay
-    /// at their `Option::None` / numeric defaults; assign them on the
-    /// returned value (`u.version = Some(...)`) since field access is
-    /// not affected by `#[non_exhaustive]`.
+    /// Required-only constructor; assign optional fields on the returned value.
     #[must_use]
     pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
         Self { name: name.into(), path: path.into(), ..Self::default() }
@@ -274,9 +207,6 @@ impl ProjectUnit {
 }
 
 /// Lines-covered / total for a coverage report.
-///
-/// `#[non_exhaustive]` to keep future field additions
-/// (e.g. branch coverage) source-compatible across the extension boundary.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CoverageStats {
@@ -305,8 +235,7 @@ pub struct UnitCoverage {
 }
 
 impl UnitCoverage {
-    /// Coverage for one unit: display name, path from the project root,
-    /// and its stats.
+    /// Coverage for one unit: display name, path from the project root, and its stats.
     #[must_use]
     pub fn new(
         unit_name: impl Into<String>,
@@ -318,8 +247,6 @@ impl UnitCoverage {
 }
 
 /// Project-wide coverage, optionally broken down by unit.
-///
-/// Returned by the `"project_coverage"` data provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProjectCoverage {
@@ -346,8 +273,7 @@ pub struct UnitDeps {
 }
 
 impl UnitDeps {
-    /// Direct dependencies of `unit_name` as (name, version requirement)
-    /// pairs.
+    /// Direct dependencies of `unit_name` as (name, version requirement) pairs.
     #[must_use]
     pub fn new(unit_name: impl Into<String>, deps: Vec<(String, String)>) -> Self {
         Self { unit_name: unit_name.into(), deps }
@@ -355,8 +281,6 @@ impl UnitDeps {
 }
 
 /// Project-wide dependency tree, keyed by unit.
-///
-/// Returned by the `"project_dependencies"` data provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProjectDependencies {
@@ -372,10 +296,6 @@ impl ProjectDependencies {
 }
 
 /// Metadata for a field that can appear on the about card.
-///
-/// Derives `Debug` alongside `Clone` so extension authors
-/// can `tracing::debug!(?defs)` over a `Vec<AboutFieldDef>` without hand-rolling
-/// a formatter (C-DEBUG).
 #[derive(Debug, Clone)]
 pub struct AboutFieldDef {
     /// Identifier used in config (e.g. "project", "code").
@@ -387,9 +307,7 @@ pub struct AboutFieldDef {
 }
 
 impl AboutFieldDef {
-    /// Const constructor so [`BASE_ABOUT_FIELDS`] can be expressed as a named
-    /// slice of `AboutFieldDef` rather than a positional `(&str, &str, &str)`
-    /// tuple.
+    /// Const constructor for [`BASE_ABOUT_FIELDS`].
     #[must_use]
     pub const fn new(id: &'static str, label: &'static str, description: &'static str) -> Self {
         Self { id, label, description }
@@ -397,12 +315,6 @@ impl AboutFieldDef {
 }
 
 /// Common about-field definitions shared by all stack identity providers.
-///
-/// Exposed as `&[AboutFieldDef]` so consumers read named
-/// fields instead of remembering positional `(id, label, description)` slot
-/// order. Stack-specific providers can call [`base_about_fields`] to get an
-/// owned `Vec<AboutFieldDef>` and append any extras (e.g. Rust adds
-/// `homepage`, `msrv`, `dependencies`).
 pub const BASE_ABOUT_FIELDS: &[AboutFieldDef] = &[
     AboutFieldDef::new("stack", "Stack", "Language/stack and variant (e.g. Edition 2021)"),
     AboutFieldDef::new("license", "License", "SPDX license identifier"),
@@ -424,9 +336,8 @@ pub fn base_about_fields() -> Vec<AboutFieldDef> {
     BASE_ABOUT_FIELDS.to_vec()
 }
 
-/// Insert a `homepage` field just before `coverage` (or at the end if `coverage`
-/// is absent). Shared helper so every stack renders the homepage field in the
-/// same slot of the about card.
+/// Insert a `homepage` field just before `coverage` (or at the end), so every stack
+/// renders it in the same slot.
 pub fn insert_homepage_field(fields: &mut Vec<AboutFieldDef>) {
     let insert_pos = fields.iter().position(|f| f.id == "coverage").unwrap_or(fields.len());
     fields.insert(

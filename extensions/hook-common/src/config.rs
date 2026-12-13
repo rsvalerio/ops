@@ -1,8 +1,4 @@
-//! `.ops.toml` mutation for hook extensions.
-//!
-//! Adds a `[commands.<name>]` composite entry so the hook script has a
-//! meaningful command to dispatch. Uses `toml_edit` to preserve existing
-//! formatting and ops-core's atomic write to survive mid-write crashes.
+//! `.ops.toml` mutation for hook extensions: adds a `[commands.<name>]` composite entry.
 
 use std::io::Write;
 use std::path::Path;
@@ -11,22 +7,11 @@ use anyhow::Context;
 
 use crate::HookConfig;
 
-/// Ensure a `[commands.<name>]` entry exists in `.ops.toml`.
+/// Ensure a `[commands.<name>]` entry exists in `.ops.toml`; a no-op if it already
+/// exists or `selected_commands` is empty.
 ///
-/// If the config already has the command, does nothing.
-/// Otherwise, adds a composite command that runs the given `selected_commands`.
-/// If `selected_commands` is empty, skips writing the entry.
-///
-/// # `fail_fast` policy
-///
-/// The synthesized entry hardcodes `fail_fast = true`; that is not
-/// configurable at install time. To run the remaining sub-commands after a
-/// failure, hand-edit `.ops.toml` after install and change
-/// `fail_fast = true` to `fail_fast = false` under
-/// `[commands.<hook-name>]`. The early-exit guard at the top of this
-/// function (the `commands.contains_key(config.name)` check) means a
-/// subsequent `ops <hook>-install` run sees the entry already exists and
-/// leaves the edit alone — the override is sticky across reinstalls.
+/// The entry hardcodes `fail_fast = true`. Operators may hand-edit it afterwards; the
+/// existing-entry early return keeps that edit across reinstalls.
 ///
 /// # Errors
 ///
@@ -44,7 +29,6 @@ pub fn ensure_config_command(
 
     let config_path = config_dir.join(".ops.toml");
 
-    // Read with parse-error propagation and NotFound-as-empty.
     let mut doc = ops_core::config::read_ops_toml(&config_path)?;
 
     if let Some(commands) = doc.get("commands").and_then(|c| c.as_table()) {
@@ -54,16 +38,12 @@ pub fn ensure_config_command(
         }
     }
 
-    // Insert an empty `[commands]` table only when the key is absent; an existing
-    // non-table `commands` is left alone and reported as an error.
+    // An existing non-table `commands` is left alone and reported as an error.
     let commands = doc
         .entry("commands")
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_mut()
-        // Name the file and the offending key.
-        // `config_dir` is a parameter, so the `.ops.toml` that was read is not
-        // necessarily the one in the operator's cwd — and `ops <hook>-install`
-        // is typically their first interaction with ops in a repo.
+        // `config_dir` need not be the cwd, so name the file.
         .with_context(|| {
             format!(
                 "{}: top-level TOML key `commands` is not a table \
@@ -78,17 +58,11 @@ pub fn ensure_config_command(
         arr.push(name.as_str());
     }
     cmd.insert("commands", toml_edit::value(arr));
-    // `fail_fast = true` is hardcoded by design — see
-    // the function-level doc for the rationale and the operator override path
-    // (hand-edit `.ops.toml`; the early-exit guard above preserves the edit
-    // on subsequent installs).
     cmd.insert("fail_fast", toml_edit::value(true));
     cmd.insert("help", toml_edit::value(config.command_help));
 
     commands.insert(config.name, toml_edit::Item::Table(cmd));
 
-    // Atomic write: sibling temp file + rename so a crash mid-write
-    // leaves the user's original .ops.toml intact.
     ops_core::config::write_ops_toml(&config_path, &doc)?;
     writeln!(w, "Added '{}' command to .ops.toml", config.name)?;
 
@@ -100,9 +74,7 @@ mod tests {
     use super::*;
     use crate::fixtures::{commit_config, push_config};
 
-    /// Resolve the tempdir root through macOS's symlinked `/var` prefix so the
-    /// `open_refusing_symlinks` guard accepts it (Linux CI's `/tmp` is
-    /// not a symlink, so only local runs need this).
+    /// Canonicalize through macOS's symlinked `/var` so `open_refusing_symlinks` accepts it.
     fn canon(dir: &tempfile::TempDir) -> std::path::PathBuf {
         dir.path().canonicalize().unwrap()
     }
@@ -184,8 +156,7 @@ mod tests {
 
     #[test]
     fn ensure_config_refuses_to_overwrite_malformed_toml() {
-        // A parse error must surface as Err and the user's
-        // existing (malformed-but-meaningful) file must not be clobbered.
+        // A parse error must not clobber the user's file.
         let cfg = commit_config();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(".ops.toml");
@@ -206,9 +177,7 @@ mod tests {
         );
     }
 
-    /// The non-table `commands` error names the `.ops.toml` it came from
-    /// (which need not be the one in the cwd) and says that `commands` is a
-    /// top-level TOML key rather than a CLI argument.
+    /// The error names the `.ops.toml` path (need not be the cwd's) and the `commands` key.
     #[test]
     fn ensure_config_non_table_commands_error_names_path_and_key() {
         let cfg = commit_config();
@@ -231,7 +200,6 @@ mod tests {
             "error must name the offending key and the expected shape: {rendered}"
         );
 
-        // The user's file is left alone.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "commands = \"verify\"\n");
     }
 

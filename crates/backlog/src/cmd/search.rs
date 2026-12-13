@@ -12,17 +12,14 @@ use crate::store::Store;
 /// Options for `search`.
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
-    /// Query tokens are matched by containment against id, title, labels,
-    /// description, and notes. Empty = list everything (as hits with no
-    /// score suffix).
+    /// Query tokens matched by containment against id, title, labels,
+    /// description and notes; empty lists everything.
     pub query: Option<String>,
-    /// Keep tasks where any `modified_files` entry contains one of these as
-    /// a substring.
+    /// Keep tasks where a `modified_files` entry contains one of these.
     pub modified_file: Vec<String>,
     /// Drop tasks whose status matches (case-insensitive).
     pub exclude_status: Vec<String>,
-    /// The renderer: human-readable rows (also the default) or the
-    /// versioned `kind: search` JSON document.
+    /// Human-readable rows or the versioned `kind: search` JSON document.
     pub format: OutputFormat,
 }
 
@@ -30,8 +27,7 @@ pub struct SearchOptions {
 ///
 /// # Errors
 ///
-/// A task file in `tasks/` does not parse (the error names the file), or
-/// writing `out` failed.
+/// A task file in `tasks/` does not parse, or writing `out` failed.
 pub fn run_search<W: Write>(
     store: &Store,
     opts: &SearchOptions,
@@ -146,7 +142,6 @@ mod tests {
         assert!(!text.contains("[score"), "no query means no score suffix, got: {text}");
     }
 
-    /// Pins the `search --json` document shape.
     #[test]
     fn json_output_pins_the_document_shape() {
         let (_dir, store) = scratch_with_tasks();

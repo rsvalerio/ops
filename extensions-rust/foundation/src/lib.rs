@@ -1,28 +1,5 @@
-//! The Rust foundation: the shared config every Rust repo starts from.
-//!
-//! ops is the single source for `clippy.toml`, `deny.toml`, `rustfmt.toml`,
-//! `.config/nextest.toml`, the `mise.toml` tool pins, the
-//! `[workspace.lints]` policy and the `ci.yml` wrapper around forge's
-//! rust-ci. The
-//! templates are embedded in the binary, [`scaffold`] writes them into a repo
-//! (`ops init --rust`), and [`check`] reports where the repo has drifted from
-//! the running ops version's copy (`ops init --rust --check`). Updates ship
-//! with ops releases.
-//!
-//! The check is semantic: a template is a baseline, so
-//! additions such as `advisories.ignore` entries are the repo's own, while a
-//! changed or missing baseline key is drift unless a waiver in `.ops.toml`
-//! records why.
-//!
-//! The release config (`cog.toml`, `dist-workspace.toml`, the dist profile
-//! forge's wrapper workflows and the dist build setup) is opt-in: [`scaffold_release`] writes it
-//! (`ops init --rust --release`), [`check_with_release`] adds it to the
-//! check, and [`check_release`] runs only its static rules (`ops
-//! release-check`).
-//!
-//! The service config (the container image and the service `.deb`) builds
-//! on the release config: [`scaffold_service`] writes both (`ops init --rust
-//! --service`) and [`check_with_service`] checks all three.
+//! The Rust foundation: shared config every Rust repo starts from, written by
+//! [`scaffold`] and checked for semantic drift by [`check`].
 
 #![forbid(unsafe_code)]
 
@@ -81,7 +58,6 @@ pub const LINTS_TEMPLATE: &str = include_str!("../templates/lints.toml");
 const MANIFEST: &str = "Cargo.toml";
 const MISE: &str = "mise.toml";
 
-/// The running ops, which the scaffold pins in `mise.toml`.
 const OPS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// What [`scaffold`] did with one target.
@@ -97,8 +73,7 @@ pub enum Outcome {
     Added,
 }
 
-/// One line of the scaffold report: `target` is repo-relative, with a
-/// `:<table>` suffix for a manifest edit.
+/// One line of the scaffold report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
     /// The repo-relative file, plus `:<table>` when a manifest table was edited.
@@ -143,13 +118,11 @@ impl Shape {
     }
 }
 
-/// The root manifest, read once and shared by scaffold and check.
 struct Root {
     text: String,
     shape: Shape,
     rust_version: Option<String>,
-    /// Workspace members relative to the root, including the root itself
-    /// (once) when it is also a package.
+    /// Members relative to the root, the root included once when it is a package.
     members: Vec<String>,
 }
 
@@ -178,15 +151,7 @@ impl Root {
     }
 }
 
-/// Resolve members through the same glob expander the about providers use,
-/// dropping any entry that would escape the workspace. A root that
-/// is also a package is its own member and opts in like any other; it is
-/// listed once even when the manifest names it too.
-///
-/// # Errors
-///
-/// If the manifest parses as TOML but not as a cargo manifest, so its
-/// workspace members cannot be resolved.
+/// Resolve members with the about providers' glob expander, dropping escapees.
 fn workspace_members(
     root: &Path,
     text: &str,
@@ -204,18 +169,12 @@ fn workspace_members(
     Ok(members)
 }
 
-/// Only digits and dots reach the rendered `msrv = "..."` line, so a hostile
-/// `rust-version` cannot inject TOML into `clippy.toml`.
+/// Digits and dots only, so `rust-version` cannot inject TOML into `clippy.toml`.
 fn is_plain_version(v: &str) -> bool {
     !v.is_empty()
         && v.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The bytes written for `file`: the template, plus `msrv` for clippy when
-/// the root declares a `rust-version`, and with the running ops as the
-/// `mise.toml` ops pin in place of the template's floor. `msrv` and the
-/// ops pin are the repo's own values, so neither is part of the baseline the
-/// check compares exactly.
 fn render(file: &ConfigFile, rust_version: Option<&str>) -> String {
     if file.path == MISE {
         return pin_running_ops(file.template);
@@ -236,8 +195,7 @@ fn render(file: &ConfigFile, rust_version: Option<&str>) -> String {
     out
 }
 
-/// `template` with its `[tools] ops` floor replaced by [`OPS_VERSION`], so a
-/// repo's CI runs the ops that scaffolded it, never one older than its gates.
+/// `template` with its ops floor raised to [`OPS_VERSION`], never older than its gates.
 fn pin_running_ops(template: &str) -> String {
     let floor = template_value(template)
         .ok()
@@ -257,23 +215,11 @@ fn render_lints(shape: Shape) -> String {
     }
 }
 
-/// Write the foundation into the Rust project at `root`.
-///
-/// Existing files, an existing lint table and existing member `[lints]`
-/// tables are kept unless `force` is set; with `force` the files and the
-/// lint table are replaced by the templates (member opt-ins are only ever
-/// added, never rewritten). `.ops.toml` is only ever added to:
-/// `"rsvalerio/forge/"` is appended to `[lint_actions] allow` unless an entry
-/// already exempts forge's rust-ci, which `ci.yml` calls by tag.
+/// Write the foundation into `root`, keeping existing files unless `force`.
 ///
 /// # Errors
 ///
-/// If `root` has no parseable `Cargo.toml`, its workspace members cannot be
-/// resolved, `.config` or `.github/workflows` is a symlink, a member manifest
-/// resolves outside `root` (through a symlinked member directory, say),
-/// `.ops.toml` does not parse or its `[lint_actions] allow` is not an array,
-/// or any write fails. Members and `.ops.toml` are checked before anything
-/// is written.
+/// If a manifest does not parse, a target dir is a symlink or escapes `root`, or a write fails.
 pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     let manifest = Root::load(root)?;
     let canonical_root =
@@ -315,8 +261,7 @@ fn write_file(root: &Path, rel: &str, content: &str, force: bool) -> anyhow::Res
         atomic_write(&path, content.as_bytes()).with_context(|| format!("writing {rel}"))?;
         return Ok(if existed { Outcome::Replaced } else { Outcome::Created });
     }
-    // `create_new` is the existence check: it fails on anything already at
-    // the path, a dangling symlink included, so nothing is clobbered.
+    // `create_new` fails on anything at the path, a dangling symlink included.
     match OpenOptions::new().write(true).create_new(true).open(&path) {
         Ok(mut f) => {
             f.write_all(content.as_bytes()).with_context(|| format!("writing {rel}"))?;
@@ -328,8 +273,7 @@ fn write_file(root: &Path, rel: &str, content: &str, force: bool) -> anyhow::Res
     }
 }
 
-/// Create `dir` if needed, refusing a symlink so a write cannot be steered
-/// out of the workspace through it.
+/// Create `dir`, refusing a symlink that could steer writes out of the repo.
 fn ensure_real_dir(dir: &Path) -> anyhow::Result<()> {
     match dir.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -343,9 +287,7 @@ fn ensure_real_dir(dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Refuse a repo-relative path that resolves outside `canonical_root`, so a
-/// symlinked member directory cannot steer a manifest write out of the repo.
-/// A path that does not resolve has nothing to write through.
+/// Refuse a path resolving outside `canonical_root`, as through a symlinked member.
 fn ensure_inside(root: &Path, canonical_root: &Path, rel: &str) -> anyhow::Result<()> {
     match root.join(rel).canonicalize() {
         Ok(resolved) if resolved.starts_with(canonical_root) => Ok(()),
@@ -374,8 +316,7 @@ fn scaffold_lints(root: &Path, manifest: &Root, force: bool) -> anyhow::Result<W
     Ok(Written { target, outcome: if present { Outcome::Replaced } else { Outcome::Added } })
 }
 
-/// Add `[lints] workspace = true` to a member that has no `[lints]` at all.
-/// A member with its own `[lints]` is left for the check to report.
+/// Opt in a member with no `[lints]`; one with its own is left for the check.
 fn scaffold_member_opt_in(root: &Path, member: &str) -> anyhow::Result<Option<Written>> {
     let rel = member_manifest(member);
     let path = root.join(&rel);
@@ -402,7 +343,6 @@ fn member_manifest(member: &str) -> String {
     }
 }
 
-/// Append `block` after one blank line, whatever the file ended with.
 fn append_block(text: &mut String, block: &str) {
     let trimmed = text.trim_end_matches('\n').len();
     text.truncate(trimmed);
@@ -430,21 +370,12 @@ fn remove_path(doc: &mut toml_edit::DocumentMut, path: &[&str]) {
     }
 }
 
-/// Compare the project at `root` with the embedded templates.
-///
-/// `waivers` maps a drift location (or a prefix of one: a file, or a table
-/// such as `Cargo.toml:workspace.lints.clippy`) to the reason the divergence
-/// is deliberate.
-///
-/// `workspaces` is `.ops.toml`'s `[cargo] workspaces` list, compared with
-/// the cargo workspaces nested in the tree (see `check_workspaces`).
+/// Compare the project at `root` with the embedded templates. `waivers` maps
+/// a drift location, or a file or table prefix of one, to its reason.
 ///
 /// # Errors
 ///
-/// If `root` has no parseable `Cargo.toml`, its workspace members cannot be
-/// resolved, or a file exists but cannot be read. A file that is missing or
-/// does not parse is drift, not an error, and so is a member manifest that
-/// does not parse; a member manifest that is missing is skipped.
+/// If `Cargo.toml` does not parse, members cannot be resolved, or a file cannot be read.
 pub fn check(
     root: &Path,
     waivers: &IndexMap<String, String>,
@@ -458,12 +389,7 @@ pub fn check(
     }))
 }
 
-/// [`check`] plus the release config: the comparison with the release
-/// templates and the static rules of [`check_release`]. Every waiver is in
-/// scope, so an unused one is reported whichever half it names.
-///
-/// With `dist` set, release.yml is checked by running `<dist> plan`, which
-/// fails when the file is not what dist would generate ([`dist_cli`]).
+/// [`check`] plus the release config, release.yml via `<dist> plan` when `dist` is set.
 ///
 /// # Errors
 ///
@@ -481,14 +407,11 @@ pub fn check_with_release(
     Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
 }
 
-/// [`check_with_release`] plus the service config: the container files and
-/// the service `.deb`, checked by the rules in `service`. Every waiver is in
-/// scope.
+/// [`check_with_release`] plus the service config.
 ///
 /// # Errors
 ///
-/// As [`check_with_release`], and if a service file exists but cannot be
-/// read.
+/// As [`check_with_release`], and if a service file cannot be read.
 pub fn check_with_service(
     root: &Path,
     waivers: &IndexMap<String, String>,
@@ -505,16 +428,9 @@ pub fn check_with_service(
 
 /// The static release rules alone, for `ops release-check`.
 ///
-/// Each rule is a failure a release would otherwise hit only after the bump
-/// has tagged. Waivers apply, and only those naming a release location are
-/// reported as unused. One the template comparison of
-/// [`check_with_release`] needs is not unused: removing it would fail
-/// `ops init --rust --release --check`.
-///
 /// # Errors
 ///
-/// If `root` has no parseable `Cargo.toml`, or a release file exists but
-/// cannot be read. A release file that does not parse is drift.
+/// If `Cargo.toml` does not parse, or a release file exists but cannot be read.
 pub fn check_release(root: &Path, waivers: &IndexMap<String, String>) -> anyhow::Result<Report> {
     let drift = release::collect(root, false)?;
     let mut report = apply_waivers(drift, waivers, release::is_release_location);
@@ -543,21 +459,14 @@ fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> 
     Ok(drift)
 }
 
-/// Report each field of the project's config that its own `ops` pin would
-/// reject, at `<file>:<field>`: CI runs the pin, so those fail every step
-/// there. A pin naming no release is already [`check_ops_pin`]'s drift, and
-/// a `mise.toml` that does not parse is [`check_file`]'s. The other mise
-/// locations only the pin lookup reads are this check's to report: their
-/// parse failure leaves no pin to compare against, and passing silently
-/// would hide the very fields it exists to flag.
+/// Report config fields the `ops` pin CI runs would reject, including a mise
+/// location only the pin lookup reads failing to parse.
 fn check_config_against_pin(root: &Path, out: &mut Vec<Drift>) {
     let pin = match mise_ops_pin(root) {
         Ok(Some(pin)) => pin,
         Ok(None) => return,
         Err(e) => {
-            // An unversioned winning pin in `mise.toml` is already the
-            // floor check's drift, one row for one cause; only locations
-            // the floor check never reads are reported here.
+            // An unversioned pin in `mise.toml` is already the floor check's drift.
             if !out.iter().any(|d| d.location == format!("{MISE}:tools.ops")) {
                 out.push(Drift::new(MISE, format!("{e:#}")));
             }
@@ -577,17 +486,11 @@ fn check_config_against_pin(root: &Path, out: &mut Vec<Drift>) {
     }
 }
 
-/// Where `[cargo] workspaces` drift is reported, one location per directory
-/// so a waiver can leave out a single nested workspace on purpose.
+/// One location per directory, so a waiver can leave out one nested workspace.
 const WORKSPACES_LOCATION: &str = ".ops.toml:cargo.workspaces";
 
-/// Compare `[cargo] workspaces` with the cargo workspaces nested in the tree.
-///
-/// A nested workspace the list leaves out is drift, because the Rust
-/// built-ins skip it — whether or not the list is set at all. So is a
-/// listed directory that is no separate workspace: one without a
-/// `Cargo.toml`, or a member of the root workspace, which
-/// `--manifest-path` would only run over the root again.
+/// Compare `[cargo] workspaces` with the nested workspaces: the built-ins skip an
+/// unlisted one, and a listed non-workspace directory would only rerun the root.
 fn check_workspaces(root: &Path, configured: &[String], out: &mut Vec<Drift>) {
     let found = ops_cargo_toml::nested_workspaces(root);
     let listed: Vec<&str> = configured
@@ -648,8 +551,6 @@ fn check_file(root: &Path, file: &ConfigFile, out: &mut Vec<Drift>) -> anyhow::R
     Ok(())
 }
 
-/// The drift message for a hand-edited file that is not valid TOML: the
-/// reason plus the line and column it was found at, on one line.
 fn parse_failure(text: &str, err: &toml::de::Error) -> String {
     let reason = err.message();
     let Some(before) = err.span().and_then(|span| text.get(..span.start)) else {
@@ -660,10 +561,7 @@ fn parse_failure(text: &str, err: &toml::de::Error) -> String {
     format!("does not parse at line {line}, column {column}: {reason}")
 }
 
-/// The ops pin is a floor, not an equality: the template names the oldest ops
-/// that runs every gate the scaffold writes, and the ops running the check is
-/// the one the repo pins, so a repo on a newer release must pass. Takes the
-/// pin out of `expected` so the exact comparison skips it.
+/// The ops pin is a floor, so a newer pin passes; it is taken out of `expected`.
 fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
     let Some(floor) = expected
         .get_mut("tools")
@@ -734,9 +632,7 @@ fn template_value(template: &str) -> anyhow::Result<Value> {
         .context("embedded foundation template does not parse")
 }
 
-/// A waiver covers a location when its file part names the location's file
-/// exactly and its key part, if any, is a whole-segment prefix of the
-/// location's key path. A file name's own dots are never a boundary.
+/// A waiver covers a location by exact file and whole-segment key prefix.
 fn waiver_covers(waiver: &str, location: &str) -> bool {
     let (waiver_file, waiver_key) = split_location(waiver);
     let (file, key) = split_location(location);
@@ -754,7 +650,6 @@ fn waiver_covers(waiver: &str, location: &str) -> bool {
     have.starts_with(&want)
 }
 
-/// `<file>[:<dotted.key>]` split into its file and key parts.
 fn split_location(location: &str) -> (&str, Option<&str>) {
     match location.split_once(':') {
         Some((file, key)) => (file, Some(key)),
@@ -762,8 +657,7 @@ fn split_location(location: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// `in_scope` picks the waivers this check reports as unused, so a waiver for
-/// the half a check does not look at is not called stale.
+/// `in_scope` picks the waivers this check may report as unused.
 fn apply_waivers(
     drift: Vec<Drift>,
     waivers: &IndexMap<String, String>,

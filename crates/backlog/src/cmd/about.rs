@@ -1,12 +1,8 @@
 //! `ops about backlog`: a read-only overview of the whole backlog tree.
 //!
-//! Per-status totals across `tasks/`, `completed/`, and the archives (which
-//! no listing ever surfaces), plus health metrics over the live set.
-//! Archiving is a file-location concept — the status inside the file is
-//! unchanged by a move — so the matrix counts by frontmatter status and
-//! splits by directory. "Done in the last N days" is an approximation: it
-//! reads `updated_date` with `created_date` as fallback (cleanup's rule),
-//! and `updated_date` bumps on any edit, not only completion.
+//! Counts by frontmatter status, split by directory, since archiving moves a
+//! file without changing its status. "Done in the last N days" reads
+//! `updated_date`, which bumps on any edit, so it is an approximation.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -38,35 +34,29 @@ impl StatusRow {
 struct OldestOpen {
     id: String,
     title: String,
-    /// `YYYY-MM-DD` — the first 10 chars of the raw frontmatter value.
     created_day: String,
     days_old: i64,
 }
 
-/// Everything the page renders, computed in one pass so the render code has
-/// no data dependencies and tests can assert on plain numbers.
+/// Everything the page renders, computed in one pass so tests can assert on
+/// plain numbers.
 struct BacklogOverview {
     total: usize,
     live: usize,
     completed: usize,
     archived: usize,
-    /// The configured terminal status; `None` when the config lists none.
     terminal: Option<String>,
-    /// Tasks whose status case-insensitively equals the terminal status,
-    /// across all directories.
     complete: usize,
     rows: Vec<StatusRow>,
     ready: usize,
     blocked: usize,
     unassigned: usize,
     oldest_open: Option<OldestOpen>,
-    /// `critical`, `high`, `medium`, `low`, `unset` counts over live tasks.
     priority: Vec<(&'static str, usize)>,
     created_7d: usize,
     created_30d: usize,
     done_7d: usize,
     done_30d: usize,
-    /// Live labels, count descending then name ascending, at most 5.
     top_labels: Vec<(String, usize)>,
 }
 
@@ -74,8 +64,7 @@ struct BacklogOverview {
 ///
 /// # Errors
 ///
-/// A task file anywhere in the tree does not parse (the error names the
-/// file), or writing `out` failed.
+/// A task file in the tree does not parse, or writing `out` failed.
 pub fn run_about_backlog<W: Write>(
     store: &Store,
     cfg: &BacklogConfig,
@@ -86,12 +75,6 @@ pub fn run_about_backlog<W: Write>(
     about_with(&tasks, cfg, now, out)
 }
 
-/// [`run_about_backlog`] against an explicit clock; the seam the metric
-/// tests drive.
-///
-/// # Errors
-///
-/// Writing `out` failed.
 fn about_with<W: Write>(
     tasks: &[LocatedTask],
     cfg: &BacklogConfig,
@@ -106,7 +89,6 @@ fn about_with<W: Write>(
     render(&data, out)
 }
 
-/// Aggregate every metric over the scanned tree.
 fn overview(tasks: &[LocatedTask], cfg: &BacklogConfig, now: Timestamp) -> BacklogOverview {
     let terminal = terminal_status(&cfg.statuses).map(str::to_string);
     let is_terminal =
@@ -144,9 +126,8 @@ fn overview(tasks: &[LocatedTask], cfg: &BacklogConfig, now: Timestamp) -> Backl
     }
 }
 
-/// Status rows: configured statuses in config order, then unknown statuses
-/// in first-seen order (the rule `task list` groups by), empty groups
-/// skipped.
+/// Configured statuses in config order, then unknown statuses in first-seen
+/// order, empty groups skipped.
 fn status_rows(tasks: &[LocatedTask], cfg: &BacklogConfig) -> Vec<StatusRow> {
     let mut order: Vec<String> = cfg.statuses.clone();
     for task in tasks {
@@ -179,23 +160,18 @@ fn status_rows(tasks: &[LocatedTask], cfg: &BacklogConfig) -> Vec<StatusRow> {
         .collect()
 }
 
-/// Ready and blocked counts over the live non-terminal tasks. Readiness is
-/// answered against live tasks only: live ids are unique, while `completed/`
-/// and `archive/tasks/` hold real id collisions whose statuses must not flip
-/// a dependency between ready and blocked.
+/// Ready and blocked counts over live non-terminal tasks. Only live ids are
+/// unique; archive id collisions must not flip a dependency's readiness.
 fn readiness_counts(
     live_open: &[&LocatedTask],
     live: &[&LocatedTask],
     terminal: Option<&str>,
 ) -> (usize, usize) {
-    // The index `task view` / `task list --json` use: ids resolve the way
-    // `Store::find` does, statuses against the configured terminal one.
     let lookup = StatusIndex::new(live.iter().map(|t| &t.doc), terminal);
     let mut ready: usize = 0;
     let mut blocked: usize = 0;
     for task in live_open {
-        // Unresolved dependencies are missing, not blocking (readiness_of's
-        // rule, shared with `task list`).
+        // Unresolved dependencies are missing, not blocking.
         if readiness_of(&task.doc, &lookup).blocking.is_empty() {
             ready = ready.saturating_add(1);
         } else {
@@ -205,8 +181,7 @@ fn readiness_counts(
     (ready, blocked)
 }
 
-/// The oldest live non-terminal task by `created_date`; tasks with absent or
-/// unparseable dates are excluded.
+/// Tasks with absent or unparseable dates are excluded.
 fn oldest_open(live_open: &[&LocatedTask], now: Timestamp) -> Option<OldestOpen> {
     live_open
         .iter()
@@ -220,9 +195,7 @@ fn oldest_open(live_open: &[&LocatedTask], now: Timestamp) -> Option<OldestOpen>
         })
 }
 
-/// `critical`/`high`/`medium`/`low`/`unset` counts over live tasks; an
-/// unrecognized priority lands in `unset`, exactly as `priority_rank`
-/// ranks it in listings.
+/// An unrecognized priority lands in `unset`, as `priority_rank` ranks it.
 fn priority_counts(live: &[&LocatedTask]) -> Vec<(&'static str, usize)> {
     let count = |name: &str| {
         live.iter()
@@ -242,17 +215,14 @@ fn priority_counts(live: &[&LocatedTask]) -> Vec<(&'static str, usize)> {
     ]
 }
 
-/// Created / done counts for the 7- and 30-day windows. Created counts every
-/// directory by `created_date`; done counts terminal-status tasks by
-/// `updated_date` with `created_date` fallback (cleanup's rule).
+/// Created counts every directory by `created_date`; done counts terminal
+/// tasks by `updated_date`, falling back to `created_date`.
 fn activity_counts(
     tasks: &[LocatedTask],
     is_terminal: &dyn Fn(&str) -> bool,
     now: Timestamp,
 ) -> (usize, usize, usize, usize) {
-    // A clock so far in the future that the subtraction overflows has no
-    // meaningful "last N days"; counting everything as outside the window
-    // (cutting off at `now`) is the least surprising degradation.
+    // A clock so far ahead that the subtraction overflows counts nothing as recent.
     let cutoff = |days: i64| now.checked_sub(super::utc_days(days)).unwrap_or(now);
     let in_window =
         |raw: &str, from: Timestamp| parse_frontmatter_date(raw).is_some_and(|dt| dt >= from);
@@ -281,7 +251,6 @@ fn activity_counts(
     (created_7d, created_30d, done_7d, done_30d)
 }
 
-/// Live label counts, count descending then name ascending, at most 5.
 fn top_label_counts(live: &[&LocatedTask]) -> Vec<(String, usize)> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for task in live {
@@ -297,18 +266,11 @@ fn top_label_counts(live: &[&LocatedTask]) -> Vec<(String, usize)> {
     top
 }
 
-/// usize → f64 without a silent `as` cast (workspace policy): counts
-/// saturate at `u32::MAX`, far beyond any real backlog.
+/// usize → f64 without a silent `as` cast; counts saturate at `u32::MAX`.
 fn count_as_f64(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
-/// Render the overview page: headline, status matrix, live-work, priority,
-/// activity, and label sections.
-///
-/// # Errors
-///
-/// Writing `out` failed.
 fn render<W: Write>(data: &BacklogOverview, out: &mut W) -> anyhow::Result<()> {
     let completion = match &data.terminal {
         Some(_) => format!(
@@ -380,13 +342,7 @@ fn render<W: Write>(data: &BacklogOverview, out: &mut W) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The status matrix: one row per status, columns Live / Completed /
-/// Archived / Total, and a grand Total row. Column widths grow to fit the
-/// widest cell so large counts cannot misalign the table.
-///
-/// # Errors
-///
-/// Writing `out` failed.
+/// Column widths grow to fit the widest cell so large counts stay aligned.
 fn render_matrix<W: Write>(data: &BacklogOverview, out: &mut W) -> anyhow::Result<()> {
     let mut table: Vec<[String; 5]> = vec![[
         "Status".to_string(),
@@ -433,8 +389,6 @@ fn render_matrix<W: Write>(data: &BacklogOverview, out: &mut W) -> anyhow::Resul
 mod tests {
     use super::*;
 
-    /// One seeded task. List-valued fields are `&[]`/`None` for the common
-    /// minimal case; the seeder renders them as block lists when non-empty.
     struct Seed<'a> {
         dir: &'a str,
         id: &'a str,
@@ -513,7 +467,6 @@ mod tests {
         (dir, store, BacklogConfig::default())
     }
 
-    /// Fixed clock: 2026-09-06 12:00 UTC — the cleanup tests' clock.
     fn now() -> Timestamp {
         "2026-09-06T12:00:00Z".parse().expect("now")
     }
@@ -529,8 +482,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no row for {status}"))
     }
 
-    /// The matrix counts every directory, keeps config status order with
-    /// unknown statuses after it, and skips empty groups.
     #[test]
     fn matrix_counts_by_status_across_all_dirs() {
         let (_dir, store, cfg) = scratch(&[
@@ -567,8 +518,6 @@ mod tests {
         assert_eq!((blocked.live, blocked.completed, blocked.archived), (1, 0, 0));
     }
 
-    /// An empty tree (only the required, empty `tasks/`) says so and nothing
-    /// else.
     #[test]
     fn empty_backlog_prints_the_notice() {
         let (_dir, store, cfg) = scratch(&[]);
@@ -578,9 +527,6 @@ mod tests {
         assert_eq!(text, "No backlog tasks found.\n");
     }
 
-    /// Completion is matched case-insensitively against the last configured
-    /// column — a `done` task counts — and is `n/a` without a terminal
-    /// status.
     #[test]
     fn completion_rate_is_case_insensitive_and_na_without_terminal() {
         let (_dir, store, cfg) = scratch(&[
@@ -608,29 +554,19 @@ mod tests {
         assert!(text.contains("completion n/a"), "no terminal status must render n/a, got: {text}");
     }
 
-    /// Ready/blocked run over live non-terminal tasks against live ids only:
-    /// an archive duplicate of a dependency must not flip readiness, and an
-    /// unresolved dependency is missing, not blocking.
     #[test]
     fn ready_and_blocked_read_live_statuses_only() {
         let (_dir, store, cfg) = scratch(&[
-            // 0001 is blocked: its dependency 0003 is live and not Done.
             Seed { deps: &["TASK-0003"], ..Seed::new("tasks", "TASK-0001", "To Do") },
             Seed::new("tasks", "TASK-0003", "In Progress"),
-            // 0004 is ready: its dependency 0002 is live Done — even though
-            // an archive duplicate of 0002 carries a To Do status, which
-            // would flip 0004 to blocked if the lookup read archives.
+            // 0004 is ready: an archive duplicate of 0002 is To Do, which would flip
+            // it to blocked if the lookup read archives.
             Seed { deps: &["TASK-0002"], ..Seed::new("tasks", "TASK-0004", "To Do") },
             Seed::new("tasks", "TASK-0002", "Done"),
             Seed::new("archive/tasks", "TASK-0002", "To Do"),
-            // 0005 is ready: its unresolved dependency is missing, not
-            // blocking (readiness_of's rule, shared with `task list`).
             Seed { deps: &["TASK-9999"], ..Seed::new("tasks", "TASK-0005", "To Do") },
-            // Done is finished, never ready or blocked.
             Seed::new("tasks", "TASK-0006", "Done"),
-            // 0007 is blocked: its dependency is the live TASK-0003,
-            // referenced with different casing — the lookup must resolve
-            // it, not treat it as missing.
+            // Different casing must still resolve, not count as missing.
             Seed { deps: &["task-0003"], ..Seed::new("tasks", "TASK-0007", "To Do") },
         ]);
         let data = overview(&scan(&store), &cfg, now());
@@ -641,8 +577,6 @@ mod tests {
         );
     }
 
-    /// Oldest open reads the oldest live non-terminal task; terminal tasks
-    /// and unparseable dates are excluded.
     #[test]
     fn oldest_open_excludes_terminal_and_unparseable_dates() {
         let (_dir, store, cfg) = scratch(&[
@@ -658,33 +592,22 @@ mod tests {
         assert_eq!(oldest.days_old, 244);
     }
 
-    /// Created counts every directory by `created_date`; Done counts
-    /// terminal-status tasks by `updated_date` with `created_date` fallback.
     #[test]
     fn activity_windows_count_created_and_done() {
         let (_dir, store, cfg) = scratch(&[
-            // Created 3 days ago: both windows.
             Seed { created: "2026-09-03 12:00", ..Seed::new("tasks", "TASK-0001", "To Do") },
-            // Created 20 days ago: 30d window only.
             Seed { created: "2026-08-17 12:00", ..Seed::new("tasks", "TASK-0002", "To Do") },
-            // Done, updated 2 days ago: done 7d + 30d.
             Seed {
                 created: "2026-01-01 00:00",
                 updated: Some("2026-09-04 12:00"),
                 ..Seed::new("tasks", "TASK-0003", "Done")
             },
-            // Done, no updated_date: falls back to a January created_date —
-            // outside both windows.
             Seed { created: "2026-01-02 00:00", ..Seed::new("completed", "TASK-0004", "Done") },
-            // To Do but bumped yesterday: counts nowhere — Done requires the
-            // terminal status.
             Seed {
                 created: "2026-01-01 00:00",
                 updated: Some("2026-09-05 12:00"),
                 ..Seed::new("tasks", "TASK-0005", "To Do")
             },
-            // Archived Done updated 10 days ago: done 30d, proving archives
-            // count.
             Seed {
                 created: "2026-01-01 00:00",
                 updated: Some("2026-08-27 12:00"),
@@ -696,12 +619,8 @@ mod tests {
         assert_eq!((data.done_7d, data.done_30d), (1, 2));
     }
 
-    /// Priority buckets rank over live tasks, unassigned counts live tasks
-    /// with no assignees, and labels keep the top 5 by count then name.
     #[test]
     fn priority_unassigned_and_top_labels() {
-        // One live task carrying six labels of count 1 each: truncation
-        // keeps five, the tie breaking by name.
         let labels_many = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
         let label_task = Seed { labels: &labels_many, ..Seed::new("tasks", "TASK-0001", "To Do") };
         let (_dir, store, cfg) = scratch(&[
@@ -714,7 +633,6 @@ mod tests {
             },
             Seed { priority: Some("low"), ..Seed::new("tasks", "TASK-0004", "To Do") },
             Seed { priority: Some("odd"), ..Seed::new("tasks", "TASK-0005", "To Do") },
-            // Completed-dir tasks are not live: no priority, no labels.
             Seed {
                 priority: Some("critical"),
                 labels: &["archived-label"],
@@ -733,14 +651,10 @@ mod tests {
             !data.top_labels.iter().any(|(l, _)| l == "archived-label"),
             "labels from completed/ must not count"
         );
-        // All six labels carry count 1, so the tie breaks by name and the
-        // five alphabetically-first survive.
         let names: Vec<&str> = data.top_labels.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(names, vec!["alpha", "beta", "delta", "epsilon", "gamma"]);
     }
 
-    /// The rendered page carries every section marker; a backlog with no
-    /// live tasks omits the live-only sections.
     #[test]
     fn render_carries_all_sections_and_omits_live_sections_when_no_live() {
         let (_dir, store, cfg) = scratch(&[

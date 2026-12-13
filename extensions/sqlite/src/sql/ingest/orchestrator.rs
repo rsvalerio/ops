@@ -6,17 +6,15 @@ use crate::Sqlite;
 use super::dir::{data_dir_for_db, IngestDir};
 use super::sql::source_is_loaded;
 
-// Thread-local set of `&'static str` table names that the current thread
-// already holds the ingest mutex for.
+// Tables the current thread holds the ingest mutex for.
 #[cfg(debug_assertions)]
 thread_local! {
     static HELD_INGEST_TABLES: std::cell::RefCell<std::collections::HashSet<&'static str>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
-// RAII guard that records the current thread's ownership of the per-table
-// ingest lock and detects re-entry on construction. Release builds compile
-// to a zero-sized stub.
+// Records this thread's hold on a table's ingest lock and detects re-entry;
+// a zero-sized stub in release builds.
 pub(super) struct ReentryGuard {
     #[cfg(debug_assertions)]
     table: &'static str,
@@ -62,27 +60,12 @@ impl Drop for ReentryGuard {
 
 /// Refresh an ingestor (collect + load) and return query results.
 ///
-/// Orchestrates the full pipeline: check whether the source is loaded, if
-/// not collect and load, then query.
+/// "Loaded" means the table exists and `data_sources` holds a provenance row for
+/// the ingestor, not a non-zero row count. The per-table ingest lock is held
+/// through `query_fn` so a concurrent refresh cannot drop the table mid-query.
 ///
-/// "Loaded" means `table_name` exists **and** `data_sources` holds a
-/// provenance row for `ingestor.name()` (see
-/// [`super::sql::source_is_loaded`]). The row count is not
-/// the signal: a source that legitimately loaded zero rows stays loaded and
-/// is not re-collected on every call, and a table left without its
-/// provenance row by an incomplete load is collected and loaded again.
-///
-/// A per-table ingest lock prevents duplicate collect+load cycles AND
-/// extends across the trailing `query_fn` so a concurrent refresh cannot
-/// DROP the table mid-query.
-///
-/// # Non-reentrancy contract
-///
-/// `std::sync::Mutex` is non-reentrant. A `query_fn` that recursively calls
-/// `provide_via_ingestor` for the **same** `table_name` on the **same thread**
-/// deadlocks silently. In `debug_assertions` builds we track the per-thread
-/// set of currently held tables and `debug_assert!` that the table is not
-/// already held; release builds do not pay the bookkeeping cost.
+/// A `query_fn` that re-enters for the same table on the same thread deadlocks
+/// (`std::sync::Mutex` is non-reentrant); debug builds assert against it.
 ///
 /// # Errors
 ///
@@ -98,17 +81,12 @@ where
     I: crate::DataIngestor,
     Q: FnOnce(&Sqlite) -> Result<serde_json::Value, anyhow::Error>,
 {
-    // Detect same-thread re-entry on the same table before acquiring the
-    // lock.
     let _reentry_guard = ReentryGuard::new(table_name);
 
     use anyhow::Context;
 
-    // A poisoned registry or per-table mutex means an earlier ingest
-    // panicked inside the drop → probe → collect → load → query section, so
-    // the table may be dropped or half-loaded and the staging dir
-    // half-cleaned. Surface it as `DbError::MutexPoisoned`, the same stance
-    // `Sqlite::lock` takes for the connection, instead of carrying on.
+    // A poisoned lock means an earlier ingest panicked mid-pipeline and the table
+    // may be half-loaded, so surface `MutexPoisoned` rather than carrying on.
     let ingest_mutex = db
         .ingest_mutex_for(table_name)
         .with_context(|| format!("provide_via_ingestor({table_name}): ingest lock registry"))?;
@@ -117,16 +95,9 @@ where
         .map_err(|e| crate::DbError::MutexPoisoned(e.to_string()))
         .with_context(|| format!("provide_via_ingestor({table_name}): per-table ingest lock"))?;
 
-    // Every `?` inside the orchestrator carries `.with_context` that names
-    // *both* the phase (drop / probe / create-dir / collect / init-schema /
-    // load / query) and the `table_name`. Without the label, two ingestors
-    // failing at the same syscall produce identical raw `DbError::Io` /
-    // `anyhow::Error` messages and operators have to grep the codebase to
-    // localise the failure. The closure cost is one short allocation per
-    // `?`; benign on the cold ingest path.
+    // Every `?` names both the phase and `table_name` so failures are localisable.
 
-    // drop_table_if_exists MUST run inside the per-table ingest_mutex
-    // critical section, before the load probe.
+    // The drop must run inside the ingest lock, before the load probe.
     if ctx.is_refreshing() {
         drop_table_if_exists(db, table_name)
             .with_context(|| format!("provide_via_ingestor({table_name}): drop phase"))?;
@@ -135,24 +106,15 @@ where
     let loaded = source_is_loaded(db, table_name, ingestor.name())
         .with_context(|| format!("provide_via_ingestor({table_name}): load probe"))?;
     if !loaded {
-        // Refuse a context the ingestor is certain to fail on before the
-        // staging dir is created and before `collect` runs its external
-        // tool, so a deterministic failure does not pay that cost first.
+        // Refuse before the staging dir is created and `collect` runs its tool.
         if let Err(err) = ingestor.precheck(ctx) {
             let label = format!("provide_via_ingestor({table_name}): ingestor precheck");
             return Err(normalise_pipeline_errors(err, label));
         }
-        // An in-memory handle has no staging area; deriving the relative
-        // `:memory:.ingest` from the sentinel would litter the process
-        // working directory.
         let data_dir = data_dir_for_db(db.path())
             .with_context(|| format!("provide_via_ingestor({table_name}): ingest data dir"))?;
-        // Create, harden and *verify* the staging directory once, then keep
-        // the descriptor open for the whole collect→load cycle. Every
-        // staged write below resolves against this handle, so the directory
-        // the pipeline writes into is provably the one that was verified —
-        // verifying and then dropping the handle would hand the bare path
-        // on to be resolved again at every write.
+        // Keep the verified descriptor open for the whole collect→load cycle so
+        // every staged write resolves against it, not the bare path again.
         let dir = IngestDir::open(&data_dir)
             .with_context(|| format!("provide_via_ingestor({table_name}): create ingest dir"))?;
         if let Err(err) = ingestor.collect(ctx, &dir) {
@@ -170,27 +132,15 @@ where
 }
 
 /// Re-wrap a failed pipeline call so a typed error payload survives
-/// anyhow's context wrapping.
 ///
-/// `.with_context` on a `DbError` erases any typed `DataProviderError`
-/// travelling inside `DbError::External`: anyhow's context wrapper around a
-/// *foreign* error type downcasts by matching only that type — it cannot
-/// recurse into the `External` payload — so a spent deadline in an
-/// ingestor's walk would reach the operator as
-/// `DataProviderError::ComputationFailed` once
-/// `From<anyhow::Error> for DataProviderError` fails its downcast.
-/// Re-raising a typed payload through an *anyhow-internal* context instead
-/// gives a chain that downcasts recursively, so the variant survives for
-/// every caller that matches on it, and the phase label survives with it.
-/// Every sidecar ingestor's `collect` funnels through
-/// [`provide_via_ingestor`], so this covers them all, not just tokei.
+/// `.with_context` on a `DbError` hides a typed `DataProviderError` inside
+/// `External` from downcasts; re-raising the unboxed payload keeps the variant
+/// matchable along with the phase label.
 fn normalise_pipeline_errors(err: crate::DbError, label: String) -> anyhow::Error {
     match err {
         crate::DbError::External(payload) => {
             match payload.downcast::<ops_extension::DataProviderError>() {
-                // `Box::downcast` hands back the *unboxed* `DataProviderError`,
-                // so `Error::new` wraps the concrete type and later
-                // `downcast_ref::<DataProviderError>()` calls hit.
+                // Unboxed, so later `downcast_ref::<DataProviderError>()` hits.
                 Ok(typed) => anyhow::Error::new(typed).context(label),
                 Err(payload) => {
                     anyhow::Error::new(crate::DbError::External(payload)).context(label)
@@ -222,14 +172,10 @@ mod tests {
     use std::sync::Arc;
 
     /// Shared one-column spec for the mock ingestors' loads.
-    /// `flat_array` takes `&'static [JsonColumn]`; an inline `&[…]` literal
-    /// is not rvalue-promotable (const-fn calls never are), so the slice is
-    /// a named `const`.
+    /// Const-fn calls are not rvalue-promotable, so the slice is a named const.
     const ID_COLS: &[JsonColumn] = &[JsonColumn::integer("id", "$.id")];
 
-    /// Loads the staged `file` into `table` and records the `data_sources`
-    /// provenance row for `source` in one transaction, the way the real
-    /// loaders publish, so `provide_via_ingestor` sees the source as loaded.
+    /// Loads `file` into `table` and records provenance in one transaction.
     fn mock_load(
         dir: &IngestDir,
         db: &Sqlite,
@@ -351,8 +297,6 @@ mod tests {
         );
     }
 
-    /// The per-table ingest registry is scoped to the `Sqlite` instance
-    /// and bounded by the table count.
     #[test]
     fn ingest_lock_map_is_scoped_to_sqlite_instance_and_bounded_by_table_count() {
         use crate::DataIngestor;
@@ -407,11 +351,7 @@ mod tests {
         assert_eq!(db2.ingest_lock_count(), 0, "fresh instance has no entries");
     }
 
-    /// A panic inside an ingestor's `collect` poisons the per-table
-    /// mutex mid-ingest. The next ingest of that table must surface that as
-    /// a `DbError::MutexPoisoned` error naming the table, every time, rather
-    /// than clearing the poison and carrying on over a possibly half-loaded
-    /// table.
+    /// A panic in `collect` poisons the lock; every later call must report it.
     #[test]
     fn panic_in_collect_surfaces_as_poisoned_ingest_lock_error() {
         use crate::DataIngestor;
@@ -421,8 +361,6 @@ mod tests {
             fn name(&self) -> &'static str {
                 "panicky"
             }
-            // The panic *is* the behaviour under test: this mock stands in for
-            // an ingestor that blows up mid-collect.
             #[allow(clippy::panic_in_result_fn)]
             fn collect(&self, _ctx: &ops_extension::Context, _dir: &IngestDir) -> DbResult<()> {
                 panic!("simulated ingest panic");
@@ -467,7 +405,6 @@ mod tests {
         }
     }
 
-    /// Refresh-driven DROP serializes behind in-flight `query_fn`.
     #[test]
     fn refresh_during_query_fn_is_serialized_by_ingest_mutex() {
         use crate::DataIngestor;
@@ -550,7 +487,6 @@ mod tests {
         assert!(q1_was_done, "thread 2 must have been serialized behind thread 1's query_fn");
     }
 
-    /// Same-thread re-entry on the same table panics.
     #[cfg(debug_assertions)]
     #[test]
     fn reentry_guard_panics_on_same_thread_same_table_reentry() {
@@ -561,16 +497,12 @@ mod tests {
         assert!(result.is_err(), "ReentryGuard must panic on same-thread re-entry");
     }
 
-    /// Distinct tables on the same thread are fine, and a released table
-    /// can be re-acquired on the same thread.
     #[cfg(debug_assertions)]
     #[test]
     fn reentry_guard_allows_distinct_tables_on_same_thread() {
         let a = ReentryGuard::new("conc2_table_a");
         let _b = ReentryGuard::new("conc2_table_b");
-        // Release `conc2_table_a`, then re-acquire the same table on this
-        // thread: the held-set tracks live guards, so a dropped guard must
-        // not trip the same-thread re-entry assert.
+        // A dropped guard must not trip the re-entry assert.
         drop(a);
         let reacquired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _a_again = ReentryGuard::new("conc2_table_a");
@@ -578,11 +510,7 @@ mod tests {
         assert!(reacquired.is_ok(), "release-then-reacquire of the same table must be allowed");
     }
 
-    /// `normalise_pipeline_errors` must preserve the concrete
-    /// `DataProviderError` type: `downcast_ref::<DataProviderError>()` on the
-    /// re-raised error has to hit, which requires unboxing before
-    /// `anyhow::Error::new` — a `Box<T>` payload only downcasts to `Box<T>`,
-    /// so every caller matching on the variant would miss.
+    /// A `Box<T>` payload only downcasts to `Box<T>`, so the payload must be unboxed.
     #[test]
     fn normalise_pipeline_errors_preserves_the_typed_payload() {
         let err = normalise_pipeline_errors(
@@ -599,9 +527,6 @@ mod tests {
         assert!(rendered.contains("ingestor collect"), "phase label must survive: {rendered}");
     }
 
-    /// A failing `collect` must surface the table name
-    /// and the phase label in the anyhow error chain so operators can
-    /// localise the failure without grepping the codebase.
     #[test]
     fn failing_collect_surfaces_table_name_in_error_chain() {
         use crate::DataIngestor;
@@ -614,11 +539,8 @@ mod tests {
             fn collect(&self, _ctx: &ops_extension::Context, _dir: &IngestDir) -> DbResult<()> {
                 Err(DbError::Io(std::io::Error::other("simulated collect failure")))
             }
-            // The panic *is* the assertion: this double exists to prove `load` is
-            // never reached once `collect` fails. Returning an `Err` instead would
-            // let a regression that calls `load` anyway flow into the error-chain
-            // assertions below and pass. `allow-panic-in-tests` does not cover
-            // `panic_in_result_fn`, so the exception is spelled here.
+            // The panic is the assertion that `load` is never reached;
+            // `allow-panic-in-tests` does not cover `panic_in_result_fn`.
             #[allow(clippy::panic_in_result_fn)]
             fn load(&self, _dir: &IngestDir, _db: &Sqlite) -> DbResult<crate::LoadResult> {
                 panic!("load must not run: collect failed first")
@@ -650,10 +572,7 @@ mod tests {
         );
     }
 
-    /// Driving the pipeline with an in-memory handle must fail loudly
-    /// instead of creating a relative `:memory:.ingest` directory in the
-    /// process working directory — an artifact left behind there can even
-    /// get committed to the repository by accident.
+    /// An in-memory handle must fail rather than create `:memory:.ingest` in the CWD.
     #[test]
     fn provide_via_ingestor_rejects_in_memory_db_without_touching_the_cwd() {
         use crate::DataIngestor;
@@ -663,7 +582,6 @@ mod tests {
             fn name(&self) -> &'static str {
                 "never"
             }
-            // Reaching either method means the sentinel guard did not fire.
             #[allow(clippy::panic_in_result_fn)]
             fn collect(&self, _ctx: &ops_extension::Context, _dir: &IngestDir) -> DbResult<()> {
                 panic!("collect must not run for an in-memory database")
@@ -689,7 +607,6 @@ mod tests {
         let rendered = format!("{err:#}");
         assert!(rendered.contains("not file-backed"), "error must name the real cause: {rendered}");
 
-        // Nothing named after the sentinel may appear in the process CWD.
         let cwd = std::env::current_dir().expect("cwd");
         assert!(
             !cwd.join(":memory:.ingest").exists(),
@@ -698,8 +615,6 @@ mod tests {
         );
     }
 
-    /// A failing `precheck` stops the pipeline before `collect`: the
-    /// external tool never runs and the error names the phase and table.
     #[test]
     fn failing_precheck_skips_collect() {
         use crate::DataIngestor;
@@ -753,9 +668,7 @@ mod tests {
         )
     }
 
-    /// A source that loaded zero rows is still loaded: the provenance row,
-    /// not the row count, is the marker, so a second call does not collect
-    /// again.
+    /// The provenance row, not the row count, marks a source as loaded.
     #[test]
     fn empty_dataset_is_collected_once_across_calls() {
         use crate::DataIngestor;
@@ -789,9 +702,7 @@ mod tests {
         assert_eq!(ingestor.collects.load(Ordering::SeqCst), 1, "an empty load must stick");
     }
 
-    /// A sidecar load whose view batch fails after the table insert rolls
-    /// back completely, so the next call collects and loads again instead of
-    /// skipping over a half-built table.
+    /// A failed view batch rolls back fully, so the next call reloads.
     #[test]
     fn failed_sidecar_load_is_retried_by_the_next_call() {
         use crate::sql::CreateViewSql;

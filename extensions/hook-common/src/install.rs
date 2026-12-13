@@ -1,10 +1,5 @@
-//! Git hook file installation.
-//!
-//! Writes the hook script into `<git_dir>/hooks/<filename>`, canonicalising
-//! the target and refusing symlinked or out-of-tree destinations. Idempotent
-//! when an ops-installed hook already matches; both the create and the
-//! upgrade path stage the payload in a randomised sibling and rename it into
-//! place, so `<git_dir>/hooks/<filename>` is never observable half-written.
+//! Git hook file installation: canonicalised, symlink-refusing, and atomic
+//! (staged in a randomised sibling, then renamed into place).
 
 use std::fs::File;
 use std::io::{ErrorKind, Write};
@@ -15,14 +10,10 @@ use anyhow::Context;
 use crate::paths::{canonical_git_dir, canonical_subdir};
 use crate::HookConfig;
 
-/// Install the git hook described by `config`.
+/// Install the git hook described by `config`, returning the hook path.
 ///
-/// `git_dir` must be a real `.git` directory or a worktree gitdir
-/// (`<repo>/.git/worktrees/<name>`). The path is canonicalized before any
-/// writes to defend against symlink redirection, and a non-`.git` target is
-/// refused outright.
-///
-/// Returns the path to the created hook file.
+/// `git_dir` must be a real `.git` directory or a worktree gitdir; it is
+/// canonicalized before any write and a non-`.git` target is refused.
 ///
 /// # Errors
 ///
@@ -50,25 +41,9 @@ pub fn install_hook(
 
 /// Refuse to install over a symlinked hook file.
 ///
-/// The hook file is the last component of the write path, and every
-/// component is checked — `canonical_git_dir` refuses a symlinked `.git`,
-/// `canonical_subdir` a symlinked `hooks/`, `looks_like_git_dir` a symlinked
-/// `HEAD`, and this function the hook itself.
-///
-/// A symlinked `<git_dir>/hooks/<hook>` would split the decision from the
-/// write: a read follows the link, so the *target's* content is what gets
-/// classified, while every write targets the link path. If the target holds
-/// the current ops script, the install would report "Hook already installed"
-/// for a hook whose real body lives outside the repository and can be changed
-/// by whoever owns that file. If it holds a legacy marker, the upgrade path's
-/// `rename(2)` (which does not follow symlinks) would replace the link with a
-/// regular file, destroying an operator's deliberate wiring into a shared
-/// hooks directory.
-///
-/// Writing the symlink requires write access to `.git/hooks` already, so this
-/// is not a privilege boundary — but reporting a hook as installed when the
-/// file git executes is one ops neither wrote nor can vouch for is a
-/// correctness bug on its own.
+/// Reads follow the link but writes replace it, so the classified content is not the
+/// file git runs: a matching target would be reported installed while living outside
+/// the repo, and an upgrade's `rename(2)` would clobber the operator's link.
 fn reject_symlinked_hook(hook_path: &Path) -> anyhow::Result<()> {
     if std::fs::symlink_metadata(hook_path).is_ok_and(|m| m.file_type().is_symlink()) {
         anyhow::bail!("refusing to install hook: {} is a symlink", hook_path.display());
@@ -78,20 +53,9 @@ fn reject_symlinked_hook(hook_path: &Path) -> anyhow::Result<()> {
 
 /// Create the hook for the first time, atomically.
 ///
-/// Nothing is ever written through `hook_path`, so the destination
-/// only ever appears complete. Like [`upgrade_legacy_hook`], the payload is
-/// staged in a randomised sibling, fsynced, made executable, then linked into
-/// place. Writing the script straight into the live path would let a failure
-/// (ENOSPC, EIO, EDQUOT) or a kill mid-write leave a truncated — most often
-/// zero-byte — file at `.git/hooks/<name>`, which git happily executes: an
-/// empty hook exits 0, so every subsequent commit would pass with no checks
-/// and no diagnostic.
-///
-/// `persist_noclobber` gives exclusive-create semantics: it fails with
-/// [`ErrorKind::AlreadyExists`] rather than clobbering a hook that appeared
-/// concurrently. Returns `Ok(None)` in that case so the caller falls through
-/// to [`handle_existing_hook`]; the staged file is unlinked by
-/// `NamedTempFile`'s `Drop`.
+/// Writing straight into `hook_path` could leave a truncated (often empty) hook on
+/// failure, which git runs and which exits 0, silently disabling every check.
+/// Returns `Ok(None)` if a hook appeared concurrently (`persist_noclobber`).
 fn write_new_hook(
     hook_path: &Path,
     config: &HookConfig,
@@ -100,17 +64,12 @@ fn write_new_hook(
     let tmp = stage_hook_payload(hook_path, config)?;
     match tmp.persist_noclobber(hook_path) {
         Ok(_file) => {
-            // Fsync the parent so the new directory entry survives a
-            // power loss. Without this, the inode is durable but the
-            // .git/hooks/<name> link can be lost on ext4/xfs, silently
-            // disabling the hook even though `ops install` reported success.
-            // Mirrors ops_core::config::atomic_write.
+            // Fsync the parent so the new directory entry survives a power loss.
             sync_parent_dir(hook_path);
             writeln!(w, "Installed hook at {}", hook_path.display())?;
             Ok(Some(hook_path.to_path_buf()))
         }
-        // A hook appeared between our stage and the link. Hand off to the
-        // existing-hook path.
+        // A hook appeared between stage and link.
         Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(None),
         Err(e) => Err(anyhow::Error::from(e.error))
             .with_context(|| format!("failed to install hook at {}", hook_path.display())),
@@ -126,11 +85,7 @@ enum ExistingHook {
     Legacy,
     /// Empty, whitespace-only, or a strict prefix of the current ops script.
     ///
-    /// This is the shape a write that died mid-stream, or a
-    /// truncating filesystem error, leaves behind. It is ops's own artefact,
-    /// not user content, so replacing it is safe — reporting it as a foreign
-    /// user-authored hook would tell the operator to "remove it manually"
-    /// about a file ops wrote itself.
+    /// What an interrupted write leaves behind: ops's own artefact, safe to replace.
     Partial,
     /// Anything else: user-authored, refuse to touch it.
     Foreign,
@@ -148,41 +103,21 @@ fn classify_existing_hook(content: &str, config: &HookConfig) -> ExistingHook {
     }
 }
 
-/// Byte cap for reading an existing hook during
-/// classification, mirroring the bounded-read posture of `git.rs`'s
-/// capped reads (and its `MAX_GITDIR_BACKREFERENCE_BYTES`).
-/// Classification never needs more than
-/// [`HookConfig::hook_script`] plus a margin: `Current` is whole-script
-/// equality, `Partial` a strict prefix of the script, and legacy markers
-/// live in a hook's first lines. The margin absorbs an older ops script
-/// that was slightly longer than today's.
+/// Classification needs at most the current script plus this margin (markers live in
+/// the first lines); the margin absorbs an older, slightly longer ops script.
 const EXISTING_HOOK_READ_MARGIN_BYTES: usize = 4 * 1024;
 
-/// The classification read cap: no existing hook needs more bytes than
-/// this to be classified, so no existing hook is read beyond it.
+/// No existing hook needs more bytes than this to be classified.
 fn existing_hook_read_cap(config: &HookConfig) -> u64 {
     u64::try_from(config.hook_script.len().saturating_add(EXISTING_HOOK_READ_MARGIN_BYTES))
         .unwrap_or(u64::MAX)
 }
 
-/// Read the existing hook for classification, bounded by
-/// [`existing_hook_read_cap`].
+/// Read the existing hook for classification, bounded by [`existing_hook_read_cap`].
 ///
-/// The hook file is operator- or attacker-controlled
-/// content on a path ops does not own, so it is read through
-/// [`ops_core::text::read_capped_bytes`] rather than slurped whole. Returns
-/// `Ok(None)` — meaning "can only be [`ExistingHook::Foreign`]" — when the
-/// content is over the cap or not valid UTF-8: ops scripts are
-/// `&'static str` (valid UTF-8, shorter than the cap), so either signal
-/// rules out every classification ops could act on, and refusing the hook is
-/// both safer and more actionable than an `InvalidData` error with no path in
-/// it. Genuine I/O failures are still errors, with the path in the message.
-///
-/// The strict no-symlink open fits here: `hook_path` sits under the
-/// canonicalized hooks directory, so its prefix holds no symlink, and
-/// `install_hook` refuses a symlinked hook before classification. The open is
-/// `O_NONBLOCK` with a regular-file check on the handle, so a FIFO (or
-/// socket, device) at the hook path is an error rather than a hang.
+/// Returns `Ok(None)` (only [`ExistingHook::Foreign`] possible) when over the cap or not
+/// UTF-8, since ops scripts are short valid UTF-8. The open refuses symlinks and is
+/// `O_NONBLOCK` with a regular-file check, so a FIFO errors instead of hanging.
 fn read_existing_hook_capped(
     hook_path: &Path,
     config: &HookConfig,
@@ -220,10 +155,7 @@ fn handle_existing_hook(
     config: &HookConfig,
     w: &mut dyn Write,
 ) -> anyhow::Result<PathBuf> {
-    // Over-cap or non-UTF-8 content can only be foreign
-    // — ops scripts are short valid UTF-8 — so it is refused with the same
-    // actionable message as any other user-authored hook, never surfaced as
-    // an opaque read error.
+    // Over-cap or non-UTF-8 content can only be foreign.
     let Some(existing) = read_existing_hook_capped(hook_path, config)? else {
         anyhow::bail!(
             "a {} hook already exists at {} and was not installed by ops \
@@ -254,24 +186,11 @@ fn handle_existing_hook(
     }
 }
 
-/// Match a legacy ops marker against the script body.
+/// Match a legacy ops marker as the leading word (optionally after `exec `) of an
+/// uncommented line, ending at a word boundary.
 ///
-/// The marker matches only as a **leading
-/// word** of an uncommented line — the line, after `trim_start`, must begin
-/// with either:
-///
-/// * `<marker>` (followed by whitespace or end-of-line), or
-/// * `exec <marker>` (followed by whitespace or end-of-line).
-///
-/// `trim_start` discards leading whitespace; lines whose first non-whitespace
-/// char is `#` are skipped as shell comments. A substring match
-/// (`contains(marker)`) would be too wide: a string literal inside an `echo`,
-/// `printf`, or here-doc body that merely *mentions* the marker would trigger
-/// the upgrade path and clobber a hand-written user hook.
-///
-/// Note: the marker is treated as the verbatim prefix of a command line; it
-/// must end at a word boundary so `ops run-before-commit-extra` is not
-/// mis-classified for marker `ops run-before-commit`.
+/// A substring match would also hit an `echo`, `printf` or here-doc that merely
+/// mentions the marker, and clobber a user-authored hook.
 fn has_legacy_marker(content: &str, config: &HookConfig) -> bool {
     content.lines().any(|line| {
         let trimmed = line.trim_start();
@@ -285,33 +204,18 @@ fn has_legacy_marker(content: &str, config: &HookConfig) -> bool {
                 let Some(rest) = head.strip_prefix(marker) else {
                     return false;
                 };
-                // Require word boundary after the marker: either EOL or
-                // ASCII whitespace. Anything else (e.g. `able` continuing
-                // the identifier) is not a marker hit.
                 rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace())
             })
         })
     })
 }
 
-/// Replace a legacy ops hook with the current script via a sibling temp file
-/// and an atomic rename.
+/// Replace a legacy ops hook with the current script via a staged sibling and an
+/// atomic rename.
 ///
-/// The upgrade (a) stages the new content in a temp file with a
-/// randomised sibling name, (b) re-reads the original and re-verifies the
-/// legacy marker right before the rename, and (c) `rename(2)`s over the
-/// target (atomic on POSIX). A user-authored hook written between the first
-/// marker check and the overwrite is therefore seen by the re-check; the
-/// remaining window is a single rename call.
-///
-/// The temp-file name is randomised via [`tempfile::NamedTempFile::new_in`]
-/// so that concurrent installs get disjoint stage paths — hooks directories
-/// are shared between checkouts of the same repo
-/// (`.git/worktrees/<name>/hooks/`). Both processes can stage in parallel and
-/// the rename serialises: exactly one writer wins the destination and the
-/// loser's stage is cleaned up. A fixed name would have one process observe
-/// the other's mid-write stage as a stale leftover. A crashed install leaves
-/// a randomised orphan, which subsequent installs ignore.
+/// The original is re-read and re-classified just before the rename, so a user hook
+/// written meanwhile is caught. Stage names are randomised because hooks dirs are shared
+/// between worktrees: concurrent installs stage disjointly and the rename serialises.
 fn upgrade_legacy_hook(
     hook_path: &Path,
     config: &HookConfig,
@@ -319,29 +223,20 @@ fn upgrade_legacy_hook(
 ) -> anyhow::Result<PathBuf> {
     let tmp = stage_hook_payload(hook_path, config)?;
 
-    // The re-read is bounded and UTF-8-guarded like the
-    // first one; over-cap or non-UTF-8 content mid-install is foreign (the
-    // `None` arm below), not a read error.
     let message = match read_existing_hook_capped(hook_path, config)?
         .as_deref()
         .map(|content| classify_existing_hook(content, config))
     {
         Some(ExistingHook::Legacy) => "Updating outdated ops hook at",
-        // A truncated ops artefact is replaced, not
-        // reported as a foreign hook.
         Some(ExistingHook::Partial) => "Replacing partially written ops hook at",
-        // A concurrent installer won the race with the identical payload.
-        // Nothing left to do: drop the stage and report the same success the
-        // idempotent path would have. Erroring here would make two honest
-        // simultaneous `ops <hook>-install` runs fail one of themselves.
+        // A concurrent installer won with the identical payload; erroring would fail one
+        // of two honest simultaneous installs.
         Some(ExistingHook::Current) => {
             drop(tmp);
             writeln!(w, "Hook already installed at {}", hook_path.display())?;
             return Ok(hook_path.to_path_buf());
         }
-        // Foreign, over-cap, or non-UTF-8: Drop runs on `tmp` and unlinks
-        // the staged file. Bail loudly so the user-authored content stays
-        // intact.
+        // Foreign, over-cap or non-UTF-8: dropping `tmp` unlinks the stage.
         _ => {
             anyhow::bail!(
                 "refusing to upgrade {}: file changed during install and no longer \
@@ -352,11 +247,7 @@ fn upgrade_legacy_hook(
     };
 
     writeln!(w, "{message} {}", hook_path.display())?;
-    // `persist` consumes the NamedTempFile and renames its randomised
-    // path over `hook_path`. On error the inner `(io::Error, NamedTempFile)`
-    // pair lets the temp file fall back into Drop, unlinking the stage.
-    // Capture the randomised stage path before `persist` consumes `tmp` so
-    // the error can name both ends of the failed rename.
+    // Capture the stage path before `persist` consumes `tmp`; on error Drop unlinks it.
     let staged_path = tmp.path().to_path_buf();
     tmp.persist(hook_path).map_err(|e| {
         anyhow::Error::from(e.error).context(format!(
@@ -365,19 +256,13 @@ fn upgrade_legacy_hook(
             hook_path.display()
         ))
     })?;
-    // Fsync the parent so the rename hits disk; without
-    // this a crash can leave the directory entry pointing at the temp
-    // inode (or the old hook) even though the new content is durable.
+    // Fsync the parent so the rename itself is durable.
     sync_parent_dir(hook_path);
     Ok(hook_path.to_path_buf())
 }
 
-/// Persist the parent directory entry for `path`. Unix-only; on other
-/// platforms this is a no-op (Windows does not require the equivalent for
-/// crash safety, and an `open(parent)` there would fail anyway). Errors are
-/// logged rather than returned because the install has already succeeded —
-/// surfacing a parent-dir fsync failure as a hard error would fail the
-/// success path on filesystems that do not support directory fsync.
+/// Fsync the parent directory of `path` (Unix only). Failures are logged, not returned:
+/// the install already succeeded and some filesystems reject directory fsync.
 fn sync_parent_dir(path: &Path) {
     #[cfg(not(unix))]
     let _ = path;
@@ -386,9 +271,7 @@ fn sync_parent_dir(path: &Path) {
         match File::open(parent) {
             Ok(dir) => {
                 if let Err(e) = dir.sync_all() {
-                    // Debug-format the path and
-                    // error so a directory name carrying newlines or ANSI
-                    // escapes cannot forge lines in the developer's terminal.
+                    // Debug-format so newlines or ANSI escapes in a path cannot forge lines.
                     tracing::debug!(
                         parent = ?parent.display(),
                         error = ?e,
@@ -408,17 +291,8 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
-/// Stage the hook payload in a randomised sibling of `hook_path`, fsynced and
-/// already executable, ready to be renamed into place.
-///
-/// The name is randomised rather than a fixed
-/// `.{file_name}.ops-tmp` sibling. Prefix with `.` so the partial write is
-/// hidden by typical directory listings, and tag with the hook filename so an
-/// orphan from a crashed install is recognisable in a post-mortem `ls -la`.
-///
-/// Shared by the create and the upgrade path so both get
-/// the same crash-safety. On any failure the staged file is unlinked and
-/// nothing is left at `hook_path`.
+/// Stage the hook payload in a randomised, `.`-prefixed sibling of `hook_path`, fsynced
+/// and executable, ready to be renamed into place. On failure nothing is left behind.
 fn stage_hook_payload(
     hook_path: &Path,
     config: &HookConfig,
@@ -439,17 +313,14 @@ fn stage_hook_payload(
         })?;
     let tmp_path = tmp.path().to_path_buf();
     write_hook_payload(tmp.as_file(), &tmp_path, config).inspect_err(|_| {
-        // NamedTempFile's Drop unlinks on failure too, but be explicit so
-        // a Drop-disabled future refactor cannot silently leave orphans.
+        // Explicit, in case Drop-based unlinking is ever disabled.
         let _ = std::fs::remove_file(&tmp_path);
     })?;
     set_hook_executable(&tmp_path)?;
     Ok(tmp)
 }
 
-/// Write the hook script bytes into an already-open temp file and fsync.
-/// Caller owns the file handle (typically `tempfile::NamedTempFile::as_file`)
-/// so the randomised path stays single-source-of-truth.
+/// Write the hook script bytes into the already-open temp file and fsync.
 fn write_hook_payload(file: &File, tmp_path: &Path, config: &HookConfig) -> anyhow::Result<()> {
     let mut file = file;
     file.write_all(config.hook_script.as_bytes())
@@ -520,14 +391,8 @@ mod tests {
         assert!(output.contains("Installed hook"));
     }
 
-    /// An install failure must name the offending path.
-    /// A regular file squatting where `.git/hooks` should be makes
-    /// `create_dir_all` fail deterministically regardless of euid; the
-    /// error must then carry the hooks directory path so an operator with
-    /// several worktrees can tell which install refused. The expected path
-    /// is canonicalized because `install_hook` resolves `.git` through
-    /// `canonical_git_dir` and macOS tempdirs sit behind a `/private`
-    /// symlink.
+    /// An install failure names the offending hooks path (canonicalized, since macOS
+    /// tempdirs sit behind a `/private` symlink).
     #[test]
     fn install_failure_names_offending_path() {
         let cfg = commit_config();
@@ -548,19 +413,13 @@ mod tests {
         );
     }
 
-    /// If the create path fails, nothing may be left at
-    /// `.git/hooks/<hook>`. A zero-byte hook is a file git runs and that
-    /// exits 0, silently disabling the gate; staging in a sibling makes the
-    /// failure path leave the destination untouched.
+    /// A failed create leaves nothing at the hook path; an empty hook would exit 0.
     #[cfg(unix)]
     #[test]
     fn install_hook_create_failure_leaves_no_hook_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        // Root bypasses DAC, so the 0o555 chmod below would not deny
-        // anything and the install would succeed — turning the whole test
-        // into a silent no-op that still reports green. Skip before touching
-        // the permissions rather than after.
+        // Root bypasses DAC, so the chmod below would deny nothing and the test pass vacuously.
         if ops_core::test_utils::is_root_euid() {
             return;
         }
@@ -571,8 +430,7 @@ mod tests {
         let hooks = git_dir.join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        // Read+execute but not write: the stage cannot be created, so the
-        // install fails at the earliest possible point.
+        // Read+execute only: the stage cannot be created.
         std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         let mut buf = Vec::new();
@@ -587,9 +445,7 @@ mod tests {
         assert!(!leftover, "no file — in particular no empty file — may remain at the hook path");
     }
 
-    /// An install killed between staging and the rename
-    /// leaves a randomised `.pre-commit.ops-tmp.*` orphan and *no* hook. The
-    /// next install must ignore the orphan and complete normally.
+    /// An orphaned stage from a killed install is ignored by the next install.
     #[test]
     fn install_hook_after_interrupted_stage_installs_cleanly() {
         let cfg = commit_config();
@@ -598,8 +454,6 @@ mod tests {
         let hooks = git_dir.join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        // What an interruption can leave behind: a staged, partially written
-        // sibling. Never a partial `pre-commit`.
         let orphan = hooks.join(".pre-commit.ops-tmp.AbCxYz");
         std::fs::write(&orphan, truncated_hook_script(&cfg)).unwrap();
         assert!(!hooks.join("pre-commit").exists());
@@ -613,10 +467,7 @@ mod tests {
         assert!(output.contains("Installed hook"), "unexpected: {output}");
     }
 
-    /// A truncated hook is ops's own artefact, not a
-    /// user-authored hook: it must be replaced rather than reported as "a
-    /// hook not installed by ops", which would wedge reinstall over a file
-    /// ops itself half-wrote.
+    /// A truncated hook is ops's own artefact and is replaced, not refused as foreign.
     #[test]
     fn install_hook_replaces_truncated_hook_rather_than_calling_it_foreign() {
         let cfg = commit_config();
@@ -656,11 +507,7 @@ mod tests {
         assert_eq!(classify_existing_hook("#!/bin/sh\necho mine\n", &cfg), ExistingHook::Foreign);
     }
 
-    /// A hook that is not valid UTF-8 (a
-    /// compiled binary, a latin-1 script) is refused as a foreign hook with
-    /// the actionable "not installed by ops" message — not an opaque
-    /// `InvalidData` read error with no path — and is left byte-for-byte
-    /// intact.
+    /// A non-UTF-8 hook is refused as foreign, with the path, and left intact.
     #[test]
     fn install_hook_refuses_non_utf8_hook_as_foreign_and_leaves_it_intact() {
         let cfg = commit_config();
@@ -695,9 +542,7 @@ mod tests {
         );
     }
 
-    /// A hook larger than the classification
-    /// read cap is refused as foreign rather than read whole into memory,
-    /// and is left intact.
+    /// An over-cap hook is refused as foreign rather than read whole, and left intact.
     #[test]
     fn install_hook_refuses_over_cap_hook_as_foreign_and_leaves_it_intact() {
         let cfg = commit_config();
@@ -786,9 +631,7 @@ mod tests {
         assert!(output.contains("Updating outdated"));
     }
 
-    /// A user-authored hook whose only mention of an
-    /// ops legacy marker lives inside a shell comment must NOT be classified
-    /// as an ops legacy hook. The installer must refuse to overwrite it.
+    /// A marker only inside a shell comment does not make a hook legacy.
     #[test]
     fn install_hook_refuses_foreign_hook_with_marker_in_comment() {
         let cfg = commit_config();
@@ -796,8 +639,6 @@ mod tests {
         let git_dir = dir.path().join(".git");
         std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        // The marker appears only in a comment — this is a user-authored
-        // hook, not an ops-installed one.
         let user_hook =
             "#!/bin/sh\n# ops legacy marker: do not actually run `ops run-before-commit`\n\
              echo my own checks\n";
@@ -811,15 +652,10 @@ mod tests {
         );
         assert!(result.unwrap_err().to_string().contains("not installed by ops"));
 
-        // User's hook content must be preserved verbatim.
         assert_eq!(std::fs::read_to_string(git_dir.join("hooks/pre-commit")).unwrap(), user_hook);
     }
 
-    /// A user-authored hook that mentions the
-    /// marker only inside an `echo`/`printf` argument or a here-doc body
-    /// must NOT be classified as an ops legacy hook. The leading-word
-    /// contract ensures the marker is matched only when it is the head of
-    /// the command line (optionally `exec`-prefixed).
+    /// A marker inside an `echo`/`printf` argument or here-doc body does not match.
     #[test]
     fn has_legacy_marker_ignores_marker_inside_echo_printf_and_heredoc() {
         let cfg = commit_config();
@@ -837,8 +673,7 @@ mod tests {
         let heredoc = "#!/bin/sh\ncat <<'NOTE'\nrun ops run-before-commit when ready\nNOTE\n";
         assert!(!has_legacy_marker(heredoc, &cfg), "marker inside here-doc body must not match");
 
-        // Word boundary: a marker followed by an identifier continuation is
-        // not a hit either.
+        // A marker followed by an identifier continuation is not a hit.
         let extended_word = "#!/bin/sh\nops run-before-commit-extra\n";
         assert!(
             !has_legacy_marker(extended_word, &cfg),
@@ -854,9 +689,7 @@ mod tests {
         assert!(has_legacy_marker(with_args, &cfg));
     }
 
-    /// Integration-level analogue of the marker unit tests — a
-    /// user-authored hook whose only mention of the marker lives inside an
-    /// `echo` argument must be refused, not silently overwritten.
+    /// A user hook mentioning the marker only in an `echo` argument is refused.
     #[test]
     fn install_hook_refuses_user_hook_with_marker_in_echo_argument() {
         let cfg = commit_config();
@@ -872,24 +705,18 @@ mod tests {
         assert!(result.is_err(), "marker inside echo arg must not trigger upgrade");
         assert!(result.unwrap_err().to_string().contains("not installed by ops"));
 
-        // User content preserved verbatim.
         assert_eq!(std::fs::read_to_string(git_dir.join("hooks/pre-commit")).unwrap(), user_hook);
     }
 
-    /// Unit-level coverage of `has_legacy_marker`
-    /// covering the comment-skip and indented-comment paths.
     #[test]
     fn has_legacy_marker_skips_commented_lines() {
         let cfg = commit_config();
-        // Marker only inside a comment — must not match.
         let only_in_comment = "#!/bin/sh\n# ops run-before-commit (legacy note)\necho hi\n";
         assert!(!has_legacy_marker(only_in_comment, &cfg));
 
-        // Indented comment — still must not match.
         let indented_comment = "#!/bin/sh\n    # ops run-before-commit\necho hi\n";
         assert!(!has_legacy_marker(indented_comment, &cfg));
 
-        // Genuine ops hook line — must match.
         let real_hook = "#!/bin/sh\nexec ops run-before-commit\n";
         assert!(has_legacy_marker(real_hook, &cfg));
     }
@@ -929,8 +756,7 @@ mod tests {
         );
     }
 
-    /// A named pipe at the hook path is refused at the open instead of
-    /// blocking classification until a writer appears.
+    /// A FIFO at the hook path is refused at the open instead of blocking.
     #[cfg(unix)]
     #[test]
     fn install_hook_refuses_fifo_hook_without_blocking() {
@@ -964,10 +790,7 @@ mod tests {
         }
     }
 
-    /// A symlinked `pre-commit` pointing at a file whose
-    /// content *is* the ops script must not be reported as "Hook already
-    /// installed" — the body git executes lives outside the repository and is
-    /// owned by whoever owns that file.
+    /// A symlinked hook whose target matches the ops script is not reported as installed.
     #[cfg(unix)]
     #[test]
     fn install_hook_rejects_symlinked_hook_matching_ops_script() {
@@ -993,10 +816,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(&hook_path).unwrap().file_type().is_symlink());
     }
 
-    /// `rename(2)` does not follow symlinks, so upgrading through a
-    /// deliberately symlinked hook would replace the link with a regular
-    /// file. The install refuses instead, leaving the operator's wiring
-    /// intact.
+    /// A symlinked legacy hook is refused rather than replaced by `rename(2)`.
     #[cfg(unix)]
     #[test]
     fn install_hook_does_not_replace_symlinked_legacy_hook() {
@@ -1022,9 +842,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), legacy);
     }
 
-    /// HEAD must be a real regular file. A symlinked HEAD
-    /// is the simplest swap an attacker can stage between the shape check and
-    /// the hook write, so the substance check rejects it outright.
+    /// A symlinked HEAD is rejected outright.
     #[cfg(unix)]
     #[test]
     fn install_hook_rejects_symlinked_head() {
@@ -1041,16 +859,13 @@ mod tests {
         assert!(err.to_string().contains("not a .git directory"), "unexpected: {err}");
     }
 
-    /// A directory named `.git` that lacks `HEAD` is not a real git
-    /// repo. The installer must refuse it so an attacker-controlled path
-    /// canonicalising to `.../.git` cannot pass the filename heuristic alone.
+    /// A `.git` directory without `HEAD` is refused: the name alone is not enough.
     #[test]
     fn install_hook_rejects_bogus_dot_git_without_head() {
         let cfg = commit_config();
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
         let git_dir = dir.path().join(".git");
         std::fs::create_dir(&git_dir).unwrap();
-        // Deliberately no HEAD file — looks like .git only by name.
 
         let mut buf = Vec::new();
         let err = install_hook(&cfg, &git_dir, &mut buf).unwrap_err();
@@ -1069,9 +884,7 @@ mod tests {
         assert!(err.to_string().contains("not a .git directory"), "unexpected: {err}");
     }
 
-    /// If the on-disk file is replaced with non-ops
-    /// content between the initial legacy-marker check and the rename, the
-    /// upgrade path must bail without clobbering the user's content.
+    /// Content replaced with non-ops text before the rename makes the upgrade bail.
     #[test]
     fn upgrade_legacy_hook_bails_if_file_replaced_after_initial_check() {
         let cfg = commit_config();
@@ -1080,9 +893,6 @@ mod tests {
         std::fs::create_dir(&hooks).unwrap();
         let hook_path = hooks.join("pre-commit");
 
-        // Simulate the racing writer: by the time we call upgrade_legacy_hook,
-        // the file already holds non-ops content. The recheck inside must
-        // catch this and refuse to overwrite.
         let foreign = "#!/bin/sh\necho user-authored hook, not ops\n";
         std::fs::write(&hook_path, foreign).unwrap();
 
@@ -1090,12 +900,8 @@ mod tests {
         let err = upgrade_legacy_hook(&hook_path, &cfg, &mut buf).unwrap_err();
         assert!(err.to_string().contains("file changed during install"), "unexpected: {err}");
 
-        // User's hook is preserved.
         assert_eq!(std::fs::read_to_string(&hook_path).unwrap(), foreign);
-        // Count randomised stages by prefix, matching the two sibling tests
-        // below: staging never creates the bare `.pre-commit.ops-tmp` name,
-        // so probing for it would hold unconditionally and leave the bail
-        // path's stage cleanup unverified.
+        // Staging never creates the bare `.pre-commit.ops-tmp` name, so count by prefix.
         let stray = std::fs::read_dir(&hooks)
             .unwrap()
             .filter_map(std::result::Result::ok)
@@ -1105,12 +911,8 @@ mod tests {
         assert_eq!(stray, 0, "staged temp file must be removed on bail");
     }
 
-    /// An install that crashes between staging and the rename
-    /// leaves a **randomised** orphan (e.g. `.pre-commit.ops-tmp.AbCxYz`),
-    /// and stage names never collide, so no orphan can block an upgrade.
-    /// That holds for a file with the bare `.pre-commit.ops-tmp` name too:
-    /// it is a foreign file, left untouched, and the install completes with
-    /// a fresh randomised stage that gets renamed onto the hook path.
+    /// A bare `.pre-commit.ops-tmp` orphan from an older release is left alone and
+    /// does not block the upgrade.
     #[test]
     fn upgrade_legacy_hook_ignores_legacy_fixed_name_orphan() {
         let cfg = commit_config();
@@ -1119,12 +921,8 @@ mod tests {
         std::fs::create_dir(&hooks).unwrap();
         let hook_path = hooks.join("pre-commit");
 
-        // Legacy ops hook on disk that should be upgraded.
         std::fs::write(&hook_path, "#!/bin/sh\nexec ops before-commit\n").unwrap();
 
-        // A fixed-name sibling, as an older ops release could leave on
-        // disk. It is not a name this code creates, so it is not ours to
-        // remove, and the install must not block on it.
         let legacy_orphan = hooks.join(".pre-commit.ops-tmp");
         std::fs::write(&legacy_orphan, "garbage from a crashed install of an older release")
             .unwrap();
@@ -1136,11 +934,7 @@ mod tests {
         assert_eq!(path, hook_path);
         let content = std::fs::read_to_string(&hook_path).unwrap();
         assert_eq!(content, cfg.hook_script);
-        // Legacy fixed-name orphan is left in place (not ours to remove).
         assert!(legacy_orphan.exists(), "the fixed-name orphan must not be touched");
-        // The randomised stage created by this install was consumed by
-        // `persist`; no `.pre-commit.ops-tmp.*` siblings should remain
-        // *aside from* the legacy orphan we explicitly seeded.
         let stray_random_stages = std::fs::read_dir(&hooks)
             .unwrap()
             .filter_map(std::result::Result::ok)
@@ -1153,14 +947,7 @@ mod tests {
         assert!(output.contains("Updating outdated"), "unexpected output: {output}");
     }
 
-    /// Concurrent `upgrade_legacy_hook` calls against the same `hook_path`
-    /// must not collide on a fixed temp-file name, and every one of them
-    /// succeeds. With randomised stages the writers get disjoint files and
-    /// each rename is atomic, so a caller's recheck sees either the legacy
-    /// hook (it persists the same payload again) or a winner's ops payload,
-    /// which classifies as `Current` and returns `Ok` without writing. Two
-    /// honest simultaneous installs must never fail one of themselves, and
-    /// no writer can delete or overwrite another's mid-write stage.
+    /// Concurrent upgrades all succeed (a late recheck sees `Current`) and leak no stage.
     #[test]
     fn upgrade_legacy_hook_concurrent_callers_do_not_corrupt_install() {
         use std::sync::Arc;
@@ -1186,18 +973,13 @@ mod tests {
         }
 
         for h in handles {
-            // Whether a caller's recheck saw the legacy hook or a winner's
-            // payload (`Current`), the result is success.
             if let Err(e) = h.join().expect("thread panicked") {
                 panic!("every concurrent caller must succeed, got: {e:#}");
             }
         }
 
-        // Final on-disk content is the ops payload.
         assert_eq!(std::fs::read_to_string(&*hook_path).unwrap(), cfg.hook_script);
 
-        // No randomised stage files should remain — every staged file
-        // is either renamed (winner) or dropped (loser).
         let stray = std::fs::read_dir(&hooks)
             .unwrap()
             .filter_map(std::result::Result::ok)

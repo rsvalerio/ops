@@ -20,10 +20,7 @@ impl DataProvider for CoverageProvider {
 
     fn schema(&self) -> DataProviderSchema {
         use ops_extension::data_field;
-        // The field list mirrors `CoverageRow`'s struct layout: adding a new
-        // metric flows through one struct edit + this list, while the
-        // `query_coverage_files` projection and the `flatten` builder consume
-        // the struct directly via `serde`.
+        // Mirrors `CoverageRow`; a new metric needs both edited.
         DataProviderSchema::new(
             "LLVM code coverage from `cargo llvm-cov` (per-file metrics)",
             vec![
@@ -47,10 +44,8 @@ impl DataProvider for CoverageProvider {
     }
 }
 
-/// Project rows through `CoverageRow` so the SELECT list and the JSON row
-/// builder share one schema. Column binding is by name, so reordering the
-/// SELECT or swapping same-typed columns produces a clear runtime error
-/// instead of silent data corruption.
+/// Project rows through `CoverageRow`. Columns bind by name, so a reordered
+/// SELECT is a runtime error rather than silent corruption.
 pub fn query_coverage_files(db: &Sqlite) -> Result<serde_json::Value, anyhow::Error> {
     ops_sqlite::sql::query_rows_to_json(
         db,
@@ -77,8 +72,7 @@ pub fn query_coverage_files(db: &Sqlite) -> Result<serde_json::Value, anyhow::Er
                 branches_notcovered: row.get::<_, i64>("branches_notcovered")?,
                 branches_percent: row.get::<_, f64>("branches_percent")?,
             };
-            // rusqlite has no duckdb-rs's `Type::Any`; a serialisation
-            // failure is a value-side (ToSql-direction) conversion error.
+            // A serialisation failure is a value-side (ToSql) conversion error.
             serde_json::to_value(coverage)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
         },

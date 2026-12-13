@@ -6,8 +6,7 @@ const PACKAGE: &str = "[package]\nname = \"web-app\"\nversion = \"0.1.0\"\n\
 description = \"A web app\"\nauthors = [\"Ann <ann@example.com>\"]\n\
 license = \"Apache-2.0\"\nrepository = \"https://github.com/Acme/Web-App\"\n";
 
-/// What `ops init --rust` writes as ci.yml once it has the template: the
-/// `jobs:` table is last.
+/// `ops init --rust`'s ci.yml: the `jobs:` table is last.
 const CI: &str =
     "name: CI\non:\n  push:\n    branches: [main]\n\npermissions:\n  contents: read\n\n\
 jobs:\n  rust:\n    uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1\n";
@@ -92,8 +91,6 @@ fn scaffold_writes_every_file_then_the_check_is_clean() {
     assert!(report.drift.is_empty(), "{:?}", report.drift);
 }
 
-/// The scaffolded `foundation-release` gate runs the service check, so a
-/// service file lost later fails `ops qa` through it.
 #[test]
 fn the_release_gate_checks_the_service_config() {
     let dir = scaffolded();
