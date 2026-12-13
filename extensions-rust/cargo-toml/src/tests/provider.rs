@@ -50,17 +50,7 @@ fn provider_invalid_toml() {
     );
 }
 
-/// TQ-EFF-002: an unreadable manifest surfaces as a typed
-/// [`DataProviderError::ComputationFailed`].
-///
-/// Unix-only: the mechanism is the DAC mode bits, and Windows manages file
-/// access through ACLs.
-///
-/// The chmod is owned by a `Drop` guard so a panic in
-/// the body still leaves the tempdir removable, and the guard probes whether
-/// 0o000 is actually enforced — under `CAP_DAC_OVERRIDE` (uid 0, the default
-/// in most CI container images) the read succeeds and the old
-/// `assert!(result.is_err())` failed for a reason unrelated to crate logic.
+/// Unix-only: the mechanism is DAC mode bits. The guard skips as root.
 #[cfg(unix)]
 #[test]
 fn provider_unreadable_file_returns_error() {
@@ -84,7 +74,6 @@ fn provider_unreadable_file_returns_error() {
     );
 }
 
-/// A manifest that populates every section the published schema documents.
 const FULLY_POPULATED_MANIFEST: &str = r#"
 [package]
 name = "member"
@@ -111,11 +100,8 @@ members = ["."]
 serde = "1.0"
 "#;
 
-/// Hold the published schema and the emitted JSON
-/// together. The previous assertion only checked that the schema *listed*
-/// `dev-dependencies`, so it stayed green while serde serialised the field
-/// as `dev_dependencies` and every consumer reading the documented key got
-/// nothing.
+/// Checks the emitted JSON keys, not just the schema list: a schema that listed
+/// `dev-dependencies` once stayed green while serde emitted `dev_dependencies`.
 #[test]
 fn provider_schema_names_match_serialized_manifest() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -130,8 +116,7 @@ fn provider_schema_names_match_serialized_manifest() {
     assert!(!schema.fields.is_empty());
 
     for field in &schema.fields {
-        // Dotted names denote a path into the emitted JSON; the leading
-        // segment names the top-level key (`Package.version` →
+        // Dotted names are a path into the emitted JSON (`Package.version` →
         // `["package"]["version"]`).
         let mut cursor = &value;
         let mut walked = String::new();
@@ -155,9 +140,8 @@ fn provider_schema_names_match_serialized_manifest() {
     }
 }
 
-/// The wire format accepts both spellings on the read
-/// side, so a consumer that round-trips provider JSON back into `CargoToml`
-/// keeps working, and so does a hand-written `snake_case` payload.
+/// The read side accepts both spellings, so round-tripped provider JSON and
+/// hand-written `snake_case` payloads both parse.
 #[test]
 fn provider_dependency_sections_round_trip_in_both_spellings() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -191,8 +175,6 @@ fn provider_dependency_sections_round_trip_in_both_spellings() {
     assert!(snake.build_dependencies.contains_key("cc"));
 }
 
-/// Every kebab-case Cargo key serialises in Cargo's spelling, and the
-/// `snake_case` spelling stays accepted on the read side.
 #[test]
 fn provider_kebab_case_keys_serialize_in_cargo_spelling() {
     let toml = r#"
@@ -262,7 +244,6 @@ fn provider_resolve_root_auto_discovers() {
     let subdir = temp_dir.path().join("src");
     std::fs::create_dir_all(&subdir).expect("create subdir");
 
-    // Provider with no explicit root should auto-discover
     let provider = CargoTomlProvider::new();
     let mut ctx = test_context(subdir);
 
@@ -327,26 +308,14 @@ serde = "1.0"
     let value = provider.provide(&mut ctx).expect("should provide");
     let manifest: CargoToml = serde_json::from_value(value).expect("should deserialize");
 
-    // Both dep inheritance and package inheritance should be resolved
     assert_eq!(manifest.dependencies["serde"].version(), Some("1.0"));
     assert_eq!(manifest.package.as_ref().unwrap().version.as_str(), Some("2.0.0"));
     assert_eq!(manifest.package.as_ref().unwrap().edition.as_str(), Some("2024"));
 }
 
-/// The auto-discovering provider (the no-root shape the
-/// `linkme` factory registers) must resolve its root with the strict walk,
-/// like `about` and `create-review-tasks` do directly — not the lenient walk
-/// it previously used.
-///
-/// Layout (unix): `legit` carries a `Cargo.toml` symlinked into the attacker
-/// tree, and nothing above `legit` declares a workspace. The two walks
-/// disagree here: the lenient walk cannot read the symlinked manifest
-/// (`read_capped_to_string` refuses symlinks), treats it as "no workspace
-/// declared", records `legit` as its first-seen fallback and returns it as
-/// the root; the strict walk resolves the manifest, sees it lives in the
-/// attacker tree, skips the candidate, and reports `NotFound`. The provider
-/// must fail (strict) rather than resolve to the symlink-manifested
-/// directory (lenient).
+/// The `linkme`-registered, auto-discovering provider must use the strict walk.
+/// Here `legit/Cargo.toml` symlinks into an attacker tree: lenient returns
+/// `legit`, strict reports `NotFound`, and the provider must fail.
 #[cfg(unix)]
 #[test]
 fn auto_discovering_provider_uses_the_strict_root_walk() {
@@ -362,7 +331,6 @@ fn auto_discovering_provider_uses_the_strict_root_walk() {
     std::fs::create_dir(&legit).expect("legit dir");
     std::os::unix::fs::symlink(&planted, legit.join("Cargo.toml")).expect("symlinked manifest");
 
-    // Pin the disagreement the provider's choice is made against.
     let lenient = crate::workspace_root::find_workspace_root(&legit)
         .expect("lenient walk returns its first-seen fallback");
     assert_eq!(lenient, legit, "lenient walk resolves to the symlink-manifested directory");
@@ -381,10 +349,7 @@ fn auto_discovering_provider_uses_the_strict_root_walk() {
     );
 }
 
-/// The positive half: auto-discovery still finds the real
-/// workspace root from inside a member crate, so switching the provider to
-/// the strict walk changed which candidates are *skipped*, not whether a
-/// genuine root is found.
+/// Strict changes which candidates are skipped, not whether a real root is found.
 #[test]
 fn auto_discovering_provider_finds_the_workspace_root_from_a_member() {
     let member_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

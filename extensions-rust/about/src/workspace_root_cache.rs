@@ -1,57 +1,19 @@
 //! Bounded process cache of `cwd → resolved workspace root`.
 //!
-//! Resolving a workspace root is a canonicalizing ancestor walk
-//! (`find_workspace_root_strict`), and several providers per `ops about` run
-//! need it against the same cwd — an answer that cannot change between them
-//! within one run. This cache memoizes the walk per cwd so only the first
-//! caller pays it: later callers get a `HashMap` probe plus the freshness
-//! `stat`, and the typed-manifest cache stays keyed by the resolved root.
-//!
-//! # Cache contract
-//!
-//! - **Key**: the cwd exactly as handed to the resolver
-//!   ([`ops_extension::Context::working_directory`]), un-canonicalised. It is
-//!   the resolver's own input, so two spellings of one directory memoize twice
-//!   and each still answers correctly — the alternative (canonicalising the
-//!   key) would reintroduce the syscall this cache exists to remove.
-//! - **Value**: the canonical workspace root, shared as `Arc<PathBuf>` so the
-//!   hit path hands out an atomic bump rather than a fresh `PathBuf`
-//!   allocation — the same `Arc` [`crate::manifest::LoadedManifest`] carries.
-//! - **Maximum size**: [`MAX_WORKSPACE_ROOT_CACHE_ENTRIES`], enforced on insert
-//!   with LRU eviction via the shared [`ops_about::lru`] primitives, so a
-//!   long-running host visiting an unbounded set of directories cannot
-//!   accumulate one entry per cwd.
-//! - **Invalidation**: none by elapsed time. A cwd's workspace root changes
-//!   only if a `Cargo.toml` is created or removed in its ancestor chain while
-//!   the process runs; `ctx.refresh` is the escape hatch and re-resolves,
-//!   replacing the entry. Only *successful* resolutions are stored — a
-//!   `NotFound` must stay re-checkable, because writing the missing manifest is
-//!   precisely what a user does next.
-//!
-//! # Concurrency
-//!
-//! One `Mutex<HashMap>`, held for the probe or the insert and never across the
-//! ancestor walk. Like [`crate::manifest_cache`], it assumes a single-threaded
-//! host that runs providers in turn. A parallel host is outside that contract
-//! and must first move this map to the same sharded shape the
-//! [`crate::manifest_cache`] contract requires.
+//! Keyed by the cwd as given, un-canonicalised: canonicalising the key would
+//! reintroduce the syscall this cache removes. Only successful resolutions are
+//! stored, so a `NotFound` stays re-checkable; `ctx.refresh` re-resolves.
+//! Assumes a single-threaded host, like [`crate::manifest_cache`].
 
 use ops_about::lru::BoundedLruCache;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Soft upper bound on memoized cwds. Matches
-/// [`crate::manifest_cache::MAX_TYPED_MANIFEST_CACHE_ENTRIES`]: a single
-/// workspace is reached from at most a handful of cwds in practice, and the
-/// value is two `Arc<PathBuf>`s, so the cap is about bounding a pathological
-/// host rather than trimming a realistic working set.
+/// Soft upper bound on memoized cwds; bounds a pathological host rather than
+/// a realistic working set.
 pub const MAX_WORKSPACE_ROOT_CACHE_ENTRIES: usize = 64;
 
-/// The LRU scaffold (victim queue, compaction slack,
-/// record/evict loop, cap preamble) lives in
-/// [`ops_about::lru::BoundedLruCache`]; this struct names the key, value and
-/// cap for the cwd→root memoization. Queue keys are `Arc<PathBuf>` shared
-/// with the entry, so a hit-path restamp is an atomic bump.
+/// Cwd→root memoization; queue keys share the entry's `Arc`.
 struct WorkspaceRootCache {
     cache: BoundedLruCache<PathBuf, Arc<PathBuf>, Arc<PathBuf>>,
 }
@@ -75,10 +37,8 @@ fn workspace_root_cache() -> &'static Mutex<WorkspaceRootCache> {
     CACHE.get_or_init(|| Mutex::new(WorkspaceRootCache::new()))
 }
 
-/// Acquire the cache lock, propagating poison through the shared
-/// `ops_core::sync` policy: a holder that panicked may have left the
-/// cache mid-update, so the next caller panics naming the lock instead of
-/// continuing with it.
+/// Acquire the cache lock; poison panics, since a panicked holder may have
+/// left the cache mid-update.
 fn lock() -> std::sync::MutexGuard<'static, WorkspaceRootCache> {
     ops_core::sync::lock(workspace_root_cache(), "workspace root cache")
 }
@@ -88,15 +48,12 @@ pub fn probe(cwd: &Path) -> Option<Arc<PathBuf>> {
     lock().probe(cwd)
 }
 
-/// Memoize `root` as the resolved workspace root for `cwd`, evicting the
-/// least-recently-used entry when the cap is reached.
+/// Memoize `root` for `cwd`, evicting the LRU entry at the cap.
 pub fn insert(cwd: &Path, root: &Arc<PathBuf>) {
     lock().insert(cwd, root);
 }
 
-/// Drop the memoized root for `cwd`, if any. Test-facing: production code
-/// replaces an entry through [`insert`] on the `ctx.refresh` path rather than
-/// removing it, so eviction and re-resolution stay one step.
+/// Drop the memoized root for `cwd`, if any.
 #[cfg(test)]
 pub fn evict(cwd: &Path) {
     lock().cache.remove(cwd);
@@ -123,16 +80,9 @@ mod tests {
         Arc::new(PathBuf::from(format!("/ws/{name}")))
     }
 
-    // These tests `clear_cache()` and assert exact entry counts against the
-    // process-global cache, so nothing else may be populating it. The
-    // populating callers are `load_workspace_manifest`'s tests, which run
-    // under the `typed_manifest_cache` key — holding both keys is what
-    // actually excludes them. Naming only `workspace_root_cache` left the two
-    // groups free to run concurrently, and a manifest test's insert would then
-    // break a `cache_len()` assertion here.
+    // Holding both keys excludes `load_workspace_manifest`'s tests, which also
+    // populate this cache and would break the exact-count assertions.
 
-    /// The point of the cache: a second lookup for the same cwd answers from
-    /// memory, so the caller never repeats the canonicalizing ancestor walk.
     #[serial_test::serial(typed_manifest_cache, workspace_root_cache)]
     #[test]
     fn probe_returns_the_memoized_root() {
@@ -152,9 +102,7 @@ mod tests {
         clear_cache();
     }
 
-    /// Re-inserting a known cwd replaces the memoized root rather than adding
-    /// a second entry — this is the `ctx.refresh` path, where the ancestor
-    /// walk is redone and may legitimately land on a different root.
+    /// The `ctx.refresh` path: the re-walk may land on a different root.
     #[serial_test::serial(typed_manifest_cache, workspace_root_cache)]
     #[test]
     fn insert_replaces_an_existing_entry() {
@@ -172,9 +120,6 @@ mod tests {
         clear_cache();
     }
 
-    /// The cap holds and the least-recently-used cwd is the
-    /// one that goes, so a host cycling through directories cannot grow this
-    /// map without bound and cannot evict the entry it keeps touching.
     #[serial_test::serial(typed_manifest_cache, workspace_root_cache)]
     #[test]
     fn cap_evicts_the_least_recently_used_cwd() {
@@ -197,8 +142,7 @@ mod tests {
         clear_cache();
     }
 
-    /// Stamping on every hit must not leak stamps while
-    /// the map sits below the cap — the shape every CLI run has.
+    /// Every CLI run stays below the cap, so hit-path stamps must not leak.
     #[serial_test::serial(typed_manifest_cache, workspace_root_cache)]
     #[test]
     fn victim_queue_stays_bounded_below_the_cap() {

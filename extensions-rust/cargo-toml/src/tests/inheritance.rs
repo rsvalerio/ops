@@ -111,9 +111,8 @@ authors = ["Alice", "Bob"]
     );
 }
 
-/// A `[workspace.package]` that does not declare `authors` parses it as an
-/// empty list; the member's `authors.workspace = true` must stay unresolved
-/// rather than become a declared-but-empty `Value`.
+/// An undeclared `authors` parses as an empty list; the member must stay
+/// unresolved rather than become a declared-but-empty `Value`.
 #[test]
 fn resolve_package_inheritance_undeclared_ws_authors_stays_inherited() {
     let toml = r#"
@@ -190,7 +189,6 @@ members = []
     let mut manifest = CargoToml::parse(toml).expect("should parse");
     manifest.resolve_package_inheritance();
 
-    // Version should remain inherited (unresolved) since no workspace.package exists
     let pkg = manifest.package.as_ref().unwrap();
     assert_eq!(pkg.version, crate::InheritableField::Inherited { workspace: true });
 }
@@ -205,7 +203,6 @@ members = ["crates/*"]
 version = "1.0.0"
 "#;
     let mut manifest = CargoToml::parse(toml).expect("should parse");
-    // Should not panic when there's no package section
     manifest.resolve_package_inheritance();
     assert!(manifest.package.is_none());
 }
@@ -221,7 +218,6 @@ version = "0.1.0"
 serde = "1.0"
 "#;
     let mut manifest = CargoToml::parse(toml).expect("should parse");
-    // Should succeed with no workspace section
     manifest.resolve_inheritance().expect("should resolve");
     assert_eq!(manifest.dependencies["serde"].version(), Some("1.0"));
 }
@@ -272,28 +268,21 @@ serde = { version = "1.0", features = ["std"] }
     assert_eq!(serde.version(), Some("1.0"));
 }
 
-/// `default-features` precedence for inherited deps, matching cargo: only an
-/// explicit member `true` overrides the workspace; a member `false` is
-/// ignored unless the workspace also writes `false`. Covers every
-/// member/workspace combination for both a bare-version and a detailed
-/// workspace dep.
+/// Matches cargo: only an explicit member `true` overrides the workspace; a
+/// member `false` is ignored unless the workspace also writes `false`.
 #[test]
 fn resolve_workspace_default_features_matches_cargo_precedence() {
     // (member override, workspace dep, expected uses_default_features)
     let cases = [
-        // Bare-version workspace dep: workspace leaves default-features unset.
         ("", r#""1""#, true),
         (", default-features = true", r#""1""#, true),
         (", default-features = false", r#""1""#, true),
-        // Detailed workspace dep without the key.
         ("", r#"{ version = "1" }"#, true),
         (", default-features = true", r#"{ version = "1" }"#, true),
         (", default-features = false", r#"{ version = "1" }"#, true),
-        // Detailed workspace dep with default-features = true.
         ("", r#"{ version = "1", default-features = true }"#, true),
         (", default-features = true", r#"{ version = "1", default-features = true }"#, true),
         (", default-features = false", r#"{ version = "1", default-features = true }"#, true),
-        // Detailed workspace dep with default-features = false.
         ("", r#"{ version = "1", default-features = false }"#, false),
         (", default-features = true", r#"{ version = "1", default-features = false }"#, true),
         (", default-features = false", r#"{ version = "1", default-features = false }"#, false),
@@ -316,8 +305,6 @@ fn resolve_workspace_default_features_matches_cargo_precedence() {
     }
 }
 
-/// Regression: a non-optional workspace dep can be
-/// opted-in to optional by an inheriting member.
 #[test]
 fn resolve_workspace_non_optional_local_optional_becomes_optional() {
     let toml = r#"
@@ -353,9 +340,8 @@ fn inheritable_field_value_and_inherited() {
     assert_eq!(inherited.as_str(), None);
 }
 
-/// The default is `Absent`, not `Value(T::default())`.
-/// The old contract (`as_str() == Some("")`, `value() == Some(&vec![])`) made
-/// an undeclared field indistinguishable from an empty one.
+/// Absent, not `Value(T::default())`: an undeclared field must stay
+/// distinguishable from an empty one.
 #[test]
 fn inheritable_field_default_is_absent() {
     let field = crate::InheritableString::default();
@@ -368,18 +354,13 @@ fn inheritable_field_default_is_absent() {
     assert_eq!(vec_field.value(), None);
 }
 
-/// `Absent` must survive the provider's
-/// typed → JSON → typed round-trip, otherwise the distinction is only
-/// in-process and every cross-extension consumer reading via
-/// `Context::cached` still sees the sentinel.
+/// `Absent` must survive the provider's JSON round-trip, or cross-extension
+/// consumers reading via `Context::cached` lose the distinction.
 #[test]
 fn inheritable_field_absent_round_trips_through_json() {
     let manifest = CargoToml::parse("[package]\nname = \"test\"\n").expect("should parse");
     let json = serde_json::to_value(&manifest).expect("serialize");
-    // TEST-9: `Index` yields `Null` for a *missing* key too, so `is_null()`
-    // alone would stay green if the field stopped being serialised at all —
-    // which is a different (and also wrong) outcome from "serialised as
-    // null". Pin the key's presence first.
+    // `Index` yields `Null` for a missing key too, so pin the key's presence first.
     let package = json["package"].as_object().expect("package must serialise as an object");
     assert!(
         package.contains_key("version"),
@@ -397,14 +378,8 @@ fn inheritable_field_absent_round_trips_through_json() {
     assert!(back.package.as_ref().expect("package exists").version.is_absent());
 }
 
-/// `publish = { workspace = true }` against a
-/// `[workspace.package]` with no `publish` key must stay unresolved.
-///
-/// `WorkspacePackage::publish` defaults to `PublishSpec::None`, which
-/// `is_publishable()` maps to `Some(true)`, so substituting it would flip the
-/// safe default open — the signal loss `Option<bool>` was introduced
-/// to prevent. Mirrors
-/// `resolve_package_inheritance_missing_ws_value_stays_inherited`.
+/// The workspace default `PublishSpec::None` means `Some(true)`, so substituting
+/// it would flip the safe default open.
 #[test]
 fn resolve_package_inheritance_undeclared_ws_publish_stays_inherited() {
     let toml = r#"
@@ -435,8 +410,6 @@ version = "1.0.0"
     );
 }
 
-/// a workspace that *does* declare `publish` still
-/// resolves, for both the `Bool` and `Registries` shapes.
 #[test]
 fn resolve_package_inheritance_declared_ws_publish_still_resolves() {
     for (ws_publish, expected) in [("false", Some(false)), (r#"["my-registry"]"#, Some(true))] {
@@ -481,7 +454,6 @@ serde = { version = "1.0", features = ["std", "derive"] }
     manifest.resolve_inheritance().expect("should resolve");
 
     let features = manifest.dependencies["serde"].features();
-    // "std" appears in both but should only appear once
     assert_eq!(features.iter().filter(|f| *f == "std").count(), 1);
     assert!(features.contains(&"derive".to_string()));
     assert!(features.contains(&"extra".to_string()));
@@ -553,9 +525,7 @@ dep-b = { version = "2.0" }
     let mut manifest = CargoToml::parse(toml).expect("should parse");
     manifest.resolve_inheritance().expect("should resolve");
 
-    // optional in ws → optional in resolved
     assert!(manifest.dependencies["dep-a"].is_optional());
-    // optional in local → optional in resolved
     assert!(manifest.dependencies["dep-b"].is_optional());
 }
 
@@ -618,9 +588,7 @@ edition = "2024"
     manifest.resolve_package_inheritance();
 
     let pkg = manifest.package.as_ref().unwrap();
-    // version has workspace=true but ws.package has no version → stays inherited
     assert_eq!(pkg.version, crate::InheritableField::Inherited { workspace: true });
-    // edition was already a direct value, should remain unchanged
     assert_eq!(pkg.edition.as_str(), Some("2021"));
 }
 
@@ -632,7 +600,6 @@ name = "standalone"
 version = "1.0.0"
 "#;
     let mut manifest = CargoToml::parse(toml).expect("should parse");
-    // Should not panic with no workspace section
     manifest.resolve_package_inheritance();
     assert_eq!(manifest.package_version(), Some("1.0.0"));
 }

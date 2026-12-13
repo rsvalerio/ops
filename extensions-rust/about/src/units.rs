@@ -1,8 +1,7 @@
 //! Rust-specific `project_units` data provider.
 //!
-//! Reads `[workspace].members` from Cargo.toml and per-crate Cargo manifests
-//! for display metadata. LOC/file counts are enriched by the generic
-//! `run_about_units` runner when `SQLite` is available.
+//! LOC/file counts are added by the generic `run_about_units` runner when
+//! `SQLite` is available.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,19 +15,13 @@ use crate::manifest::{load_workspace_manifest, log_manifest_load_failure};
 use crate::members::member_path_is_workspace_safe_or_warn;
 
 /// Subset of crate manifest metadata used by the `project_units` provider.
-///
-/// Named struct so adding a field cannot silently shift positions in tuple
-/// destructures at call sites.
 #[derive(Debug, Default, Clone)]
 pub struct CrateMetadata {
-    /// Crate name from `[package].name`; `None` when the member's manifest
-    /// could not be read or parsed (see [`read_crate_metadata`]).
+    /// `[package].name`; `None` when the manifest could not be read or parsed.
     pub name: Option<String>,
-    /// Crate version from `[package].version`; `None` on read or parse
-    /// failure.
+    /// `[package].version`; `None` on read or parse failure.
     pub version: Option<String>,
-    /// Crate description from `[package].description`; `None` on read or
-    /// parse failure.
+    /// `[package].description`; `None` on read or parse failure.
     pub description: Option<String>,
     /// `true` when the manifest says `version.workspace = true`, so the
     /// caller resolves the version from `[workspace.package]`.
@@ -38,8 +31,7 @@ pub struct CrateMetadata {
 /// Registry key of the `project_units` provider declared in this module.
 pub const PROVIDER_NAME: &str = "project_units";
 
-/// Data provider serving the workspace-member units rendered by the generic
-/// `ops_about` units subpage.
+/// Data provider serving workspace-member units.
 pub struct RustUnitsProvider;
 
 impl DataProvider for RustUnitsProvider {
@@ -47,10 +39,6 @@ impl DataProvider for RustUnitsProvider {
         PROVIDER_NAME
     }
 
-    /// Orchestration only — load the manifest, fetch the dep counts, map
-    /// each safe member to a [`ProjectUnit`]. The per-member work
-    /// (canonical-path lookup, dep-count resolution, diagnostics) lives in
-    /// named helpers below that are unit-testable without a live `SQLite`.
     fn provide(&self, ctx: &mut Context) -> Result<serde_json::Value, DataProviderError> {
         let manifest = match load_workspace_manifest(ctx) {
             Ok(m) => m,
@@ -64,13 +52,8 @@ impl DataProvider for RustUnitsProvider {
             .cached(ops_metadata::DATA_PROVIDER_NAME)
             .map_or_default(|metadata| crate_targets(metadata));
 
-        // The canonical-manifest-path map is built once per workspace
-        // (`LoadedManifest` is itself cached per workspace root), so sibling
-        // providers and later `provide()` calls reuse it.
         let canonical_manifests = manifest.canonical_member_manifests();
         let workspace_version = manifest.workspace_package().and_then(|p| p.version.as_deref());
-        // `resolved_members` already returns a sorted + deduplicated list;
-        // consumers must not re-sort.
         let units: Vec<ProjectUnit> = manifest
             .resolved_members()
             .iter()
@@ -94,12 +77,8 @@ impl DataProvider for RustUnitsProvider {
     }
 }
 
-/// Per-crate dep counts from `SQLite`, keyed by `crate_manifest_path`
-/// (a bare package name is not unique — it collides for renamed
-/// (`package = "alt-name"`) or duplicate-named workspace members).
-///
-/// Query failures route through `query_or_warn` so they don't manifest as a
-/// silent "no deps" on a misconfigured DB.
+/// Per-crate dep counts keyed by `crate_manifest_path`; a bare package name
+/// collides for renamed or duplicate-named members.
 fn crate_dep_counts(ctx: &Context) -> HashMap<String, i64> {
     ops_sqlite::get_db(ctx).map_or_else(HashMap::new, |db| {
         ops_sqlite::sql::query_or_warn(
@@ -111,12 +90,8 @@ fn crate_dep_counts(ctx: &Context) -> HashMap<String, i64> {
     })
 }
 
-/// Build targets per package, keyed by the canonical `manifest_path` cargo
-/// metadata reports (the same key [`build_unit`] resolves for dep counts).
-///
-/// Read from the `metadata` document the runner warmed, when it did; the
-/// manifest-backed provider cannot see auto-discovered targets on its own.
-/// Only kind and name are kept — `src_path` is checkout-dependent.
+/// Build targets per package, keyed by cargo metadata's canonical
+/// `manifest_path`. Only kind and name are kept; `src_path` is checkout-dependent.
 fn crate_targets(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<UnitTarget>> {
     metadata
         .get("packages")
@@ -147,14 +122,8 @@ fn crate_targets(metadata: &serde_json::Value) -> HashMap<PathBuf, Vec<UnitTarge
         .collect()
 }
 
-/// Defence-in-depth — even though `resolved_workspace_members` already
-/// filters absolute / `..`-segment entries, re-validate here so a future
-/// caller bypassing that helper (custom enrichment, test harness) cannot
-/// drive `root.join(member)` at arbitrary filesystem locations. The warn
-/// matches the helper's breadcrumb shape so an attacker-controlled member
-/// surfaces exactly once per provider invocation. The reject-and-warn
-/// wrapper is shared with `resolved_workspace_members` and
-/// `resolve_crate_display_name`.
+/// Re-validate even though `resolved_workspace_members` already filters, so
+/// no caller can drive `root.join(member)` outside the workspace.
 fn member_is_unit_safe(member: &str) -> bool {
     member_path_is_workspace_safe_or_warn(member, "units provider")
 }
@@ -169,10 +138,7 @@ struct MemberLookups<'a> {
     targets: &'a HashMap<PathBuf, Vec<UnitTarget>>,
 }
 
-/// Assemble one [`ProjectUnit`] from a workspace member.
-///
-/// `workspace_root` is the *resolved* root, not the process cwd — running
-/// `ops about` from a member crate must still find each member's manifest.
+/// Assemble one [`ProjectUnit`]; `workspace_root` is the resolved root, not the cwd.
 fn build_unit(
     member: &str,
     workspace_root: &Path,
@@ -183,10 +149,7 @@ fn build_unit(
     let crate_toml = workspace_root.join(member).join("Cargo.toml");
     let CrateMetadata { name: pkg_name, version, description, version_inherited } =
         read_crate_metadata(&crate_toml);
-    // Canonical `Cargo.toml` paths are cached on `LoadedManifest` so the
-    // N-syscall fan-out happens at most once per workspace, not once per
-    // provide() invocation. Cargo metadata stores `manifest_path` as a
-    // canonicalised absolute path, so the lookup keys must match.
+    // Cargo metadata keys on canonical paths, so the lookup must too.
     let canonical_manifest_path = canonical_manifests.get(member).cloned().unwrap_or_else(|| {
         std::fs::canonicalize(&crate_toml).unwrap_or_else(|_| crate_toml.clone())
     });
@@ -202,12 +165,7 @@ fn build_unit(
     unit
 }
 
-/// Resolve a member's dependency count from the `crate_manifest_path`-keyed
-/// map, emitting the diagnostic breadcrumb for each way the lookup can come up
-/// empty.
-///
-/// A free function over the already-queried map, so the three diagnostic
-/// branches are reachable from a unit test without a live `SQLite`.
+/// Resolve a member's dependency count, logging why when it comes up empty.
 fn resolve_dep_count(
     member: &str,
     package_name: Option<&str>,
@@ -218,11 +176,7 @@ fn resolve_dep_count(
         tracing::debug!(member = ?member, "no package name resolved for member; dep_count unavailable");
         return None;
     }
-    // Borrow the canonical path as `&str` so the HashMap lookup costs no
-    // allocation (`HashMap<String, _>` borrows via `Borrow<str>`). A non-UTF-8
-    // canonical path skips the lookup with a debug breadcrumb rather than
-    // collapsing through `to_string_lossy` and silently keying on a U+FFFD
-    // corrupted name.
+    // A non-UTF-8 path skips the lookup rather than keying on a lossy name.
     let Some(key) = canonical_manifest_path.to_str() else {
         tracing::debug!(
             member = ?member,
@@ -244,24 +198,15 @@ fn resolve_dep_count(
 
 /// Read package name, version, and description from a crate's Cargo.toml.
 ///
-/// Returns an all-`None` [`CrateMetadata`] on read or parse failure. `NotFound`
-/// reads are silent (an absent member manifest is expected during workspace
-/// globbing); other read errors are logged at `debug` and parse errors at
-/// `warn` so a malformed Cargo.toml shows up in logs instead of silently
-/// producing an empty unit.
-///
-/// Delegates to `ops_cargo_toml::CargoToml::parse` so this extension does not
-/// maintain a second TOML parser for the same manifest shape.
+/// Returns an all-`None` [`CrateMetadata`] on failure. `NotFound` is silent,
+/// other read errors log at `debug` and parse errors at `warn`.
 pub fn read_crate_metadata(crate_toml_path: &Path) -> CrateMetadata {
-    // Cap the per-crate manifest read; this fans out across every workspace
-    // member declared by the root Cargo.toml.
+    // Capped: this fans out across every workspace member.
     let content = match ops_core::text::read_capped_to_string(crate_toml_path) {
         Ok(c) => c,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
-                // Debug-format path/error so an attacker-controlled
-                // workspace member name with embedded newlines / ANSI
-                // escapes cannot forge log records.
+                // Debug-format so a hostile member name cannot forge log records.
                 tracing::debug!(
                     path = ?crate_toml_path.display(),
                     error = ?e,
@@ -275,9 +220,6 @@ pub fn read_crate_metadata(crate_toml_path: &Path) -> CrateMetadata {
     let parsed = match CargoToml::parse(&content) {
         Ok(p) => p,
         Err(e) => {
-            // Debug-format path/error so an attacker-controlled workspace
-            // member name with embedded newlines / ANSI escapes cannot
-            // forge log records.
             tracing::warn!(
                 path = ?crate_toml_path.display(),
                 error = ?e,
@@ -299,15 +241,8 @@ pub fn read_crate_metadata(crate_toml_path: &Path) -> CrateMetadata {
     CrateMetadata { name, version, description, version_inherited }
 }
 
-/// Resolve display name for a member by reading its Cargo.toml, falling back
-/// to the capitalized last path segment.
-///
-/// Rejects absolute and `..`-traversal member entries before any join and
-/// falls back to the formatted member name. `Path::join` discards
-/// `workspace_root` when `member` is absolute and walks parents on `..`,
-/// which would otherwise drive `read_capped_to_string` and tracing
-/// breadcrumbs at any filesystem location. The reject-and-warn wrapper is
-/// shared with `resolved_workspace_members` and the units provider.
+/// Resolve display name for a member from its Cargo.toml, falling back to
+/// the capitalized last path segment. Absolute and `..` members skip the read.
 pub fn resolve_crate_display_name(member: &str, workspace_root: &Path) -> String {
     if !member_path_is_workspace_safe_or_warn(member, "display-name resolver") {
         return format_unit_name(member);
@@ -321,15 +256,8 @@ mod tests {
     use super::*;
     use ops_core::test_utils::capture_tracing;
 
-    /// `read_crate_metadata`'s breadcrumbs must Debug-format the manifest
-    /// path so an
-    /// attacker-controlled workspace member name with embedded newlines /
-    /// ANSI escapes cannot forge log records.
-    ///
-    /// This drives the crate's own function and asserts on the *captured* log
-    /// lines — swapping either `path = ?…` for `path = %…` makes it fail.
-    /// Both breadcrumbs are covered: the debug line on a
-    /// non-`NotFound` read error and the warn line on a TOML parse error.
+    /// Swapping `path = ?…` for `path = %…` must fail this: hostile member names
+    /// must not forge log records.
     #[cfg(unix)]
     #[test]
     fn crate_metadata_breadcrumbs_debug_escape_control_characters() {
@@ -337,9 +265,7 @@ mod tests {
         let hostile = dir.path().canonicalize().unwrap().join("a\nb\u{1b}[31mc");
         std::fs::create_dir_all(&hostile).unwrap();
 
-        // (a) read failure that is not `NotFound`: the manifest path is a
-        // directory, so `read_capped_to_string` errors and the debug
-        // breadcrumb fires.
+        // (a) Non-`NotFound` read failure: the manifest path is a directory.
         let as_dir = hostile.join("Cargo.toml");
         std::fs::create_dir_all(&as_dir).unwrap();
         // (b) parse failure: a sibling member with malformed TOML.
@@ -371,23 +297,14 @@ mod tests {
         );
     }
 
-    /// A rejected `[workspace].members` entry containing an embedded newline
-    /// and an ANSI escape must not forge or reformat the shared rejection
-    /// breadcrumb — it is precisely the hostile-shaped entries that reach
-    /// it. The member value is Debug-formatted (`member = ?member`) in the
-    /// shared `member_path_is_workspace_safe_or_warn` helper, mirroring the
-    /// Debug-format policy `crate_metadata_breadcrumbs_debug_escape_
-    /// control_characters` pins for the sibling breadcrumbs: swapping `?`
-    /// for `%` makes this fail, because the raw newline splits the log
-    /// record and the raw ESC reaches the terminal.
+    /// Swapping `?` for `%` in the shared rejection warn must fail this.
     #[test]
     fn member_safety_breadcrumbs_debug_escape_control_characters() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hostile = "../a\nb\u{1b}[31mc";
 
         let (logs, ()) = capture_tracing(tracing::Level::WARN, || {
-            // Both units-provider entry points reject the member
-            // independently (defence in depth), so both warn.
+            // Both entry points reject independently, so both warn.
             assert!(!member_is_unit_safe(hostile));
             let _ = resolve_crate_display_name(hostile, dir.path());
         });
@@ -423,9 +340,6 @@ mod tests {
         assert_eq!(meta.description.as_deref(), Some("a foo"));
     }
 
-    /// `version.workspace = true` is flagged so `build_unit` can resolve it
-    /// from `[workspace.package]`, and the unit carries its
-    /// package name for `ops about crates --json`.
     #[test]
     fn build_unit_resolves_inherited_version_and_package_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -455,9 +369,6 @@ mod tests {
         assert!(unit.targets.is_empty(), "no metadata → no targets");
     }
 
-    /// Targets come from the cargo metadata document, keyed by the member's
-    /// canonical manifest path, sorted, with kind + name only
-    /// (no checkout-dependent `src_path`).
     #[test]
     fn build_unit_attaches_targets_from_cargo_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -508,8 +419,6 @@ mod tests {
         assert!(meta.description.is_none());
     }
 
-    /// A malformed Cargo.toml returns an empty `CrateMetadata` and should
-    /// not crash.
     #[test]
     fn read_crate_metadata_malformed_toml() {
         let dir = tempfile::tempdir().unwrap();
@@ -531,9 +440,6 @@ mod tests {
         assert_eq!(resolve_crate_display_name("crates/my-lib", &root), "ops-my-lib");
     }
 
-    /// The dep-count resolution is reachable without a live `SQLite`. All
-    /// three branches — hit, missing row, and missing package name — are
-    /// pinned here.
     #[test]
     fn resolve_dep_count_hits_missing_and_nameless() {
         let mut dep_counts = HashMap::new();
@@ -571,8 +477,6 @@ mod tests {
         );
     }
 
-    /// A non-UTF-8 canonical manifest path skips the lookup rather than
-    /// collapsing through `to_string_lossy`.
     #[cfg(unix)]
     #[test]
     fn resolve_dep_count_skips_non_utf8_manifest_path() {
@@ -596,31 +500,16 @@ mod tests {
         );
     }
 
-    /// A workspace whose `[workspace].members` list contains absolute
-    /// (`/abs`) or `..`-traversal (`../escape`) entries must produce zero
-    /// `ProjectUnit`s and not drive any per-crate manifest read at the
-    /// hostile location. We pin the behaviour at the units provider
-    /// boundary — the scrub in `resolved_workspace_members` plus the
-    /// re-validation in `provide` together guarantee no `root.join(member)`
-    /// reaches the adversarial path.
-    ///
-    /// The workspace and the hostile `escape` sibling both
-    /// live inside this test's own tempdir (`tmp/ws` and `tmp/escape`), so
-    /// `../escape` from the workspace root still resolves to the planted
-    /// manifest while nothing is created — or `remove_dir_all`'d — outside the
-    /// tempdir's random path. Anchoring `escape` to a fixed absolute path
-    /// outside the tempdir (e.g. `/tmp/escape`) would make concurrent runs
-    /// race on creating and deleting it, and a loser could observe an empty
-    /// unit list for the wrong reason — a silently false-green result.
+    /// The hostile `escape` sibling lives inside this test's tempdir: a fixed
+    /// path like `/tmp/escape` would race across concurrent runs and could pass
+    /// for the wrong reason.
     #[test]
     #[serial_test::serial(typed_manifest_cache)]
     fn provide_drops_absolute_and_traversal_members() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ws");
         std::fs::create_dir_all(&root).unwrap();
-        // Plant a hostile manifest at the path `../escape` resolves to from the
-        // workspace root, so a regression that lets the entry through surfaces
-        // as a non-empty unit list carrying the planted manifest's name.
+        // A regression would surface the planted manifest's `hostile` unit.
         let hostile = dir.path().join("escape");
         std::fs::create_dir_all(&hostile).unwrap();
         std::fs::write(
@@ -641,12 +530,6 @@ mod tests {
         assert!(arr.is_empty(), "absolute and `..` members must produce zero units, got: {arr:?}");
     }
 
-    /// With the redundant `Vec<&str>` collect + `sort_unstable` removed,
-    /// traversal order on subsequent `provide()` calls must match the
-    /// ordering invariant declared on
-    /// `LoadedManifest::resolved_members`. Pin the sorted-stable order so a
-    /// future regression that re-introduces a sort (or a refactor that
-    /// changes `resolved_workspace_members` order) is caught here.
     #[test]
     #[serial_test::serial(typed_manifest_cache)]
     fn rust_units_provider_traversal_order_is_stable_across_provides() {
@@ -670,7 +553,6 @@ mod tests {
         let order1 = unit_paths(&v1);
         let order2 = unit_paths(&v2);
         assert_eq!(order1, order2, "traversal order must be stable");
-        // Sorted order matches the documented invariant.
         let mut sorted = order1.clone();
         sorted.sort();
         assert_eq!(order1, sorted, "must traverse in sorted order");
@@ -684,13 +566,7 @@ mod tests {
             .collect()
     }
 
-    /// Two workspace members both named `lib` (legal in cargo when the
-    /// parent paths differ) must each resolve to a
-    /// `ProjectUnit` keyed by its path rather than colliding on the bare
-    /// `package.name`. The provider doesn't fail loudly on a
-    /// missing `dep_count` map (`SQLite` is optional in this provider's
-    /// contract), so the assertion here is structural — both units appear
-    /// with their correct path metadata even when the names duplicate.
+    /// Two members named `lib` must not collide on the bare package name.
     #[test]
     #[serial_test::serial(typed_manifest_cache)]
     fn rust_units_provider_handles_duplicate_named_members() {
@@ -722,16 +598,8 @@ mod tests {
         assert!(paths.contains("b/lib"));
     }
 
-    /// Running the providers from a *subdirectory* of a glob workspace must
-    /// produce the same view as running them from the root. Every member
-    /// join and glob expansion keys off the *resolved* workspace
-    /// root, never `ctx.working_directory`: joining onto the cwd would expand
-    /// `crates/*` to nothing from a member crate, silently emptying the units
-    /// list, `module_count` and per-crate coverage.
-    ///
-    /// The cache is cleared between the two runs so the equality is produced by
-    /// the root-relative resolution rather than by the subdirectory run hitting
-    /// the root run's cache entry.
+    /// Clearing the cache between runs makes the equality come from root-relative
+    /// resolution, not a shared cache hit.
     #[test]
     #[serial_test::serial(typed_manifest_cache)]
     fn providers_agree_between_root_and_subdirectory_cwd() {

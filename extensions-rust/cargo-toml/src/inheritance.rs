@@ -1,8 +1,4 @@
 //! Workspace inheritance resolution for Cargo.toml manifests.
-//!
-//! Resolves `{ workspace = true }` fields and dependencies by merging from the
-//! workspace section. Called by [`CargoToml::resolve_inheritance`] and
-//! [`CargoToml::resolve_package_inheritance`].
 
 use std::collections::BTreeMap;
 
@@ -20,8 +16,7 @@ pub enum InheritanceError {
     MissingWorkspaceDependency {
         /// Name of the dependency declared with `workspace = true`.
         name: String,
-        /// Manifest section the declaration appeared in (e.g.
-        /// `dependencies`, `dev-dependencies`).
+        /// Manifest section the declaration appeared in.
         section: &'static str,
     },
 }
@@ -29,13 +24,9 @@ pub enum InheritanceError {
 impl CargoToml {
     /// Merges inherited dependencies (workspace = true) with workspace definitions.
     ///
-    /// After calling this, all dependencies with `workspace = true` will have
-    /// their values filled from `workspace.dependencies`.
-    ///
     /// # Errors
     ///
-    /// [`InheritanceError`] if a field declares `workspace = true` but the
-    /// workspace table has no corresponding entry to inherit from.
+    /// [`InheritanceError`] if a `workspace = true` dependency is missing from the workspace.
     pub fn resolve_inheritance(&mut self) -> Result<(), InheritanceError> {
         let Some(ws) = &self.workspace else {
             return Ok(());
@@ -51,9 +42,6 @@ impl CargoToml {
     }
 
     /// Resolves package fields inherited from `workspace.package`.
-    ///
-    /// After calling this, all package fields with `{ workspace = true }` will have
-    /// their values filled from `workspace.package`.
     pub fn resolve_package_inheritance(&mut self) {
         let Some(pkg) = &mut self.package else {
             return;
@@ -65,10 +53,6 @@ impl CargoToml {
             return;
         };
 
-        // Each line below routes one inheritable field through its matching
-        // resolver. Adding a new inheritable field is one line here plus a
-        // counterpart in `WorkspacePackage` — no risk of touching three
-        // places to add a single field.
         resolve_string_field(&mut pkg.version, ws_pkg.version.as_deref());
         resolve_string_field(&mut pkg.edition, ws_pkg.edition.as_deref());
         resolve_string_field(&mut pkg.rust_version, ws_pkg.rust_version.as_deref());
@@ -88,14 +72,9 @@ impl CargoToml {
     }
 }
 
-/// Resolve a `field.workspace = true` reference by copying from the
-/// matching workspace value.
+/// Resolve a `field.workspace = true` reference from the workspace value.
 ///
-/// `field.workspace = false` is **permissively ignored**: cargo itself
-/// rejects this shape (it is parseable as TOML but not valid Cargo
-/// semantics), but ops-cargo-toml treats the field as if it were absent so
-/// downstream tooling can still introspect malformed-but-readable
-/// manifests. See `inheritance::tests::resolve_string_field_workspace_false_is_ignored`.
+/// `workspace = false` (rejected by cargo) is left as-is so malformed manifests stay readable.
 pub fn resolve_string_field(field: &mut InheritableString, ws_value: Option<&str>) {
     if matches!(field, InheritableField::Inherited { workspace: true }) {
         if let Some(v) = ws_value {
@@ -104,24 +83,17 @@ pub fn resolve_string_field(field: &mut InheritableString, ws_value: Option<&str
     }
 }
 
-/// Like [`resolve_string_field`] but for `Vec<String>` fields. Substitutes the
-/// workspace value verbatim (cloning) when the local field is in the
-/// `Inherited { workspace: true }` state.
+/// Like [`resolve_string_field`] for `Vec<String>` fields.
 ///
-/// An empty workspace value means "not declared": `WorkspacePackage`'s
-/// `authors`/`keywords`/`categories` are plain `Vec<String>` (serde defaults to
-/// empty), so an absent workspace `keywords` table is indistinguishable
-/// from `keywords = []`. Substituting it would overwrite the member's
-/// unresolved `Inherited` with a forced empty Vec, so an empty value
-/// leaves the member field as `Inherited`.
+/// An empty workspace vec is indistinguishable from an undeclared one (serde default),
+/// so it leaves the field `Inherited`.
 pub fn resolve_vec_field(field: &mut InheritableVec, ws_value: &[String]) {
     if matches!(field, InheritableField::Inherited { workspace: true }) && !ws_value.is_empty() {
         *field = InheritableField::Value(ws_value.to_vec());
     }
 }
 
-/// Resolve `license-file = { workspace = true }` against the workspace's
-/// `license-file`. Mirrors [`resolve_string_field`] but for `Option<InheritableString>`.
+/// Resolve `license-file = { workspace = true }` against the workspace's `license-file`.
 pub fn resolve_optional_string(field: &mut Option<InheritableString>, ws_value: Option<&str>) {
     if let Some(inner) = field {
         resolve_string_field(inner, ws_value);
@@ -139,20 +111,8 @@ pub fn resolve_readme(field: &mut Option<ReadmeSpec>, ws_value: Option<&ReadmeSp
 
 /// Resolve `publish = { workspace = true }` against the workspace's `publish`.
 ///
-/// **Fail-closed rule.** `WorkspacePackage::publish` is `#[serde(default)]`
-/// over [`PublishSpec`], whose default is [`PublishSpec::None`] — "no
-/// `publish` key", which [`PublishSpec::is_publishable`] maps to
-/// `Some(true)`. An undeclared workspace `publish` is therefore
-/// indistinguishable from an explicit "publishable to any registry", and
-/// substituting it would rewrite the member's unresolved `Inherited` into
-/// an open default — exactly the signal loss `Option<bool>` in
-/// [`PublishSpec::is_publishable`] exists to prevent (cargo itself
-/// hard-errors on this manifest shape).
-///
-/// So, like [`resolve_string_field`] / [`resolve_vec_field`] /
-/// [`resolve_readme`], this resolver substitutes only when the workspace
-/// actually declared the field; otherwise the member field stays
-/// `Inherited` and `is_publishable()` keeps returning `None`.
+/// Fails closed: an undeclared workspace `publish` parses as [`PublishSpec::None`]
+/// (publishable), so it leaves the field `Inherited` and `is_publishable()` returns `None`.
 pub fn resolve_publish(field: &mut PublishSpec, ws_value: &PublishSpec) {
     if matches!(field, PublishSpec::Inherited { workspace: true })
         && !matches!(ws_value, PublishSpec::None)
@@ -174,20 +134,10 @@ fn resolve_deps_inheritance(
     Ok(())
 }
 
-/// Resolve a single dependency marked `workspace = true` from the workspace
-/// dependency table.
+/// Resolve a single dependency marked `workspace = true` from the workspace table.
 ///
-/// # Intentionally ignored local fields
-///
-/// Cargo forbids a member from overriding the *source* of a workspace-inherited
-/// dependency. When `workspace = true` is set on a detailed dep, only `features`,
-/// `optional`, and `default-features` are meaningful local overrides (see
-/// [`extract_local_overrides`]). Any local `version`, `path`, `git`, `branch`,
-/// `tag`, `rev`, `target`, or `package` field is silently discarded — matching
-/// `cargo`'s behaviour where specifying these alongside `workspace = true` is a
-/// hard error. We drop them silently rather than erroring because ops processes
-/// manifests for reporting, not for build-graph fidelity, and erroring here would
-/// prevent introspection of technically-invalid-but-readable manifests.
+/// Local source fields (`version`, `path`, `git`, ...) are dropped rather than rejected
+/// as cargo does: ops reads manifests for reporting, not building.
 fn resolve_dep_from_workspace(
     name: &str,
     local: &DepSpec,
@@ -207,17 +157,7 @@ fn resolve_dep_from_workspace(
     Ok(DepSpec::Detailed(resolved))
 }
 
-/// Resolve a member dep against a workspace dep given as a bare version
-/// string. Only the four fields this resolver actually decides are listed;
-/// everything else — the source fields the doc comment on
-/// [`resolve_dep_from_workspace`] says are deliberately discarded, plus
-/// `workspace`, `package` and `target` — falls through to
-/// [`DetailedDepSpec::default`], the single place stating the default for
-/// every remaining cargo dependency key.
-///
-/// A bare version string leaves `default-features` unspecified on the
-/// workspace side, so [`inherit_default_features`] decides it exactly as for
-/// a detailed workspace dep that does not write the key.
+/// Resolve a member dep against a workspace dep given as a bare version string.
 fn resolve_from_simple_dep(version: &str, local: &DepSpec) -> DetailedDepSpec {
     let (local_features, local_optional, local_default_features) = extract_local_overrides(local);
     DetailedDepSpec {
@@ -229,31 +169,12 @@ fn resolve_from_simple_dep(version: &str, local: &DepSpec) -> DetailedDepSpec {
     }
 }
 
-/// Merge a workspace `DetailedDepSpec` with a local override, mirroring
-/// cargo's workspace-inheritance precedence:
+/// Merge a workspace `DetailedDepSpec` with a local override as cargo does: features
+/// are unioned, `optional` is OR-ed (keeping a malformed workspace `optional = true`
+/// visible), and `default_features` follows [`inherit_default_features`].
 ///
-/// - **features**: union of workspace + local (additive; cargo never lets a
-///   member subtract features its workspace requested).
-/// - **optional**: the member decides. Cargo rejects `optional` in
-///   `[workspace.dependencies]`, so for a valid manifest
-///   `ws.optional || local_optional` is the member's value; the OR only
-///   keeps a malformed workspace `optional = true` visible instead of
-///   silently dropping it.
-/// - **`default_features`**: see [`inherit_default_features`]. A member can
-///   turn default features back **on** over a workspace
-///   `default-features = false`, but cannot turn them **off** when the
-///   workspace leaves them on (cargo ignores the member's `false` with a
-///   warning, and rejects it on edition 2024).
-///
-/// Cargo's remaining edge cases (warnings and hard errors on invalid
-/// combinations) are not modeled because the resolver consumes manifests
-/// for reporting, not for build-graph fidelity.
-///
-/// Unlike [`resolve_from_simple_dep`], this constructor is exhaustive on
-/// purpose. Every field except `workspace` is *copied from the workspace
-/// spec*, so the exhaustive literal is the compile-time guard that a newly
-/// added cargo dependency key is consciously propagated here rather than
-/// silently defaulted away by a `..Default::default()`.
+/// The literal is exhaustive on purpose so a new cargo dependency key must be
+/// propagated here rather than defaulted away.
 fn resolve_from_detailed_dep(ws: &DetailedDepSpec, local: &DepSpec) -> DetailedDepSpec {
     let (local_features, local_optional, local_default_features) = extract_local_overrides(local);
     DetailedDepSpec {
@@ -272,19 +193,8 @@ fn resolve_from_detailed_dep(ws: &DetailedDepSpec, local: &DepSpec) -> DetailedD
     }
 }
 
-/// Cargo's `default-features` precedence for an inherited dependency, where
-/// `None` on either side means the key was not written.
-///
-/// | member  | workspace          | result               |
-/// |---------|--------------------|----------------------|
-/// | `true`  | any                | `true`               |
-/// | `false` | unspecified/`true` | workspace (on)       |
-/// | `false` | `false`            | `false`              |
-/// | unset   | any                | workspace            |
-///
-/// Only an explicit member `true` overrides the workspace; every other
-/// combination keeps the workspace value, including its "unspecified",
-/// which [`DepSpec::uses_default_features`] reads as `true`.
+/// Cargo's `default-features` precedence for an inherited dependency: only an explicit
+/// member `true` overrides the workspace value (`None` means the key was not written).
 fn inherit_default_features(local: Option<bool>, ws: Option<bool>) -> Option<bool> {
     if local == Some(true) {
         Some(true)
@@ -311,10 +221,7 @@ fn extract_local_overrides(local: &DepSpec) -> (Vec<String>, bool, Option<bool>)
 }
 
 fn merge_features(base: &[String], additional: &[String]) -> Vec<String> {
-    // Feature lists are typically tiny (<10 entries), so a linear scan
-    // beats allocating + hashing into a HashSet just to dedup. The
-    // merge is order-preserving (base first, then new entries from
-    // `additional`).
+    // Feature lists are tiny, so a linear scan beats hashing; order-preserving.
     let mut merged = base.to_vec();
     for f in additional {
         if !merged.iter().any(|m| m == f) {
@@ -328,9 +235,6 @@ fn merge_features(base: &[String], additional: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// `workspace = false` is parseable but cargo rejects it. The resolver
-    /// permissively ignores it: the field stays `Inherited { false }` and is
-    /// treated as unresolved (no value substituted from the workspace).
     #[test]
     fn resolve_string_field_workspace_false_is_ignored() {
         let mut field: InheritableString = InheritableField::Inherited { workspace: false };
@@ -342,9 +246,6 @@ mod tests {
         );
     }
 
-    /// When the workspace did not declare `keywords` (parsed as an empty
-    /// Vec), an inheriting member must remain `Inherited`, not be
-    /// overwritten with an empty `Value`.
     #[test]
     fn resolve_vec_field_empty_ws_leaves_inherited_unchanged() {
         let mut field: InheritableVec = InheritableField::Inherited { workspace: true };

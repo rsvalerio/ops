@@ -14,10 +14,7 @@ pub(super) struct IdentityMetrics {
     pub languages: Vec<LanguageStat>,
 }
 
-/// Resolve `get_db` once and thread the borrowed handle to each sub-query,
-/// so the `SQLite` handle is located and locked one time per `provide()`
-/// rather than once per sub-query. Falls back to all-`None` metrics when
-/// `SQLite` is not available.
+/// Resolve `get_db` once per `provide()`; all-`None` metrics without `SQLite`.
 pub(super) fn query_identity_metrics(ctx: &Context) -> IdentityMetrics {
     let Some(db) = ops_sqlite::get_db(ctx) else {
         return IdentityMetrics {
@@ -39,9 +36,7 @@ pub(super) fn query_identity_metrics(ctx: &Context) -> IdentityMetrics {
     }
 }
 
-// Every SQLite query lookup logs at warn before falling back, so a schema
-// mismatch or migration bug surfaces as a warning rather than silently
-// rendering as zeros.
+// Every query warns before falling back, so schema drift is not rendered as zeros.
 
 fn query_dependency_count(db: &Sqlite) -> Option<usize> {
     query_or_warn("query_dependency_count", "dependency_count will be None", None, || {
@@ -50,11 +45,7 @@ fn query_dependency_count(db: &Sqlite) -> Option<usize> {
 }
 
 fn query_coverage_and_languages(db: &Sqlite) -> (Option<f64>, Vec<LanguageStat>) {
-    // Share the single `query_project_coverage` result
-    // with `RustCoverageProvider` via the per-process cache rather than
-    // dispatching our own query. The cache memoizes `Option<CrateCoverage>`
-    // so a hard failure here is also already logged (or about to be) by
-    // the sibling provider exactly once per `ops about` run.
+    // Shares the memoized result (and its single warn) with `RustCoverageProvider`.
     let coverage = crate::coverage_provider::cached_query_project_coverage(db).and_then(|c| {
         if c.lines_count > 0 {
             Some(c.lines_percent)
@@ -111,8 +102,6 @@ mod tests {
         db
     }
 
-    /// With no `SQLite` attached every metric falls
-    /// back to `None` / empty rather than erroring.
     #[test]
     fn metrics_fall_back_to_none_without_sqlite() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -125,9 +114,7 @@ mod tests {
         assert!(metrics.languages.is_empty());
     }
 
-    /// The `lines_count > 0` guard decides whether a
-    /// project with zero measurable lines reports `Some(0.0)` (a real 0%
-    /// coverage figure) or `None` (no coverage data at all). Pin both sides.
+    /// `lines_count > 0` separates a real 0% (`Some(0.0)`) from no data (`None`).
     #[test]
     #[serial_test::serial(project_coverage_cache)]
     fn zero_line_project_reports_no_coverage_percent() {
@@ -144,8 +131,6 @@ mod tests {
         assert_eq!(coverage, Some(50.0));
     }
 
-    /// The whole-metrics path with a live `SQLite` still surfaces the coverage
-    /// figure through `query_identity_metrics`.
     #[test]
     #[serial_test::serial(project_coverage_cache)]
     fn metrics_surface_coverage_from_an_attached_sqlite() {

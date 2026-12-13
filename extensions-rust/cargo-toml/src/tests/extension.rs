@@ -9,18 +9,8 @@ ops_extension::test_datasource_extension!(
     data_provider: "cargo_toml"
 );
 
-/// Drive the *registered* provider and assert it parsed
-/// the manifest at the configured root.
-///
-/// The previous body asserted only `provider.name() == "cargo_toml"`, which
-/// is the `DATA_PROVIDER_NAME` constant — the same value whichever root was
-/// passed, and the same value `CargoTomlExtension::new()` registers. The
-/// written manifest was dead setup, and replacing the `with_root` arm of
-/// `register_data_providers` with the unconditional `CargoTomlProvider::new()`
-/// branch left the test green. That wiring is how `about` and
-/// `create-review-tasks` pin the provider to a root they resolved
-/// themselves, and losing it silently sends both back to auto-discovery from
-/// the working directory (the "empty units/coverage" failure).
+/// The registered provider must parse the manifest at the configured root;
+/// `about` and `create-review-tasks` rely on it instead of auto-discovery.
 #[test]
 fn extension_with_root_propagates_to_provider() {
     let root_dir = tempfile::tempdir().expect("create root temp dir");
@@ -33,9 +23,7 @@ version = "0.1.0"
     )
     .expect("write cargo toml");
 
-    // A *different* tree, with its own manifest, used as the working
-    // directory. Auto-discovery would resolve here; the configured root must
-    // win instead.
+    // A different tree as cwd: auto-discovery would resolve here.
     let cwd_dir = tempfile::tempdir().expect("create cwd temp dir");
     std::fs::write(
         cwd_dir.path().join("Cargo.toml"),
@@ -63,10 +51,7 @@ version = "9.9.9"
     assert_ne!(manifest.package_name(), Some("wrong-crate"));
 }
 
-/// The companion — with no configured root, the same
-/// registration path *does* auto-discover from the working directory. Without
-/// this, the assertion above could pass for a provider that ignored the
-/// context entirely.
+/// Companion: with no configured root, registration auto-discovers from cwd.
 #[test]
 fn extension_without_root_auto_discovers_from_working_directory() {
     let cwd_dir = tempfile::tempdir().expect("create cwd temp dir");

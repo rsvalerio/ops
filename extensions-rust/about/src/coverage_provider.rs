@@ -14,53 +14,20 @@ use crate::units::resolve_crate_display_name;
 
 pub const PROVIDER_NAME: &str = "project_coverage";
 
-/// Per-process memoization for `query_project_coverage`.
+/// Per-process memoization slot for `query_project_coverage`, shared by the
+/// coverage and identity-metrics providers so one `ops about` runs one query and
+/// logs at most one schema-drift warn (a failed query memoizes `None`).
 ///
-/// `RustCoverageProvider::provide` and `identity::metrics::query_identity_metrics`
-/// both run during a single `ops about` invocation against the same `SQLite`.
-/// Sharing one memoized result keeps that to a single scan and a single
-/// `query_or_warn` schema-drift log line.
-///
-/// The cache is keyed by the `Sqlite` instance's stable `id()` (a
-/// monotonic u64 minted on construction) rather than by its address, so a
-/// dropped-and-replaced `Sqlite` that re-allocates at the same address can
-/// never be served another instance's cached value. `Option<CrateCoverage>`
-/// mirrors the `query_or_warn` fallback (None on query failure) so a hard
-/// failure is also memoized — the warn fires exactly once per run regardless
-/// of how many providers consume the value.
-///
-/// # Cache contract
-///
-/// - **Key**: `Sqlite::id()`, a monotonic per-instance counter. A key is never
-///   reused, so an entry outlives the `Sqlite` it describes.
-/// - **Value**: `Arc<OnceLock<Option<CrateCoverage>>>` — the memoized project
-///   total, or the memoized `None` fallback for a failed query.
-/// - **Maximum size**: [`MAX_COVERAGE_CACHE_ENTRIES`], enforced on insert with
-///   LRU eviction, mirroring the `manifest_cache` policy. A burst of
-///   concurrent first-callers can transiently exceed the cap (in-flight
-///   slots are pinned against eviction); the overshoot is bounded by their
-///   number and the next insert trims back — there is deliberately no
-///   post-initialization trim, which would evict just-memoized entries to
-///   no benefit. The cap is what keeps a daemon / CI-worker host that opens
-///   a handle per project or per refresh from accumulating one slot per
-///   `Sqlite` ever opened, each describing an instance that is already gone.
-/// - **Invalidation**: none within the life of a `Sqlite` handle. This is
-///   deliberate and is the memoization's whole point (one query, one warn per
-///   run), but it means coverage data re-ingested behind a *live* handle keeps
-///   serving the pre-ingest number. A caller that re-ingests and needs the new
-///   figure must open a fresh `Sqlite`, which mints a fresh key.
+/// Keyed by `Sqlite::id()`, never reused, so a re-allocated `Sqlite` cannot see
+/// another instance's value. No invalidation within a handle's life: a caller
+/// that re-ingests must open a fresh `Sqlite` to see new figures.
 type CoverageSlot = Arc<OnceLock<Option<CrateCoverage>>>;
 
-/// Soft cap on the memoization map. A single `ops about`
-/// run touches exactly one `Sqlite`; the headroom exists so a host that
-/// interleaves a handful of projects still hits the cache while an unbounded
-/// producer cannot grow the map without limit.
+/// Soft cap: one `ops about` touches one `Sqlite`; the headroom lets a host
+/// interleaving a few projects still hit the cache.
 const MAX_COVERAGE_CACHE_ENTRIES: usize = 16;
 
-/// The LRU scaffold (victim queue, compaction slack,
-/// record/evict loop, cap preamble, tick-on-hit) lives in
-/// [`ops_about::lru::BoundedLruCache`]; this struct names the key, value
-/// and cap for the coverage memoization.
+/// Bounded LRU map backing [`cached_query_project_coverage`].
 struct ProjectCoverageCache {
     cache: BoundedLruCache<u64, CoverageSlot>,
 }
@@ -70,18 +37,9 @@ impl ProjectCoverageCache {
         Self { cache: BoundedLruCache::new(MAX_COVERAGE_CACHE_ENTRIES) }
     }
 
-    /// Return the slot for `key`, inserting one and evicting the
-    /// least-recently-used entry if the cap would otherwise be exceeded.
-    ///
-    /// Mirroring the manifest cache's `is_evictable`:
-    /// a slot whose `OnceLock` is not yet initialized is *in flight* — the
-    /// caller that inserted it is still running its query outside the
-    /// mutex. Evicting it would drop the memoized result and make the next
-    /// caller for the same `Sqlite` re-run the query and re-fire its warn,
-    /// breaking the at-most-once contract [`cached_query_project_coverage`]
-    /// advertises. In-flight slots are therefore pinned via
-    /// [`BoundedLruCache::insert_filtered`]; the cache may sit transiently
-    /// above its cap, bounded by the number of concurrent first-callers.
+    /// Return the slot for `key`, evicting the LRU entry at the cap. In-flight
+    /// (uninitialized) slots are pinned so their caller's result is not dropped and
+    /// the query re-run; the cache may transiently exceed its cap.
     fn slot_for(&mut self, key: u64) -> CoverageSlot {
         if let Some(slot) = self.cache.touch(&key) {
             return Arc::clone(slot);
@@ -99,21 +57,11 @@ fn project_coverage_cache() -> &'static Mutex<ProjectCoverageCache> {
 
 /// Run `query_project_coverage` at most once per `Sqlite` per process.
 ///
-/// Both the identity metrics provider and the coverage provider call this
-/// in turn during `ops about`; the second caller gets the cached value
-/// (including the cached `None` when the query failed and `query_or_warn`
-/// already logged the warn).
-///
-/// Keyed by an `Arc<OnceLock<...>>` per `Sqlite` id so concurrent
-/// first-callers race only on the inner `OnceLock::get_or_init`, which
-/// guarantees the closure runs exactly once. The query itself runs outside
-/// the outer mutex, so it is the `OnceLock` — not the mutex — that upholds
-/// the "one query, one warn per `Sqlite`" contract when two threads enter at
-/// the same time.
+/// The query runs outside the outer mutex; the per-slot `OnceLock` is what
+/// guarantees one query and one warn when threads race.
 pub fn cached_query_project_coverage(db: &Sqlite) -> Option<CrateCoverage> {
     let slot: CoverageSlot = {
-        // Poison propagates via the shared `ops_core::sync` policy (CONC-16):
-        // `slot_for` evicts and inserts under this guard.
+        // Poison propagates via the shared `ops_core::sync` policy.
         let mut guard = ops_core::sync::lock(project_coverage_cache(), "project coverage cache");
         guard.slot_for(db.id())
     };
@@ -146,35 +94,19 @@ impl DataProvider for RustCoverageProvider {
             return Ok(serde_json::to_value(ProjectCoverage::default())?);
         };
 
-        // Route through
-        // `query_or_warn` so this site matches the convention used by every
-        // sister SQLite call in the crate (units, identity::metrics,
-        // deps_provider). Wrapping the return in `Option` preserves the
-        // early-return-on-failure semantics — if the project_coverage query
-        // fails we return a fully-default `ProjectCoverage` rather than
-        // partial data.
-        // Dispatched via `cached_query_project_coverage`
-        // so the parallel call from `identity::metrics` reuses this result
-        // (and any warn it already logged) instead of re-querying SQLite
-        // and double-warning per `ops about`.
+        // On query failure return a default `ProjectCoverage` rather than partial data.
         let Some(p) = cached_query_project_coverage(db) else {
             return Ok(serde_json::to_value(ProjectCoverage::default())?);
         };
         let total = CoverageStats::new(p.lines_percent, p.lines_covered, p.lines_count);
 
         let units = match manifest.as_ref() {
-            // `resolved_members()` is the post-glob-expansion
-            // list; the cached manifest preserves the original spec verbatim.
+            // `resolved_members()` is the post-glob-expansion list.
             Some(manifest) if !manifest.resolved_members().is_empty() => {
-                // Join and key on the *resolved* workspace
-                // root, not `ctx.working_directory` — running from a member
-                // crate must not silently produce a blank per-crate table.
+                // Key on the resolved workspace root, not the cwd, so running from a member
+                // crate still fills the per-crate table.
                 let root = manifest.workspace_root();
-                // Short-circuit when the workspace root is
-                // not valid UTF-8 instead of piping a U+FFFD-replaced string
-                // into the SQL key. The lossy collapse would silently match
-                // an unrelated workspace's coverage rows. Sister policy to
-                // the workspace-member relpath handling in `members.rs`.
+                // A lossy U+FFFD key could match an unrelated workspace's coverage rows.
                 let Some(root_str) = root.to_str() else {
                     tracing::warn!(
                         workspace_root = ?root.display(),
@@ -206,9 +138,7 @@ fn per_crate_units(
         HashMap::<String, CrateCoverage>::new(),
         || query_crate_coverage(db, &member_strs, workspace_root_str),
     );
-    // Resolve display names up front in one pass over
-    // members with coverage rows, so each member's Cargo.toml is read at most
-    // once per provide() call.
+    // Resolve display names once so each member's Cargo.toml is read at most once.
     let mut display_names: HashMap<&str, String> = HashMap::with_capacity(per_crate.len());
     for member in members {
         if per_crate.contains_key(member.as_str()) {
@@ -220,15 +150,8 @@ fn per_crate_units(
         .iter()
         .filter_map(|member| {
             let cov = per_crate.get(member)?;
-            // `query_crate_coverage` zero-fills members
-            // whose LEFT JOIN matched no `coverage_files` row (COALESCE over
-            // NULL sums), so "no data" arrives here as an all-zero
-            // `CrateCoverage` that is indistinguishable from a measured zero.
-            // Omit it: rendering a no-data member as "0% covered" claims a
-            // measurement that never happened — a partial llvm-cov run would
-            // show every uninstrumented crate at 0% instead of absent.
-            // `lines_count == 0` is the discriminator: any member with real
-            // rows carries a positive instrumented-line count.
+            // `query_crate_coverage` zero-fills members with no rows, so omit them rather
+            // than claim a measured 0%; covered members always have `lines_count > 0`.
             if cov.lines_count == 0 {
                 return None;
             }
@@ -263,22 +186,13 @@ mod cache_tests {
             .contains_key(&key)
     }
 
-    /// The identity-metrics and coverage providers used
-    /// to dispatch their own `query_project_coverage` against the same
-    /// `SQLite` during a single `ops about`, so any `query_or_warn`
-    /// schema-drift line fired twice. Pin that the per-process cache fires
-    /// the underlying query (and its warn) exactly once across both call
-    /// sites for a forced query failure.
+    /// The query and its warn fire once across both providers' call sites.
     #[test]
     #[serial_test::serial(project_coverage_cache)]
     fn project_coverage_warn_fires_once_across_both_call_sites() {
         let db = Sqlite::open_in_memory().expect("open in-memory db");
 
-        // Force a hard failure inside `query_project_coverage`:
-        // create `coverage_files` with the column `lines_count` typed as
-        // VARCHAR, which makes the CASE/SUM aggregation in
-        // `coverage_col_select` blow up with a type error. This is the
-        // schema-drift scenario the DUP report cites.
+        // A VARCHAR `lines_count` makes the aggregation fail with a type error.
         {
             let conn = db.lock().expect("lock");
             conn.execute_batch(
@@ -293,28 +207,16 @@ mod cache_tests {
             .expect("seed broken-schema coverage_files");
         }
 
-        // Two call-site simulation: both providers run during a single
-        // `ops about`, so we invoke the cache helper twice. The first call
-        // dispatches the query and logs once; the second must hit the
-        // cache and stay silent.
         let (logs, (first, second)) = capture_tracing(tracing::Level::WARN, || {
             let a = cached_query_project_coverage(&db);
             let b = cached_query_project_coverage(&db);
             (a, b)
         });
 
-        // Both call sites observe the same fallback value (None) — failure
-        // memoization is part of the contract.
         assert!(first.is_none(), "first call must hit fallback");
         assert!(second.is_none(), "second call must hit cached fallback");
 
-        // Count the `query="query_project_coverage"` tracing field rather
-        // than the bare substring: `query_or_warn` includes the label both
-        // as a tracing field and (via the shared `query_project_row`
-        // helper) inside the error context, so two substring matches per
-        // emission is the expected post-dedup shape. The contract being
-        // pinned is that the *warn event* fires once, which the field
-        // count uniquely identifies.
+        // Count the tracing field: the label also appears in the error context.
         let warn_count = logs.matches("query=\"query_project_coverage\"").count();
         assert_eq!(
             warn_count, 1,
@@ -322,16 +224,7 @@ mod cache_tests {
         );
     }
 
-    /// The contract is that
-    /// `cached_query_project_coverage` runs the underlying query exactly
-    /// once even when two threads enter concurrently. The outer mutex is held
-    /// only long enough to fetch (or insert) the per-`Sqlite` slot; the query
-    /// runs outside it, and it is the slot's `OnceLock::get_or_init` that
-    /// lets exactly one thread dispatch while the other waits for its value,
-    /// so `query_or_warn` fires its warn once. Holding the outer mutex across
-    /// the query is not needed and would serialise every provider behind it.
-    /// We pin the guarantee by running the two call sites from two threads
-    /// (rather than sequentially) and asserting the warn count is still 1.
+    /// Two concurrent first-callers still dispatch the query once.
     #[test]
     #[serial_test::serial(project_coverage_cache)]
     fn project_coverage_warn_fires_once_under_concurrent_first_callers() {
@@ -351,11 +244,8 @@ mod cache_tests {
             .expect("seed broken-schema coverage_files");
         }
 
-        // Per-thread subscribers are the one shape `capture_tracing` cannot
-        // provide (its subscriber is the calling thread's default), so this
-        // test owns the buffer — and therefore has to pin the global
-        // dispatcher itself, or `tracing` can cache `Interest::never()` for
-        // the warn callsite and the capture comes back empty at random.
+        // This test owns its buffer, so it must pin the global dispatcher or
+        // `tracing` may cache `Interest::never()` for the warn callsite.
         pin_global_dispatcher();
         let captured = TracingBuf::default();
 
@@ -372,9 +262,7 @@ mod cache_tests {
         let bar_a = Arc::clone(&barrier);
         let sub_a = make_subscriber();
         let h_a = std::thread::spawn(move || {
-            // Per-thread subscriber: `tracing::subscriber::with_default`
-            // is thread-local, so each spawned thread must install its
-            // own subscriber pointing at the shared buffer.
+            // `with_default` is thread-local, so each thread installs its own.
             tracing::subscriber::with_default(sub_a, move || {
                 bar_a.wait();
                 cached_query_project_coverage(&db_a)
@@ -393,9 +281,7 @@ mod cache_tests {
         let _ = h_b.join().unwrap();
         let logs = captured.captured();
 
-        // See sibling test: count the structured `query=` field so the
-        // label-appearing-twice (context + tracing field) does not double
-        // the substring match.
+        // See sibling test on counting the `query=` field.
         let warn_count = logs.matches("query=\"query_project_coverage\"").count();
         assert_eq!(
             warn_count, 1,
@@ -403,24 +289,11 @@ mod cache_tests {
         );
     }
 
-    /// Two distinct `Sqlite` instances must receive
-    /// distinct cache keys even when one is dropped and the next is
-    /// allocated at the same memory address — an ABA hazard for any
-    /// pointer-address keying. The id-keyed scheme gives each instance a
-    /// fresh monotonic id, so a re-allocated address cannot
-    /// silently surface a previous instance's cached value.
-    ///
-    /// Drive the contract through
-    /// `cached_query_project_coverage` itself (the cache aliasing API)
-    /// rather than asserting on `Sqlite::id`.
+    /// A dropped and re-allocated `Sqlite` gets a fresh key, so no ABA aliasing.
     #[test]
     #[serial_test::serial(project_coverage_cache)]
     fn distinct_db_instances_do_not_alias_cache_via_aba() {
-        // Open `a`, prime the cache, then drop it. With an open in-memory
-        // Sqlite the `coverage_summary` view doesn't exist, so the
-        // primed entry is the `None` from `query_row` returning a
-        // QueryReturnedNoRows error path — we record the *fact* of
-        // priming via the slot's existence rather than its payload.
+        // Record that the cache was primed, not its (`None`) payload.
         let a_id = {
             let a = Sqlite::open_in_memory().expect("open a");
             let id = a.id();
@@ -428,9 +301,6 @@ mod cache_tests {
             assert!(contains(id), "priming must insert a slot for instance a's id");
             id
         };
-        // After `a` drops, a fresh instance must mint a new id even if
-        // the allocator reuses the address — and its cache slot must be
-        // populated from scratch under that new id, not surface `a`'s.
         let b = Sqlite::open_in_memory().expect("open b");
         let b_id = b.id();
         assert_ne!(
@@ -441,15 +311,10 @@ mod cache_tests {
         assert!(contains(b_id), "b's lookup must populate a slot under its own id");
     }
 
-    /// The memoization map is bounded. Every
-    /// `Sqlite` a process opens mints a fresh monotonic id, so without a cap
-    /// this map grew one permanent slot per instance — an unbounded leak in a
-    /// daemon or CI worker that opens a handle per project or per refresh.
+    /// The map is capped; every `Sqlite` mints a fresh id.
     #[test]
     #[serial_test::serial(project_coverage_cache)]
     fn project_coverage_cache_stays_bounded_across_many_db_instances() {
-        // Each instance is dropped immediately; the point is that the cache
-        // must not retain a slot for every id it has ever seen.
         for _ in 0..(MAX_COVERAGE_CACHE_ENTRIES * 3) {
             let db = Sqlite::open_in_memory().expect("open in-memory db");
             let _ = cached_query_project_coverage(&db);
@@ -461,13 +326,8 @@ mod cache_tests {
         );
     }
 
-    /// The *map* bound is pinned by the test above;
-    /// this one pins the LRU victim queue. The queue's only drain runs at
-    /// the cap, so a process staying below the cap — every CLI run, which
-    /// memoizes exactly one project — must not accumulate one stamp per
-    /// `slot_for` call without ever dropping any.
-    /// Drive the cache directly (no global, no `Sqlite`) and pin that the queue
-    /// stays proportional to the live entry count, not to the call count.
+    /// The LRU victim queue stays proportional to live entries below the cap,
+    /// where its drain never runs.
     #[test]
     fn repeated_hits_below_cap_keep_the_victim_queue_bounded() {
         let mut cache = ProjectCoverageCache::new();
@@ -500,18 +360,9 @@ mod cache_tests {
 #[cfg(all(test, unix))]
 mod tests {
 
-    /// A non-UTF-8 workspace root
-    /// must NOT collapse to a U+FFFD-replaced SQL key — the lossy key would
-    /// silently match an unrelated workspace's coverage rows.
-    ///
-    /// This drives `RustCoverageProvider::provide` itself and asserts on the
-    /// provider's observable behaviour (project total present, per-crate table
-    /// blank, warn emitted). Replacing the `to_str()` short-circuit with
-    /// `to_string_lossy()` removes the warn and makes this fail.
+    /// A non-UTF-8 workspace root must not collapse to a lossy SQL key.
     #[test]
-    // macOS-impossible: APFS refuses to create directory names that are not
-    // valid UTF-8 (`create_dir` fails with `Illegal byte sequence`), so the
-    // non-UTF-8 workspace-root fixture cannot exist there. Linux CI covers it.
+    // APFS cannot create non-UTF-8 directory names.
     #[cfg(not(target_os = "macos"))]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn non_utf8_workspace_root_skips_per_crate_coverage_with_warn() {
@@ -576,16 +427,7 @@ mod tests {
     }
 }
 
-/// Happy-path coverage for `per_crate_units` and
-/// `RustCoverageProvider::provide`: the row→unit mapping, the project
-/// total, and the default arms of `provide`. These tests mirror the
-/// coverage shape the sibling `deps_provider` tests establish (no-DB
-/// default, query-failure fallback with warn, multi-row mapping) and are
-/// platform-independent.
-///
-/// Cross-stack note: the Go twin of this coverage shape lives in
-/// `extensions-go/about` (`units_provider_*` tests) — keep the two stacks'
-/// provider-level coverage consistent.
+/// Happy-path coverage for `per_crate_units` and `RustCoverageProvider::provide`.
 #[cfg(test)]
 mod provider_tests {
     use super::{per_crate_units, RustCoverageProvider};
@@ -595,11 +437,7 @@ mod provider_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    /// Seed `coverage_files` with (`filename`, `lines_count`, `lines_covered`)
-    /// rows. `lines_percent` is computed by the SUM/CASE aggregation, so the
-    /// fixture does not carry it. All values are static test constants
-    /// interpolated into one batch string (the crate has no direct `sqlite`
-    /// dependency for bound parameters).
+    /// Seed `coverage_files` with (`filename`, `lines_count`, `lines_covered`) rows.
     fn seed_coverage(db: &Sqlite, rows: &[(&str, i64, i64)]) {
         use std::fmt::Write as _;
         let mut sql = String::from(
@@ -617,17 +455,11 @@ mod provider_tests {
         conn.execute_batch(&sql).expect("seed coverage_files");
     }
 
-    /// A three-member Cargo workspace: `foo` and `bar` get coverage rows,
-    /// `baz` gets none. Package names deliberately differ from directory
-    /// names so a name/path transposition in the mapping fails the test.
-    /// The returned `TempDir` keeps every path alive for the test.
+    /// A three-member workspace: `foo` and `bar` get coverage rows, `baz` none.
+    /// Package names differ from directory names to catch transpositions.
     fn workspace_fixture(tag: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Canonicalize so the fixture root has no symlinked components
-        // (`/var` → `/private/var` on macOS): `read_crate_metadata` reads
-        // the member manifests through the symlink-refusing opener, and an
-        // un-canonicalized root makes every display name fall back to the
-        // path-derived form.
+        // Canonicalize: member manifests are read through the symlink-refusing opener.
         let root = dir.path().canonicalize().expect("canonical root").join(tag);
         for (dir_name, pkg) in [
             ("crates/foo", "alpha-crate"),
@@ -646,10 +478,6 @@ mod provider_tests {
         (dir, root)
     }
 
-    /// Rows map onto one `UnitCoverage` per covered
-    /// member with the display name from the member manifest, the member
-    /// path, and the (percent, covered, count) triple in the right order —
-    /// distinct magnitudes per field so a transposition cannot pass.
     #[test]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn per_crate_units_maps_rows_onto_named_units() {
@@ -678,8 +506,7 @@ mod provider_tests {
         let foo = &units[0];
         assert_eq!(foo.unit_name, "alpha-crate", "display name from manifest");
         assert_eq!(foo.unit_path, "crates/foo", "member path verbatim");
-        // Distinct magnitudes: percent 70.0, covered 105, count 150 — any
-        // argument-order transposition in `CoverageStats::new` fails here.
+        // Distinct magnitudes catch argument-order transpositions.
         assert!((foo.stats.lines_percent - 70.0).abs() < f64::EPSILON);
         assert_eq!(foo.stats.lines_covered, 105);
         assert_eq!(foo.stats.lines_count, 150);
@@ -691,10 +518,7 @@ mod provider_tests {
         assert_eq!(bar.stats.lines_count, 10);
     }
 
-    /// A member with no coverage row is omitted
-    /// from the per-crate list, not emitted with zeroed stats.
-    /// `query_crate_coverage` zero-fills such members (LEFT JOIN + COALESCE),
-    /// so the omission has to happen in `per_crate_units` — pin it.
+    /// A member with no coverage row is omitted, not emitted at 0%.
     #[test]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn per_crate_units_omits_members_without_coverage_rows() {
@@ -725,9 +549,6 @@ mod provider_tests {
         );
     }
 
-    /// `provide` end to end against a real
-    /// workspace fixture plus a seeded `SQLite` — project total and per-crate
-    /// table both asserted.
     #[test]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn provide_reports_project_total_and_per_crate_table() {
@@ -769,9 +590,6 @@ mod provider_tests {
         assert_eq!(foo["stats"]["lines_count"], serde_json::json!(150));
     }
 
-    /// No `SQLite` in the context serialises a
-    /// default (empty but well-formed) `ProjectCoverage`, not an error —
-    /// matching `deps_provider`'s no-DB test.
     #[test]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn provide_without_sqlite_yields_default_project_coverage() {
@@ -798,11 +616,6 @@ mod provider_tests {
         );
     }
 
-    /// A `query_project_coverage` failure warns and
-    /// falls back to the default `ProjectCoverage` (the convention shared
-    /// with `deps_provider`). The seeded `coverage_files` table types
-    /// `lines_count` as VARCHAR so the SUM aggregation fails while
-    /// `table_exists` still passes.
     #[test]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn provide_warns_and_falls_back_when_the_query_fails() {
@@ -839,9 +652,7 @@ mod provider_tests {
         );
     }
 
-    /// The manifest-failed arm — a `SQLite` with rows but
-    /// no workspace manifest at cwd reports the project total with an empty
-    /// per-crate table, not an error.
+    /// Without a workspace manifest, the project total is reported with no per-crate rows.
     #[test]
     #[serial_test::serial(typed_manifest_cache, project_coverage_cache)]
     fn provide_without_manifest_reports_total_with_empty_units() {
@@ -867,13 +678,7 @@ mod provider_tests {
         );
     }
 
-    /// Mirroring the manifest cache's pinning test: a
-    /// slot whose `OnceLock` is not yet initialized is in flight — its
-    /// caller is still running the query outside the mutex. An insert at
-    /// the cap must evict an *initialized* entry instead, or the memoized
-    /// result would be dropped and the next caller for the same `Sqlite`
-    /// would re-run the query and re-fire its warn, breaking the
-    /// at-most-once contract.
+    /// An insert at the cap evicts an initialized entry, never an in-flight one.
     #[test]
     fn slot_for_pins_in_flight_slots_at_the_cap() {
         use super::{ProjectCoverageCache, MAX_COVERAGE_CACHE_ENTRIES};
@@ -885,15 +690,12 @@ mod provider_tests {
         // the natural LRU victim.
         let in_flight = cache.slot_for(1);
 
-        // Fill the rest of the cap with initialized slots (`None` memoizes
-        // a failed query — the easiest payload to construct).
+        // `None` is the easiest initialized payload.
         for key in 2..=cap {
             let slot = cache.slot_for(key);
             assert!(slot.set(None).is_ok());
         }
 
-        // One more key at the cap: the eviction must take an initialized
-        // entry, never the in-flight one.
         let _fresh = cache.slot_for(cap + 1);
         assert_eq!(
             cache.cache.len(),
@@ -907,11 +709,7 @@ mod provider_tests {
             "an in-flight slot must stay pinned so the memoized query lands in the cache"
         );
 
-        // Once initialization completes the pin lifts and the entry is a
-        // normal eviction candidate again: initialize it, then insert a
-        // full cache's worth of newer initialized keys. Each insert evicts
-        // the LRU initialized entry, so the sweep eventually claims key 1 —
-        // the pin is lifted, not sticky.
+        // Once initialized, the pin lifts and the entry can be evicted again.
         assert!(in_flight.set(None).is_ok());
         for key in cap + 2..=2 * cap + 1 {
             let slot = cache.slot_for(key);

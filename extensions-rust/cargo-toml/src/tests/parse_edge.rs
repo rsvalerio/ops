@@ -45,12 +45,8 @@ version = "0.1.0"
     assert!(result.is_err(), "missing name should fail to parse");
 }
 
-/// an omitted `version` key is *absent*, not `""`.
-///
-/// This test previously pinned the empty-string sentinel
-/// (`package_version() == Some("")`), which is truthy in every
-/// `Option`-based fallback chain and so suppressed `[workspace.package]`
-/// inheritance in every consumer.
+/// An omitted `version` is absent, not `""`: an empty-string sentinel is
+/// truthy in `Option` fallbacks and suppressed `[workspace.package]` inheritance.
 #[test]
 fn parse_with_missing_required_version() {
     let toml = r#"
@@ -66,8 +62,7 @@ name = "test"
     assert_eq!(pkg.version, crate::InheritableField::Absent);
 }
 
-/// The companion — a declared-but-empty version is a
-/// value, and must stay distinguishable from the absent case above.
+/// A declared-but-empty version is a value, distinct from the absent case.
 #[test]
 fn parse_with_empty_version_is_not_absent() {
     let toml = r#"
@@ -87,8 +82,6 @@ version = ""
     );
 }
 
-/// The same distinction holds for every other
-/// `#[serde(default)]` `InheritableString` field on `[package]`.
 #[test]
 fn parse_absent_inheritable_string_fields_are_all_absent() {
     let absent = CargoToml::parse("[package]\nname = \"test\"\n").expect("should parse");
@@ -230,9 +223,7 @@ serde = { version = "1.0", default_features = false }
     assert!(!serde.uses_default_features());
 }
 
-/// Regression: real-world Cargo manifests use the
-/// kebab-case `default-features` key. Without a serde alias, the field
-/// silently defaults back to `true`, masking the user's intent.
+/// Without the kebab-case serde alias the field silently defaults to `true`.
 #[test]
 fn dep_spec_detailed_default_features_false_kebab_case() {
     let toml = r#"

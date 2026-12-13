@@ -1,73 +1,19 @@
 //! Bounded, freshness-checked process cache of parsed workspace manifests.
 //!
-//! # Cache contract
+//! - **Key**: the canonical workspace root, so cwds inside one workspace share
+//!   an entry.
+//! - **Invalidation**: the root `Cargo.toml` mtime+len is re-stat'ed on every
+//!   probe; `ctx.refresh` evicts outright.
+//! - **Member-set freeze**: the key covers only the root manifest's bytes, so
+//!   resolved members and their canonical paths are frozen for the entry's
+//!   lifetime. A long-lived host must call `ctx.refresh` to see member changes.
 //!
-//! - **Key**: the resolved workspace root (`find_workspace_root_strict` output,
-//!   canonicalised). Keying by the *root* rather than by
-//!   `ctx.working_directory` means two cwds inside the same workspace share one
-//!   entry and one freshness key.
-//! - **Value**: [`LoadedManifest`] — the parsed `Arc<CargoToml>`, its resolved
-//!   member list, and the lazily-built canonical member-manifest map.
-//! - **Maximum size**: [`MAX_TYPED_MANIFEST_CACHE_ENTRIES`], enforced on insert
-//!   with LRU eviction.
-//! - **Invalidation**: the `<root>/Cargo.toml` mtime+len pair is re-stat'ed on
-//!   every probe; a mismatch reparses. `ctx.refresh` evicts the entry outright.
-//! - **Member-set freeze**: the freshness key covers only the root
-//!   manifest's *bytes*. The cached [`LoadedManifest`] additionally carries two
-//!   derived views that are not functions of those bytes — `resolved_members`
-//!   (glob-expanded by `read_dir`-ing every `prefix/*` directory during
-//!   `LoadedManifest::new`) and `canonical_member_manifests` (an
-//!   `fs::canonicalize` pass over those members) — and both are **frozen for
-//!   the entry's lifetime**: creating or deleting a member directory changes
-//!   neither the root manifest's mtime nor its length, so the key still
-//!   matches and the pre-change member list keeps being served. This is
-//!   deliberate (it keeps the hit path to one `stat`) and test-pinned by
-//!   `resolved_workspace_members_are_amortised_via_typed_manifest_cache`.
-//!   A host that can outlive a member-set change must call `ctx.refresh` to
-//!   observe it; the single-shot CLI's process boundary hides the freeze by
-//!   construction.
+//! The mutex is held only for a probe or insert, never across IO or parsing,
+//! and assumes a single-threaded host. A parallel host needs a sharded map
+//! (like [`ops_about::manifest_cache`]) first.
 //!
-//! Keying by the root means the root must be resolved *before* the probe.
-//! [`crate::workspace_root_cache`] memoizes that ancestor walk per cwd, so a
-//! hit still costs one `HashMap` probe plus the freshness `stat`.
-//!
-//! # Sharing and locking
-//!
-//! Identity, units, and coverage providers each call
-//! `load_workspace_manifest` during a single `ops about` invocation; the cache
-//! lets them share one parse. It is a process-global `Mutex<HashMap>` rather
-//! than a `thread_local!`, so a provider on a different worker thread sees the
-//! same entries, and readers clone the `Arc<CargoToml>` rather than reparse.
-//!
-//! The mutex is held only for the probe or the insert (map lookup plus LRU
-//! tick), never across IO, parsing or provider work. It serialises every
-//! probe, which assumes a **single-threaded host**: the CLI runs providers in
-//! turn from one thread, so the lock is uncontended. A host that runs
-//! providers in parallel against many distinct roots would contend on it, and
-//! a long-lived host also meets the member-set freeze above.
-//!
-//! Such hosts are outside this cache's contract. Before one calls these
-//! providers, two things must change: the map moves to a sharded shape (a
-//! concurrent map keyed by root, keeping a small mutex only for the LRU
-//! cap-evict scan, in the per-key `OnceLock` style of
-//! [`ops_about::manifest_cache`]), and the member-set freeze is closed, either
-//! by a freshness key that covers the resolved member set or by the host
-//! driving `ctx.refresh` on workspace-modification events. Without the first
-//! every provider serialises on one mutex; without the second the host serves
-//! a member list that has diverged from `cargo metadata`, with no warning.
-//!
-//! The lock is acquired exclusively through [`lock_typed_manifest_cache`],
-//! which propagates a poisoned lock as a panic naming the cache
-//! (`ops_core::sync::lock`): a panic in a sibling provider while it held the
-//! lock may have left the map and its LRU queue out of step, so no later
-//! caller continues with it.
-//!
-//! **Every test that reaches this cache must carry
-//! `#[serial_test::serial(typed_manifest_cache)]`** — including the ones that
-//! reach it indirectly through a provider's `provide()` →
-//! `load_workspace_manifest` (the provider tests in `identity/mod.rs` and
-//! `units.rs` do): the cache is process-global, so unserialised tests race
-//! each other's `clear_cache` / `evict` calls and cache-size assertions.
+//! Every test that reaches this cache, including via a provider's `provide()`,
+//! must carry `#[serial_test::serial(typed_manifest_cache)]`.
 
 use ops_about::lru::BoundedLruCache;
 use std::path::{Path, PathBuf};
@@ -76,27 +22,19 @@ use std::time::SystemTime;
 
 use crate::manifest::LoadedManifest;
 
-/// Soft upper bound on the typed-manifest cache so a long-running daemon
-/// process that visits an unbounded set of workspaces
-/// (CI worker, language-server-style host) does not accumulate one entry
-/// per root indefinitely. When the cap is hit on insert we evict the
-/// least-recently-used entry (LRU) so steady-state hits remain warm.
+/// Soft upper bound so a long-running host visiting many workspaces stays
+/// bounded; LRU eviction on insert.
 pub const MAX_TYPED_MANIFEST_CACHE_ENTRIES: usize = 64;
 
-/// Cache freshness key. Pairs the file's mtime with
-/// its byte length so two writes within the same mtime tick (HFS+, FAT,
-/// NFS with old `actimeo` all expose second-resolution mtime) cannot
-/// silently keep serving the pre-edit manifest. Length-equal collisions
-/// inside one second remain possible but require both the same byte
-/// length AND identical mtime — far less likely than mtime alone.
+/// Cache freshness key. The byte length catches two writes inside one tick
+/// on second-resolution mtime filesystems (HFS+, FAT, NFS).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ManifestFreshness {
     mtime: SystemTime,
     len: u64,
 }
 
-/// The cached value for one workspace root: the parsed manifest plus the
-/// freshness key it was parsed under.
+/// One root's parsed manifest and the freshness key it was parsed under.
 struct CachedManifest {
     /// `None` means we couldn't stat the file at parse time; the entry is
     /// then trusted unconditionally until `ctx.refresh` evicts it.
@@ -104,13 +42,7 @@ struct CachedManifest {
     loaded: LoadedManifest,
 }
 
-/// Pair the root→entry map with a min-heap of
-/// `(last_accessed, root)` so cap-bound eviction picks the LRU entry in
-/// `O(log n)` (heap pop with lazy invalidation) instead of an `O(n)`
-/// scan. The heap, the record/compact loop and the
-/// cap preamble live in [`ops_about::lru::BoundedLruCache`]; queue keys
-/// are `Arc<PathBuf>` shared with the entry, so the
-/// cache-hit path restamps with an atomic bump.
+/// Root → entry map with LRU eviction via [`ops_about::lru::BoundedLruCache`].
 pub struct TypedManifestCache {
     cache: BoundedLruCache<PathBuf, CachedManifest, Arc<PathBuf>>,
 }
@@ -120,27 +52,10 @@ impl TypedManifestCache {
         Self { cache: BoundedLruCache::new(MAX_TYPED_MANIFEST_CACHE_ENTRIES) }
     }
 
-    /// The freshness comparison plus the LRU tick refresh,
-    /// as one named operation so the probe's lock scope is verifiable in
-    /// isolation.
-    ///
-    /// Returns the cached [`LoadedManifest`] only when the entry exists and is
-    /// still fresh; a stale entry is left in place for the insert path to
-    /// overwrite.
+    /// The cached manifest if present and fresh; a stale entry is left for the
+    /// insert path to overwrite.
     fn probe(&mut self, root: &Path, current: Option<ManifestFreshness>) -> Option<LoadedManifest> {
-        // Serve the cached Arc only
-        // when both the mtime AND the byte length match. Pairing
-        // mtime with size closes the second-resolution-mtime window
-        // (HFS+, FAT, NFS with old `actimeo`): two writes inside the
-        // same second can produce identical mtimes, so mtime alone
-        // happily served the pre-edit manifest until the next tick.
-        // If we couldn't stat at all, fall back to trusting the entry
-        // until `ctx.refresh` evicts it.
-        //
-        // The accepted hit restamps the entry inside
-        // `touch_if`, so frequently accessed entries survive eviction in a
-        // daemon visiting many roots; the restamp
-        // compacts the queue on a growth threshold.
+        // Without a stat on either side, trust the entry until `ctx.refresh`.
         self.cache
             .touch_if(root, |cached| match (cached.freshness, current) {
                 (Some(cached), Some(now)) => cached == now,
@@ -149,8 +64,6 @@ impl TypedManifestCache {
             .map(|cached| cached.loaded.clone())
     }
 
-    /// The cap check, LRU eviction, tick mint, victim-queue
-    /// push and map insert, as one named operation.
     fn insert(
         &mut self,
         root: &Path,
@@ -172,12 +85,8 @@ fn typed_manifest_cache() -> &'static Mutex<TypedManifestCache> {
     CACHE.get_or_init(|| Mutex::new(TypedManifestCache::new()))
 }
 
-/// Acquire the typed-manifest cache lock, propagating poison.
-///
-/// A poisoned mutex means a sibling provider panicked while holding the
-/// lock, possibly between the map insert and the LRU stamp; the shared
-/// `ops_core::sync::lock` policy re-raises that as a panic naming this cache
-/// rather than continuing with possibly torn state.
+/// Acquire the cache lock; poison panics rather than continuing with a map
+/// and LRU queue a panicked holder may have left out of step.
 fn lock_typed_manifest_cache(
     cache: &'static Mutex<TypedManifestCache>,
 ) -> MutexGuard<'static, TypedManifestCache> {
@@ -185,26 +94,18 @@ fn lock_typed_manifest_cache(
 }
 
 /// Drop the cached entry for `root` (`ctx.refresh` semantics).
-///
-/// One lock scope, no IO: the contract is checkable at a glance.
 pub fn evict(root: &Path) {
     let mut guard = lock_typed_manifest_cache(typed_manifest_cache());
     guard.cache.remove(root);
 }
 
-/// Probe the cache for a fresh entry under `root`.
-///
-/// One lock scope, no IO (the freshness stat is taken by the caller before the
-/// lock is acquired).
+/// Probe for a fresh entry under `root`; the caller stats before locking.
 pub fn probe(root: &Path, current: Option<ManifestFreshness>) -> Option<LoadedManifest> {
     let mut guard = lock_typed_manifest_cache(typed_manifest_cache());
     guard.probe(root, current)
 }
 
-/// Insert (or replace) the entry for `root`, evicting the LRU entry if the cap
-/// is reached.
-///
-/// One lock scope, no IO or parsing.
+/// Insert (or replace) the entry for `root`, evicting the LRU entry at the cap.
 pub fn insert(root: &Path, freshness: Option<ManifestFreshness>, loaded: &LoadedManifest) {
     let mut guard = lock_typed_manifest_cache(typed_manifest_cache());
     guard.insert(root, freshness, loaded);
@@ -217,9 +118,7 @@ mod tests {
     use ops_about::lru::VICTIM_QUEUE_SLACK;
     use ops_extension::Context;
 
-    /// The cache is keyed by the *canonical* workspace root, so tests that
-    /// poke at the map directly must canonicalise the tempdir path first
-    /// (`/tmp` is a symlink on macOS).
+    /// Keys are canonical; `/tmp` is a symlink on macOS.
     fn canonical(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).expect("canonicalize tempdir")
     }
@@ -240,13 +139,8 @@ mod tests {
         lock_typed_manifest_cache(typed_manifest_cache()).cache.victim_queue_len()
     }
 
-    /// `probe` stamps a fresh `(tick, root)` pair on
-    /// every cache hit, but the only drain (`evict_lru`) runs solely once the
-    /// map reaches `MAX_TYPED_MANIFEST_CACHE_ENTRIES`. A process below the
-    /// cap — every `ops about` run, which touches one root from several
-    /// providers — therefore grew the victim queue by one stamp per probe and
-    /// never dropped one. Hammer a single root and pin that the queue stays
-    /// proportional to the live entry count, not to the probe count.
+    /// Every hit stamps the victim queue but eviction drains it only at the cap,
+    /// so below the cap the queue must compact rather than grow per probe.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn repeated_hits_below_cap_keep_the_victim_queue_bounded() {
@@ -302,11 +196,7 @@ mod tests {
         evict(&canonical(dir.path()));
     }
 
-    /// The cache must be visible to callers on other
-    /// threads — a `thread_local!` would key each entry to the inserting
-    /// thread and silently re-parse the manifest once per worker. Drive a
-    /// load on one thread, then assert a sibling `Context` on another
-    /// thread sees the same `Arc` allocation.
+    /// A `thread_local!` would silently reparse once per worker.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn typed_manifest_cache_is_shared_across_threads() {
@@ -338,9 +228,6 @@ mod tests {
         evict(&canonical(&path));
     }
 
-    /// The cache is keyed by the resolved workspace
-    /// root, so a load driven from a subdirectory shares the root's entry
-    /// (one slot, one freshness key) rather than minting a second one.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn cache_is_keyed_by_workspace_root_not_cwd() {
@@ -371,23 +258,13 @@ mod tests {
         clear_cache();
     }
 
-    /// Two writes inside the same mtime tick (HFS+,
-    /// FAT, NFS with old `actimeo` all expose second-resolution mtime)
-    /// must NOT serve the pre-edit manifest. The freshness key
-    /// includes the file byte length, so a write that changes the
-    /// content size invalidates the cache even when mtime is unchanged.
-    ///
-    /// Direct-cache simulation: manually pin the cached entry's
-    /// `freshness` to the *post-write* length-equal mtime to mimic a
-    /// same-second second write that the second-resolution filesystem
-    /// would silently keep stale. Then write a new manifest with a
-    /// different byte length and assert the next load reparses.
+    /// Simulates a same-tick rewrite by pinning the cached mtime to the new
+    /// file's mtime; only the length differs, so the entry must be rejected.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn typed_manifest_cache_invalidates_on_size_change_within_same_mtime_tick() {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest_path = dir.path().join("Cargo.toml");
-        // Initial body (small).
         std::fs::write(&manifest_path, "[package]\nname=\"x\"\nversion=\"0.1.0\"\n").unwrap();
         let root = canonical(dir.path());
         evict(&root);
@@ -395,21 +272,12 @@ mod tests {
         let mut ctx = Context::test_context(dir.path().to_path_buf());
         let first = load_workspace_manifest(&mut ctx).expect("load1");
 
-        // Capture the just-cached freshness so we can simulate a
-        // same-tick second write: rewrite the file with a *different*
-        // byte length, then patch the cached entry's freshness.mtime to
-        // match what we expect the new write to produce. The test fails
-        // if the cache relies on mtime alone — len differs, so
-        // the freshness comparison must reject the cached entry.
         let new_body = "[package]\nname=\"x\"\nversion=\"0.1.0\"\n# trailing comment that bumps len significantly so the freshness comparison can detect the change\n";
         std::fs::write(&manifest_path, new_body).unwrap();
         let new_meta = std::fs::metadata(&manifest_path).unwrap();
         let new_mtime = new_meta.modified().unwrap();
 
-        // Splice the cached entry's freshness so the mtime matches
-        // post-write but the len stays at the *pre-write* value (the
-        // same-second-tick illusion). Without the size component, the
-        // cache would happily serve `first` again.
+        // Same mtime, pre-write len: the same-second-tick illusion.
         {
             let mut guard = lock_typed_manifest_cache(typed_manifest_cache());
             let entry = guard.cache.get_mut(&root).expect("entry");
@@ -427,8 +295,6 @@ mod tests {
         evict(&root);
     }
 
-    /// A stale `Cargo.toml` mtime must invalidate the
-    /// cached entry without requiring `ctx.refresh = true`.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn typed_manifest_cache_invalidates_on_mtime_change() {
@@ -440,16 +306,10 @@ mod tests {
         let mut ctx = Context::test_context(dir.path().to_path_buf());
         let first = load_workspace_manifest(&mut ctx).expect("load1");
 
-        // Bump mtime explicitly via
-        // `File::set_modified` instead of sleeping for >1s to outrun
-        // second-resolution filesystems (HFS+, ext3). Wall-clock sleep
-        // adds ~1.1s to every CI run and is unreliable on filesystems
-        // with even-coarser resolution (NFS); an explicit timestamp two
-        // seconds in the future is deterministic in microseconds.
+        // Set the mtime explicitly; sleeping past second-resolution mtime is slow
+        // and unreliable.
         std::fs::write(&manifest_path, "[package]\nname=\"y\"\nversion=\"0.2.0\"\n").unwrap();
-        // `checked_add` cannot fail for `now + 2s` on any real clock. The
-        // `UNIX_EPOCH` fallback still yields an mtime that differs from the
-        // one the cache captured, which is all the assertion below needs.
+        // The fallback still differs from the cached mtime, which is all we need.
         let bumped = std::time::SystemTime::now()
             .checked_add(std::time::Duration::from_secs(2))
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -469,9 +329,6 @@ mod tests {
         evict(&canonical(dir.path()));
     }
 
-    /// Cache size is soft-capped so a long-running
-    /// process visiting many roots never accumulates more than
-    /// `MAX_TYPED_MANIFEST_CACHE_ENTRIES` entries.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn typed_manifest_cache_is_bounded() {
@@ -493,22 +350,16 @@ mod tests {
             len <= MAX_TYPED_MANIFEST_CACHE_ENTRIES,
             "cache size {len} must stay within MAX_TYPED_MANIFEST_CACHE_ENTRIES = {MAX_TYPED_MANIFEST_CACHE_ENTRIES}"
         );
-        // Cleanup so we don't pollute later tests in the same process.
         clear_cache();
     }
 
-    /// Eviction must pick the least-recently-used entry,
-    /// not an arbitrary `HashMap` bucket. Insert MAX entries, touch the very
-    /// first one to make it "hot", then insert one more to force eviction
-    /// and assert (a) the hot key is still present, and (b) the victim is
-    /// the actual coldest key — not the hot one and not the new one.
+    /// The victim must be the coldest key, not an arbitrary `HashMap` bucket.
     #[serial_test::serial(typed_manifest_cache)]
     #[test]
     fn typed_manifest_cache_evicts_lru_not_hot_key() {
         let dir = tempfile::tempdir().expect("tempdir");
         clear_cache();
 
-        // Fill the cache to MAX with a deterministic insertion order.
         let mut keys = Vec::with_capacity(MAX_TYPED_MANIFEST_CACHE_ENTRIES);
         for i in 0..MAX_TYPED_MANIFEST_CACHE_ENTRIES {
             let cwd = dir.path().join(format!("ws-{i:03}"));
@@ -524,19 +375,14 @@ mod tests {
         }
         assert_eq!(cache_len(), MAX_TYPED_MANIFEST_CACHE_ENTRIES);
 
-        // Touch the FIRST inserted key to mark it "hot" (highest LRU tick).
-        // Hash-bucket order carries no recency signal, so an eviction policy
-        // that is not tick-driven cannot distinguish this key from any other;
-        // the touch must make it the most-recent entry.
+        // Touch the first key so it becomes the most recent.
         let hot = keys[0].clone();
         let mut hot_ctx = Context::test_context(hot.clone());
         let _ = load_workspace_manifest(&mut hot_ctx).expect("hot reload");
 
-        // The coldest key is now keys[1] — it was inserted second-earliest
-        // and never touched again.
+        // keys[1] is now the coldest.
         let coldest = keys[1].clone();
 
-        // Force eviction by inserting one fresh key.
         let fresh = dir.path().join("ws-fresh");
         std::fs::create_dir_all(&fresh).unwrap();
         std::fs::write(fresh.join("Cargo.toml"), "[package]\nname=\"fresh\"\nversion=\"0.1.0\"\n")
