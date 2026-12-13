@@ -10,13 +10,11 @@ fn coverage_load_creates_table_and_view() {
 
     let conn = db.lock().expect("lock");
 
-    // Verify table
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM coverage_files", [], |row| row.get(0))
         .expect("count query");
     assert_eq!(count, 2, "should have 2 coverage file records");
 
-    // Verify a specific row
     let filename: String = conn
         .query_row("SELECT filename FROM coverage_files WHERE lines_count = 100", [], |row| {
             row.get(0)
@@ -24,14 +22,12 @@ fn coverage_load_creates_table_and_view() {
         .expect("filename query");
     assert_eq!(filename, "src/main.rs");
 
-    // Verify view
     let summary_lines: i64 = conn
         .query_row("SELECT lines_count FROM coverage_summary", [], |row| row.get(0))
         .expect("summary query");
     drop(conn);
     assert_eq!(summary_lines, 300, "summary should aggregate lines");
 
-    // Verify staged files cleaned up
     assert!(!dir.entry_path("coverage_files.json").exists());
 }
 
@@ -46,9 +42,7 @@ fn coverage_files_has_data_returns_false_for_empty_db() {
 #[test]
 fn coverage_load_is_idempotent() {
     let (_data_dir, dir, db) = setup_loaded_db();
-    // Second load against the same fixture: `setup_loaded_db` already
-    // performed the first ingest; restage the sidecar (the loader
-    // removes the staged JSON after a successful load) and ingest again.
+    // Restage: the loader removes the staged JSON after a successful load.
     write_coverage_fixture(&dir);
     let ingestor = CoverageIngestor;
     let _ = ingestor.load(&dir, &db).expect("second load");

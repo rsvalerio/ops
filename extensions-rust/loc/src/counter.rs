@@ -1,39 +1,14 @@
 //! Rust-aware line classification via `proc_macro2` (lexing) and `syn`
 //! (structure).
 //!
-//! # Why not a hand-rolled scanner
+//! The lexer discards comments, so anything between two tokens is whitespace
+//! or a comment; raw strings and nested block comments need no handling here.
+//! `syn` parses `#[cfg(...)]` predicates, so `cfg(all(test, unix))` counts as
+//! test and `cfg_attr(test, ..)` does not.
 //!
-//! Rust's lexer discards `//` and `/* */` comments entirely, so anything
-//! *between* two tokens is only whitespace or a comment. That is a
-//! guarantee of the grammar, not a heuristic. By tokenising with
-//! `proc_macro2` and treating the gaps as comment/blank, raw strings
-//! (`r#"// not a comment"#`), nested block comments, and `//` inside
-//! string literals are handled by the upstream lexer instead of by us.
-//!
-//! Test attribution comes from `syn`, which parses `#[cfg(...)]`
-//! predicates properly. A textual matcher has to string-compare
-//! `"#[cfg(test)]"` and therefore misses `#[cfg(all(test, unix))]` and
-//! `#[cfg( test )]`, while over-matching `#[cfg_attr(test, ...)]`,
-//! which does not gate the item out of a non-test build at all.
-//!
-//! # Known limits
-//!
-//! - Tests generated *by* a macro (e.g. `test_datasource_extension!`)
-//!   are attributed to the invocation line, which is main code. No tool
-//!   in this space can see through macro expansion; `ops` itself has
-//!   several such sites, so its own numbers under-report test lines.
-//! - Only top-level items and items inside inline `mod` blocks are
-//!   inspected for test gates. A `#[cfg(test)]` on a statement inside a
-//!   function body is attributed to the enclosing region.
-//! - A file `proc_macro2` cannot lex, or `syn` cannot parse, falls back
-//!   to `count_fallback`: blank vs non-blank only, all attributed to
-//!   the file-level region.
-//! - Delimiter nesting is bounded at `MAX_NESTING_DEPTH`. The token
-//!   walkers recurse once per nesting level, so a pathologically nested
-//!   file would overflow the stack — which aborts the process with
-//!   `SIGSEGV` and cannot be caught. Anything deeper than the cap warns
-//!   and falls back to `count_fallback` instead, keeping the
-//!   never-fails contract for the scan as a whole.
+//! Known limits: macro-generated tests count as main code; only top-level and
+//! inline-`mod` items are checked for test gates; unlexable, unparseable or
+//! over-nested files fall back to blank-vs-non-blank counting.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -43,24 +18,13 @@ use quote::ToTokens;
 
 /// Maximum delimiter nesting depth the token walkers will descend.
 ///
-/// `mark_tokens`, `stream_has_test_ident` and `fold_span_range` recurse
-/// once per `()`/`[]`/`{}` level. `proc_macro2`'s own lexer is
-/// deliberately iterative (it even ships a hand-written non-recursive
-/// `Drop` for `TokenStream`), so a deeply nested but perfectly valid
-/// file — generated code, a macro-expansion fixture, a checked-in fuzz
-/// corpus — lexes fine and then overflows the stack inside the walkers.
-/// A stack overflow is not a panic: it aborts the process and cannot be
-/// caught, so it would kill the whole `ops` run rather than degrading.
-///
-/// Hand-written Rust does not come close to this depth; the cap exists
-/// only to turn an unrecoverable abort into a warned fallback.
+/// The walkers recurse per nesting level, and a stack overflow aborts the
+/// process rather than panicking, so deeper input falls back instead.
 pub(crate) const MAX_NESTING_DEPTH: usize = 128;
 
 /// How a single source line is classified.
 ///
-/// Ordered so that `max` implements the precedence rule: a line holding
-/// both code and a trailing comment counts as code, matching the
-/// convention used by `tokei` and every other counter.
+/// Ordered so that `max` gives precedence: code with a trailing comment is code.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum LineKind {
     /// A line holding only whitespace.
@@ -74,17 +38,11 @@ pub enum LineKind {
 }
 
 /// Which bucket a line's counts land in.
-///
-/// A file's base region comes from its path ([`region_from_path`]). Within a
-/// file whose base region is [`Region::Main`], `#[cfg(test)]`-gated items are
-/// counted under [`Region::Test`] instead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Region {
-    /// Production code: every line not claimed by [`Region::Test`] or
-    /// [`Region::Example`].
+    /// Production code: every line not in another region.
     Main,
-    /// Test code: files under a `tests/` or `benches/` directory, any file
-    /// named `tests.rs`, and `#[cfg(test)]`-gated items inside production files.
+    /// Test code: test directories, `tests.rs`, and `#[cfg(test)]` items.
     Test,
     /// Examples: files under an `examples/` directory.
     Example,
@@ -118,12 +76,6 @@ pub struct Locs {
 
 impl Locs {
     /// Total lines across the four buckets for this region.
-    ///
-    /// The four buckets partition the lines of a single file region: every
-    /// line of the file bumps exactly one of them once (see `Locs::add`),
-    /// so their sum equals that region's line count, which is bounded by the
-    /// source's byte length (`<= isize::MAX`). The sum therefore cannot
-    /// exceed `u64::MAX` and each `saturating_add` returns the exact total.
     #[must_use]
     pub const fn lines(&self) -> u64 {
         self.code
@@ -138,10 +90,6 @@ impl Locs {
         self.lines() == 0
     }
 
-    /// Called exactly once per classified line of one source file, so every
-    /// bucket is bounded by that file's line count, itself bounded by the
-    /// source's byte length (`<= isize::MAX`). No bucket can reach
-    /// `u64::MAX`, so each `saturating_add` returns the exact count.
     const fn add(&mut self, kind: LineKind) {
         match kind {
             LineKind::Code => self.code = self.code.saturating_add(1),
@@ -158,8 +106,7 @@ impl Locs {
 pub struct FileCounts {
     /// Counts for production code: lines in neither of the other regions.
     pub main: Locs,
-    /// Counts for test code: files under `tests/` or `benches/`, files named
-    /// `tests.rs`, and `#[cfg(test)]`-gated items inside production files.
+    /// Counts for test code.
     pub test: Locs,
     /// Counts for examples: files under `examples/`.
     pub example: Locs,
@@ -174,14 +121,8 @@ impl FileCounts {
         }
     }
 
-    /// Record one line of degraded, blank-vs-non-blank counting.
-    ///
-    /// The building block behind `count_fallback`, exposed so a caller
-    /// that must not hold a whole file in memory (an over-cap file, read
-    /// a line at a time) can produce the same shape of counts.
-    ///
-    /// Called once per source line, so each bucket is bounded by that
-    /// file's line count and `saturating_add` returns the exact total.
+    /// Record one line of blank-vs-non-blank fallback counting, for callers
+    /// that stream an over-cap file instead of holding it in memory.
     pub const fn add_fallback_line(&mut self, region: Region, blank: bool) {
         let bucket = self.bucket_mut(region);
         if blank {
@@ -201,10 +142,7 @@ impl FileCounts {
 
 /// Classify a file's base region from its path.
 ///
-/// `syn` resolves `#[cfg(test)]` *within* a file; it cannot know that
-/// `src/tests.rs` is reached through a `#[cfg(test)] mod tests;`
-/// declaration in the parent. Path convention covers that gap, matching
-/// cargo's own layout rules.
+/// Covers `src/tests.rs`, which `syn` cannot see is gated by its parent's `mod`.
 #[must_use]
 pub fn region_from_path(path: &Path) -> Region {
     for component in path.components() {
@@ -222,25 +160,14 @@ pub fn region_from_path(path: &Path) -> Region {
 }
 
 /// Classify every line of `src`, attributing to `base` unless `syn`
-/// marks a span as test-gated.
+/// marks a span as test-gated. Never fails: unparseable input degrades to
+/// [`count_fallback`].
 ///
-/// Never fails: unparseable input degrades to [`count_fallback`] rather
-/// than dropping the file, so a single nightly-only syntax file cannot
-/// zero out a whole crate's numbers.
-///
-/// # Memory
-///
-/// `span-locations` makes every parse retain an owned copy of the
-/// source plus a line table in a thread-local source map that is never
-/// truncated on its own. Left alone, a whole-workspace scan would hold
-/// several times the tree's byte size resident until the thread exits.
-/// Dropping the map on entry bounds the retention at one file's worth.
-/// This invalidates every previously issued `Span`, which is safe here
-/// because spans never escape a single `count_source` call.
+/// Drops the thread-local `span-locations` source map on entry, which would
+/// otherwise retain every parsed file; spans never escape one call.
 #[must_use]
 pub(crate) fn count_source(src: &str, base: Region) -> FileCounts {
-    // Must precede the parses below, not follow them: the spans this
-    // function reads have to stay valid for the rest of the body.
+    // Must precede the parses: their spans must stay valid for the body.
     proc_macro2::extra::invalidate_current_thread_spans();
 
     let lines: Vec<&str> = src.lines().collect();
@@ -284,23 +211,13 @@ pub(crate) fn count_source(src: &str, base: Region) -> FileCounts {
     counts
 }
 
-/// Parse `src` into a `syn::File`, reusing the stream already lexed.
-///
-/// `syn::parse_file` re-lexes the source from scratch, so calling it
-/// doubles the lexing cost of every file in the workspace.
-/// `syn::parse2` takes the `TokenStream` we already hold instead.
-///
-/// The one behavioural difference is the shebang: `parse_file` strips a
-/// leading `#!...` line, `parse2` does not, and `#!` is otherwise the
-/// start of an inner attribute. That case is rare enough not to be
-/// worth restructuring the lexing pass around, so it keeps the
-/// re-lexing path.
+/// Parse `src` with `syn::parse2`, reusing the already-lexed stream; only a
+/// shebang file, which `parse2` would read as an inner attribute, is re-lexed.
 fn parse_file(src: &str, stream: TokenStream) -> syn::Result<syn::File> {
     if has_shebang(src) { syn::parse_file(src) } else { syn::parse2(stream) }
 }
 
-/// Does `src` open with a `#!...` shebang line rather than an inner
-/// attribute (`#![...]`)?
+/// Does `src` open with a `#!` shebang rather than `#![...]`?
 fn has_shebang(src: &str) -> bool {
     src.strip_prefix("#!").is_some_and(|rest| !rest.trim_start().starts_with('['))
 }
@@ -315,12 +232,7 @@ pub(crate) fn count_fallback(src: &str, base: Region) -> FileCounts {
     counts
 }
 
-// -- token walking --
-
 /// Whether a recursive token walk ran to completion.
-///
-/// Distinguished from a plain `bool` so callers cannot mistake
-/// "finished" for "found something".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Walk {
     Complete,
@@ -337,10 +249,8 @@ fn mark_tokens(stream: &TokenStream, lines: &[&str], kinds: &mut [LineKind], dep
     let mut iter = stream.clone().into_iter().peekable();
 
     while let Some(tt) = iter.next() {
-        // A doc comment reaches us as `#` `[` `doc` `=` lit `]` (or with
-        // a leading `!` for inner docs). Every synthesised token carries
-        // the span of the original comment, so we detect it by looking
-        // at what the source actually says at the `#`.
+        // Doc comments arrive as `#[doc = ..]` carrying the comment's span,
+        // so check the source text at the `#`.
         if let TokenTree::Punct(ref punct) = tt
             && punct.as_char() == '#'
             && starts_comment(punct.span(), lines)
@@ -356,10 +266,8 @@ fn mark_tokens(stream: &TokenStream, lines: &[&str], kinds: &mut [LineKind], dep
 
         match tt {
             TokenTree::Group(group) => {
-                // A group's own span covers its entire contents, so
-                // using it directly would swallow comments nested
-                // inside the braces. Mark only the delimiters and
-                // recurse.
+                // The group span covers its contents and would swallow
+                // nested comments, so mark only the delimiters.
                 mark_span_line_range(group.span_open(), kinds, LineKind::Code);
                 if mark_tokens(&group.stream(), lines, kinds, depth.saturating_add(1))
                     == Walk::DepthExceeded
@@ -374,10 +282,7 @@ fn mark_tokens(stream: &TokenStream, lines: &[&str], kinds: &mut [LineKind], dep
     Walk::Complete
 }
 
-/// Does the source at `span`'s start begin a comment?
-///
-/// Distinguishes a real `///` doc comment from a hand-written
-/// `#[doc = "..."]`, which should count as code.
+/// Does the source at `span` start a real comment, not a written `#[doc]`?
 fn starts_comment(span: proc_macro2::Span, lines: &[&str]) -> bool {
     let start = span.start();
     let Some(line) = lines.get(start.line.saturating_sub(1)) else {
@@ -419,15 +324,10 @@ fn mark_range(start_line: usize, end_line: usize, kinds: &mut [LineKind], kind: 
         return;
     };
     let end = end.min(kinds.len().saturating_sub(1));
-    // The `min` above caps `end` at `kinds.len() - 1 <= isize::MAX - 1`
-    // (or 0 when `kinds` is empty, where `take(1)` on an empty iterator is
-    // still a no-op), so `saturating_add(1)` equals `+ 1` exactly.
     for slot in kinds.iter_mut().take(end.saturating_add(1)).skip(start) {
         *slot = (*slot).max(kind);
     }
 }
-
-// -- test-span detection --
 
 fn mark_test_items(items: &[syn::Item], regions: &mut [Region]) {
     for item in items {
@@ -453,24 +353,11 @@ fn item_is_test_gated(item: &syn::Item) -> bool {
     item_attrs(item).is_some_and(|attrs| attrs.iter().any(attr_is_test_gate))
 }
 
-/// Is this attribute a test gate — does it keep the item out of a
-/// non-test build?
+/// Is this attribute a test gate: `#[test]`, `#[tokio::test]`, or a `cfg`
+/// whose predicate has a bare `test` ident outside `not(..)`?
 ///
-/// Accepts `#[test]` and any framework variant whose final path segment
-/// is `test` (`#[tokio::test]`), plus `#[cfg(..)]` whose predicate
-/// mentions the bare `test` ident.
-///
-/// Scanning for a bare ident is deliberately not the same as a
-/// substring match: `cfg(feature = "test")` carries `test` as a string
-/// *literal*, not an ident, so it correctly does not match. A `not(..)`
-/// group is skipped for the same reason — `#[cfg(not(test))]` gates code
-/// *out* of test builds, so it is production code.
-///
-/// `#[cfg_attr(test, ..)]` is deliberately **not** a gate. It applies an
-/// attribute conditionally; the item itself compiles in every
-/// configuration. A production type carrying
-/// `#[cfg_attr(test, derive(Debug))]` is production code, and counting
-/// it as test would misattribute the whole item.
+/// `cfg(feature = "test")` is a literal, not an ident, so it does not match.
+/// `cfg_attr(test, ..)` is not a gate: the item compiles in every build.
 fn attr_is_test_gate(attr: &syn::Attribute) -> bool {
     let path = attr.path();
     if path.segments.last().is_some_and(|segment| segment.ident == "test") {
@@ -483,11 +370,7 @@ fn attr_is_test_gate(attr: &syn::Attribute) -> bool {
 }
 
 /// Does `stream` mention the bare `test` ident outside a `not(..)`?
-///
-/// Recursion is bounded by [`MAX_NESTING_DEPTH`] for the reasons given
-/// on that constant. Past the cap the answer is `false`: a `cfg`
-/// predicate nested that deep is not a real test gate, and treating it
-/// as production code keeps the walk from aborting the process.
+/// Past [`MAX_NESTING_DEPTH`] the answer is `false`.
 fn stream_has_test_ident(stream: &TokenStream, depth: usize) -> bool {
     if depth >= MAX_NESTING_DEPTH {
         return false;
@@ -517,22 +400,15 @@ fn stream_has_test_ident(stream: &TokenStream, depth: usize) -> bool {
 }
 
 /// Inclusive 1-based line range spanned by an item, attributes included.
-///
-/// Computed by folding over the item's own tokens rather than via
-/// `syn::spanned::Spanned`, which relies on `Span::join` and returns
-/// only the first token's span when joining is unavailable.
+/// Folds tokens rather than using `Spanned`, which depends on `Span::join`.
 fn item_line_range(item: &syn::Item) -> Option<(usize, usize)> {
     let mut range: Option<(usize, usize)> = None;
     fold_span_range(&item.to_token_stream(), &mut range, 0);
     range
 }
 
-/// Fold every token's span into `range`.
-///
-/// Recursion is bounded by [`MAX_NESTING_DEPTH`]. Past the cap the
-/// remaining nested spans are skipped; the enclosing group's open and
-/// close delimiters are still folded in, so the range stays a superset
-/// of the item's first and last lines.
+/// Fold every token's span into `range`. Past [`MAX_NESTING_DEPTH`] nested
+/// spans are skipped; the group's delimiters still bound the range.
 fn fold_span_range(stream: &TokenStream, range: &mut Option<(usize, usize)>, depth: usize) {
     if depth >= MAX_NESTING_DEPTH {
         return;

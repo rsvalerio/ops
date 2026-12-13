@@ -1,13 +1,7 @@
 //! Metadata extension: runs `cargo metadata` and provides workspace info as JSON.
 //!
 //! The document is stored verbatim as the single row of the `SQLite`
-//! `metadata_raw` table, which is the source every read goes through.
-//!
-//! # Consuming the metadata
-//!
-//! The provider returns the raw `cargo metadata` document as a
-//! `serde_json::Value`. Its shape is documented by `MetadataProvider::schema`;
-//! consumers read it with `serde_json` directly.
+//! `metadata_raw` table; its shape is documented by `MetadataProvider::schema`.
 
 #![cfg_attr(
     test,
@@ -40,34 +34,18 @@ const DESCRIPTION: &str = "Cargo metadata provider (workspace info, dependencies
 const SHORTNAME: &str = "meta";
 /// Registry and context-cache key of the `cargo metadata` data provider.
 ///
-/// Public so consumers reading the warmed document (`ctx.cached(..)`) key on
-/// the producer's own constant: a cache miss is the documented "not warmed"
-/// fallback, so a drifted literal would compile and silently read nothing.
-/// Owned by [`ops_extension::provider_names`] so stack-agnostic consumers
-/// that cannot depend on this crate warm the same key.
+/// Consumers key on this constant: a drifted literal would compile and silently
+/// read nothing, since a cache miss is the "not warmed" fallback.
 pub const DATA_PROVIDER_NAME: &str = ops_extension::provider_names::CARGO_METADATA;
 
-/// Default timeout for `cargo metadata`; overridable via
-/// `OPS_SUBPROCESS_TIMEOUT_SECS`.
+/// Default timeout for `cargo metadata`; overridable via `OPS_SUBPROCESS_TIMEOUT_SECS`.
 pub(crate) const CARGO_METADATA_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// Default byte cap on the JSON payload read back from `metadata_raw`.
 ///
-/// `query_metadata_raw` materialises the row as a `String` and then parses
-/// it into a `serde_json::Value`, which keeps two full copies live during
-/// the round-trip. A pathologically large workspace (10+ MiB
-/// cargo-metadata output is possible) could OOM the `ops about` process at
-/// this step. Cap the payload at 64 MiB by default — well above realistic
-/// workspace sizes — and fail with a clear error when exceeded so operators
-/// learn before the OS kills the process. Override via
-/// `OPS_METADATA_MAX_BYTES`.
-///
-/// This cap governs the **post-ingest read only**. On the
-/// collect side the subprocess capture cap (4 MiB default,
-/// `OPS_OUTPUT_BYTE_CAP`) binds first — see [`metadata_output_cap`] — so a
-/// workspace above that cap never reaches this one until `OPS_OUTPUT_BYTE_CAP`
-/// is raised; the 64 MiB budget here is not a claim about what `cargo
-/// metadata` output can reach the reader.
+/// The read keeps two full copies live (`String` and `Value`), so an unbounded
+/// payload could OOM the process. Governs the post-ingest read only: the
+/// subprocess capture cap ([`metadata_output_cap`]) binds first on collect.
 pub(crate) const METADATA_MAX_BYTES_DEFAULT: u64 = 64 * 1024 * 1024;
 
 /// Environment variable that overrides [`METADATA_MAX_BYTES_DEFAULT`].
@@ -75,18 +53,8 @@ pub(crate) const METADATA_MAX_BYTES_ENV: &str = "OPS_METADATA_MAX_BYTES";
 
 /// The per-stream capture cap that bounds [`run_cargo_metadata`]'s stdout.
 ///
-/// Resolved exactly the way `ops_core::subprocess` resolves it (same env var,
-/// same default, same clamping via [`ops_core::text::cached_byte_cap_env`]), so
-/// the value the guard compares against is the value the drain threads
-/// enforced.
-///
-/// The subprocess cap (4 MiB default,
-/// `OPS_OUTPUT_BYTE_CAP`) binds **before** [`METADATA_MAX_BYTES_DEFAULT`]
-/// ever can — the drain discards bytes past its cap and returns a truncated
-/// buffer that never exceeds 4 MiB, so the 64 MiB reader cap governs only
-/// the post-ingest read. A workspace whose `cargo metadata` output exceeds
-/// the subprocess cap must raise `OPS_OUTPUT_BYTE_CAP`; the guard below
-/// refuses the truncated buffer instead of parsing it.
+/// Resolved exactly as `ops_core::subprocess` resolves it, so the guard compares
+/// against the value the drain threads enforced.
 fn metadata_output_cap() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     ops_core::text::cached_byte_cap_env(
@@ -99,15 +67,9 @@ fn metadata_output_cap() -> u64 {
 /// Refuses a `cargo metadata` stdout that hit the subprocess capture cap,
 /// rather than parsing (or staging) a silently truncated document.
 ///
-/// `run_with_timeout`'s drain threads bound each stream at the cap and
-/// treat truncation as a `warn`-level breadcrumb, not an error — so a
-/// caller that goes on to `serde_json::from_slice` the buffer fails with a
-/// misattributed parse error, or worse stages the truncated bytes as
-/// ground truth. A captured length at the cap is the truncation signal
-/// available on `std::process::Output`: the drain never returns more than
-/// the cap, so a document that *genuinely* ends exactly at the cap is
-/// refused too — the conservative direction for a gate that certifies
-/// workspace data.
+/// The drain treats truncation as a warning only, and never returns more than
+/// the cap, so a length at the cap is the signal; a document ending exactly at
+/// the cap is refused too, the conservative direction.
 pub(crate) fn check_metadata_not_capped(output: &Output) -> Result<(), anyhow::Error> {
     let cap = metadata_output_cap();
     let kept = u64::try_from(output.stdout.len()).unwrap_or(u64::MAX);
@@ -125,34 +87,19 @@ pub(crate) fn check_metadata_not_capped(output: &Output) -> Result<(), anyhow::E
 
 /// Hard ceiling on the resolved cap.
 ///
-/// One env knob drives both the ingest-side capped read and the post-ingest
-/// reader guard. Neither consumer imposes a domain of its own: the ingest
-/// side compares `str::len()` against a `usize`, and the read side binds the
-/// cap as an i64 SQL parameter (`i64::try_from(cap)` with a saturating
-/// fallback), so both accept any `u64` the resolver can produce.
-///
-/// The ceiling is **policy**, not an engine limit: a knob value above
-/// 4 GiB (`u32::MAX` bytes) is almost certainly a typo or an attempt to
-/// disable the payload guard rather than a real metadata document size, and
-/// an unbounded knob would silently disable the cap.
+/// Policy, not an engine limit: a value above 4 GiB is almost certainly a typo or
+/// an attempt to disable the payload guard.
 #[expect(
     clippy::as_conversions,
     reason = "u32 -> u64 widening is lossless, and `u64::from` is not callable in a const"
 )]
 pub(crate) const METADATA_MAX_BYTES_CEILING: u64 = u32::MAX as u64;
 
-/// Validates and bounds the raw `OPS_METADATA_MAX_BYTES` value at the
-/// boundary, warning on every value that is not honoured verbatim.
+/// Validates and bounds the raw `OPS_METADATA_MAX_BYTES` value, warning on every
+/// value that is not honoured verbatim.
 ///
-/// An unparseable or zero value falls back to [`METADATA_MAX_BYTES_DEFAULT`]
-/// and a value above [`METADATA_MAX_BYTES_CEILING`] is clamped to it — in both
-/// cases with a warning, so an operator who raised the cap to work around an
-/// over-cap failure learns that the knob was not honoured instead of seeing the
-/// identical failure with no signal.
-///
-/// Split out from [`metadata_max_bytes`] so tests can drive every branch
-/// without mutating process-global env (the `OnceLock` snapshot can be
-/// initialised exactly once per process).
+/// Split from [`metadata_max_bytes`] so tests can drive every branch without
+/// mutating process-global env.
 pub(crate) fn resolve_metadata_max_bytes(raw: Option<&str>) -> u64 {
     let Some(raw) = raw else {
         return METADATA_MAX_BYTES_DEFAULT;
@@ -187,14 +134,10 @@ pub(crate) fn resolve_metadata_max_bytes(raw: Option<&str>) -> u64 {
     parsed
 }
 
-/// Resolved metadata payload byte cap. See [`resolve_metadata_max_bytes`]
-/// for the validation and clamping policy.
+/// Resolved metadata payload byte cap, read once per process.
 ///
-/// Cached behind a `OnceLock<u64>`, mirroring the `manifest_max_bytes` /
-/// `output_byte_cap` discipline: the env knob is process-global, so it is read
-/// once rather than on every `provide_from_db`. That snapshot is also the
-/// single moment a diagnostic can be emitted, which is why the warnings live in
-/// the resolver.
+/// The snapshot is the single moment a diagnostic can be emitted, so the warnings
+/// live in [`resolve_metadata_max_bytes`].
 pub(crate) fn metadata_max_bytes() -> u64 {
     use std::sync::OnceLock;
     static CACHED: OnceLock<u64> = OnceLock::new();
@@ -205,43 +148,23 @@ pub(crate) fn metadata_max_bytes() -> u64 {
 
 /// Run `cargo metadata --format-version 1 --locked`.
 ///
-/// `--locked` is passed so the read-only ingestor cannot
-/// silently mutate `Cargo.lock` (resolver refresh, yanked-version refresh,
-/// transitive-dep additions). Without it, two concurrent invocations
-/// (`ops about` + `cargo build`) can race on lockfile rewrites and
-/// reproducibility breaks (`data_sources.checksum` drifts between runs of
-/// the same workspace). `--locked` fails fast if cargo would need to
-/// update the lockfile, surfacing the drift rather than rewriting on the
-/// operator's behalf.
+/// `--locked` keeps the read-only ingestor from rewriting `Cargo.lock`, which
+/// would race concurrent builds and drift `data_sources.checksum`.
 pub(crate) fn run_cargo_metadata(working_dir: &Path) -> Result<Output, RunError> {
     run_cargo(&CARGO_METADATA_ARGS, working_dir, CARGO_METADATA_TIMEOUT, "cargo metadata")
 }
 
-/// The argument list [`run_cargo_metadata`] hands to `cargo`: the
-/// `metadata` subcommand, machine-readable format version 1, and `--locked`.
+/// The argument list [`run_cargo_metadata`] hands to `cargo`.
 pub(crate) const CARGO_METADATA_ARGS: [&str; 4] = ["metadata", "--format-version", "1", "--locked"];
 
-/// Lines of stderr retained in the error when `cargo metadata` exits
-/// non-zero.
+/// Lines of stderr retained in the error when `cargo metadata` exits non-zero.
 ///
-/// Pinned to cargo's error-report shape: `cargo metadata` fails fast with a
-/// short diagnosis — manifest parse errors, `--locked` drift against the
-/// lockfile, an unresolvable workspace — printed as an `error:` line plus
-/// its cause chain at the *end* of stderr, without the reconfiguration
-/// noise a full resolution run prints (which is why the cargo-update
-/// sibling keeps a 10-line tail for `cargo update --dry-run`). A 5-line
-/// tail captures the whole diagnosis for typical failures while keeping
-/// the error message bounded; lower it and the cause line (printed last)
-/// can fall off the tail, raise it and the operator reads warning noise
-/// before the error.
+/// cargo prints its short diagnosis and cause chain at the end of stderr; fewer
+/// lines can drop the cause, more add warning noise before it.
 const STDERR_TAIL_LINES: usize = 5;
 
-/// Turns a non-zero `cargo metadata` exit into an error naming the failure.
-///
-/// The error string carries the numeric exit code (or `signal` when there is
-/// none) so a SIGKILL/OOM kill is distinguishable from a real cargo failure.
-/// Mirrors `interpret_deny_output` / `interpret_upgrade_output` in the deps
-/// crate.
+/// Turns a non-zero `cargo metadata` exit into an error naming the exit code,
+/// or `signal` when killed.
 pub(crate) fn check_metadata_output(output: &Output) -> Result<(), anyhow::Error> {
     if !output.status.success() {
         let tail = format_error_tail(&output.stderr, STDERR_TAIL_LINES);
@@ -254,10 +177,6 @@ pub(crate) fn check_metadata_output(output: &Output) -> Result<(), anyhow::Error
 }
 
 /// Extension entry point for `ops metadata`.
-///
-/// Construct it through the registered extension factory, not directly. It
-/// derives `Debug` so the unit struct can be included in `tracing::debug!(?ext)`
-/// and in assertion failure output.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct MetadataExtension;
@@ -304,10 +223,7 @@ impl DataProvider for MetadataProvider {
 }
 
 /// The `(name, type, description)` of every documented key of the raw
-/// `cargo metadata` document.
-///
-/// A name is a path into the JSON: `.` descends into an object and `[]` into
-/// every element of an array.
+/// `cargo metadata` document; `.` descends into an object and `[]` into an array.
 const SCHEMA_FIELDS: [(&str, &str, &str); 25] = [
     ("workspace_root", "String", "Absolute path to the workspace root directory"),
     ("target_directory", "String", "Absolute path to the build artifacts directory"),
@@ -344,20 +260,10 @@ const SCHEMA_FIELDS: [(&str, &str, &str); 25] = [
     ("packages[].targets[].src_path", "String", "Absolute path to the target's root source file"),
 ];
 
-/// Bounds the JSON payload size **before** materialising the full blob into a
-/// Rust `String`, in a single SQL round trip.
+/// Bounds the JSON payload size before materialising it into a Rust `String`.
 ///
-/// The payload is replaced with `NULL` when over cap, so an oversized document
-/// never crosses the FFI boundary into a Rust allocation, and the caller still
-/// bails with the observed byte count.
-///
-/// The blob is JSON text in a `json TEXT NOT NULL` column, so the guard is
-/// a pure byte count with no serialisation step. `length()` on TEXT counts
-/// *characters*, hence the
-/// `CAST(m.json AS BLOB)`: on a BLOB, `length()` counts bytes, which is the
-/// unit `OPS_METADATA_MAX_BYTES` promises (and matches the Rust-side
-/// `str::len()` check the ingestor applies to the same payload before it is
-/// staged into the table).
+/// The payload is `NULL` when over cap, so an oversized document never crosses
+/// FFI. `length()` counts characters on TEXT, hence the cast to BLOB to count bytes.
 const CAP_GUARD_SQL: &str = "SELECT length(CAST(m.json AS BLOB)) AS bytes, \
             CASE WHEN length(CAST(m.json AS BLOB)) > ? \
                  THEN NULL ELSE m.json END AS payload \
@@ -370,10 +276,7 @@ fn query_metadata_raw(db: &Sqlite) -> Result<serde_json::Value, anyhow::Error> {
 fn query_metadata_raw_with_cap(db: &Sqlite, cap: u64) -> Result<serde_json::Value, anyhow::Error> {
     use anyhow::Context as AnyhowContext;
     let conn = db.lock().context("acquiring db lock for metadata query")?;
-    // `metadata_raw` is a singleton table. Counting every row and
-    // asserting exactly one surfaces a clear error if a future ingest path
-    // inserts more (re-collect without truncate, a schema version row); a
-    // `LIMIT 1` read would silently pick an arbitrary one instead.
+    // Assert exactly one row: a `LIMIT 1` read would silently pick an arbitrary one.
     let count: i64 = conn
         .query_row("SELECT count(*) FROM metadata_raw", [], |row: &rusqlite::Row<'_>| row.get(0))
         .context("counting metadata_raw rows")?;
@@ -386,9 +289,7 @@ fn query_metadata_raw_with_cap(db: &Sqlite, cap: u64) -> Result<serde_json::Valu
         )
         .context("reading metadata_raw payload with cap guard")?;
     drop(conn);
-    // A negative byte length from the `length(CAST(… AS BLOB))` guard is
-    // not a real SQLite shape — treat any negative i64 as zero-length so
-    // the over-cap branch cannot fire on a sentinel.
+    // Treat a negative length as zero so the over-cap branch cannot fire on a sentinel.
     let len = u64::try_from(len).unwrap_or(0);
     if len > cap {
         anyhow::bail!(
@@ -417,13 +318,9 @@ fn provide_via_cargo_metadata(ctx: &Context) -> Result<serde_json::Value, anyhow
     use anyhow::Context as _;
     let output = run_cargo_metadata(ctx.working_directory())?;
     check_metadata_output(&output)?;
-    // A capped stdout is a truncated document — refuse it
-    // here rather than letting serde fail below with a misattributed parse
-    // error naming neither the cap nor its env var.
+    // Refuse truncated stdout here rather than let serde fail with a misattributed
+    // parse error.
     check_metadata_not_capped(&output)?;
-    // Attribute parse failures to the cargo-metadata pipeline so operators
-    // see "parsing cargo metadata stdout" in the chain, not a bare
-    // serde_json::Error.
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).context("parsing cargo metadata stdout")?;
     Ok(json)

@@ -7,9 +7,6 @@ use crate::subprocess::{
 use ops_core::subprocess::default_timeout;
 use std::time::Duration;
 
-/// The helper must return `Some` when stderr contains bytes and `None` when
-/// empty, so the success-path log line fires only when there is actually
-/// something to report.
 #[test]
 fn success_stderr_diagnostic_returns_some_for_nonempty_stderr() {
     let diag = format_stderr_diagnostic(b"warning: something");
@@ -45,7 +42,6 @@ fn check_llvm_cov_output_failure_includes_stderr_tail() {
     };
     let err = check_llvm_cov_output(&output).unwrap_err();
     let msg = err.to_string();
-    // Format is "cargo llvm-cov exited with status {code}: ...".
     assert!(msg.contains("cargo llvm-cov"), "got: {msg}");
     assert!(msg.contains("status 1"), "exit code must appear: {msg}");
     assert!(msg.contains("could not compile"), "stderr tail should appear: {msg}");
@@ -61,15 +57,11 @@ fn check_llvm_cov_output_failure_empty_stderr() {
         stderr: Vec::new(),
     };
     let err = check_llvm_cov_output(&output).unwrap_err();
-    // Error message format is "cargo llvm-cov exited with status {code}: ...".
     assert!(err.to_string().contains("cargo llvm-cov"));
 }
 
-/// When cargo-llvm-cov is not installed, cargo exits 101 with a
-/// "no such command" error for `llvm-cov` on stderr. The hard-fail error
-/// must append the actionable install commands (cargo's own hint points at
-/// `cargo search`, which names neither the real crate nor the
-/// `llvm-tools-preview` component).
+/// cargo's own hint for a missing `llvm-cov` names neither the crate nor
+/// `llvm-tools-preview`, so the error must carry install commands.
 #[cfg(unix)]
 #[test]
 fn check_llvm_cov_output_missing_subcommand_appends_install_hint() {
@@ -89,12 +81,10 @@ fn check_llvm_cov_output_missing_subcommand_appends_install_hint() {
         msg.contains("rustup component add llvm-tools-preview"),
         "toolchain component must appear: {msg}"
     );
-    // The exit marker survives ahead of the hint.
     assert!(msg.starts_with("cargo llvm-cov exited with status 101"));
 }
 
-/// Ordinary cargo failures (compile errors, test failures) must not carry
-/// the missing-tool hint — it would misdirect operators.
+/// The missing-tool hint would misdirect on ordinary cargo failures.
 #[cfg(unix)]
 #[test]
 fn check_llvm_cov_output_ordinary_failure_has_no_install_hint() {
@@ -111,8 +101,6 @@ fn check_llvm_cov_output_ordinary_failure_has_no_install_hint() {
     );
 }
 
-/// Non-zero exit codes must appear in the error string so exit 1 (issues),
-/// exit 101 (panic), and SIGKILL/None are distinguishable in operator logs.
 #[cfg(unix)]
 #[test]
 fn check_llvm_cov_output_failure_includes_exit_code() {
@@ -128,9 +116,6 @@ fn check_llvm_cov_output_failure_includes_exit_code() {
     assert!(msg.contains("panicked"), "stderr tail must remain: {msg}");
 }
 
-/// A signal kill (SIGKILL / OOM, `code() == None`) is named exactly once,
-/// behind the same "cargo llvm-cov exited with" prefix as a regular non-zero
-/// exit, and still carries the stderr tail.
 #[cfg(unix)]
 #[test]
 fn check_llvm_cov_output_failure_signal_kill_names_the_signal_once() {
@@ -158,11 +143,8 @@ fn check_llvm_cov_output_failure_signal_kill_names_the_signal_once() {
     );
 }
 
-/// `cargo llvm-cov` must run with `--no-fail-fast` so a single failing test
-/// does not erase the entire coverage signal for the run. The regression
-/// guard reads the argv slice directly rather than grepping the source text
-/// via `include_str!`, so rustfmt re-wraps, helper-function moves, and
-/// const-renames cannot make this test rot silently.
+/// Reads the argv slice rather than grepping source, so refactors cannot
+/// make this guard rot silently.
 #[test]
 fn run_cargo_llvm_cov_arg_list_includes_no_fail_fast() {
     assert!(
@@ -175,15 +157,9 @@ fn run_cargo_llvm_cov_arg_list_includes_no_fail_fast() {
         "--json must be the final flag (downstream parsing depends on JSON mode); \
          current argv: {LLVM_COV_ARGS:?}"
     );
-    // The first flag is the subcommand name; bind it so reordering doesn't
-    // silently make this a `cargo nextest --json` invocation.
     assert_eq!(LLVM_COV_ARGS.first().copied(), Some("llvm-cov"));
 }
 
-/// The JSON report must go to a file via `--output-path`, not stdout: the
-/// report grows with the workspace and an ~8 MB document blows past the
-/// `OPS_OUTPUT_BYTE_CAP` stdout cap, silently truncating it into
-/// unparseable JSON and erasing the entire coverage signal.
 #[test]
 fn llvm_cov_argv_appends_output_path_after_static_args() {
     let argv = crate::subprocess::llvm_cov_argv("/tmp/report.json");
@@ -195,44 +171,25 @@ fn llvm_cov_argv_appends_output_path_after_static_args() {
     );
 }
 
-// The subprocess wait is sized from the dispatch deadline
-
-/// The ceiling these tests measure against.
-///
-/// [`CARGO_LLVM_COV_TIMEOUT`] is the *operation default*, not the effective
-/// wait: `llvm_cov_timeout` puts it through `default_timeout`, which
-/// `OPS_SUBPROCESS_TIMEOUT_SECS` overrides. Asserting against the raw constant
-/// would fail on a machine that has that variable set, even with the
-/// implementation correct — and the override is memoised per process, so a test
-/// cannot clear it either. Resolve it the same way the code under test does.
+/// The effective ceiling. `OPS_SUBPROCESS_TIMEOUT_SECS` overrides the raw
+/// constant and is memoised per process, so resolve it as the code does.
 fn ceiling() -> Duration {
     default_timeout(CARGO_LLVM_COV_TIMEOUT)
 }
 
-/// With no deadline installed (an unbounded dispatch, or a direct
-/// `collect_coverage` call outside the provider graph) the wait stays at the
-/// operation ceiling.
 #[test]
 fn llvm_cov_timeout_without_a_deadline_is_the_operation_ceiling() {
     assert_eq!(llvm_cov_timeout(None), ceiling());
 }
 
-/// A deadline further out than the ceiling does not *extend* the wait — the
-/// ceiling is still a ceiling.
 #[test]
 fn llvm_cov_timeout_never_exceeds_the_operation_ceiling() {
     let far = std::time::Instant::now() + ceiling() + Duration::from_secs(600);
     assert_eq!(llvm_cov_timeout(Some(far)), ceiling());
 }
 
-/// A *tightened* budget must shorten the subprocess wait: an operator who
-/// sets `[data] provider_budget_secs = 60` must get a bounded wait, not a
-/// full fifteen-minute block that only reports the overrun afterwards.
-///
-/// The budget is derived from the ceiling rather than fixed at 60s so it is
-/// always strictly below it: a lowered `OPS_SUBPROCESS_TIMEOUT_SECS` would
-/// otherwise make "the budget is the binding bound" false and the assertion
-/// vacuous.
+/// A tightened budget must shorten the wait, not block the full ceiling.
+/// The budget derives from the ceiling so it is always strictly below it.
 #[test]
 fn a_tightened_deadline_shortens_the_subprocess_wait() {
     let budget = tighter_than_ceiling();
@@ -245,17 +202,11 @@ fn a_tightened_deadline_shortens_the_subprocess_wait() {
     );
 }
 
-/// A budget that is genuinely tighter than the effective ceiling, so the
-/// deadline — not the ceiling — is what bounds the wait.
 fn tighter_than_ceiling() -> Duration {
-    // `checked_div` rather than `/`: the workspace denies
-    // `clippy::arithmetic_side_effects`, and the fallback is the honest answer
-    // for a ceiling that division cannot halve.
+    // `checked_div`: the workspace denies `clippy::arithmetic_side_effects`.
     ceiling().checked_div(2).unwrap_or(Duration::ZERO).min(Duration::from_secs(60))
 }
 
-/// An already-spent deadline yields a zero wait, so the subprocess is reaped
-/// immediately instead of being started on a budget with nothing left.
 #[test]
 fn an_expired_deadline_yields_a_zero_wait() {
     let past = std::time::Instant::now()
@@ -264,11 +215,8 @@ fn an_expired_deadline_yields_a_zero_wait() {
     assert_eq!(llvm_cov_timeout(Some(past)), Duration::ZERO);
 }
 
-/// End to end: the budget an operator configures reaches this sizing through
-/// a real `DataRegistry` dispatch. `Context::deadline` is installed by
-/// `DataRegistry::provide` and nothing else, so this is the only way to pin
-/// that the coverage provider reads the *configured* budget rather than a
-/// value a test handed it.
+/// `Context::deadline` is installed only by `DataRegistry::provide`, so
+/// this pins that the provider reads the configured budget.
 #[test]
 fn a_configured_provider_budget_reaches_the_subprocess_sizing() {
     use ops_extension::{
@@ -276,9 +224,7 @@ fn a_configured_provider_budget_reaches_the_subprocess_sizing() {
     };
     use std::sync::{Arc, Mutex};
 
-    /// Stands in for `CoverageProvider` at exactly the point that matters:
-    /// it sizes a subprocess wait from `ctx.deadline()` the way
-    /// `collect_coverage` does, without running the workspace test suite.
+    /// Sizes a wait from `ctx.deadline()` the way `collect_coverage` does.
     struct DeadlineProbe(Arc<Mutex<Option<Duration>>>);
 
     impl DataProvider for DeadlineProbe {

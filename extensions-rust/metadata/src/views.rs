@@ -1,54 +1,19 @@
 //! SQL utilities for cargo metadata.
-//!
-//! # Security
-//!
-//! Identifier gating is handled by `ops_sqlite::sql` (shared
-//! defense-in-depth validation). This module only contains metadata-specific
-//! SQL specs.
 
 use ops_sqlite::sql::{CreateViewSql, JsonTableLoad, TableName};
 
-/// Declarative load spec for `metadata.json`: the whole `cargo metadata`
-/// document, nested structure intact, stored verbatim as a single JSON blob
-/// row in `metadata_raw`. The [`crate_dependencies_view_sql`] view tears the
-/// blob apart with JSON1 (`json_each`) at query time.
-///
-/// The table name is const-validated at construction, and the staged
-/// JSON reaches the engine as a bound `?1` parameter — no path is ever
-/// interpolated into a statement.
+/// Load spec for `metadata.json`: the whole `cargo metadata` document stored
+/// verbatim as a single JSON blob row in `metadata_raw`, bound as `?1`.
 pub const METADATA_RAW_LOAD: JsonTableLoad = JsonTableLoad::single_object_blob("metadata_raw");
 
-/// The `crate_dependencies` view over the `metadata_raw` JSON blob.
+/// The `crate_dependencies` view: one row per dependency declaration of each
+/// workspace member.
 ///
-/// One row per dependency declaration of each workspace member, read out of
-/// the blob with JSON1 (`json_each`).
-///
-/// Path and intra-workspace dependencies are included. Cargo metadata sets
-/// `dep.source` to NULL for path dependencies, so a `WHERE dep.source IS NOT
-/// NULL` filter would silently drop workspace-internal coupling and the
-/// dependency count would underreport workspaces that use path deps as
-/// their primary modularity tool.
-///
-/// `target` keeps target-conditional declarations of the same dep (e.g. a
-/// `[target.'cfg(windows)'.dependencies]` and a
-/// `[target.'cfg(unix)'.dependencies]` pair) distinct, instead of presenting
-/// as identical `(crate_name, dependency_name, version_req, dependency_kind,
-/// is_optional)` tuples that double-count in downstream consumers. NULL
-/// means "all targets" (the default `[dependencies]` table); a non-empty
-/// string is the cfg expression.
-///
-/// `crate_manifest_path` gives callers (e.g. `query_crate_dep_counts`) a
-/// unique identifier to key per-crate counts on: `pkg.name` collides for
-/// renamed (`package = "alt"`) or duplicate-named workspace crates. The
-/// column is nullable for synthetic metadata and ordered last, after the
-/// columns positional consumers read.
-///
-/// `is_optional` is INTEGER 0/1 (`COALESCE(...,0)` over `json_extract`), not
-/// a SQL boolean — SQLite has none.
-///
-/// Returned as the gated [`CreateViewSql`] newtype so the
-/// `crate_dependencies` DDL this crate executes is provably builder-produced,
-/// matching the sibling ingestors.
+/// Path dependencies (`source` NULL) are kept: filtering them would undercount
+/// workspace-internal coupling. `target` (NULL for all targets) keeps
+/// cfg-conditional declarations of the same dep distinct. `crate_manifest_path`
+/// is the unique per-crate key, since `pkg.name` can collide; it is last, after
+/// the columns positional consumers read.
 #[must_use = "the view statement is the only gated form; discarding it means nothing is executed"]
 pub fn crate_dependencies_view_sql() -> CreateViewSql {
     CreateViewSql::create_or_replace(
@@ -84,21 +49,15 @@ mod tests {
         // SQLite has no CREATE OR REPLACE: the batch drops first.
         assert!(sql.contains("DROP VIEW IF EXISTS \"crate_dependencies\""));
         assert!(sql.contains("CREATE VIEW \"crate_dependencies\""));
-        // The packages array is read out of the blob with JSON1.
         assert!(sql.contains("json_each(m.json,'$.packages')"));
         assert!(sql.contains("workspace_members"));
-        // Path/intra-workspace deps must not be filtered out.
         assert!(!sql.contains("dep.source IS NOT NULL"));
         assert!(sql.contains("dependency_kind"));
-        // The target column must surface so
-        // target-conditional duplicates don't collapse into identical
-        // tuples and inflate downstream counts.
+        // Target-conditional duplicates must not collapse into identical tuples.
         assert!(sql.contains("dep,'$.target'"));
         assert!(sql.contains("AS target"));
     }
 
-    /// The load spec's DDL is the single-blob shape — one `json`
-    /// TEXT NOT NULL column — quoted and idempotent.
     #[test]
     fn metadata_raw_load_declares_single_json_blob() {
         let sql = METADATA_RAW_LOAD.create_table_sql().to_string();

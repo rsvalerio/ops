@@ -11,15 +11,8 @@ fn coverage_provider_name() {
     assert_eq!(CoverageProvider.name(), "coverage");
 }
 
-/// The schema's field list is bound to `CoverageRow` itself, not restated.
-/// The expected field-name set is derived by serializing a `CoverageRow`
-/// (it derives `Serialize`), so adding or renaming a struct field fails this
-/// test until `schema()` follows.
-///
-/// Ordering is deliberately *not* asserted: the two sides order fields
-/// differently by construction (struct order vs schema order), and consumers
-/// bind columns by name (`query_coverage_files`), so order is not part of
-/// the contract — set equality is.
+/// Expected names come from serializing a `CoverageRow`, so a struct field
+/// change fails until `schema()` follows. Order is not part of the contract.
 #[test]
 fn coverage_provider_schema_fields_match_covered_row_serialization() {
     let row = crate::parse::CoverageRow {
@@ -54,14 +47,8 @@ fn coverage_provider_schema_fields_match_covered_row_serialization() {
     );
 }
 
-/// Every column read back from `coverage_files` carries the value that was
-/// loaded, in the column it was loaded into.
-///
-/// The shared fixture repeats values across columns (every `*_percent` of
-/// `src/lib.rs` is 95.0), so a swap of two same-typed columns in
-/// `query_coverage_files` would read back unchanged. This test loads a row
-/// whose 15 fields are pairwise distinct, so any swapped or mis-bound column
-/// changes the row and fails the comparison.
+/// Loads a row with pairwise-distinct fields: the shared fixture repeats
+/// values, so a swap of same-typed columns would read back unchanged.
 #[test]
 fn query_coverage_files_round_trip() {
     let expected = serde_json::json!({
@@ -93,7 +80,6 @@ fn query_coverage_files_round_trip() {
     assert_eq!(rows, serde_json::json!([expected]));
 }
 
-/// The shared two-file fixture reads back with its per-file values intact.
 #[test]
 fn query_coverage_files_reads_back_shared_fixture() {
     let (_data_dir, _dir, db) = setup_loaded_db();
@@ -125,14 +111,8 @@ fn query_coverage_files_reads_back_shared_fixture() {
     assert!(arr.iter().any(|r| r["filename"] == "src/main.rs"));
 }
 
-/// `CoverageProvider::provide` takes the attached-db branch when a handle
-/// is attached — the fixture rows come back and no `cargo` subprocess is
-/// spawned. The context's working directory is a bare tempdir with no
-/// `Cargo.toml`: if the downcast in `try_provide_from_db` ever stopped
-/// resolving, the fallback would run `collect_coverage`, whose
-/// `cargo llvm-cov` invocation fails in a non-cargo directory — this test
-/// would then fail instead of silently paying a 15-minute workspace run on
-/// every `ops about`.
+/// The cwd is a bare non-cargo tempdir, so a fallback to `collect_coverage`
+/// fails loudly instead of silently running the whole workspace suite.
 #[test]
 fn provide_reads_rows_from_attached_db_without_running_cargo() {
     let (_data_dir, _dir, db) = setup_loaded_db();
@@ -150,11 +130,8 @@ fn provide_reads_rows_from_attached_db_without_running_cargo() {
     assert!(filenames.contains(&"src/lib.rs"));
 }
 
-/// `provide_from_db` against a `SQLite` whose `coverage_files` table already
-/// holds rows takes the `provide_via_ingestor` short-circuit — the
-/// `table_has_data` probe finds data and the ingestor's `collect` (cargo)
-/// never runs. Same discrimination as the sibling test: the bare non-cargo
-/// cwd makes any attempted collect fail loudly instead of re-ingesting.
+/// Existing rows short-circuit `provide_via_ingestor`; the non-cargo cwd
+/// makes any attempted collect fail.
 #[test]
 fn provide_from_db_short_circuits_when_table_has_rows() {
     let (_data_dir, _dir, db) = setup_loaded_db();

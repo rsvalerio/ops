@@ -50,12 +50,9 @@ mod tests {
         let missing = dir.path().join("does-not-exist");
         let ctx = ops_extension::Context::test_context(missing);
         let data_dir = tempfile::tempdir().unwrap();
-        // Stage through the same verified anchor `provide_via_ingestor`
-        // builds.
         let dir = IngestDir::open(&data_dir.path().join("ingest")).expect("anchor");
         let result = ingestor.collect(&ctx, &dir);
-        // Pin that the failure is the collect step (spawning cargo in the
-        // nonexistent working directory), not fixture staging.
+        // The failure must come from spawning cargo, not fixture staging.
         let err = result.expect_err("collect must fail in a nonexistent working directory");
         let msg = format!("{:#}", anyhow::Error::new(err));
         assert!(
@@ -64,23 +61,14 @@ mod tests {
         );
     }
 
-    /// This test deliberately keeps its own single-file fixture (rather than
-    /// going through `crate::tests::setup_loaded_db`) because it owns the
-    /// `WHERE filename = 'src/lib.rs'` round-trip assertion against
-    /// `lines_count = 100`. The shared fixture in `tests::sample_coverage_json`
-    /// ships two files (with `src/lib.rs` carrying `lines_count = 200`) so
-    /// the `coverage_summary_view_*` tests can pin the SUM-across-files
-    /// aggregates; using it here would force a value rewrite that hides the
-    /// assertion's intent.
+    /// Own single-file fixture: the shared one ships two files so the view
+    /// tests can pin SUM aggregates, which would obscure this round-trip.
     #[test]
     fn coverage_load_with_sample_data() {
         let data_dir = tempfile::tempdir().unwrap();
-        // Stage through the same verified anchor `provide_via_ingestor`
-        // builds.
         let dir = IngestDir::open(&data_dir.path().join("ingest")).expect("anchor");
         let working_dir = tempfile::tempdir().unwrap();
 
-        // Write sample coverage JSON
         let coverage_json = serde_json::json!([
             {
                 "filename": "src/lib.rs",
@@ -106,7 +94,6 @@ mod tests {
         )
         .unwrap();
 
-        // Write workspace sidecar
         ops_sqlite::sql::write_workspace_sidecar(&dir, PIPELINE.name, working_dir.path()).unwrap();
 
         let db = Sqlite::open_in_memory().expect("open in-memory db");
@@ -117,7 +104,6 @@ mod tests {
         assert_eq!(load_result.source_name, "coverage");
         assert_eq!(load_result.record_count, 1);
 
-        // Verify data is queryable
         let conn = db.lock().unwrap();
         let lines_count: i64 = conn
             .query_row(
@@ -129,12 +115,10 @@ mod tests {
         drop(conn);
         assert_eq!(lines_count, 100);
 
-        // Verify JSON file was cleaned up
         assert!(!dir.entry_path(PIPELINE.json_filename).exists());
     }
 
-    /// A workspace path the sidecar cannot carry is refused by
-    /// `precheck`, before `collect` would run the external tool.
+    /// Refused in `precheck`, before `collect` would run the external tool.
     #[test]
     fn precheck_refuses_unrepresentable_workspace_path() {
         let ctx = ops_extension::Context::test_context(std::path::PathBuf::from("/tmp/bad\npath"));

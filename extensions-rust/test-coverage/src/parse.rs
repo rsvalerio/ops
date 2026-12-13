@@ -1,8 +1,4 @@
 //! llvm-cov JSON parsing and flattening.
-//!
-//! The per-file row schema is owned by [`CoverageRow`] — the schema field
-//! list, the flatten output, the `query_coverage_files` projection, and the
-//! in-crate test fixtures all resolve to this one struct.
 
 use crate::subprocess::{check_llvm_cov_output, format_cargo_exit, run_cargo_llvm_cov};
 use anyhow::Context as AnyhowContext;
@@ -10,11 +6,8 @@ use ops_core::output::format_error_tail;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Single source of truth for the 15-field per-file coverage row. The
-/// provider schema, flatten output, `query_coverage_files`
-/// projection, and in-crate test fixtures all flow through this struct so
-/// adding a new metric (e.g. `mcdc_*` if llvm-cov adds it) lights up the
-/// compiler at every site instead of silently dropping the field somewhere.
+/// Single source of truth for the per-file coverage row, so a new metric
+/// lights up the compiler at every site instead of being silently dropped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageRow {
     pub(crate) filename: String,
@@ -64,10 +57,8 @@ impl CoverageRow {
     }
 }
 
-/// Coverage section counters extracted from one of `lines` / `functions` /
-/// `regions` / `branches` in the llvm-cov per-file `summary` block.
-/// `notcovered` is only meaningful for region- and branch-level sections;
-/// for lines and functions it is always zero.
+/// Counters from one `summary` section. `notcovered` is zero for lines and
+/// functions.
 #[derive(Default)]
 struct Section {
     count: i64,
@@ -128,10 +119,8 @@ impl DriftTracker<'_> {
     }
 }
 
-/// An absent field is legitimately empty (default); a field that is `null`
-/// is downgraded to `debug!` (harmless absent marker); a field that is
-/// present but the wrong shape (e.g. llvm-cov bumping `count` to a string)
-/// is a schema-drift signal surfaced via [`DriftTracker`].
+/// Absent or `null` fields default quietly; a present field of the wrong
+/// shape is schema drift, reported via [`DriftTracker`].
 fn read_field<T: Default>(
     section: &serde_json::Value,
     field: &str,
@@ -163,9 +152,8 @@ fn read_f64_field(section: &serde_json::Value, field: &str, drift: &mut DriftTra
     read_field(section, field, serde_json::Value::as_f64, "a float", drift)
 }
 
-/// Build a single `CoverageRow` for one entry in `files[]`. Returns `None`
-/// when `filename` is absent, non-string, or empty so the caller can skip
-/// the record — empty-key rows would otherwise inflate project totals.
+/// Returns `None` when `filename` is absent, non-string, or empty:
+/// empty-key rows would otherwise inflate project totals.
 fn build_record(
     file: &serde_json::Value,
     drift_warned: &mut std::collections::HashSet<(String, String)>,
@@ -182,18 +170,12 @@ fn build_record(
             return None;
         }
     };
-    // `serde_json::Value::Null` and an empty object yield identical lookups
-    // through `get(...)`, so we elide the `json!({})` allocation entirely.
     let summary = file.get("summary").unwrap_or(&serde_json::Value::Null);
     Some(CoverageRow::from_summary(filename, summary, drift_warned))
 }
 
-/// Push `record` onto `records`, or overwrite the prior slot when its
-/// filename was already seen.
-///
-/// Uses `get` + conditional `insert` so the duplicate (Occupied) path avoids
-/// the filename clone that `entry()` would require. Only first-seen
-/// filenames incur one clone for the `HashMap` key.
+/// Push `record`, or overwrite the prior slot when its filename was already
+/// seen. `get` + `insert` rather than `entry()` avoids cloning duplicates.
 fn dedup_push(
     records: &mut Vec<CoverageRow>,
     idx_map: &mut std::collections::HashMap<String, usize>,
@@ -201,15 +183,10 @@ fn dedup_push(
     duplicate_count: &mut usize,
 ) {
     if let Some(&idx) = idx_map.get(&record.filename) {
-        // `idx_map` only ever holds indices handed out by the `else` arm, so
-        // a miss here would mean the two fell out of sync: keep the earlier
-        // row instead of panicking the whole coverage ingest.
+        // A miss would mean `idx_map` fell out of sync; don't panic the ingest.
         if let Some(slot) = records.get_mut(idx) {
             *slot = record;
         }
-        // At most one increment per element of the in-memory `files` arrays,
-        // whose combined length is bounded by `isize::MAX`, so
-        // `saturating_add` equals `+= 1` exactly.
         *duplicate_count = duplicate_count.saturating_add(1);
     } else {
         idx_map.insert(record.filename.clone(), records.len());
@@ -217,17 +194,12 @@ fn dedup_push(
     }
 }
 
-/// Build the deduped per-file records from every export's `files` array.
-///
-/// Returns the records plus two accounting counts for the caller's summary
-/// warns: records skipped because their filename was missing or non-string,
-/// and duplicate filename rows overwritten by a later export.
+/// Build the deduped records from every export's `files` array, plus the
+/// skipped and duplicate counts.
 fn build_records(file_arrays: Vec<&[serde_json::Value]>) -> (Vec<CoverageRow>, usize, usize) {
     let total: usize = file_arrays.iter().map(|f| f.len()).sum();
     let mut records: Vec<CoverageRow> = Vec::with_capacity(total);
-    // Dedup by filename across all data[] exports: last-write-wins keeps
-    // `coverage_summary` SUM aggregates honest when per-target merging
-    // surfaces the same filename in two exports.
+    // Last-write-wins dedup across exports keeps `coverage_summary` SUMs honest.
     let mut filename_to_idx: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(total);
     let mut duplicate_count: usize = 0;
@@ -236,9 +208,6 @@ fn build_records(file_arrays: Vec<&[serde_json::Value]>) -> (Vec<CoverageRow>, u
         std::collections::HashSet::new();
     for file in file_arrays.into_iter().flat_map(|f| f.iter()) {
         let Some(record) = build_record(file, &mut drift_warned) else {
-            // At most one increment per element of the in-memory `files`
-            // arrays, whose combined length is bounded by `isize::MAX`, so
-            // `saturating_add` equals `+= 1` exactly.
             skipped_count = skipped_count.saturating_add(1);
             continue;
         };
@@ -247,10 +216,7 @@ fn build_records(file_arrays: Vec<&[serde_json::Value]>) -> (Vec<CoverageRow>, u
     (records, skipped_count, duplicate_count)
 }
 
-/// Flattens the llvm-cov JSON document into per-file coverage rows. Reads
-/// as: validate top-level shape → build deduped records → warn on skips and
-/// duplicates. The per-record construction lives in [`build_record`], the
-/// dedup branch in [`dedup_push`], and the records loop in [`build_records`].
+/// Flattens the llvm-cov JSON document into per-file coverage rows.
 #[must_use = "flatten output drives coverage_files ingest; dropping it loses every per-file row"]
 pub fn flatten_coverage_json(raw: &serde_json::Value) -> Result<serde_json::Value, anyhow::Error> {
     let data = raw
@@ -260,9 +226,7 @@ pub fn flatten_coverage_json(raw: &serde_json::Value) -> Result<serde_json::Valu
     if data.is_empty() {
         anyhow::bail!("'data' array is empty in coverage JSON");
     }
-    // cargo llvm-cov --json's `data` is an array (one entry per export);
-    // per-target merging produces multiple exports. Iterate every entry
-    // instead of silently dropping data[1..].
+    // Per-target merging produces one `data` entry per export; flatten all.
     if data.len() > 1 {
         tracing::warn!(
             entries = data.len(),
@@ -298,8 +262,7 @@ pub fn flatten_coverage_json(raw: &serde_json::Value) -> Result<serde_json::Valu
     serde_json::to_value(records).context("encoding coverage rows as JSON")
 }
 
-/// Formats non-empty stderr as a diagnostic tail for logging. Returns
-/// `None` when stderr is empty so the caller can skip the log line entirely.
+/// Formats non-empty stderr as a diagnostic tail; `None` when empty.
 pub fn format_stderr_diagnostic(stderr: &[u8]) -> Option<String> {
     if stderr.is_empty() {
         return None;
@@ -307,37 +270,18 @@ pub fn format_stderr_diagnostic(stderr: &[u8]) -> Option<String> {
     Some(format_error_tail(stderr, crate::STDERR_TAIL_LINES))
 }
 
-/// The soft-fail predicate, named once so [`collect_coverage_with`] and its
-/// regression guard bind to the same code.
-///
-/// Returns `true` when the llvm-cov report recovered from a non-zero cargo
-/// run is usable: `data` is an array, it is non-empty, and every entry
-/// carries a `files` array.
-///
-/// An empty `data` array means cargo failed before instrumenting anything,
-/// and an entry without `files` would surface a schema-shape parse error
-/// instead of the cargo exit. Both must reject so the caller falls through
-/// to the cargo error path.
+/// The soft-fail predicate: `data` is a non-empty array whose every entry
+/// has a `files` array. An empty `data` means cargo failed before
+/// instrumenting, so the cargo error must surface instead.
 pub fn has_parseable_coverage_data(raw: &serde_json::Value) -> bool {
     raw.get("data").and_then(|d| d.as_array()).is_some_and(|a| {
         !a.is_empty() && a.iter().all(|e| e.get("files").and_then(|f| f.as_array()).is_some())
     })
 }
 
-/// Soft-fail recovery for a non-zero `cargo llvm-cov` exit.
-///
-/// Reads and parses the report file named by `report_path`. When it carries
-/// usable coverage data ([`has_parseable_coverage_data`]), warns so the
-/// operator still sees the test breakage and returns `Some` with the
-/// flattened partial report — typically test failures under `--no-fail-fast`
-/// that still leave a complete report for the passing slice of the workspace.
-///
-/// Returns `None` when no usable report exists so the caller falls through
-/// to the cargo exit error: a report that cannot be read or parsed leaves a
-/// breadcrumb warn naming the path and the IO or JSON error (the cargo exit
-/// stays the headline error, but a failed read or a truncated report is a
-/// filesystem problem the operator would otherwise never see), and a report
-/// without usable `data` means cargo failed before instrumenting anything.
+/// Soft-fail recovery for a non-zero `cargo llvm-cov` exit: warns and
+/// returns the flattened partial report when it is usable (test failures
+/// under `--no-fail-fast`), else `None` so the cargo error surfaces.
 fn recover_partial_report(
     report_path: &Path,
     output: &std::process::Output,
@@ -380,34 +324,14 @@ fn recover_partial_report(
 
 /// Run `cargo llvm-cov` and flatten its JSON output into per-file records.
 ///
-/// With `--no-fail-fast`, `cargo llvm-cov` still exits non-zero when one or
-/// more tests fail, but the report file contains a complete llvm-cov JSON
-/// document for the passing slice of the workspace. That case is treated as
-/// a soft failure: warn (so the operator still sees the test breakage in
-/// the log) and continue with the partial-but-useful coverage data instead
-/// of dropping every per-file row.
-///
-/// The soft-fail predicate requires a **non-empty** `data` array. An empty
-/// `data` array means cargo failed before instrumenting anything; surfacing
-/// the original `check_llvm_cov_output` error (with the cargo exit code +
-/// stderr tail) keeps the operator pointed at the real root cause instead
-/// of the misleading "data array is empty" message from
-/// `flatten_coverage_json`.
-///
-/// On the success path, non-empty stderr is emitted at `info` level so
-/// instrumentation skips and compiler warnings are visible in operator
-/// logs without re-running with `RUST_LOG=debug`.
-///
-/// `deadline` is the provider dispatch deadline (`Context::deadline`), which
-/// sizes the `cargo llvm-cov` wait so the subprocess cannot outlive the
-/// budget bounding it. `None` means unbounded dispatch and leaves the wait
-/// at [`crate::subprocess::CARGO_LLVM_COV_TIMEOUT`].
+/// A non-zero exit with a usable report (failing tests under
+/// `--no-fail-fast`) is a soft failure: warn and keep the partial data.
+/// `deadline` bounds the subprocess wait.
 ///
 /// # Errors
 ///
-/// If the temp report file cannot be created, `cargo llvm-cov` cannot be
-/// spawned or exits non-zero without a usable partial report, or the report
-/// cannot be read, parsed, or flattened.
+/// If the temp report cannot be created, cargo cannot be spawned or exits
+/// non-zero without a usable report, or the report cannot be read or parsed.
 #[must_use = "collect_coverage drives the coverage ingest; dropping the result throws the run away"]
 pub fn collect_coverage(
     working_dir: &Path,
@@ -418,14 +342,8 @@ pub fn collect_coverage(
     })
 }
 
-/// The body of [`collect_coverage`], with the cargo runner injected so the
-/// soft-fail demotion, the hard-fail fall-through, and the report-read arms
-/// are reachable from tests without running the whole workspace suite under
-/// instrumentation.
-///
-/// `run` receives the working directory and the OS path of the report file
-/// that `--output-path` names, so a test double can write a synthetic
-/// report there exactly as cargo would.
+/// [`collect_coverage`] with the cargo runner injected for tests; `run`
+/// receives the working directory and the report path to write.
 #[must_use = "collect_coverage drives the coverage ingest; dropping the result throws the run away"]
 pub fn collect_coverage_with<R>(
     working_dir: &Path,
@@ -434,12 +352,7 @@ pub fn collect_coverage_with<R>(
 where
     R: FnOnce(&Path, &str) -> Result<std::process::Output, ops_core::subprocess::RunError>,
 {
-    // The JSON report is written to a temp file via `--output-path` rather
-    // than captured from stdout: the report grows with the workspace and a
-    // ~8 MB document blows past the OPS_OUTPUT_BYTE_CAP stdout cap, which
-    // silently truncates it into unparseable JSON (and an opaque
-    // "ingestor collect" failure). The handle keeps the file alive until
-    // this function returns; the OS path is what cargo writes through.
+    // The handle keeps the report file alive until this function returns.
     let report = tempfile::Builder::new()
         .prefix("ops-llvm-cov-")
         .suffix(".json")
@@ -462,9 +375,7 @@ where
     } else {
         tracing::debug!("cargo llvm-cov completed successfully");
     }
-    // Name the report file in both error contexts — the path is a tempfile
-    // under TMPDIR, and it is what tells the operator
-    // whether TMPDIR is full, read-only, or swept by a cleaner mid-run.
+    // Name the path: it points at TMPDIR being full, read-only or swept.
     let bytes = std::fs::read(report.path())
         .with_context(|| format!("reading llvm-cov JSON report {}", report.path().display()))?;
     let raw: serde_json::Value = serde_json::from_slice(&bytes)

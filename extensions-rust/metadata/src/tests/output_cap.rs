@@ -1,24 +1,12 @@
 //! The subprocess capture cap must not be mistaken for a complete document.
 //!
-//! `run_with_timeout`'s drain threads bound each stream at
-//! `OPS_OUTPUT_BYTE_CAP` (4 MiB default) and treat truncation as a warn-level
-//! breadcrumb, not an error. Both consumers of `cargo metadata` stdout — the
-//! ingest path (`MetadataIngestor::collect`, which stages `metadata.json`)
-//! and the fallback path (`provide_via_cargo_metadata`, which serde-parses
-//! the buffer) — must not treat a capped buffer as authoritative. These
-//! tests pin the guard that refuses it.
+//! The drain bounds each stream at `OPS_OUTPUT_BYTE_CAP` and only warns on
+//! truncation, so both stdout consumers must refuse a capped buffer.
 
 use super::*;
 
-/// A stdout at the capture cap is refused, with the cap value and
-/// its env var named — not parsed into a truncated document whose failure
-/// would otherwise surface as a misattributed serde error.
-///
-/// The allocation matches the resolved cap; with the default 4 MiB cap this
-/// is one 4 MiB `Vec` plus a one-byte-shorter clone. A machine that raises
-/// `OPS_OUTPUT_BYTE_CAP` far above the default makes this test allocate
-/// accordingly — acceptable for a test process, and the only way to drive
-/// the real resolved value rather than a reimplementation of it.
+/// The allocation matches the resolved cap: the only way to drive the real
+/// resolved value rather than a reimplementation of it.
 #[cfg(unix)]
 #[test]
 fn capped_cargo_metadata_stdout_is_refused_with_the_cap_named() {
@@ -47,24 +35,12 @@ fn capped_cargo_metadata_stdout_is_refused_with_the_cap_named() {
     check_metadata_not_capped(&under).expect("just under the cap must pass");
 }
 
-/// The metadata crate resolves the same cap the subprocess layer
-/// enforces — same env var, same default — so the guard's comparison basis
-/// cannot drift from the drain's.
-///
-/// The override half of the invariant cannot be asserted in this process
-/// without comparing the resolver to itself: the cap is memoised in a
-/// `OnceLock` initialised before any test can act, and setting the env var
-/// from a sibling test would race every other reader. It is therefore
-/// pinned in an isolated child process by
-/// [`metadata_output_cap_honours_a_fixed_env_override`]; this test covers
-/// the default-value half only.
+/// Default half only: the override is memoised in a `OnceLock`, so it is
+/// pinned in a child process by [`metadata_output_cap_honours_a_fixed_env_override`].
 #[test]
 fn metadata_output_cap_defaults_to_the_subprocess_cap() {
     if std::env::var_os(ops_core::subprocess::OUTPUT_CAP_ENV).is_some() {
-        // An override is present, so the default is not what the resolver
-        // returns; the override path itself is covered by the re-exec test
-        // below. Asserting here would compare the memoised value with
-        // itself.
+        // Asserting here would compare the memoised value with itself.
         return;
     }
     let cap = metadata_output_cap();
@@ -72,10 +48,7 @@ fn metadata_output_cap_defaults_to_the_subprocess_cap() {
     assert_eq!(cap, default);
 }
 
-/// The resolver must honour a fixed `OPS_OUTPUT_BYTE_CAP` set before its
-/// first call. Driven in a re-exec'd child test process so the override is
-/// present before the process-global `OnceLock` initialises and no sibling
-/// test's env mutation races it.
+/// Re-execs the test binary so the override is set before the `OnceLock` initialises.
 #[test]
 fn metadata_output_cap_honours_a_fixed_env_override() {
     let exe = std::env::current_exe().expect("test binary path");
@@ -97,16 +70,10 @@ fn metadata_output_cap_honours_a_fixed_env_override() {
     );
 }
 
-/// Child half of [`metadata_output_cap_honours_a_fixed_env_override`]:
-/// runs only when the parent re-execs this binary with
-/// `OPS_OUTPUT_BYTE_CAP=1234567` in the environment, so the resolver's
-/// first (and only) call sees the fixed override.
+/// Child half of [`metadata_output_cap_honours_a_fixed_env_override`].
 ///
-/// CI's `--run-ignored all` sweep runs this child *without* the parent,
-/// so the fixture env is absent and the assertion would not hold. Bail
-/// out with the `skip:` marker ([`ops_core::test_utils::skip_precondition`])
-/// in that case — a skip is distinguishable from an executed pass, which
-/// a bare `return` would not be.
+/// A `--run-ignored all` sweep runs it without the fixture env, so it reports
+/// a skip rather than a silent pass.
 #[test]
 #[ignore = "driven by metadata_output_cap_honours_a_fixed_env_override via re-exec"]
 fn metadata_output_cap_resolves_the_env_override_child() {

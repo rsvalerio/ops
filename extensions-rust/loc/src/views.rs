@@ -1,20 +1,13 @@
 //! SQL utilities for Rust LOC statistics.
 //!
-//! # Security
-//!
-//! Path validation and identifier gating are handled by `ops_sqlite::sql`
-//! (shared defense-in-depth validation). This module only contains
-//! rust-loc-specific SQL specs.
 
 use ops_sqlite::sql::{CreateViewSql, JsonColumn, JsonTableLoad, TableName};
 
 /// Declarative load spec for `rust_loc_files.json`: one row per file, one
 /// column per counter region.
 ///
-/// The table and column identifiers are const-validated at
-/// construction, and the staged JSON reaches the engine as a bound `?1`
-/// parameter — the load executes [`JsonTableLoad`]'s DDL batch +
-/// `json_each` insert, never a path-bearing `read_json_auto` statement.
+/// Identifiers are const-validated and the JSON is bound as `?1`, never
+/// interpolated into a path-bearing statement.
 pub const RUST_LOC_FILES_LOAD: JsonTableLoad = JsonTableLoad::flat_array(
     "rust_loc_files",
     &[
@@ -31,11 +24,7 @@ pub const RUST_LOC_FILES_LOAD: JsonTableLoad = JsonTableLoad::flat_array(
 /// Builds the `rust_loc_summary` view statement aggregating
 /// `rust_loc_files` into per-region totals.
 ///
-/// Both identifiers are const-validated through [`TableName::from_static`], so
-/// the statement is infallible and needs no `Result`. It is returned as the
-/// gated [`CreateViewSql`] newtype, which is the only thing `load_with_sidecar`
-/// will execute — SQL reaching the database is therefore provably
-/// builder-produced rather than assembled from a string.
+/// Both identifiers are const-validated, so the statement is infallible.
 pub fn rust_loc_summary_view_sql() -> CreateViewSql {
     CreateViewSql::create_or_replace(
         TableName::from_static("rust_loc_summary"),
@@ -58,8 +47,6 @@ mod tests {
         assert!(sql.contains("\"rust_loc_files\""), "table name should be double-quoted: {sql}");
     }
 
-    /// The load spec's DDL quotes the table name and declares typed
-    /// NOT NULL columns, mirroring the builder tests in `ops_sqlite`.
     #[test]
     fn rust_loc_files_load_declares_typed_columns() {
         let sql = RUST_LOC_FILES_LOAD.create_table_sql().to_string();

@@ -5,8 +5,6 @@ use crate::ingestor::CoverageIngestor;
 use crate::views::{coverage_summary_view_sql, COVERAGE_FILES_LOAD};
 use ops_sqlite::{DataIngestor, Sqlite};
 
-/// The load spec's DDL quotes the table name and declares typed NOT NULL
-/// columns — counts INTEGER, percentages REAL.
 #[test]
 fn coverage_files_load_declares_typed_columns() {
     let sql = COVERAGE_FILES_LOAD.create_table_sql().to_string();
@@ -48,7 +46,6 @@ fn coverage_summary_view_sql_has_all_percentage_columns() {
 #[test]
 fn coverage_summary_view_sql_has_zero_division_guards() {
     let sql = coverage_summary_view_sql().to_string();
-    // Each metric type has a CASE WHEN ... > 0 guard with ELSE 0.0
     assert_eq!(
         sql.matches("ELSE 0.0 END").count(),
         4,
@@ -63,8 +60,7 @@ fn coverage_summary_view_sql_has_notcovered_columns() {
     assert!(sql.contains("branches_notcovered"));
 }
 
-/// Verify no ROUND in the view so downstream consumers get full f64
-/// precision.
+/// No ROUND, so consumers get full f64 precision.
 #[test]
 fn coverage_summary_view_sql_has_no_round() {
     let sql = coverage_summary_view_sql().to_string();
@@ -74,8 +70,6 @@ fn coverage_summary_view_sql_has_no_round() {
     );
 }
 
-/// Every count column is `COALESCE`d so the zero-row aggregate returns 0
-/// rather than NULL.
 #[test]
 fn coverage_summary_view_sql_coalesces_every_count_column() {
     let sql = coverage_summary_view_sql().to_string();
@@ -87,7 +81,6 @@ fn coverage_summary_view_sql_coalesces_every_count_column() {
     }
 }
 
-/// The ten non-percentage columns of `coverage_summary`.
 const COUNT_COLUMNS: &[&str] = &[
     "lines_count",
     "lines_covered",
@@ -112,19 +105,11 @@ fn coverage_summary_view_computes_percentages() {
         .query_row("SELECT lines_percent FROM coverage_summary", [], |row| row.get(0))
         .expect("lines_percent query");
     drop(conn);
-    // 270 covered / 300 total = 90.0%
     assert!((lines_percent - 90.0).abs() < 0.01, "expected ~90.0%, got {lines_percent}");
 }
 
-/// **Zero rows**, not one row of zeros. An ungrouped aggregate over an
-/// empty table returns exactly one row whose SUMs are NULL, so without
-/// `COALESCE` every count column decodes as NULL and a consumer expecting
-/// a non-nullable integer fails outright.
-///
-/// This is a different case from
-/// [`coverage_summary_view_handles_zero_counts`] below, which loads one
-/// all-zero row and sums it to 0. Keep both: the two exercise different SQL
-/// (NULL-vs-0 in `COALESCE`, and NULL-vs-0 in the percentage `CASE`).
+/// Zero rows: an ungrouped aggregate over an empty table yields one
+/// all-NULL row, which `COALESCE` must turn into zeros.
 #[test]
 fn coverage_summary_view_empty_table_yields_zero_counts() {
     let (_data_dir, _dir, db) = setup_loaded_db();
@@ -149,19 +134,13 @@ fn coverage_summary_view_empty_table_yields_zero_counts() {
     drop(conn);
 }
 
-/// One **all-zero row**, not zero rows — the counts sum to 0 and the
-/// percentage `CASE` must yield 0.0 rather than NaN from a 0/0 division.
-/// The zero-row case is
-/// [`coverage_summary_view_empty_table_yields_zero_counts`] above; the two
-/// are deliberately distinct and must not be merged.
+/// One all-zero row: the percentage `CASE` must yield 0.0, not NaN.
 #[test]
 fn coverage_summary_view_handles_zero_counts() {
     let data_dir = tempfile::tempdir().expect("tempdir");
-    // Stage through the same verified anchor `provide_via_ingestor` builds.
     let dir = ops_sqlite::IngestDir::open(&data_dir.path().join("ingest")).expect("anchor");
     let db = Sqlite::open_in_memory().expect("open in-memory db");
 
-    // Write fixture with all-zero counts
     let flat = serde_json::json!([{
         "filename": "empty.rs",
         "lines_count": 0, "lines_covered": 0, "lines_percent": 0.0,
@@ -170,10 +149,6 @@ fn coverage_summary_view_handles_zero_counts() {
         "branches_count": 0, "branches_covered": 0, "branches_notcovered": 0, "branches_percent": 0.0
     }]);
     let json_bytes = serde_json::to_vec_pretty(&flat).expect("serialize");
-    // Stage through the anchor's verified writer — the same `write_atomic`
-    // path `write_coverage_fixture` and production's `provide_via_ingestor`
-    // use — not a raw `std::fs::write` on a bare `entry_path`, which
-    // bypasses the anchored, atomic staging under test.
     dir.write_atomic("coverage_files.json", &json_bytes).expect("write");
     dir.write_atomic("coverage_workspace.txt", b"/test/workspace").expect("write workspace");
 
@@ -211,7 +186,6 @@ fn coverage_summary_view_all_metric_percentages() {
         .expect("branches_percent");
     assert!((branches_percent - 80.0).abs() < 0.01, "expected ~80%, got {branches_percent}");
 
-    // notcovered aggregations
     let regions_notcovered: i64 = conn
         .query_row("SELECT regions_notcovered FROM coverage_summary", [], |row| row.get(0))
         .expect("regions_notcovered");

@@ -1,8 +1,4 @@
 //! Subprocess driver for `cargo llvm-cov`.
-//!
-//! The cargo exit formatter is centralised here so both the soft-fail path
-//! in `parse::collect_coverage` and the hard-fail path in
-//! [`check_llvm_cov_output`] surface the same marker for SIGKILL/OOM kills.
 
 use ops_core::output::format_error_tail;
 use ops_core::subprocess::{default_timeout, run_cargo_bounded, RunError};
@@ -11,43 +7,28 @@ use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 /// Ceiling for the `cargo llvm-cov` wait; overridable via
-/// `OPS_SUBPROCESS_TIMEOUT_SECS`. Coverage runs the full test suite, so this
-/// is the largest of the cargo-subprocess defaults. The effective wait is
-/// capped at whatever is left of the provider dispatch deadline — see
-/// [`llvm_cov_timeout`].
+/// `OPS_SUBPROCESS_TIMEOUT_SECS`. Largest cargo default: it runs every test.
 pub const CARGO_LLVM_COV_TIMEOUT: Duration = Duration::from_mins(15);
 
-/// The argv list `cargo llvm-cov` runs with. Exposed so the regression
-/// guard for the argv contract (`--no-fail-fast` must remain present;
-/// `--json` must remain the last flag) can assert against the authoritative
-/// slice instead of grepping the source text.
+/// The argv list `cargo llvm-cov` runs with.
+///
+/// `--no-fail-fast` keeps one failing test from discarding the whole report.
 pub const LLVM_COV_ARGS: &[&str] =
     &["llvm-cov", "--workspace", "--no-cfg-coverage", "--tests", "--no-fail-fast", "--json"];
 
-/// Build the full argv for one `cargo llvm-cov` invocation: the static
 /// [`LLVM_COV_ARGS`] plus `--output-path` pointing at `output_path`.
 ///
-/// The JSON report goes to a file instead of stdout because the report
-/// grows with the workspace (~8 MB here already) and blows past the
-/// `OPS_OUTPUT_BYTE_CAP` stdout cap, which silently truncates it into
-/// unparseable JSON and kills the entire coverage signal.
+/// The report goes to a file because it outgrows the `OPS_OUTPUT_BYTE_CAP`
+/// stdout cap, which would truncate it into unparseable JSON.
 pub fn llvm_cov_argv(output_path: &str) -> Vec<&str> {
     let mut args = LLVM_COV_ARGS.to_vec();
     args.extend(["--output-path", output_path]);
     args
 }
 
-/// How long the `cargo llvm-cov` subprocess may wait, given the provider
-/// dispatch deadline currently installed (if any).
-///
-/// The dispatch budget is operator-configurable via `[data]
-/// provider_budget_secs`, so it can sit below this crate's wait ceiling.
-/// Sizing the wait as `min(ceiling, time remaining on the deadline)` makes
-/// the two agree by construction, which is exactly what `Context::deadline`'s
-/// own documentation asks callers with an inner timeout knob to do. An
-/// expired (or instantly-expiring) deadline yields [`Duration::ZERO`], so
-/// the subprocess is reaped immediately rather than started on a budget
-/// that is already spent.
+/// How long the `cargo llvm-cov` subprocess may wait: `min(ceiling, time
+/// left on the dispatch deadline)`, since the configurable dispatch budget
+/// can sit below the ceiling. An expired deadline yields [`Duration::ZERO`].
 #[must_use]
 pub fn llvm_cov_timeout(deadline: Option<Instant>) -> Duration {
     let ceiling = default_timeout(CARGO_LLVM_COV_TIMEOUT);
@@ -57,21 +38,7 @@ pub fn llvm_cov_timeout(deadline: Option<Instant>) -> Duration {
 }
 
 /// Run `cargo llvm-cov` against the workspace, writing the JSON report to
-/// `output_path`, and return the captured `Output` (stdout stays small;
-/// stderr carries the test-run log).
-///
-/// `deadline` is the provider dispatch deadline (`Context::deadline`). The
-/// wait is sized from what is left of it via [`llvm_cov_timeout`], so the
-/// subprocess cannot outlive the budget that is supposed to bound it.
-///
-/// Passes `--no-fail-fast` (forwarded to cargo test) so a single failing
-/// test does not abort the whole suite — without it, `cargo llvm-cov`
-/// returns non-zero with empty / partial JSON and the entire coverage
-/// signal vanishes from `coverage_files` / `coverage_summary`. With it,
-/// every test runs and the per-file coverage data for the passing slice is
-/// preserved; the `check_llvm_cov_output` helper then tolerates a non-zero
-/// exit when the report file still contains a parseable llvm-cov JSON
-/// document.
+/// `output_path`, with the wait sized by [`llvm_cov_timeout`].
 pub fn run_cargo_llvm_cov(
     working_dir: &Path,
     output_path: &str,
@@ -85,12 +52,8 @@ pub fn run_cargo_llvm_cov(
     )
 }
 
-/// Render an `ExitStatus` as the operator-visible exit marker so the
-/// soft-fail (warn) path in [`crate::parse::collect_coverage`] and the
-/// hard-fail (bail) path in [`check_llvm_cov_output`] surface the same
-/// string for SIGKILL/OOM (`exit_code = None`) and the same string for a
-/// regular non-zero exit (`status {code}`) — grepping logs for either shape
-/// must not depend on which path emitted it.
+/// Render an `ExitStatus` as the exit marker shared by the soft-fail warn
+/// and the hard-fail error, so logs grep the same for either path.
 pub fn format_cargo_exit(status: ExitStatus) -> String {
     status.code().map_or_else(
         || "exit_code = None (terminated by signal)".to_string(),
@@ -98,21 +61,11 @@ pub fn format_cargo_exit(status: ExitStatus) -> String {
     )
 }
 
-/// Include the exit code (or `signal` for `None`) in the error so
-/// SIGKILL/OOM kills are distinguishable from a real cargo failure.
-///
-/// When the exit is non-zero but the report file named by `--output-path`
-/// holds a parseable llvm-cov JSON document, `collect_coverage` treats it
-/// as a soft failure (warn + continue) so the per-file coverage for the
-/// passing slice of the workspace is preserved. This helper still surfaces
-/// the non-zero exit; the caller decides whether to demote it.
+/// Fail on a non-zero exit, naming the exit code or signal so SIGKILL/OOM
+/// kills are distinguishable from a real cargo failure.
 pub fn check_llvm_cov_output(output: &Output) -> Result<(), anyhow::Error> {
     if !output.status.success() {
         let tail = format_error_tail(&output.stderr, crate::STDERR_TAIL_LINES);
-        // One shape for both exits: `marker` already says whether this was a
-        // regular non-zero status or a signal kill, so the signal case is
-        // named exactly once and the "cargo llvm-cov exited with" prefix
-        // stays greppable across both.
         let marker = format_cargo_exit(output.status);
         let hint = missing_tool_hint(&output.stderr);
         anyhow::bail!("cargo llvm-cov exited with {marker}: {tail}{hint}");
@@ -120,12 +73,8 @@ pub fn check_llvm_cov_output(output: &Output) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Actionable install hint appended to the hard-fail error when cargo
-/// reports the `llvm-cov` subcommand is missing. Cargo's own stderr hint
-/// (`cargo search …`) neither names the real crate nor the required
-/// `llvm-tools-preview` toolchain component, so operators on a machine
-/// without cargo-llvm-cov would otherwise hit the failure with no
-/// remediation path.
+/// Install hint for a missing `llvm-cov` subcommand; cargo's own hint names
+/// neither the crate nor the `llvm-tools-preview` component.
 fn missing_tool_hint(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     if text.contains("no such command: `llvm-cov`") {

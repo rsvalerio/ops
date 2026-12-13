@@ -8,15 +8,7 @@ fn metadata_provider_name() {
     assert_eq!(MetadataProvider.name(), "metadata");
 }
 
-/// Integration test that exercises the live `MetadataProvider::provide` path.
-///
-/// This test runs in every default `cargo test`
-/// invocation — it is NOT `#[ignore]`d. It relies on the build environment
-/// having `cargo` available on `PATH` (always true when this crate's own
-/// tests are running) and on `CARGO_MANIFEST_DIR` pointing at a valid Cargo
-/// workspace (cargo sets this for us during test compilation). If either
-/// invariant breaks the test fails with a clear cargo-metadata error rather
-/// than a generic IO failure, so the failure mode stays actionable.
+/// Runs the live `cargo metadata`; relies on `cargo` on `PATH` and `CARGO_MANIFEST_DIR`.
 #[test]
 fn metadata_provider_returns_valid_json() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -27,12 +19,8 @@ fn metadata_provider_returns_valid_json() {
     assert!(value.get("workspace_root").is_some());
 }
 
-/// `provide` can fail for at least four unrelated reasons — cargo missing
-/// from `PATH`, the subprocess exceeding `CARGO_METADATA_TIMEOUT`, a
-/// database failure before cargo ran at all, and the one this test is named
-/// for: cargo ran and found no `Cargo.toml`. A bare `is_err()` is green in
-/// every one of those, so the test matches the variant and asserts the
-/// chain names the cargo-metadata origin *and* the missing manifest.
+/// A bare `is_err()` would also pass on a missing `cargo`, a timeout or a
+/// database failure, so the chain must name cargo metadata and the missing manifest.
 #[test]
 fn metadata_provider_fails_in_non_cargo_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -55,9 +43,8 @@ fn metadata_provider_fails_in_non_cargo_dir() {
     );
 }
 
-/// Whether `path` (the schema's notation: `.` descends into an object, `[]`
-/// into every element of an array) names a key present in `value`. An array
-/// segment is satisfied by any one element.
+/// Whether `path` (the schema's notation) names a key present in `value`; an
+/// array segment is satisfied by any one element.
 fn path_resolves(value: &serde_json::Value, path: &str) -> bool {
     let (head, rest) = path.split_once('.').unwrap_or((path, ""));
     let (key, is_array) = head.strip_suffix("[]").map_or((head, false), |key| (key, true));
@@ -110,29 +97,22 @@ fn every_schema_field_is_a_key_of_the_provided_document() {
     }
 }
 
-/// `#[cfg(unix)]` sits on the `fn`, not on the assertion: on the assertion
-/// the test would still exist off-unix but compile to setup with no
-/// assertion — a test that cannot fail.
+/// `#[cfg(unix)]` sits on the `fn` so it cannot compile to a test with no assertion.
 #[cfg(unix)]
 #[test]
 fn check_metadata_output_success() {
     use std::process::Output;
-    // ExitStatus::default() is success (code 0) on unix.
     let output =
         Output { status: std::process::ExitStatus::default(), stdout: vec![], stderr: vec![] };
     assert!(check_metadata_output(&output).is_ok());
 }
 
-/// Non-zero exit codes must appear in the
-/// error string so a real cargo failure (exit 1, exit 101 panic) is
-/// distinguishable from infrastructure (SIGKILL/OOM, surfaced as
-/// `signal`).
+/// Exit codes must appear so a cargo failure is distinguishable from a signal kill.
 #[cfg(unix)]
 #[test]
 fn check_metadata_output_failure_includes_exit_code() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Output;
-    // exit code 101 (panic-style)
     let output = Output {
         status: std::process::ExitStatus::from_raw(101 << 8),
         stdout: vec![],
@@ -144,15 +124,11 @@ fn check_metadata_output_failure_includes_exit_code() {
     assert!(msg.contains("panicked"), "stderr tail must remain in error: {msg}");
 }
 
-/// A None exit (signal kill, e.g. OOM)
-/// surfaces as `signal` rather than the same string as a normal
-/// non-zero exit.
 #[cfg(unix)]
 #[test]
 fn check_metadata_output_failure_signal_kill_says_signal() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Output;
-    // signal 9 (SIGKILL) → exit_code() returns None
     let output = Output {
         status: std::process::ExitStatus::from_raw(9),
         stdout: vec![],
@@ -166,8 +142,6 @@ fn check_metadata_output_failure_signal_kill_says_signal() {
     );
 }
 
-/// `cargo metadata` must run with `--locked` so the read-only ingestor
-/// cannot mutate Cargo.lock, and must invoke the `metadata` subcommand.
 #[test]
 fn run_cargo_metadata_arg_list_includes_locked() {
     let args = crate::CARGO_METADATA_ARGS;

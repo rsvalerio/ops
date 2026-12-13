@@ -1,21 +1,5 @@
-//! Tests for the coverage extension.
-//!
-//! The test module mirrors the production module layout, one file per
-//! concern:
-//!
-//! - [`wiring`]: extension registration + the public `load_coverage` entry.
-//! - [`parse`] / [`parse_edge`]: `flatten_coverage_json` behaviour and its
-//!   malformed-input edge cases (split only for size; both cover `parse`).
-//! - [`collect`]: `collect_coverage`'s soft-fail / hard-fail policy.
-//! - [`subprocess`]: argv guards, exit checking, stderr diagnostics.
-//! - [`provider`]: `CoverageProvider` schema + `SQLite` readback.
-//! - [`ingest`]: `CoverageIngestor` end-to-end loads.
-//! - [`views`]: `coverage_summary` DDL and query behaviour.
-//!
-//! Test placement rule: tests live here unless they need module-private
-//! items. `ingestor.rs` keeps an inline `#[cfg(test)]` module because its
-//! tests bind the private `PIPELINE` constant; nothing else in the crate
-//! does, so no other file carries inline tests.
+//! Tests for the coverage extension. Tests live here unless they need
+//! module-private items.
 
 mod collect;
 mod ingest;
@@ -30,9 +14,7 @@ use crate::ingestor::CoverageIngestor;
 use crate::parse::flatten_coverage_json;
 use ops_sqlite::{DataIngestor, IngestDir, Sqlite};
 
-/// Two-file coverage fixture shared by the flatten, ingest, provider, and
-/// view tests. `src/lib.rs` deliberately carries different counts from
-/// `src/main.rs` so the `coverage_summary` SUM aggregates are pinned to a
+/// Two-file fixture whose differing counts pin `coverage_summary` SUMs to a
 /// value neither file could produce alone.
 pub fn sample_coverage_json() -> serde_json::Value {
     serde_json::json!({
@@ -61,8 +43,7 @@ pub fn sample_coverage_json() -> serde_json::Value {
     })
 }
 
-/// Stages the fixture through the verified anchor, the same way
-/// `CoverageIngestor::collect` stages it in production.
+/// Stages the fixture through the verified anchor, as production does.
 pub fn write_coverage_fixture(dir: &IngestDir) {
     let raw = sample_coverage_json();
     let flat = flatten_coverage_json(&raw).expect("flatten");
@@ -71,16 +52,13 @@ pub fn write_coverage_fixture(dir: &IngestDir) {
     dir.write_atomic("coverage_workspace.txt", b"/test/workspace").expect("write workspace");
 }
 
-/// Open a verified ingest anchor inside `tmp`, mirroring what
-/// `provide_via_ingestor` builds before it calls an ingestor.
+/// Open a verified ingest anchor inside `tmp`.
 pub fn ingest_anchor(tmp: &tempfile::TempDir) -> IngestDir {
     IngestDir::open(&tmp.path().join("data.db.ingest")).expect("open ingest dir")
 }
 
-/// Collapses the shared `tempdir + open_in_memory + write_coverage_fixture +
-/// ingest` setup used by the `SQLite` integration tests. Returns the tempdir
-/// (kept alive so the sidecar paths remain valid for the lifetime of the
-/// test) and the loaded `Sqlite` handle.
+/// Loads the fixture into an in-memory db; the returned tempdir keeps the
+/// staging directory alive for the test.
 pub fn setup_loaded_db() -> (tempfile::TempDir, IngestDir, Sqlite) {
     let data_dir = tempfile::tempdir().expect("tempdir");
     let dir = ingest_anchor(&data_dir);
@@ -88,7 +66,5 @@ pub fn setup_loaded_db() -> (tempfile::TempDir, IngestDir, Sqlite) {
     write_coverage_fixture(&dir);
     let ingestor = CoverageIngestor;
     let _ = ingestor.load(&dir, &db).expect("load should succeed");
-    // The tempdir is returned alongside the anchor so the staging directory
-    // outlives the descriptor for the whole test.
     (data_dir, dir, db)
 }

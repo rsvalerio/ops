@@ -1,8 +1,4 @@
-//! Tests for the metadata extension, one sibling module per concern:
-//! provider wiring, the subprocess output cap, and the payload cap.
-//!
-//! Shared fixtures live in `crate::test_support`, where `ingestor.rs`'s own
-//! tests can reach them too.
+//! Tests for the metadata extension; shared fixtures live in `crate::test_support`.
 
 use super::*;
 

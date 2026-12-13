@@ -1,6 +1,5 @@
-//! `flatten_coverage_json` core behaviour: the well-formed report, the
-//! multi-export merge, and the dedup policy. Malformed-input handling lives
-//! in [`super::parse_edge`].
+//! `flatten_coverage_json` core behaviour; malformed input is in
+//! [`super::parse_edge`].
 
 use super::sample_coverage_json;
 use crate::parse::flatten_coverage_json;
@@ -38,9 +37,7 @@ fn flatten_coverage_json_empty_files() {
     assert!(arr.is_empty(), "expected empty: {arr:?}");
 }
 
-/// When llvm-cov emits multiple data[] entries (per-target merging), every
-/// file across all entries must end up in the output — dropping data[1..]
-/// would under-report coverage.
+/// Dropping `data[1..]` would under-report coverage.
 #[test]
 fn flatten_coverage_json_iterates_all_data_entries() {
     let raw = serde_json::json!({
@@ -58,8 +55,6 @@ fn flatten_coverage_json_iterates_all_data_entries() {
     assert_eq!(names, vec!["a.rs", "b.rs"]);
 }
 
-/// When `data` has multiple entries, every entry's files are flattened —
-/// per-target merge exports must all reach the output.
 #[test]
 fn flatten_coverage_json_multiple_data_entries_includes_all() {
     let raw = serde_json::json!({
@@ -75,12 +70,8 @@ fn flatten_coverage_json_multiple_data_entries_includes_all() {
     assert_eq!(arr[1]["filename"], "second.rs");
 }
 
-/// When `data[]` carries multiple exports listing the same source filename
-/// (per-target merge, or a sibling caller passing a multi-export JSON), the
-/// flatten step must dedup by filename so `coverage_summary` SUMs do not
-/// double-count `lines_count` / `lines_covered`. The policy is
-/// last-write-wins: the most recently merged export reflects the most
-/// up-to-date instrumentation.
+/// Duplicate filenames across exports are deduped (last-write-wins) so
+/// `coverage_summary` SUMs do not double-count.
 #[test]
 fn flatten_coverage_json_dedups_overlapping_filenames_across_exports() {
     let raw = serde_json::json!({
@@ -113,8 +104,6 @@ fn flatten_coverage_json_dedups_overlapping_filenames_across_exports() {
     assert!((arr[0]["lines_percent"].as_f64().unwrap() - 80.0).abs() < 0.01);
 }
 
-/// Dedup must not collapse distinct filenames; only exact filename matches
-/// are merged.
 #[test]
 fn flatten_coverage_json_keeps_distinct_filenames_across_exports() {
     let raw = serde_json::json!({

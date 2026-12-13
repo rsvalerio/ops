@@ -1,21 +1,15 @@
 //! Shared cargo-metadata JSON fixtures for this crate's tests.
 //!
-//! The **ingest fixtures** ([`ingest_metadata`], [`ingest_dep`]) are written
-//! to disk and read back through the ingestor's parameter-bound JSON load.
-//! They carry the full cargo-metadata skeleton, with every nullable string
-//! an explicit `""`, so a test names only the fields it cares about and the
-//! skeleton is stated exactly once.
+//! Ingest fixtures carry the full cargo-metadata skeleton, every nullable
+//! string an explicit `""`, so a test names only the fields it cares about.
 
 use ops_sqlite::IngestDir;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-// ── Ingest fixtures ─────────────────────────────────────────────────────────
-
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-/// A dependency entry for the ingest path. Every nullable string is an
-/// explicit `""` — see the module docs.
+/// A dependency entry for the ingest path.
 pub struct IngestDep {
     name: String,
     req: String,
@@ -74,8 +68,7 @@ pub fn ingest_metadata() -> IngestMetadata {
 }
 
 impl IngestMetadata {
-    /// Override `workspace_root`. `target_directory` stays `/test/target`,
-    /// which is what makes the multi-row fixture differ in one field only.
+    /// Override `workspace_root`; `target_directory` stays `/test/target`.
     pub(crate) fn root(mut self, root: &str) -> Self {
         self.root = root.to_owned();
         self
@@ -132,19 +125,13 @@ impl IngestMetadata {
     }
 }
 
-/// Write a fixture to `metadata.json` inside the ingest directory, where the
-/// loader looks for it.
-///
-/// Staged through the verified [`IngestDir`] anchor, the
-/// same way `MetadataIngestor::collect` stages it in production, and returns
-/// the entry path so callers can assert on cleanup.
+/// Stage a fixture as `metadata.json` through the anchor, returning its path.
 pub fn write_metadata_json(dir: &IngestDir, value: &Value) -> PathBuf {
     dir.write_atomic("metadata.json", &serde_json::to_vec_pretty(value).unwrap()).unwrap();
     dir.entry_path("metadata.json")
 }
 
-/// Open a verified ingest anchor inside `tmp`, mirroring what
-/// `provide_via_ingestor` builds before it calls an ingestor.
+/// Open a verified ingest anchor inside `tmp`.
 pub fn ingest_anchor(tmp: &tempfile::TempDir) -> IngestDir {
     IngestDir::open(&tmp.path().join("data.db.ingest")).expect("open ingest dir")
 }
