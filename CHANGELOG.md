@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.104.0](https://github.com/rsvalerio/ops/compare/a3c2d36ca1f0196f914ae5a853c5c326e647d53c..v0.104.0) - 2026-12-13
+#### 🚀 Features
+- (**foundation**) let the service image take dist's prebuilt binary - ([b262cf3](https://github.com/rsvalerio/ops/commit/b262cf39a4a79291dc3d18182488dc7c41f97fbf)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) add TASK-2931, closed as Done - ([bb03e94](https://github.com/rsvalerio/ops/commit/bb03e9468be1129eb832aa3baafc1aacea77f310)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close TASK-2923 after v0.103.0 released green - ([3dd5fa6](https://github.com/rsvalerio/ops/commit/3dd5fa662cca5289f1fd3b5aa3c8eb42abb56d0a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close TASK-2917 and TASK-2920 after end-to-end scaffold check - ([e7411c8](https://github.com/rsvalerio/ops/commit/e7411c8733f2fcb36e1feb1bcc3ebb6939e77784)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close TASK-2914 as obsolete - ([a3c2d36](https://github.com/rsvalerio/ops/commit/a3c2d36ca1f0196f914ae5a853c5c326e647d53c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) move serde off the yanked 1.0.229 - ([2694d1a](https://github.com/rsvalerio/ops/commit/2694d1a6ea0ead6ba23ca604cbff3f9c95884f53)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**mise**) pin ops to 0.103.0 - ([9b11456](https://github.com/rsvalerio/ops/commit/9b11456a12cca6241f7b92bd6a4a540089f36ca1)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.103.0](https://github.com/rsvalerio/ops/compare/a82d78b94003b65e867bdc52f3c4ce6ff956408b..v0.103.0) - 2026-12-08
 #### 🚀 Features
 - (**foundation**) scope foundation-release to --service and pin ops and cargo-dist in mise.toml - ([e733e0b](https://github.com/rsvalerio/ops/commit/e733e0b12bb29a5c54c2c8b165c354e1902d3848)) - [@rsvalerio](https://github.com/rsvalerio)
