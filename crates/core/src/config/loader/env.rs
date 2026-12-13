@@ -1,38 +1,15 @@
 //! `OPS__` environment-variable overlay merge.
-//!
-//! Extracted from the historical grab-bag `loader.rs` so the env-overlay
-//! concerns (the `config` crate's prefix source, the non-UTF-8 OPS__ key
-//! diagnostic, and the success-path early-out) live alongside their own
-//! tests.
 
 use anyhow::Context;
 use config as config_crate;
 
 use super::super::{merge::merge_config, Config, ConfigOverlay};
 
-/// Merge environment variables with OPS prefix into config.
+/// Merge `OPS__`-prefixed env vars into config.
 ///
-/// Only applies overlay when OPS__ prefixed env vars exist.
-/// Without this guard, the `config` crate deserializes an empty config with
-/// all-default values, and `merge_config` unconditionally overwrites the local
-/// config's intentional settings.
-///
-/// Fails fast on deserialization errors: a mistyped
-/// `OPS__OUTOUT__THEME` in CI should surface as a loud error rather than a
-/// silent misconfiguration that drops every other OPS__ variable.
-///
-/// A non-UTF-8 `OPS__*` key (rare but possible on Unix —
-/// e.g. an exec'd shim that wrote raw bytes via `OsString::from_vec`) is
-/// invisible to the `config` crate's `Environment::with_prefix("OPS")` source
-/// but is still operator intent. Count and `tracing::warn!` once per
-/// `merge_env_vars` call so the "OPS__ override didn't apply" symptom has a
-/// breadcrumb instead of vanishing silently.
-///
-/// The success-path early-out (`vars_os().any(...)`)
-/// short-circuits without allocating a `Vec<String>` of every OPS__ key. The
-/// error-context closures are the only callers that need the materialised key
-/// list, so the collection is deferred into [`collect_ops_keys`] and only runs
-/// on the failure path.
+/// Skipped when no `OPS__` var exists: the `config` crate would otherwise
+/// deserialize all-defaults and overwrite local settings. Deserialization errors
+/// fail fast, and non-UTF-8 `OPS__` keys (invisible to `config`) get a warn.
 pub(super) fn merge_env_vars(config: &mut Config) -> anyhow::Result<()> {
     let (has_ops_keys, non_utf8_count) = scan_ops_env_keys();
     if non_utf8_count > 0 {
@@ -60,12 +37,7 @@ pub(super) fn merge_env_vars(config: &mut Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Return `(has_ops_keys, non_utf8_count)` for the current process env.
-///
-/// Avoids the `Vec<String>` allocation on the success
-/// path. Tracks non-UTF-8 `OPS__*` keys via the raw
-/// `OsStr::as_encoded_bytes` prefix so the diagnostic warn can fire even when
-/// `OsString::into_string()` would have dropped the entry.
+/// Return `(has_ops_keys, non_utf8_count)`, matching raw bytes so non-UTF-8 keys count.
 fn scan_ops_env_keys() -> (bool, usize) {
     let mut has_ops = false;
     let mut non_utf8 = 0usize;
@@ -83,8 +55,7 @@ fn scan_ops_env_keys() -> (bool, usize) {
     (has_ops, non_utf8)
 }
 
-/// Collect the UTF-8 `OPS__*` env keys. Only the error-context closures call
-/// this; the success path skips it entirely.
+/// Collect the UTF-8 `OPS__*` env keys; only the error path needs them.
 fn collect_ops_keys() -> Vec<String> {
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
@@ -96,11 +67,6 @@ fn collect_ops_keys() -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// a non-UTF-8 `OPS__*` key in the process env is
-    /// invisible to the `config` crate's `Environment::with_prefix("OPS")`
-    /// source. `scan_ops_env_keys` must surface the count so
-    /// [`merge_env_vars`] can emit the diagnostic warn (rather than dropping
-    /// it silently as the prior `into_string().ok()` filter did).
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -108,9 +74,7 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        // Build a key that begins with `OPS__` but contains non-UTF-8 trailing
-        // bytes. The raw bytes are valid as an OsString but `into_string()`
-        // returns Err so the previous diagnostic path would have dropped it.
+        // An `OPS__` key whose trailing bytes are not UTF-8.
         let mut raw = b"OPS__BAD_".to_vec();
         raw.extend_from_slice(&[0xff, 0xfe, 0xfd]);
         let key: OsString = OsString::from_vec(raw);
@@ -125,8 +89,6 @@ mod tests {
         assert!(non_utf8 >= 1, "non-UTF-8 OPS__ key must be counted");
     }
 
-    /// With no non-UTF-8 OPS__ keys present, the diagnostic
-    /// counter must stay at zero so the warn does not fire spuriously.
     #[test]
     #[serial_test::serial]
     fn scan_ops_env_keys_zero_when_only_utf8_keys() {

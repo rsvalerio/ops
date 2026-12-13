@@ -1,10 +1,7 @@
 //! [`CommandId`] — newtype for command names used in config and on the CLI.
 
-/// Command identifier (name used in config and CLI).
-///
-/// Newtype wrapper around `String` for compile-time type safety: prevents
-/// accidentally passing display labels, program names, or error messages
-/// where a command ID is expected.
+/// Command identifier (name used in config and CLI), a newtype so labels or program names cannot
+/// pass for one.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]

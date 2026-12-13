@@ -1,40 +1,17 @@
-//! Drop `test-doc` from the Rust stack-default composites when the project
-//! has no library target.
+//! Drop `test-doc` from the Rust stack-default composites when the project has no library target,
+//! where `cargo test --doc` fails instead of running nothing.
 //!
-//! Doctests live only in a library, and `cargo test --doc` on a package
-//! without one fails ("no library targets found in package") instead of
-//! running nothing. The default `qa` and `qa-next` both name `test-doc`, so
-//! a binary-only crate would fail both gates over doctests it cannot have.
-//!
-//! [`apply`] runs after `[extend]` and `[cargo] workspaces`. When the root
-//! `Cargo.toml` is a single `[package]` with no library target — no `[lib]`
-//! table, and no `src/lib.rs` or `autolib = false` — and no `Cargo.toml`
-//! above it declares a `[workspace]`, each of those composites loses its
-//! `test-doc` step and the step's mention in its help. A stack default
-//! `[extend]` already materialized is edited in place, and so is a config
-//! composite identical to the default (what `ops init --commands` writes);
-//! any other default is materialized without it. Composites the config
-//! defines differently are the author's and are left alone, and so is every
-//! composite when the config defines its own `test-doc`.
-//!
-//! A workspace keeps `test-doc`, including when ops runs from a lib-less
-//! member (one the nearest enclosing `[workspace]` does not `exclude`):
-//! `--workspace` then reaches the sibling libraries, and cargo only
-//! fails when no selected package has one — telling that apart needs every
-//! member manifest, which is not worth reading on each dispatch. A manifest
-//! that cannot be read or parsed also keeps it, so cargo reports the real
-//! error.
+//! A workspace keeps it: `--workspace` may reach sibling libraries, and telling otherwise needs
+//! every member manifest. An unreadable manifest keeps it too, so cargo reports the real error.
+//! Composites the config defines differently are left alone.
 
 use std::path::Path;
 
 use super::workspaces::is_default_copy;
 use super::{CommandSpec, Config};
 
-/// The stack-default step this module removes.
 const TEST_DOC: &str = "test-doc";
 
-/// How the default composites' help names the step, e.g. "build, test-doc,
-/// check-json".
 const TEST_DOC_IN_HELP: &str = "test-doc, ";
 
 fn read_manifest(dir: &Path) -> Option<toml::Table> {
@@ -42,11 +19,8 @@ fn read_manifest(dir: &Path) -> Option<toml::Table> {
     text.parse().ok()
 }
 
-/// Whether the root package belongs to a workspace declared above it, so its
-/// siblings may have doctests. Like cargo, this looks at the nearest
-/// `Cargo.toml` above with a `[workspace]` table: a package one of its
-/// `exclude` entries covers is a standalone root. A manifest above that
-/// cannot be read counts as an enclosing workspace.
+/// Whether the root package belongs to a workspace declared above it (the nearest `[workspace]`,
+/// honouring its `exclude`, as cargo does); an unreadable manifest counts as one.
 fn has_enclosing_workspace(workspace_root: &Path) -> bool {
     for dir in workspace_root.ancestors().skip(1) {
         if !dir.join("Cargo.toml").exists() {
@@ -73,8 +47,7 @@ fn has_enclosing_workspace(workspace_root: &Path) -> bool {
     false
 }
 
-/// Whether the root manifest is a lone package with no library target.
-/// `false` whenever that cannot be established.
+/// Whether the root manifest is a lone package with no library target; `false` when unsure.
 fn is_lib_less_package(workspace_root: &Path) -> bool {
     let Some(manifest) = read_manifest(workspace_root) else {
         return false;
@@ -99,8 +72,7 @@ fn drop_test_doc(composite: &mut super::CompositeCommandSpec) {
     }
 }
 
-/// Remove `test-doc` from the Rust stack-default composites of a project
-/// without a library target; a no-op otherwise.
+/// Remove `test-doc` from the stack-default composites of a project without a library target.
 pub(super) fn apply(config: &mut Config, workspace_root: &Path) {
     if crate::stack::Stack::resolve(config.stack.as_deref(), workspace_root)
         != Some(crate::stack::Stack::Rust)
@@ -225,9 +197,8 @@ mod tests {
         assert!(!config.commands.contains_key("qa"));
     }
 
-    /// Greptile on PR #118: `ops init --commands` writes verbatim copies of
-    /// the defaults, `test-doc` included, and a bin-only scaffold must still
-    /// get a passing `qa`.
+    /// A verbatim `ops init --commands` copy still loses `test-doc`, so a bin-only scaffold
+    /// passes `qa`.
     #[test]
     fn verbatim_default_copies_from_init_are_treated_as_defaults() {
         let dir = project(PACKAGE, false);
@@ -241,8 +212,7 @@ mod tests {
         }
     }
 
-    /// Greptile on PR #118: from a bin-only member, `--workspace` still
-    /// reaches the sibling libraries' doctests.
+    /// From a bin-only member, `--workspace` still reaches the sibling libraries' doctests.
     #[test]
     fn a_member_of_an_enclosing_workspace_keeps_test_doc() {
         let dir = tempfile::tempdir().unwrap();
@@ -261,8 +231,7 @@ mod tests {
         assert!(config.commands.is_empty());
     }
 
-    /// Greptile on PR #118: a package the enclosing workspace excludes is
-    /// its own root, so `--workspace` reaches no sibling library.
+    /// An excluded package is its own root, so `--workspace` reaches no sibling library.
     #[test]
     fn a_package_the_enclosing_workspace_excludes_drops_test_doc() {
         for exclude in ["tools", "./tools/app"] {

@@ -1,9 +1,8 @@
-//! `[commands.<name>.strategy]` end to end through
-//! `load_config_at` — parsing, load-time validation, clone and extend.
+//! `[commands.<name>.strategy]` end to end through `load_config_at`.
 
 use crate::config::{load_config_at, CommandSpec, Config, ExecCommandSpec};
 
-/// The dbsec worked case from the task (trimmed to three crates).
+/// The dbsec worked case, trimmed to three crates.
 const DOC_DEFAULT: &str = r#"
 [commands.doc-default]
 program = "cargo"
@@ -61,8 +60,7 @@ fn matrix_command_expands_one_spec_per_cell() {
             "doc-default [crate=dbsec-vault] => doc --no-deps -p dbsec-vault",
         ]
     );
-    // `${VAR}` is left for the runner's expansion pass; each cell has no
-    // strategy of its own.
+    // `${VAR}` is left for the runner's expansion pass.
     assert_eq!(cells[0].spec.env["CARGO_TARGET_DIR"], "${CARGO_TARGET_DIR:-target}/doc-default");
     assert!(cells.iter().all(|c| c.spec.strategy.is_none()));
 }
@@ -110,8 +108,7 @@ fn unknown_matrix_key_is_a_load_error_naming_the_command() {
     assert!(msg.contains("args[3]"), "{msg}");
 }
 
-/// A reference no cell of an include-only key defines fails too — every
-/// cell must resolve every reference.
+/// Every cell must resolve every reference, include-only keys included.
 #[test]
 #[serial_test::serial]
 fn key_missing_from_some_cell_is_a_load_error() {
@@ -180,7 +177,6 @@ matrix = { k = ["a"] }
     assert!(msg.contains("strategy"), "{msg}");
 }
 
-/// AC #7: a clone copies the strategy.
 #[test]
 #[serial_test::serial]
 fn clone_copies_the_strategy() {
@@ -195,7 +191,7 @@ fn clone_copies_the_strategy() {
     );
 }
 
-/// AC #7: a strategy beside `clone` replaces the copied one wholesale.
+/// A strategy beside `clone` replaces the copied one wholesale.
 #[test]
 #[serial_test::serial]
 fn strategy_beside_clone_replaces_the_copy() {
@@ -220,8 +216,7 @@ fn strategy_beside_a_composite_clone_is_rejected() {
     assert!(msg.contains("`strategy`"), "{msg}");
 }
 
-/// AC #7: `[extend.<name>] matrix.<key>` appends values to that axis, and
-/// composes with a clone (`[extend.<clone>]` grows only the copy).
+/// `[extend.<clone>]` grows only the copy.
 #[test]
 #[serial_test::serial]
 fn extend_matrix_appends_values_to_an_axis() {

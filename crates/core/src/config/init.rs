@@ -1,12 +1,10 @@
-//! `ops init` scaffolding: the embedded default `.ops.toml` and the
-//! section-filtered template rendered from it.
+//! `ops init` scaffolding: the embedded default `.ops.toml` and the template rendered from it.
 
 use super::root::Config;
 use anyhow::Context;
 use std::path::Path;
 
-/// Default config content from `src/.default.ops.toml` (embedded at build; used as base config and for `cargo ops init`).
-/// Build fails if the file is missing.
+/// Default config content, embedded from `src/.default.ops.toml`.
 #[must_use]
 pub const fn default_ops_toml() -> &'static str {
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/.default.ops.toml"))
@@ -32,12 +30,11 @@ impl InitSections {
     }
 }
 
-/// Build init template with only the requested sections.
+/// Build the init template with only the requested sections.
 ///
 /// # Errors
 ///
-/// If the embedded default config fails to parse, or the assembled template
-/// fails to serialize back to TOML.
+/// If the embedded default config fails to parse or the template fails to serialize.
 pub fn init_template(workspace_root: &Path, sections: &InitSections) -> anyhow::Result<String> {
     let full: Config =
         toml::from_str(default_ops_toml()).context("failed to parse internal default config")?;
@@ -61,11 +58,7 @@ pub fn init_template(workspace_root: &Path, sections: &InitSections) -> anyhow::
         }
     }
 
-    // `ops init` bootstraps the backlog too (config section + tasks tree —
-    // the tree itself is created by the CLI's backlog-init step): the
-    // section carries the sane defaults unconditionally, not behind a
-    // section flag, because a backlog is useful in every workspace ops
-    // manages.
+    // The backlog section is unconditional: a backlog is useful in every workspace ops manages.
     config.backlog = super::sections::BacklogSection::sane_defaults();
 
     toml::to_string_pretty(&config).context("failed to serialize init config")

@@ -1,24 +1,7 @@
 //! Configuration loading from files, directories, and environment variables.
 //!
-//! # Module layout
-//!
-//! - [`mod@env`] — `OPS__*` env-var overlay merge.
-//! - [`global`] — global config path resolver (XDG / APPDATA / HOME) and
-//!   `~/.config/ops/config(.toml)` loader.
-//! - [`conf_d`] — `.ops.d/*.toml` overlay walker and merger.
-//! - this `mod.rs` — public `load_config*` entry points, the
-//!   `.ops.toml` byte-cap reader, and the call-counter test-support
-//!   surface.
-//!
-//! # Test discipline
-//!
-//! Tests that mutate process-global state — environment variables **and**
-//! the current working directory — must be marked `#[serial_test::serial]`.
-//! `cargo test` runs these in parallel by default; a parallel test that
-//! happens to read relative paths or env vars will observe the mutation
-//! window and flake. Apply `#[serial]` (or isolate via subprocess) whenever
-//! a test calls `std::env::set_var`, `std::env::remove_var`, or
-//! `std::env::set_current_dir`.
+//! Tests that mutate env vars or the cwd must be `#[serial_test::serial]`:
+//! a parallel test reading relative paths or env vars would flake.
 
 mod conf_d;
 pub(super) use conf_d::read_conf_d_files;
@@ -43,15 +26,8 @@ pub use global::resolve_global_config_path;
 #[cfg(any(test, feature = "test-support"))]
 pub use global::{reset_global_config_path_cache, GlobalConfigPathResetToken};
 
-/// Default cap on `.ops.toml` (and `.ops.d/*.toml`,
-/// global config) reads. Real-world ops configs are well under 256 KiB,
-/// so this cap sits comfortably above any legitimate use while preventing
-/// a symlink to `/dev/zero` or an adversarially-large config from
-/// exhausting memory. Mirrors the
-/// `extensions_terraform_plan::OPS_PLAN_JSON_MAX_BYTES` posture
-///  and `extensions::git::config::MAX_GIT_CONFIG_BYTES`
-/// . Operators expecting larger configs can raise the cap via
-/// [`OPS_TOML_MAX_BYTES_ENV`].
+/// Default cap on `.ops.toml`, `.ops.d/*.toml` and global config reads, so a
+/// symlink to `/dev/zero` or a huge config cannot exhaust memory.
 pub const DEFAULT_OPS_TOML_MAX_BYTES: u64 = 256 * 1024;
 // Compile-time guard for the documented >=256 KiB floor.
 const _: () = assert!(DEFAULT_OPS_TOML_MAX_BYTES >= 256 * 1024);
@@ -60,40 +36,23 @@ const _: () = assert!(DEFAULT_OPS_TOML_MAX_BYTES >= 256 * 1024);
 /// A value of `0` or an unparseable value falls back to the default.
 pub const OPS_TOML_MAX_BYTES_ENV: &str = "OPS_TOML_MAX_BYTES";
 
-/// Cache the resolved cap behind a
-/// `OnceLock<u64>` and emit a one-shot warn on unparseable values. Mirrors
-/// `crates/core/src/text.rs::manifest_max_bytes`.
 static OPS_TOML_MAX_BYTES: OnceLock<u64> = OnceLock::new();
 
-/// Resolve the current `.ops.toml` byte cap, honouring the
-/// [`OPS_TOML_MAX_BYTES_ENV`] override.
+/// Resolve the `.ops.toml` byte cap, honouring [`OPS_TOML_MAX_BYTES_ENV`].
 ///
-/// Cached behind a `OnceLock<u64>`. The env knob is
-/// process-global; subsequent calls do not touch `std::env`. Unparseable or
-/// zero values fall back to [`DEFAULT_OPS_TOML_MAX_BYTES`] with a one-shot
-/// `tracing::warn!`. Tests that need to override the cap must set the env
-/// var before the first call (directly or via [`read_capped_toml_file`]).
+/// Cached on first call, so a test overriding the env var must set it first.
 pub fn ops_toml_max_bytes() -> u64 {
     cached_byte_cap_env(&OPS_TOML_MAX_BYTES, OPS_TOML_MAX_BYTES_ENV, DEFAULT_OPS_TOML_MAX_BYTES)
 }
 
-/// Read a `.ops.toml`-style file with a hard byte cap.
-///
-/// Returns `Ok(None)` if the file does not exist, `Ok(Some(content))`
-/// otherwise. Errors include both real IO failures and the bounded-read
-/// rejection — an oversized file fails with a typed message naming the
-/// cap and the override env var, rather than being slurped into memory.
+/// Read a `.ops.toml`-style file with a hard byte cap; `Ok(None)` if missing.
 ///
 /// Symlinks at `path` are refused; see [`SymlinkPolicy`].
 pub fn read_capped_toml_file(path: &Path) -> anyhow::Result<Option<String>> {
     read_capped_toml_file_with(path, ops_toml_max_bytes())
 }
 
-/// Testable variant of [`read_capped_toml_file`] that
-/// takes an explicit cap. Production callers go through
-/// `read_capped_toml_file`; tests use this to bypass the
-/// `ops_toml_max_bytes` `OnceLock` (which is process-global and cannot be
-/// re-initialised once another test has populated it).
+/// [`read_capped_toml_file`] with an explicit cap, bypassing the cached global cap.
 ///
 /// Symlinks at `path` are refused; see [`SymlinkPolicy`].
 pub fn read_capped_toml_file_with(path: &Path, cap: u64) -> anyhow::Result<Option<String>> {
@@ -105,18 +64,9 @@ fn read_capped_toml_file_with_policy(
     cap: u64,
     symlinks: SymlinkPolicy,
 ) -> anyhow::Result<Option<String>> {
-    // Workspace config paths refuse symlinks: an adversarial repo planting
-    // `.ops.toml -> /etc/shadow` would otherwise be slurped into the TOML
-    // parser and echoed back through diagnostics. The global config takes
-    // `Follow` instead — see [`SymlinkPolicy`] for why the two paths are
-    // different trust boundaries. The open, cap and decode are the shared
-    // `text::read_capped_utf8_with_policy`, so this entry point and
-    // `text::read_capped_to_string` cannot diverge.
-    //
-    // Every message Debug-formats the path so a user-controlled cwd
-    // containing newlines / ANSI escapes cannot forge log lines through
-    // `tracing::warn!` consumers of this anyhow chain (e.g.
-    // `load_config_or_default_with`).
+    // Workspace paths refuse symlinks so a planted `.ops.toml -> /etc/shadow`
+    // cannot be echoed back through diagnostics; see [`SymlinkPolicy`].
+    // Paths are Debug-formatted so newlines/ANSI escapes cannot forge log lines.
     match read_capped_utf8_with_policy(path, cap, symlinks) {
         Ok(content) => Ok(Some(content)),
         Err(CappedReadError::NotFound(_)) => Ok(None),
@@ -137,55 +87,32 @@ fn read_capped_toml_file_with_policy(
     }
 }
 
-/// Counter for `load_config` invocations. Used by the CLI regression test
-///  to assert that a typical `ops <cmd>` flow only loads
-/// `.ops.toml` once. Gated behind `cfg(any(test, feature = "test-support"))`
-/// so production CLI binaries do not carry the `AtomicUsize` or its symbols.
+/// Counts `load_config` invocations, for tests asserting one load per command.
 ///
-/// This counter is **process-global**. Two parallel tests
-/// that both call `reset_load_config_call_count()` and assert
-/// `load_config_call_count() == N` will race — one test's `fetch_add` lands in
-/// the other test's window. Every call site MUST be marked
-/// `#[serial_test::serial]` so cargo's default parallel test runner does not
-/// interleave them. The race is gated by convention, not by the type system;
-/// reviewers grepping for `load_config_call_count` should verify each hit also
-/// carries `#[serial]`.
+/// Process-global: every test using it must be `#[serial_test::serial]`.
 #[cfg(any(test, feature = "test-support"))]
 static LOAD_CONFIG_CALL_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Snapshot the current `load_config` invocation count.
-///
-/// **Hazard**: process-global state. See `LOAD_CONFIG_CALL_COUNT` for the
-/// race details. Callers MUST be `#[serial_test::serial]`.
+/// Process-global: callers must be `#[serial_test::serial]`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn load_config_call_count() -> usize {
     LOAD_CONFIG_CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Reset the `load_config` invocation count to zero.
-///
-/// **Hazard**: process-global state. See `LOAD_CONFIG_CALL_COUNT` for the
-/// race details. Callers MUST be `#[serial_test::serial]`.
+/// Process-global: callers must be `#[serial_test::serial]`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_load_config_call_count() {
     LOAD_CONFIG_CALL_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Load the layered ops config rooted at the current process working
-/// directory.
-///
-/// This entry point is **cwd-sensitive** — it resolves
-/// `.ops.toml` and `.ops.d/` relative to the live process cwd. Callers that
-/// need to be explicit about the workspace root (long-running daemons, code
-/// that spawns work across cwds, future async refactors) should call
-/// [`load_config_at`] with a known [`Path`] instead. The `#[serial_test::serial]`
-/// discipline on `tests/loader.rs` exists for the same reason.
+/// Load the layered ops config rooted at the process cwd; prefer [`load_config_at`].
 ///
 /// # Errors
 ///
-/// If the current directory cannot be resolved, or if any layer fails to
-/// load or parse; see [`load_config_at`].
+/// As [`load_config_at`], or if the current directory cannot be resolved.
 #[instrument(skip_all)]
 pub fn load_config() -> anyhow::Result<Config> {
     let cwd = std::env::current_dir().context("resolving workspace root from current_dir")?;
@@ -194,20 +121,11 @@ pub fn load_config() -> anyhow::Result<Config> {
 
 /// Load the layered ops config rooted at `workspace_root`.
 ///
-/// `.ops.toml` and `.ops.d/` are resolved relative to `workspace_root`;
-/// the global config and `OPS__` env overlay are independent of the
-/// workspace root. Prefer this entry point in production callers so the
-/// cwd coupling lives in the type signature rather than in
-/// `Path::new(".ops.toml")` literals deep in the loader.
-///
 /// # Errors
 ///
-/// If the embedded default config, the global config, `.ops.toml`, an
-/// `.ops.d/` fragment, or the `OPS__` env overlay fails to parse, if a
-/// config file cannot be read, if an `[extend.<target>]` section names a
-/// command that is undefined or not a composite, or if a
-/// `[commands.<name>] clone = "<source>"` declaration names an unknown
-/// source, cycles, or targets a stack-default name.
+/// If any layer fails to read or parse, an `[extend.<target>]` names an undefined
+/// or non-composite command, or a `clone = "<source>"` names an unknown source,
+/// cycles, or targets a stack-default name.
 #[instrument(skip_all)]
 pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     #[cfg(any(test, feature = "test-support"))]
@@ -230,9 +148,8 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
 
     env::merge_env_vars(&mut config).context("loading OPS__ environment overlay")?;
 
-    // Clones materialize before extends, so a clone copies the
-    // source pre-extend (extends stay per-name) and `[extend.<clone>]` then
-    // applies to the materialized copy.
+    // Clones materialize before extends: a clone copies the source pre-extend
+    // and `[extend.<clone>]` then applies to the copy.
     super::clone::apply(&mut config, workspace_root)
         .context("applying [commands.<name>] clone sections")?;
 
@@ -257,33 +174,14 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// Load config and degrade to an empty [`Config`] on failure, surfacing the
-/// error via both `tracing::warn!` (structured log) and [`crate::ui::warn`]
-/// (user-visible).
-///
-/// `context` describes the caller path (`"hook install"`, `"about"`,
-/// `"early"`) and is included verbatim in both messages so logs can be
-/// filtered and the user can correlate the warning to what they ran.
-///
-/// The fallback is [`Config::empty`] (no commands, themes, or stack), not
-/// `Config::default` — `default()` is gated to test scaffolding so
-/// production fallbacks never carry blank-slate values that a caller
-/// could mistake for a real config.
-///
-/// One copy of the fallback block shared by `cli/main.rs`,
-/// `cli/about_cmd.rs`, and `cli/hook_shared.rs`.
-///
-/// Cwd-sensitive convenience that delegates to
-/// [`load_config_or_default_at`]; prefer the explicit form in production
-/// callers.
+/// Load config, degrading to [`Config::empty`] with a logged and user-visible
+/// warning naming `context`. Cwd-sensitive; prefer [`load_config_or_default_at`].
 #[must_use]
 pub fn load_config_or_default(context: &str) -> Config {
     load_config_or_default_with(load_config(), context)
 }
 
-/// Workspace-root-aware variant of [`load_config_or_default`]. Use this in
-/// CLI entry points and extensions where the workspace root is captured
-/// explicitly (via `std::env::current_dir()`) at the boundary.
+/// Workspace-root-aware variant of [`load_config_or_default`].
 #[must_use]
 pub fn load_config_or_default_at(workspace_root: &Path, context: &str) -> Config {
     load_config_or_default_with(load_config_at(workspace_root), context)
@@ -310,9 +208,8 @@ pub fn read_config_file(path: &Path) -> anyhow::Result<Option<ConfigOverlay>> {
     read_config_file_with_policy(path, SymlinkPolicy::Refuse)
 }
 
-/// [`read_config_file`] for the user's own global config,
-/// which follows symlinks. See [`SymlinkPolicy`] for why the global path and
-/// the workspace paths get different policies.
+/// [`read_config_file`] for the user's global config, which follows symlinks
+/// (see [`SymlinkPolicy`]).
 ///
 /// # Errors
 ///
@@ -327,10 +224,8 @@ fn read_config_file_with_policy(
     path: &Path,
     symlinks: SymlinkPolicy,
 ) -> anyhow::Result<Option<ConfigOverlay>> {
-    // Route through the byte-capped reader so a
-    // multi-GB or symlink-to-/dev/zero `.ops.toml` cannot OOM the CLI. The
-    // cap applies under **both** symlink policies, so following a link in
-    // `$HOME` still cannot be turned into an unbounded read.
+    // The byte cap applies under both symlink policies, so following a link
+    // in `$HOME` still cannot become an unbounded read.
     let Some(s) = read_capped_toml_file_with_policy(path, ops_toml_max_bytes(), symlinks)? else {
         return Ok(None);
     };
@@ -344,22 +239,14 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// a `.ops.toml` larger than the configured cap
-    /// must be rejected with a bounded-read error rather than silently
-    /// slurped into memory. Override the cap to 64 bytes via
-    /// `OPS_TOML_MAX_BYTES` so the test stays fast.
     #[test]
     #[serial_test::serial]
     fn read_config_file_rejects_oversized_payload() {
         let dir = tempfile::tempdir().unwrap();
         let path = crate::test_utils::canonical_root(&dir).join(".ops.toml");
-        // Payload well over the 64-byte cap below.
         fs::write(&path, "x".repeat(4096)).unwrap();
 
-        // READ-5 / TASK-1129: `ops_toml_max_bytes` is now `OnceLock`-cached,
-        // so an env-var dance here would observe whichever value an earlier
-        // test happened to populate. Drive the cap-rejection branch via the
-        // pure helper instead — the bail message is what the test pins.
+        // The cap is `OnceLock`-cached process-wide, so drive it explicitly.
         let result = read_capped_toml_file_with(&path, 64);
 
         let err = result.expect_err("oversized .ops.toml must error");
@@ -371,11 +258,8 @@ mod tests {
         );
     }
 
-    /// an oversized `.ops.toml` whose cap boundary splits
-    /// a multi-byte character must still report the cap and
-    /// `OPS_TOML_MAX_BYTES`. Before the size/decode reorder, `read_to_string`
-    /// failed first with "stream did not contain valid UTF-8" and the user
-    /// was told their config was corrupt rather than too large.
+    /// A cap boundary splitting a multi-byte char must report the cap, not
+    /// "invalid UTF-8".
     #[test]
     fn read_capped_toml_file_oversize_multibyte_boundary_reports_cap() {
         let dir = tempfile::tempdir().unwrap();
@@ -395,8 +279,6 @@ mod tests {
         );
     }
 
-    /// The reorder must not swallow a genuine encoding
-    /// failure — an under-cap config that is not valid UTF-8 still errors.
     #[test]
     fn read_capped_toml_file_under_cap_invalid_utf8_still_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -413,12 +295,7 @@ mod tests {
         assert!(msg.contains(".ops.toml"), "error must name the file, got: {msg}");
     }
 
-    /// a planted `.ops.toml -> /etc/passwd` (or any
-    /// other privileged target) must be rejected by `read_capped_toml_file`
-    /// before `File::open` follows the symlink. The shared
-    /// `text::open_refusing_symlinks` helper applies `O_NOFOLLOW` so the
-    /// kernel atomically refuses to dereference the link — closing the
-    /// TOCTOU race that a `symlink_metadata` pre-probe would have left open.
+    /// `O_NOFOLLOW` refuses the link atomically, with no `symlink_metadata` TOCTOU.
     #[cfg(unix)]
     #[test]
     fn read_capped_toml_file_refuses_to_follow_symlink() {
@@ -438,12 +315,6 @@ mod tests {
         );
     }
 
-    /// When a `.ops.toml` path contains a newline / ANSI
-    /// escape, the bounded-read `bail!` and the open/read `with_context`
-    /// formatters must render the path through Debug so consumers that emit
-    /// the anyhow chain via `tracing::warn!` cannot be tricked into forged
-    /// log lines. We exercise the bail branch (oversize) — it goes through
-    /// the same Debug-format policy as the open/read branches just above.
     #[cfg(unix)]
     #[test]
     fn read_capped_toml_file_error_debug_escapes_control_characters() {
@@ -459,9 +330,6 @@ mod tests {
         assert!(msg.contains("\\n"), "newline must render as escape sequence, got: {msg}");
     }
 
-    /// a parse failure in any single load layer must
-    /// surface with a top-level "loading <layer> ..." breadcrumb so a
-    /// future reorder of the layer chain stays visible in error output.
     #[test]
     #[serial_test::serial]
     fn load_config_local_parse_error_names_layer() {
@@ -469,9 +337,7 @@ mod tests {
         fs::write(crate::test_utils::canonical_root(&dir).join(".ops.toml"), "not = = valid {{{")
             .unwrap();
 
-        // READ-1 / TASK-1475: clear the cached `GLOBAL_CONFIG_PATH` so the
-        // env mutation below is observed by `global_config_path()` rather
-        // than being shadowed by a prior test's resolution.
+        // Clear the cached global path so the env mutation below is observed.
         super::reset_global_config_path_cache(super::GlobalConfigPathResetToken::new());
 
         // Neutralise XDG/global config lookups so the failure pins to the
@@ -495,14 +361,8 @@ mod tests {
         );
     }
 
-    /// Nothing pinned that the `OPS__*` overlay applies at
-    /// all. The whole mechanism rests on an undocumented `config-rs` detail —
-    /// `prefix_separator` defaults to `separator`, so the stripped prefix is
-    /// `ops__`. If a future `config-rs` restores a `_` default,
-    /// `OPS__OUTPUT__THEME` stops matching, the overlay deserializes to
-    /// all-`None`, and `merge_config` becomes a **silent no-op**: every
-    /// operator's CI override vanishes with no error. This test turns that into
-    /// a suite failure.
+    /// The overlay relies on `config-rs` defaulting `prefix_separator` to
+    /// `separator`; if that changes, `OPS__*` overrides silently stop applying.
     #[test]
     #[serial_test::serial]
     fn env_layer_overrides_the_local_ops_toml() {
@@ -522,9 +382,6 @@ mod tests {
         assert_eq!(config.output.theme, "from-env", "the OPS__ env layer must override .ops.toml");
     }
 
-    /// `[cargo] locked` is one switch, reachable from CI as
-    /// `OPS__CARGO__LOCKED=true` without touching `.ops.toml`, and the load
-    /// path applies it to the stack defaults.
     #[test]
     #[serial_test::serial]
     fn cargo_locked_env_switch_locks_stack_defaults() {
@@ -552,9 +409,6 @@ mod tests {
         assert!(build.args.iter().any(|a| a == "--locked"), "{:?}", build.args);
     }
 
-    /// `[cargo] workspaces` fans out after `[extend]` and before `locked`:
-    /// an extended stack default keeps its extra args, and every cell is
-    /// locked.
     #[test]
     #[serial_test::serial]
     fn cargo_workspaces_compose_with_extend_and_locked() {
@@ -587,8 +441,6 @@ mod tests {
         );
     }
 
-    /// `.ops.d/*.toml` is layer 4 and beats `.ops.toml`
-    /// (layer 3) — the precedence the module doc omitted entirely.
     #[test]
     #[serial_test::serial]
     fn conf_d_layer_overrides_the_local_ops_toml() {
@@ -611,9 +463,6 @@ mod tests {
         assert_eq!(config.output.theme, "from-conf-d", ".ops.d must override .ops.toml");
     }
 
-    /// The env layer is last, so it beats `.ops.d` too.
-    /// Together with the two tests above this pins the full ordering of the
-    /// merge calls in `load_config_at`.
     #[test]
     #[serial_test::serial]
     fn env_layer_overrides_conf_d() {
@@ -631,11 +480,7 @@ mod tests {
         assert_eq!(config.output.theme, "from-env", "the OPS__ env layer must override .ops.d");
     }
 
-    /// a symlinked `~/.config/ops/config.toml` — the normal
-    /// state under GNU Stow / chezmoi / nix home-manager — must not abort the
-    /// layered load. Before the fix, `O_NOFOLLOW` refused it, `load_config_at`
-    /// propagated the error with `?` before the local layers were read, and the
-    /// user lost every command from their own repo's `.ops.toml`.
+    /// A symlinked global config (Stow / chezmoi / home-manager) must load.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -643,8 +488,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _env = crate::test_utils::EnvGuard::remove("OPS__OUTPUT__THEME");
 
-        // The dotfile-manager shape: the real file lives elsewhere and
-        // ~/.config/ops/config.toml is a link to it.
         let xdg = crate::test_utils::canonical_root(&dir).join("xdg");
         let ops_dir = xdg.join("ops");
         fs::create_dir_all(&ops_dir).unwrap();
@@ -725,10 +568,6 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
-    /// `[extend.verify]` in a rust workspace appends to the stack default
-    /// `verify` — the load-time concat the section exists for. End to end
-    /// through `load_config_at`, so the layered merge and the application
-    /// step are exercised together.
     #[test]
     #[serial_test::serial]
     fn extend_section_appends_to_stack_default_composite() {
@@ -754,11 +593,8 @@ mod tests {
         );
     }
 
-    /// `[extend.<exec>] args = [...]` appends to a stack-default
-    /// exec command — the dbsec motivating case, end to end through
-    /// `load_config_at`. The merged args are what `ops --dry-run` renders
-    /// (dry-run consults `config.commands`, already materialized here), so
-    /// this also pins the dry-run visibility.
+    /// Dry-run reads the materialized `config.commands`, so this also pins
+    /// that `ops --dry-run` shows the merged args.
     #[test]
     #[serial_test::serial]
     fn extend_section_appends_args_to_stack_default_exec() {
@@ -784,9 +620,6 @@ mod tests {
         );
     }
 
-    /// A target that is defined nowhere (here: generic stack, no defaults)
-    /// must fail the load naming the layer and the target — a silent no-op
-    /// would hide the typo behind a `verify` that skips the intended step.
     #[test]
     #[serial_test::serial]
     fn extend_section_with_unknown_target_fails_the_load() {
@@ -805,12 +638,6 @@ mod tests {
         assert!(msg.contains("verify"), "error must name the target: {msg}");
     }
 
-    /// The motivating case, end to end through `load_config_at`.
-    /// `fuzz-clippy` clones the rust `clippy` default and `[extend]` adds
-    /// the `--manifest-path` flag — the composed result is what
-    /// `ops --dry-run fuzz-clippy` renders (dry-run prints the program and
-    /// args of the materialized config spec), so this pins AC #1, #3 and #6
-    /// together.
     #[test]
     #[serial_test::serial]
     fn clone_section_materializes_and_composes_with_extend() {
@@ -842,8 +669,7 @@ mod tests {
         );
     }
 
-    /// Inline `args` beside `clone` and `[extend.<clone>] args` both append:
-    /// inline first (at materialization), then the extend's.
+    /// Inline args apply at materialization, before the extend's.
     #[test]
     #[serial_test::serial]
     fn clone_inline_args_compose_with_extend_args() {
@@ -869,8 +695,6 @@ mod tests {
         );
     }
 
-    /// Composites clone too, and `[extend.<clone>] commands`
-    /// applies to the copy (AC #3's composite half).
     #[test]
     #[serial_test::serial]
     fn clone_section_composites_compose_with_extend() {
@@ -897,8 +721,6 @@ mod tests {
         );
     }
 
-    /// an unknown clone source fails the load with the layer
-    /// breadcrumb naming both the clone and the source.
     #[test]
     #[serial_test::serial]
     fn clone_section_with_unknown_source_fails_the_load() {

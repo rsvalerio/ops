@@ -10,29 +10,14 @@ pub(super) fn merge_field<T>(base: &mut T, overlay: Option<T>) {
     }
 }
 
-/// Merge overlay entries into base, overwriting existing keys (last-write-wins).
-///
-/// When overlay keys collide with base keys, the replacement is logged at
-/// `tracing::debug!` so `OPS_LOG_LEVEL=debug` reveals the resolution during
-/// layered config loading.
+/// Merge overlay entries into base, last write wins; collisions are logged at debug level.
 pub(super) fn merge_indexmap<K: Eq + std::hash::Hash + std::fmt::Debug, V>(
     base: &mut IndexMap<K, V>,
     overlay: Option<IndexMap<K, V>>,
 ) {
     if let Some(items) = overlay {
-        // Short-circuit when no overlay key collides with
-        // base — the common no-overlap case skips the Vec<String>/format!
-        // allocation entirely. The first colliding key seeds the Vec; subsequent
-        // collisions extend it. Preserves the escape contract:
-        // every recorded key is still pre-formatted via Debug before the
-        // tracing event sees it, so a subscriber that pulls the field as a
-        // Display-rendered string still gets the escaped form.
-        //
-        // Gate the whole collision scan behind
-        // `event_enabled!(Level::DEBUG)`. When debug logging is off, the
-        // recorded `Vec<String>` and its `format!` allocations are pure
-        // overhead — the macro itself can't short-circuit because the format
-        // happens at the call site.
+        // Scan for collisions only when debug is on: key formatting is pure overhead otherwise.
+        // Keys are Debug-formatted first so a Display-rendering subscriber sees them escaped.
         if tracing::event_enabled!(tracing::Level::DEBUG) {
             let mut replaced: Option<Vec<String>> = None;
             for k in items.keys() {
@@ -53,21 +38,8 @@ pub(super) fn merge_indexmap<K: Eq + std::hash::Hash + std::fmt::Debug, V>(
 
 /// Merge `[extend.<target>]` overlay entries into base.
 ///
-/// Unlike [`merge_indexmap`] (replace on collision), extend entries
-/// **concatenate**: a `[extend.verify]` in `.ops.d` adds to the appends a
-/// `[extend.verify]` in `.ops.toml` already declared, in layer order.
-/// Replacing instead would silently drop the lower layer's appends. Both
-/// list fields follow the rule — `commands` for composite targets, `args`
-/// for exec targets.
-///
-/// `help` / `category` are scalars, not lists: they **replace**,
-/// so the last layer that sets one wins, and a layer that sets none keeps
-/// the earlier layer's value — with one guard: a layer that appends
-/// `commands` without setting `help` gets its commands named in whatever
-/// `help` the entry carries (see [`merge_extend`]). Without the guard, an
-/// explicit `help` from an earlier layer would mask the later appends —
-/// `apply_to_spec` sees `help` set and skips its own auto-suffix, and
-/// `ops --help` quietly understates the plan.
+/// List fields (`commands`, `args`, matrix) concatenate in layer order rather than replace, so a
+/// lower layer's appends survive; `help` / `category` replace.
 fn merge_extend(
     base: &mut IndexMap<String, super::extend::ExtendEntry>,
     overlay: Option<IndexMap<String, super::extend::ExtendEntry>>,
@@ -75,12 +47,9 @@ fn merge_extend(
     if let Some(items) = overlay {
         for (target, entry) in items {
             let base_entry = base.entry(target).or_default();
-            // The merge-time twin of `apply_to_spec`'s auto-suffix: name
-            // this layer's appends in an existing override, so a later
-            // command-only layer cannot hide behind an earlier `help`.
-            // Each layer names only what it itself appended — the override
-            // author stays responsible for what their own text describes,
-            // exactly as a same-layer override stays verbatim.
+            // Name this layer's appends in an existing `help` override, so a later
+            // command-only layer cannot hide behind an earlier `help` (`apply_to_spec`
+            // skips its auto-suffix when `help` is set).
             if entry.help.is_none() && !entry.commands.is_empty() {
                 if let Some(help) = &mut base_entry.help {
                     help.push_str("; then ");
@@ -89,8 +58,6 @@ fn merge_extend(
             }
             base_entry.commands.extend(entry.commands);
             base_entry.args.extend(entry.args);
-            // Matrix axes/include/exclude concatenate like the
-            // other lists, so an `.ops.d` layer adds to `.ops.toml`'s values.
             base_entry.matrix.append(&entry.matrix);
             if entry.help.is_some() {
                 base_entry.help = entry.help;
@@ -117,28 +84,16 @@ fn merge_output(base: &mut OutputConfig, overlay: OutputConfigOverlay) {
     merge_field(&mut base.category_order, category_order);
 }
 
-/// Copy a per-field `Option<T>` overlay into a `base.field: Option<T>`.
-///
-/// Collapses the `if let Some(section_overlay) = section { if let Some(v) =
-/// &section_overlay.field { base.section.field = Some(v.clone()); } }`
-/// pattern shared by every overlay field (data/path, extensions/enabled,
-/// about/fields, …). If `section` is `None` the base is preserved; if it's
-/// `Some(..)` and its inner field is `Some(v)`, the base field is overwritten
-/// with an owned copy; otherwise preserved.
+/// Overwrite `dst` with a clone of the field when the overlay section and its field are both set.
 fn copy_optional_field<T: Clone>(dst: &mut Option<T>, src: Option<&Option<T>>) {
     if let Some(Some(v)) = src {
         *dst = Some(v.clone());
     }
 }
 
-/// Merge overlay into base — only explicitly-set values overwrite.
+/// Merge overlay into base; only explicitly-set values overwrite.
 ///
-/// Uses destructuring so adding a field to the overlay types without
-/// handling it here causes a compile error.
-///
-/// Takes the overlay by value so the contained `IndexMap`s
-/// (`commands`/`themes`) move directly into the merge instead of
-/// being cloned twice (once at the call site, once inside `merge_indexmap`).
+/// Destructures the overlay so a new overlay field fails to compile until handled here.
 pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
     let ConfigOverlay {
         output,
@@ -164,8 +119,7 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
     merge_indexmap(&mut base.themes, themes);
     copy_optional_field(&mut base.extensions.enabled, extensions.as_ref().map(|e| &e.enabled));
     copy_optional_field(&mut base.about.fields, about.as_ref().map(|a| &a.fields));
-    // `[backlog]` merges per key, like data/about: a layer that sets only
-    // `default_status` leaves the base's `task_prefix` (say) intact.
+    // `[backlog]` merges per key, like data/about.
     if let Some(backlog) = backlog.as_ref() {
         copy_optional_field(&mut base.backlog.default_status, Some(&backlog.default_status));
         copy_optional_field(&mut base.backlog.statuses, Some(&backlog.statuses));
@@ -238,9 +192,7 @@ mod tests {
 
     #[test]
     fn merge_indexmap_emits_debug_on_collision() {
-        // Verify that when an overlay shadows a base key, the merged result
-        // has the overlay value. The tracing::debug event is emitted but
-        // we only verify the data outcome (the log line is a side effect).
+        // Only the data outcome is checked; the debug event is a side effect.
         let mut base = IndexMap::from([("cmd-a", 1), ("cmd-b", 2)]);
         let overlay = IndexMap::from([("cmd-a", 10), ("cmd-c", 3)]);
         merge_indexmap(&mut base, Some(overlay));
@@ -249,12 +201,7 @@ mod tests {
         assert_eq!(base["cmd-c"], 3, "new overlay key inserted");
     }
 
-    /// a config-supplied key with embedded control
-    /// characters must not forge log entries. Subscribe with a plain
-    /// fmt-layer writer (which renders fields via Display) and assert that
-    /// the captured output contains no raw newline within the keys field
-    /// — the injected `\n2026-01-01 ERROR ...` line shape must not appear
-    /// as a separate physical line.
+    /// A config key with embedded control characters must not forge a log line.
     #[test]
     #[serial_test::serial]
     fn merge_indexmap_collision_log_escapes_control_characters_in_keys() {
@@ -270,8 +217,7 @@ mod tests {
             logged.contains("config overlay shadows base entries"),
             "expected debug log, got: {logged}"
         );
-        // The forged tail must not appear as the start of a physical line —
-        // the escaping turns the embedded \n into the two characters `\n`.
+        // Escaping turns the embedded \n into the two characters `\n`.
         for line in logged.lines() {
             assert!(
                 !line.starts_with("2026-01-01"),
@@ -382,8 +328,7 @@ mod tests {
         assert_eq!(base.about.fields, Some(vec!["project".to_string(), "codebase".to_string()]));
     }
 
-    /// `[foundation.waivers]` merges per key: a later layer adds or replaces
-    /// a reason and never drops an earlier layer's waivers.
+    /// `[foundation.waivers]` merges per key: a later layer never drops an earlier waiver.
     #[test]
     fn merge_config_foundation_waivers_merge_per_key() {
         let mut base = Config::default();
@@ -439,11 +384,7 @@ mod tests {
         assert!(base.commands.contains_key("new_cmd"));
     }
 
-    /// `[extend]` is the one map-valued section that must NOT follow
-    /// [`merge_indexmap`]'s replace-on-collision rule: an overlay's
-    /// `[extend.verify]` adds to the base's appends for `verify`, so a
-    /// `.ops.d` fragment stacking on `.ops.toml` keeps both lists in layer
-    /// order instead of dropping the lower layer's entries.
+    /// `[extend]` concatenates instead of following [`merge_indexmap`]'s replace-on-collision rule.
     #[test]
     fn merge_config_extend_concatenates_per_target() {
         use super::super::extend::ExtendEntry;
@@ -484,9 +425,6 @@ mod tests {
         );
     }
 
-    /// `help` / `category` are scalars, so they replace instead
-    /// of concatenating — the last layer that sets one wins, and a layer
-    /// that sets none keeps the earlier layer's value.
     #[test]
     fn merge_config_extend_help_and_category_last_layer_wins() {
         use super::super::extend::ExtendEntry;
@@ -526,9 +464,6 @@ mod tests {
         );
     }
 
-    /// Exec-target extends concatenate across layers with the
-    /// same rule as composite extends — a `.ops.d` fragment's `args` stack on
-    /// `.ops.toml`'s, never replace them.
     #[test]
     fn merge_config_extend_args_concatenate_per_target() {
         use super::super::extend::ExtendEntry;

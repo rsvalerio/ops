@@ -76,7 +76,6 @@ fn merge_config_partial_overlay_preserves_base() {
     assert!(base.commands.contains_key("build"), "commands preserved from base");
 }
 
-/// TQ-015: `DataConfigOverlay` merging preserves base when overlay is None.
 #[test]
 fn merge_config_data_overlay_sets_path() {
     let mut base = base_config();
@@ -107,7 +106,6 @@ fn merge_config_data_overlay_none_path_preserves_base() {
     );
 }
 
-/// TQ-015: `ExtensionConfigOverlay` merging.
 #[test]
 fn merge_config_extension_overlay_sets_enabled() {
     let mut base = base_config();
@@ -248,8 +246,7 @@ mod proptest_tests {
     }
 }
 
-/// `[backlog]` merges per key, like `[data]`/`[about]`: a higher layer that
-/// sets one key never blanks the keys a lower layer configured.
+/// A higher layer that sets one `[backlog]` key never blanks the keys a lower layer set.
 #[test]
 fn merge_backlog_per_key() {
     let mut base = Config::empty();
@@ -270,7 +267,6 @@ fn merge_backlog_per_key() {
     assert_eq!(base.backlog.task_prefix.as_deref(), Some("ISSUE"));
 }
 
-/// A layer without `[backlog]` leaves the base section untouched.
 #[test]
 fn merge_without_backlog_preserves_base() {
     let mut base = Config::empty();

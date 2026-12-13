@@ -1,8 +1,5 @@
-//! Overlay structs used during hierarchical config merging.
-//!
-//! Each `*Overlay` mirrors one field of [`super::Config`] with all leaves
-//! wrapped in `Option`, so that an overlay only overwrites values
-//! explicitly set in the higher-priority source.
+//! Overlay structs for hierarchical config merging: each mirrors a [`super::Config`] field with
+//! `Option` leaves, so an overlay overwrites only what its source sets.
 
 use std::path::PathBuf;
 
@@ -13,8 +10,7 @@ use super::commands::CommandSpec;
 use super::sections::{BacklogSection, CargoSection, FoundationSection, LintActionsSection};
 use super::theme_types::ThemeConfig;
 
-/// Overlay configuration with optional fields — only explicitly-set values
-/// overwrite the base config during merging.
+/// Overlay configuration; only explicitly-set values overwrite the base.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigOverlay {
@@ -32,33 +28,23 @@ pub struct ConfigOverlay {
     pub extensions: Option<ExtensionConfigOverlay>,
     #[serde(default)]
     pub about: Option<AboutConfigOverlay>,
-    /// The section is already all-`Option`, so it nests directly: each key
-    /// the overlay source sets overwrites the base, the rest are preserved.
+    /// Already all-`Option`, so it nests directly.
     #[serde(default)]
     pub backlog: Option<BacklogSection>,
-    /// Waivers merge per key: a later layer adds to or replaces an earlier
-    /// layer's reasons, it never drops them.
+    /// Waivers merge per key; a later layer never drops an earlier one.
     #[serde(default)]
     pub foundation: Option<FoundationSection>,
-    /// The allow-list accumulates: a later layer adds prefixes, it never
-    /// drops an earlier layer's.
+    /// The allow-list accumulates across layers.
     #[serde(default)]
     pub lint_actions: Option<LintActionsSection>,
-    /// All-`Option` like `backlog`: each key a layer sets overwrites the
-    /// base, the rest are preserved.
+    /// All-`Option` like `backlog`.
     #[serde(default)]
     pub cargo: Option<CargoSection>,
     #[serde(default)]
     pub stack: Option<String>,
 }
 
-/// Generate a single-field overlay struct (one macro instead of three).
-///
-/// `ExtensionConfigOverlay`, `AboutConfigOverlay`, and `DataConfigOverlay`
-/// all follow the same shape: one `Option<T>` field plus
-/// `serde(deny_unknown_fields)`. Adding another single-field overlay is one
-/// macro invocation instead of a copy-pasted struct + derives + doc comment; the macro
-/// keeps the surface identical across all three so drift can't creep in.
+/// Generate a single-field overlay struct with `serde(deny_unknown_fields)`.
 macro_rules! single_field_overlay {
     ($( #[$meta:meta] )* $name:ident, $field:ident : $ty:ty) => {
         $( #[$meta] )*
@@ -85,8 +71,7 @@ single_field_overlay!(
     DataConfigOverlay, path: PathBuf
 );
 
-/// Overlay for output settings — each field is optional so partial configs
-/// don't overwrite intentional base values with defaults.
+/// Overlay for output settings; every field is optional so partial configs keep base values.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputConfigOverlay {

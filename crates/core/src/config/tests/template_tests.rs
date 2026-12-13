@@ -9,14 +9,12 @@ fn default_ops_file_exists_and_deserializes() {
     );
     let c: Config = toml::from_str(default_ops_toml()).expect("default config must deserialize");
     assert_eq!(c.output.theme, "classic");
-    // READ-5 / TASK-1219: columns defaults to the AUTO sentinel (0) so
-    // deserialisation is terminal-independent; render-time `resolve_columns()`
-    // probes the live terminal.
+    // The AUTO sentinel keeps deserialisation terminal-independent.
     assert_eq!(c.output.columns, 0);
     assert!(c.output.resolve_columns() > 0);
     assert!(c.output.show_error_detail);
     assert_eq!(c.output.stderr_tail_lines, 5);
-    // Commands are provided by stack defaults (from .default.<stack>.ops.toml), not the base file.
+    // Commands come from the stack defaults, not the base file.
     assert!(
         c.commands.is_empty(),
         "default config should have no commands; stack defaults are loaded separately"
@@ -59,16 +57,11 @@ fn init_template_without_stack_omits_stack_commands() {
     let content = init_template(&crate::test_utils::canonical_root(&dir), &sections)
         .expect("init_template must succeed");
     assert!(content.contains("[output]"), "init template must include base [output]");
-    // No stack detected, so no stack-specific commands; base has no commands.
     let config: Config = toml::from_str(&content).expect("init template must deserialize");
     assert!(config.commands.is_empty(), "init without detected stack should have no commands");
 }
 
-/// `OutputConfig::resolve_columns` memoises the auto
-/// probe behind a `OnceLock<u16>`. Repeat calls with the AUTO sentinel
-/// must return the same width — SIGWINCH within a single `ops <cmd>` is
-/// not observed by design, matching the `TMPDIR_DISPLAY` /
-/// `OPS_TOML_MAX_BYTES` `OnceLock` discipline.
+/// The auto probe is memoised: SIGWINCH within one `ops <cmd>` is not observed.
 #[test]
 fn resolve_columns_memoises_auto_probe() {
     let cfg = OutputConfig {
@@ -84,8 +77,6 @@ fn resolve_columns_memoises_auto_probe() {
     }
 }
 
-/// a pinned `columns` value bypasses the cache and is
-/// returned verbatim — the memoisation only applies to the AUTO sentinel.
 #[test]
 fn resolve_columns_pinned_value_is_not_cached() {
     let cfg = OutputConfig {
@@ -98,8 +89,6 @@ fn resolve_columns_pinned_value_is_not_cached() {
     assert_eq!(cfg.resolve_columns(), 137);
 }
 
-/// `ops init` bootstraps the backlog regardless of section flags: the
-/// template always carries `[backlog]` with the sane defaults.
 #[test]
 fn init_template_always_includes_backlog() {
     let dir = tempfile::tempdir().expect("tempdir");

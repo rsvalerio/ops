@@ -58,8 +58,6 @@ program = "cargo"
     assert!(!rendered.contains("exclusive"), "a false flag must not be serialized: {rendered}");
 }
 
-/// `raw = true` parses on an exec command, defaults to false, and a false
-/// flag is not serialized — same shape as `exclusive`.
 #[test]
 fn parse_exec_command_raw_flag() {
     let toml_str = r#"
@@ -84,8 +82,6 @@ program = "cargo"
     assert!(!rendered.contains("raw"), "a false flag must not be serialized: {rendered}");
 }
 
-/// `raw = true` parses on a composite too — a group whose whole invocation
-/// should inherit stdio.
 #[test]
 fn parse_composite_command_raw_flag() {
     let toml_str = r#"
@@ -166,8 +162,7 @@ args = ["build"]
     assert!(spec.aliases().is_empty(), "expected empty: {:?}", spec.aliases());
 }
 
-/// The `[backlog]` section parses as an overlay (the shape `.ops.toml`
-/// itself is read as) with each set key landing in its field.
+/// Parsed as an overlay, the shape `.ops.toml` is read as.
 #[test]
 fn parse_backlog_section_overlay() {
     let toml = r#"
@@ -195,8 +190,6 @@ backlog_directory = ".backlog"
     assert_eq!(backlog.backlog_directory.as_deref(), Some(".backlog"));
 }
 
-/// A partial section is valid — unset keys stay `None` and fall back to the
-/// built-in defaults at resolve time.
 #[test]
 fn parse_backlog_section_partial() {
     let overlay: ConfigOverlay =
@@ -209,8 +202,6 @@ fn parse_backlog_section_partial() {
     assert!(!backlog.is_default());
 }
 
-/// `deny_unknown_fields`: a key the section does not carry is rejected, so a
-/// typo fails at load instead of silently configuring nothing.
 #[test]
 fn backlog_section_rejects_unknown_keys() {
     let err = toml::from_str::<ConfigOverlay>("[backlog]\ndefualt_status = \"Triage\"\n")
@@ -221,16 +212,13 @@ fn backlog_section_rejects_unknown_keys() {
     );
 }
 
-/// `sane_defaults` round-trips through TOML: what `ops init` /
-/// `ops backlog init` write is what the parser reads back.
 #[test]
 fn backlog_sane_defaults_round_trip() {
     let section = BacklogSection::sane_defaults();
     let rendered = toml::to_string_pretty(&section).expect("serialize");
     let parsed: BacklogSection = toml::from_str(&rendered).expect("re-parse");
     assert_eq!(parsed, section);
-    // The default section serializes to nothing — `skip_serializing_if` on
-    // every leaf keeps unrelated templates free of an empty `[backlog]`.
+    // `skip_serializing_if` keeps unrelated templates free of an empty `[backlog]`.
     let empty = toml::to_string_pretty(&BacklogSection::default()).expect("serialize default");
     assert!(empty.trim().is_empty(), "default section must serialize empty, got: {empty}");
 }
