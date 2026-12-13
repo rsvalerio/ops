@@ -7,10 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# DUP-3 / TASK-2014: the shared tracing-capture harness in `test_utils` is
-# exported to downstream test code, so `tracing-subscriber` has to be a real
-# (optional) dependency here rather than a dev-dependency only.
-# `tempfile` backs `test_utils::canonical_tempdir`, shared the same way.
+# `test_utils` is exported to downstream tests, so its tracing harness and
+# `canonical_tempdir` need real optional deps, not dev-dependencies.
 test-support = ["dep:tracing-subscriber", "dep:tempfile"]
 
 [dependencies]

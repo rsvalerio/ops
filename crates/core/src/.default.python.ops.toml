@@ -39,9 +39,8 @@ category = "Code Quality"
 
 [commands.lint]
 commands = ["ruff", "black"]
-# TASK-1656: sequential. Nested in the sequential `verify`, a `parallel = true`
-# here would run sequentially anyway (the root schedules the whole plan), so the
-# flag would only claim a concurrency the plan never gets.
+# Nested in the sequential `verify`, which schedules the whole plan, so
+# `parallel = true` here would claim a concurrency it never gets.
 parallel = false
 fail_fast = true
 help = "Run ruff check and black --check"
@@ -72,10 +71,8 @@ category = "Build"
 # help = "Build sdist and wheel"
 # category = "Build"
 
-# `verify` only checks: a formatter or text fixer that would change a file
-# fails the gate instead of rewriting it, so the same command is safe in CI
-# and on a dev machine. `verify-fix` is the rewriting form. There is no
-# `fmt` step: `lint` already runs its check form (ruff check, black --check).
+# Check-only: a file a fixer would change fails the gate, so it is safe in CI.
+# No `fmt` step: `lint` already runs its check form.
 [commands.verify]
 commands = ["lint", "type", "trailing-whitespace-check", "end-of-file-fixer-check", "check-json", "check-yaml"]
 parallel = false
@@ -83,8 +80,6 @@ fail_fast = true
 help = "Run lint, type, trailing-whitespace-check, end-of-file-fixer-check, check-json, check-yaml; fixes nothing in place"
 category = "Code Quality"
 
-# `verify` with the rewriters: formats and fixes files in place, then runs
-# the same gates.
 [commands.verify-fix]
 commands = ["fmt", "lint", "type", "trailing-whitespace", "end-of-file-fixer", "check-json", "check-yaml"]
 parallel = false

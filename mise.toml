@@ -1,9 +1,5 @@
-# The tools ops's gates and CI run, at the versions CI and developers share: forge's
-# rust-ci and this repo's own CI jobs install exactly this file with jdx/mise-action, and
-# `mise install` gives a laptop the same. Kept at forge's pins (forge docs/foundation.md,
-# "Pipeline tools"), except ops, which tracks the newest published release here; the floor
-# is the template's, the oldest release that runs every gate the scaffold writes. These are
-# the Rust foundation template's pins, and `ops init --rust --check` holds them to it.
+# Kept at forge's pins (forge docs/foundation.md, "Pipeline tools"), which
+# `ops init --rust --check` holds to the template; ops tracks the newest release.
 [tool_alias]
 ops = "github:rsvalerio/ops"
 cargo-nextest = "github:nextest-rs/nextest"

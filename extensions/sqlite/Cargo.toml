@@ -25,8 +25,7 @@ libc = { workspace = true }
 
 [features]
 default = []
-# Exposes test-only helpers for use in dev-dependencies of downstream crates.
-# Not part of the stable API.
+# Test-only helpers for downstream dev-dependencies; not a stable API.
 test-helpers = []
 
 [dev-dependencies]

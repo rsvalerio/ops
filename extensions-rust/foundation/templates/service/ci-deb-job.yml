@@ -1,10 +1,7 @@
 
-  # Written by `ops init --rust --service`. The service package, built the way
-  # release.yml's publish-deb-dist builds it (forge's deb-from-dist, from
-  # packaging/deb/package.yml) and taken through what apt does to it on a
-  # runner that runs systemd (forge's deb-service-smoke): the user, the
-  # conffiles' modes, the unit under its sandbox answering /healthz, upgrade
-  # and purge.
+  # Written by `ops init --rust --service`. Builds the service .deb the way the
+  # release does and takes it through install, upgrade and purge on a systemd
+  # runner (forge's deb-service-smoke).
   deb:
     name: deb package
     runs-on: ubuntu-24.04
