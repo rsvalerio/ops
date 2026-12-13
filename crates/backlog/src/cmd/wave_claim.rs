@@ -1,12 +1,7 @@
-//! `wave claim` / `wave park`: the wave runner's claim and park steps as
-//! single operations.
+//! `wave claim` / `wave park`: the wave runner's claim and park steps.
 //!
-//! Claiming a wave is creating its branch and worktree; `git worktree add
-//! -b` refusing an existing branch is what makes the claim exclusive. Only
-//! once that succeeded does the wave parent flip to In Progress — so a
-//! refused claim never leaves a task marked in progress by a run that never
-//! started. Parking is the opposite end: the merge did not land, so the
-//! branch and worktree stay for resumption and the task records why.
+//! `git worktree add -b` refusing an existing branch makes the claim
+//! exclusive; the wave flips to In Progress only after it succeeds.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,12 +22,11 @@ fn default_branch(wave_id: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct WaveClaimOptions {
     pub wave_id: String,
-    /// The marker label identifying a wave.
     pub marker: String,
     /// Branch to create; default `code-review/<wave-id>`.
     pub branch: Option<String>,
-    /// Worktree path; default `<repo-parent>/.wave-<wave-id>`, a sibling of
-    /// the repository so it never shows up as untracked files inside it.
+    /// Worktree path; default `<repo-parent>/.wave-<wave-id>`, a sibling so it
+    /// never shows up as untracked files inside the repository.
     pub worktree: Option<PathBuf>,
 }
 
@@ -40,7 +34,7 @@ pub struct WaveClaimOptions {
 #[derive(Debug, Clone)]
 pub struct WaveParkOptions {
     pub wave_id: String,
-    /// Why the wave was parked — recorded in the task notes.
+    /// Why the wave was parked, recorded in the task notes.
     pub reason: String,
     /// Status to leave the wave in (`In Progress` or `To Do`).
     pub status: String,
@@ -48,26 +42,21 @@ pub struct WaveParkOptions {
     pub branch: Option<String>,
 }
 
-/// Claim a wave: create its branch and worktree, then flip it to
-/// In Progress and record the branch and worktree in its notes.
+/// Claim a wave: create its branch and worktree, then flip it to In Progress
+/// and record both in its notes.
 ///
 /// # Errors
 ///
-/// The clock is unreadable; the wave id resolves to nothing or to a task
-/// without the wave marker;
-/// `cwd` is not in a git working tree; the branch already exists (the wave
-/// is claimed elsewhere) or the worktree path is taken — both refused before
-/// anything is created; `git worktree add` fails; or the status edit fails,
-/// in which case the just-created worktree and branch are removed again
-/// (without force) so the claim leaves no half state.
+/// The clock is unreadable; the id is not a wave; `cwd` is not in a git
+/// working tree; the branch or worktree path is taken; `git worktree add`
+/// fails; or the status edit fails, in which case the claim is undone.
 pub fn run_wave_claim<W: Write>(
     store: &Store,
     cwd: &Path,
     opts: &WaveClaimOptions,
     out: &mut W,
 ) -> anyhow::Result<()> {
-    // Read the clock at the edge, before anything is created: a clock
-    // failure then has no worktree to undo.
+    // Read the clock before anything is created: a failure has nothing to undo.
     let stamp = UtcStamp::now()?;
     let wave = store
         .find(&opts.wave_id)?
@@ -100,10 +89,7 @@ pub fn run_wave_claim<W: Write>(
     Ok(())
 }
 
-/// The worktree path a claim uses: the explicit `--worktree` path (relative
-/// ones resolve against `cwd`) or, by default, `<repo-parent>/.wave-<wave-id>`
-/// — a sibling of the repository, so it never shows up as untracked files
-/// inside it.
+/// The explicit `--worktree` path (relative to `cwd`) or the default sibling.
 fn resolve_worktree(cwd: &Path, top: &Path, explicit: Option<&Path>, wave_id: &str) -> PathBuf {
     match explicit {
         Some(path) if path.is_absolute() => path.to_path_buf(),
@@ -112,13 +98,7 @@ fn resolve_worktree(cwd: &Path, top: &Path, explicit: Option<&Path>, wave_id: &s
     }
 }
 
-/// Refuse a claim whose branch or worktree path is already taken — before
-/// anything is created.
-///
-/// # Errors
-///
-/// The branch already exists (the wave is claimed elsewhere) or the
-/// worktree path is taken.
+/// Refuse a claim whose branch or worktree path is already taken.
 fn ensure_claimable(
     top: &Path,
     branch: &str,
@@ -137,12 +117,7 @@ fn ensure_claimable(
     Ok(())
 }
 
-/// Create the claim's branch and worktree in one step: `git worktree add -b`
-/// refusing an existing branch is what makes the claim exclusive.
-///
-/// # Errors
-///
-/// `git worktree add` failed.
+/// Create the claim's branch and worktree in one exclusive step.
 fn create_claim_worktree(
     top: &Path,
     branch: &str,
@@ -163,10 +138,8 @@ fn create_claim_worktree(
     Ok(())
 }
 
-/// Undo a just-made claim after the status edit failed, so a retry starts
-/// clean, and wrap `err` with the outcome. Neither undo step forces: the
-/// fresh worktree holds nothing, and a refusal here means someone already
-/// wrote into it, which must not be discarded.
+/// Undo a just-made claim after the status edit failed. Never forces: a
+/// refusal means someone already wrote into the worktree.
 fn undo_failed_claim(
     err: anyhow::Error,
     top: &Path,
@@ -196,13 +169,12 @@ fn undo_failed_claim(
 }
 
 /// Park a wave: set its status and record why it did not land, keeping its
-/// branch and worktree for resumption. Nothing in git is touched.
+/// branch and worktree for resumption.
 ///
 /// # Errors
 ///
 /// The reason or status is blank; the clock is unreadable; the wave id
-/// resolves to nothing; `cwd` is
-/// not in a git working tree; or the task edit fails.
+/// resolves to nothing; `cwd` is not in a git working tree; or the edit fails.
 pub fn run_wave_park<W: Write>(
     store: &Store,
     cwd: &Path,
@@ -244,10 +216,6 @@ pub fn run_wave_park<W: Write>(
 }
 
 /// The worktree that has `branch` checked out, if any.
-///
-/// # Errors
-///
-/// `git worktree list` failed.
 fn worktree_of(top: &Path, branch: &str) -> anyhow::Result<Option<PathBuf>> {
     let listing = git::run(top, ["worktree", "list", "--porcelain", "-z"])?;
     let wanted = format!("branch refs/heads/{branch}");
@@ -277,8 +245,6 @@ mod tests {
         )
     }
 
-    /// `<tmp>/repo` holding one committed wave (task id 1); worktrees default to
-    /// `<tmp>/.wave-TASK-1`, inside the tempdir.
     fn repo() -> (tempfile::TempDir, PathBuf, Store) {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("repo");
@@ -308,8 +274,6 @@ mod tests {
         .expect("parse")
     }
 
-    /// AC #2: a successful claim leaves the branch, the worktree and the
-    /// In Progress status (with the branch recorded) in place.
     #[test]
     fn claim_creates_branch_worktree_and_status() {
         let (dir, root, store) = repo();
@@ -324,8 +288,6 @@ mod tests {
         assert!(text.contains("Branch: code-review/TASK-1"), "got: {text}");
     }
 
-    /// AC #1: an existing branch refuses the claim with no side effects —
-    /// no worktree, the status untouched.
     #[test]
     fn claim_on_an_existing_branch_changes_nothing() {
         let (dir, root, store) = repo();
@@ -342,8 +304,6 @@ mod tests {
         );
     }
 
-    /// A second claim of the same wave is refused, as a concurrent runner's
-    /// would be.
     #[test]
     fn a_second_claim_is_refused() {
         let (_dir, root, store) = repo();
@@ -369,8 +329,6 @@ mod tests {
         assert!(!git::branch_exists(&root, "code-review/TASK-2").expect("show-ref"));
     }
 
-    /// AC #3: parking keeps the branch and worktree and records the reason
-    /// and where to resume.
     #[test]
     fn park_keeps_branch_and_worktree_and_records_why() {
         let (dir, root, store) = repo();

@@ -1,13 +1,8 @@
 //! Plain and JSON output for the backlog commands.
 //!
-//! The plain shapes are contracts: the code-review skills parse them
-//! (`task view --plain`'s first `File:` line is extracted with
-//! `sed -n '1s/^File: //p'`, triage greps `task list --plain` rows for
-//! `code-review-plan-wave`), so every byte here is pinned by golden tests
-//! against the backlog.md CLI v1.51.0's observed output. The JSON envelopes
-//! mirror the CLI's `schemaVersion: 1` documents with the same field names
-//! and order; they are rendered by hand (not a serde derive) exactly because
-//! field order is part of the contract.
+//! The plain shapes are contracts parsed by the code-review skills, pinned
+//! by golden tests against backlog.md CLI v1.51.0. JSON is rendered by hand
+//! because field order is part of the contract.
 
 use std::io::Write;
 use std::path::Path;
@@ -41,25 +36,19 @@ fn priority_capitalized(priority: &str) -> String {
         .map_or_else(String::new, |first| first.to_uppercase().collect::<String>() + chars.as_str())
 }
 
-/// an RFC 3339 timestamp is emitted only when the raw
-/// frontmatter value actually parses as one — both the `HH:MM` and the
-/// `HH:MM:SS` form, via [`crate::cmd::cleanup::parse_frontmatter_date`].
-/// A value that does not parse yields `None` (rendered as JSON `null`): the
-/// pre-fix string surgery reshaped any scalar into something timestamp-shaped
-/// (`"back then"` → `"backTthenZ"`), which fails downstream parsing far from
-/// its cause — worse than an honest null.
+/// An RFC 3339 timestamp, or `None` (JSON `null`) when the raw value does
+/// not parse: a reshaped pseudo-timestamp would fail far downstream.
 fn json_date(raw: &str) -> Option<String> {
     crate::cmd::cleanup::parse_frontmatter_date(raw)
         .map(|ts| ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// `Some(date)` as a JSON string literal, `None` as `null` — the envelope's
-/// null convention shared by every optional scalar.
+/// `Some(date)` as a JSON string literal, `None` as `null`.
 fn opt_jstr_date(date: Option<String>) -> String {
     date.map_or_else(|| "null".to_string(), |d| jstr(&d))
 }
 
-/// A JSON string literal, escaped by `serde_json` (infallible for `&str`).
+/// A JSON string literal, escaped by `serde_json`.
 fn jstr(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
@@ -76,9 +65,7 @@ fn push_field(s: &mut String, name: &str, value: &str, last: bool) {
     s.push('\n');
 }
 
-/// Relative path of a task file under the workspace root, as the view JSON's
-/// `path` field carries it (`.backlog/tasks/task-2069 - ....md`). Falls back
-/// to the absolute path when the file does not live under `root`.
+/// Task file path relative to `root`, or absolute when not under it.
 fn relative_path(entry: &TaskEntry, root: &Path) -> String {
     entry.path.strip_prefix(root).map_or_else(
         |_| entry.path.to_string_lossy().into_owned(),
@@ -88,10 +75,9 @@ fn relative_path(entry: &TaskEntry, root: &Path) -> String {
 
 /// Readiness over the dependency list.
 ///
-/// A task is ready when it is not itself complete (in the terminal status)
-/// and every dependency resolved in the scanned set is complete (vacuously
-/// ready with no dependencies — except a complete task, which is finished,
-/// not ready); unresolved dependencies are reported missing, not blocking.
+/// A non-complete task is ready when every dependency resolved in the
+/// scanned set is complete; unresolved dependencies are missing, not
+/// blocking.
 pub struct Readiness {
     pub is_ready: bool,
     /// The task itself is in the terminal status.
@@ -100,25 +86,19 @@ pub struct Readiness {
     pub missing: Vec<String>,
 }
 
-/// The id → status lookup readiness is answered against, plus the
-/// configured terminal status — the one builder `task view`, `task list
-/// --json` and `about backlog` share, so they agree on readiness.
+/// The id → status lookup readiness is answered against, shared by `task
+/// view`, `task list --json` and `about backlog` so they agree.
 ///
-/// Ids resolve with [`crate::store::same_task_id`]'s rule (case, padding
-/// and bare forms), via [`task_id_lookup_key`]: a dependency written in
-/// lowercase must find its live upper-case task, or it would count as missing —
-/// non-blocking — and flip a blocked task to ready. Statuses compare with
-/// the terminal one case-insensitively, as `cleanup` and `about` do.
+/// Ids match by [`crate::store::same_task_id`]'s rule, so a lowercase
+/// dependency still finds its task instead of counting as missing.
 pub struct StatusIndex<'a> {
     by_id: HashMap<String, &'a str>,
     terminal: Option<&'a str>,
 }
 
 impl<'a> StatusIndex<'a> {
-    /// Index `docs` by id. On a duplicate id the first document wins.
-    /// `terminal` is the configured terminal status
-    /// (`crate::cmd::cleanup::terminal_status`); `None` means nothing is
-    /// ever complete.
+    /// Index `docs` by id; on a duplicate id the first wins. `terminal`
+    /// `None` means nothing is ever complete.
     #[must_use = "the index exists to answer lookups"]
     pub fn new(docs: impl IntoIterator<Item = &'a TaskDoc>, terminal: Option<&'a str>) -> Self {
         let mut by_id = HashMap::new();
@@ -159,12 +139,8 @@ pub fn readiness_of(doc: &TaskDoc, index: &StatusIndex<'_>) -> Readiness {
     Readiness { is_ready: blocking.is_empty() && !is_complete, is_complete, blocking, missing }
 }
 
-// ---------------------------------------------------------------------------
-// task view
-// ---------------------------------------------------------------------------
-
-/// Render `task view --plain`. The FIRST line is the absolute file path —
-/// the run-wave skill extracts it with `sed -n '1s/^File: //p'`.
+/// Render `task view --plain`. The first line is the file path, which the
+/// run-wave skill extracts.
 ///
 /// # Errors
 ///
@@ -225,9 +201,7 @@ pub fn view_plain<W: Write>(
             writeln!(w, "{plan}")?;
         }
     }
-    // The CLI always renders a DoD section, with the placeholder line when
-    // the task carries no items of its own (project-level DoD defaults are
-    // still out of scope — see docs/backlog.md).
+    // The CLI always renders a DoD section, with a placeholder when empty.
     let dod = entry.doc.body.dod_items();
     writeln!(w)?;
     writeln!(w, "Definition of Done:")?;
@@ -301,8 +275,6 @@ pub fn view_json<W: Write>(
     s.push_str("\n    },\n");
     push_field(&mut s, "documentation", "[]", false);
     push_field(&mut s, "subtasks", "[]", false);
-    // acceptanceCriteria and definitionOfDone arrays — the same item shape
-    // (`index` / `text` / `checked`) in both sections.
     push_check_array(&mut s, "acceptanceCriteria", &entry.doc.body.ac_items());
     push_check_array(&mut s, "definitionOfDone", &entry.doc.body.dod_items());
     push_field(
@@ -323,18 +295,15 @@ pub fn view_json<W: Write>(
     w.write_all(s.as_bytes())
 }
 
-/// The extras-derived scalars `view_json` pulls out of the frontmatter —
-/// `type`, `parent_task_id`, and the parsed `ordinal`. Grouped so the two
-/// adjacent `Option<&str>`s (`task_type`, `parent`) cannot be swapped at a
-/// call site by mistake.
+/// The extras-derived scalars `view_json` needs, grouped so the two
+/// `Option<&str>`s cannot be swapped at a call site.
 struct ExtrasScalars<'a> {
     task_type: Option<&'a str>,
     parent: Option<&'a str>,
     ordinal: Option<u64>,
 }
 
-/// The identity-through-description scalar fields of the task-view JSON
-/// object, in the CLI's order (everything before `dependencies`).
+/// The task-view JSON scalar fields before `dependencies`, in CLI order.
 fn push_scalar_fields(
     s: &mut String,
     entry: &TaskEntry,
@@ -471,8 +440,8 @@ fn str_list(items: &[String]) -> String {
     str_list_at(items, 4)
 }
 
-/// Pretty JSON array: one item per line, items at `field_indent` + 2, the
-/// closing bracket back at `field_indent` — matching the CLI's rendering.
+/// Pretty JSON array matching the CLI's rendering, closing bracket at
+/// `field_indent`.
 fn str_list_at(items: &[String], field_indent: usize) -> String {
     if items.is_empty() {
         return "[]".to_string();
@@ -483,13 +452,8 @@ fn str_list_at(items: &[String], field_indent: usize) -> String {
     format!("[\n{}\n{pad}]", rendered.join(",\n"))
 }
 
-// ---------------------------------------------------------------------------
-// task list
-// ---------------------------------------------------------------------------
-
-/// Group entries by status (config statuses first, then any unknown
-/// statuses in first-seen order) and order each group by priority rank
-/// descending, then id ascending — the ordering both listings share.
+/// Group entries by status (config order, then unknown ones first-seen)
+/// and order each group by priority rank descending, then id.
 fn order_for_listing<'a>(
     entries: &'a [TaskEntry],
     statuses: &[String],
@@ -518,9 +482,8 @@ fn order_for_listing<'a>(
     grouped
 }
 
-/// Render `task list --plain`: one `Status:` header per status (config
-/// order), rows ` [HIGH] TASK-<id> - title (ac: 5/5)` sorted by priority
-/// rank then id.
+/// Render `task list --plain`: one `Status:` header per status, rows
+/// ` [HIGH] TASK-<id> - title (ac: 5/5)`.
 ///
 /// # Errors
 ///
@@ -536,17 +499,13 @@ pub fn list_plain<W: Write>(
             let fm = &entry.doc.frontmatter;
             let ac = entry.doc.body.ac_items();
             let done = ac.iter().filter(|item| item.checked).count();
-            // Bracket tag: the priority when present; a type (stored
-            // lowercase, e.g. `enhancement`) fills the slot for unprioritized
-            // typed tasks — the CLI's observed shape for the one typed file
-            // in the corpus.
+            // A type fills the tag slot for unprioritized typed tasks, as the CLI does.
             let tag = match (&fm.priority, fm.extra_scalar("type")) {
                 (Some(p), _) => format!("[{}] ", p.to_ascii_uppercase()),
                 (None, Some(t)) => format!("[{t}] "),
                 (None, None) => String::new(),
             };
-            // The CLI omits the ac suffix entirely for tasks with no
-            // criteria — `(ac: 0/0)` never appears in its output.
+            // The CLI never prints `(ac: 0/0)`.
             let ac_suffix =
                 if ac.is_empty() { String::new() } else { format!(" (ac: {}/{})", done, ac.len()) };
             writeln!(w, "  {tag}{} - {}{}", fm.id, fm.title, ac_suffix)?;
@@ -556,11 +515,8 @@ pub fn list_plain<W: Write>(
     Ok(())
 }
 
-/// Render `task list --json`: the `kind: task-list` envelope with one task
-/// object per row.
-///
-/// Rows carry the view's field set minus the heavy bodies, ordered by the
-/// same status-group / priority / id ordering as the plain listing.
+/// Render `task list --json`: one task object per row, the view's fields
+/// minus the heavy bodies.
 ///
 /// # Errors
 ///
@@ -572,10 +528,6 @@ pub fn list_json<W: Write>(
 ) -> std::io::Result<()> {
     let ordered: Vec<&TaskEntry> =
         order_for_listing(entries, statuses).into_iter().flat_map(|(_, group)| group).collect();
-    // The same lookup `run_view` hands `readiness_of`, so list and view
-    // agree: a dependency missing from the scanned set (moved to
-    // `completed/` or archived) does not block, only an unresolved non-Done
-    // dependency does.
     let index = StatusIndex::new(
         entries.iter().map(|e| &e.doc),
         crate::cmd::cleanup::terminal_status(statuses),
@@ -640,25 +592,19 @@ pub fn list_json<W: Write>(
     w.write_all(s.as_bytes())
 }
 
-// ---------------------------------------------------------------------------
-// wave overlap
-// ---------------------------------------------------------------------------
-
-/// One wave's row in `wave overlap`: its file scope and the paths it shares
-/// with each other open wave (only waves it actually shares a path with).
+/// One wave's row in `wave overlap`: its file scope and shared paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveOverlapRow {
     pub id: String,
     pub title: String,
     pub status: String,
-    /// The union of the wave parent's and its members' `modified_files`, sorted.
+    /// The union of the wave's and its members' `modified_files`, sorted.
     pub files: Vec<String>,
     /// `(other wave id, shared paths)`, sorted by the other wave's id.
     pub overlaps: Vec<(String, Vec<String>)>,
 }
 
-/// Render `wave overlap` for humans: one block per wave in merge order,
-/// then the suggested merge order on one line.
+/// Render `wave overlap` for humans, in merge order.
 ///
 /// # Errors
 ///
@@ -683,16 +629,12 @@ pub fn wave_overlap_plain<W: Write>(w: &mut W, rows: &[WaveOverlapRow]) -> std::
     writeln!(w, "Suggested merge order: {}", order.join(", "))
 }
 
-/// Render `wave overlap --json`: the `schemaVersion: 1` /
-/// `kind: wave-overlap` envelope. `waves` is in merge order, and
-/// `mergeOrder` repeats just the ids.
+/// Render `wave overlap --json`.
 ///
 /// # Errors
 ///
 /// Writing to `out` failed.
 pub fn wave_overlap_json<W: Write>(w: &mut W, rows: &[WaveOverlapRow]) -> std::io::Result<()> {
-    // `fmt::Write` into a String is infallible; the `let _` discards an
-    // always-`Ok`.
     use std::fmt::Write as _;
     let mut s = String::new();
     s.push_str("{\n  \"schemaVersion\": 1,\n  \"kind\": \"wave-overlap\",\n  \"waves\": [");
@@ -726,23 +668,18 @@ pub fn wave_overlap_json<W: Write>(w: &mut W, rows: &[WaveOverlapRow]) -> std::i
     w.write_all(s.as_bytes())
 }
 
-// ---------------------------------------------------------------------------
-// search
-// ---------------------------------------------------------------------------
-
 /// One scored search hit.
 pub struct SearchHit<'a> {
     pub entry: &'a TaskEntry,
     pub score: f64,
 }
 
-/// Deterministic keyword scoring (ours — scores are explicitly not part of
-/// the backlog.md contract).
+/// Deterministic keyword scoring; scores are not part of the backlog.md
+/// contract.
 ///
-/// Exact id match scores 1.000; otherwise each whitespace token contributes
-/// its first field hit (id .35 / title .30 / labels .15 / description .10 /
-/// notes .05) and the token contributions are averaged. Sort: score
-/// descending, then id ascending.
+/// Exact id match scores 1.0; otherwise each token's first field
+/// hit (id .35 / title .30 / labels .15 / description .10 / notes .05) is
+/// averaged.
 #[must_use = "scoring is pure; the caller sorts and renders"]
 pub fn score_entry(entry: &TaskEntry, query: &str) -> f64 {
     let fm = &entry.doc.frontmatter;
@@ -775,8 +712,6 @@ pub fn score_entry(entry: &TaskEntry, query: &str) -> f64 {
         }
     }
     let Some(count) = u32::try_from(tokens).ok() else {
-        // A query with more than u32::MAX tokens cannot exist; the guard
-        // only keeps the conversion silent-lossless.
         return total;
     };
     total / f64::from(count)
@@ -792,9 +727,7 @@ pub fn sort_hits(hits: &mut [SearchHit<'_>]) {
     });
 }
 
-/// Render `search --plain`: `Tasks:` header, rows
-/// ` TASK-<id> - title (Done) [LOW] [score 0.671]`; the score suffix only
-/// when a query was given.
+/// Render `search --plain`; the score suffix only when a query was given.
 ///
 /// # Errors
 ///
@@ -814,11 +747,7 @@ pub fn search_plain<W: Write>(
     Ok(())
 }
 
-/// Render `search --json`: the `kind: search` envelope, one object per hit
-/// in the plain listing's order.
-///
-/// `score` is `null` when no query was given (every hit would score 0),
-/// else the same three-decimal value the plain suffix shows.
+/// Render `search --json`; `score` is `null` when no query was given.
 ///
 /// # Errors
 ///
@@ -870,9 +799,7 @@ mod tests {
     fn doc_from(src: &str) -> TaskEntry {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("task-0001 - x.md");
-        // Leak the tempdir path's file only for the lifetime of the test:
-        // TaskEntry needs an owned path, and the tempdir itself is dropped
-        // harmlessly after (nothing reads the file back).
+        // TaskEntry needs an owned path; nothing reads the file back.
         std::mem::forget(dir);
         TaskEntry { path, doc: TaskDoc::parse(src).expect("parse") }
     }
@@ -1015,15 +942,13 @@ priority: low
         assert_eq!(value["task"]["modifiedFiles"], serde_json::json!(["crates/foo/src/lib.rs"]));
         assert_eq!(value["task"]["acceptanceCriteriaCompleted"], 1);
         assert_eq!(value["task"]["acceptanceCriteriaCount"], 2);
-        // Field order pins: id before title before status.
         let id_pos = text.find("\"id\"").expect("id");
         let title_pos = text.find("\"title\"").expect("title");
         let status_pos = text.find("\"status\"").expect("status");
         assert!(id_pos < title_pos && title_pos < status_pos);
     }
 
-    /// One dependency: the graph's node array must close without a trailing
-    /// comma — strict parsers (`serde_json`) reject `},]`.
+    /// Strict parsers reject a trailing comma (`},]`) in the node array.
     #[test]
     fn view_json_dependency_graph_with_edges_parses() {
         let src = VIEW_SAMPLE.replacen("dependencies: []", "dependencies:\n  - TASK-0001", 1);
@@ -1057,9 +982,6 @@ priority: low
         assert_eq!(json_date("2026-04-10 07:15:00").as_deref(), Some("2026-04-10T07:15:00Z"));
     }
 
-    /// an unparseable frontmatter date must not be
-    /// reshaped into a pseudo-timestamp — pre-fix, `"back then"` rendered as
-    /// `"backTthenZ"` in the JSON envelopes' `createdAt`/`updatedAt`.
     #[test]
     fn json_date_rejects_unparseable_dates() {
         assert_eq!(json_date("back then"), None);
@@ -1114,7 +1036,6 @@ Done:
         search_plain(&mut out, &hits, true).expect("render");
         let text = String::from_utf8(out).expect("utf8");
         assert_eq!(text, "Tasks:\n  TASK-2069 - DUP-3: scaffolds (Done) [LOW] [score 0.671]\n");
-        // No query → no score suffix.
         let mut out = Vec::new();
         search_plain(&mut out, &hits, false).expect("render");
         let text = String::from_utf8(out).expect("utf8");

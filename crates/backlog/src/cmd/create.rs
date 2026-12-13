@@ -31,39 +31,22 @@ pub struct CreateOptions {
     pub dependencies: Vec<String>,
     /// Identity key: when an open task already carries it, create nothing.
     pub unless_exists: Option<String>,
-    /// Parent task id: written as the new task's `parent_task_id` — the
-    /// structural member→parent link. The parent must exist; the id is
-    /// resolved and stored in its canonical form.
+    /// Parent task id, written as `parent_task_id`; must exist and is stored
+    /// in its canonical form.
     pub parent: Option<String>,
 }
 
-/// How many allocation attempts `run_create` makes before conceding that
-/// the backlog tree is too contended to place a task.
+/// Allocation attempts before conceding the tree is too contended.
 const CREATE_ATTEMPTS: usize = 8;
 
-/// Create one task and print `Created TASK-NNNN`.
-///
-/// With [`CreateOptions::unless_exists`], the key is stored in the task's
-/// `dedup_key` frontmatter, and when an open task in `tasks/` (any status
-/// but the configured terminal one) already carries the same key, nothing
-/// is created and `Exists TASK-NNNN` is printed instead — with
-/// [`CreateOptions::parent`] requested, the existing task's
-/// `parent_task_id` is left untouched and the `Exists` line says so.
-///
-/// Every create — keyed or not — scans for the next number and publishes
-/// the file under the store's allocation lock, so concurrent creates never
-/// hand out one id twice and concurrent keyed creates file exactly one
-/// task. The file is staged and published atomically, so a concurrent
-/// scan never sees it empty or half-written.
+/// Create one task and print `Created TASK-NNNN`, or `Exists TASK-NNNN` when
+/// [`CreateOptions::unless_exists`] matches an open task's `dedup_key`.
 ///
 /// # Errors
 ///
-/// The clock is unreadable, the key is blank, a label, assignee,
-/// dependency, modified file or the priority cannot be stored in
-/// frontmatter (the error names the field), the parent id resolves to
-/// nothing, the allocation lock cannot be taken, a task file does not parse
-/// during the key check, or the file cannot be written — errors name the
-/// path.
+/// The clock is unreadable, the key is blank, a frontmatter field cannot be
+/// stored, the parent resolves to nothing, the lock cannot be taken, a task
+/// file does not parse during the key check, or the file cannot be written.
 pub fn run_create<W: Write>(
     store: &Store,
     cfg: &BacklogConfig,
@@ -86,15 +69,11 @@ pub fn run_create<W: Write>(
 /// What [`create_task`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Created {
-    /// A new task file was written under this id.
     New(String),
-    /// `unless_exists` matched this open task; nothing was written.
     Exists(String),
 }
 
-/// The core of [`run_create`], returning the id instead of printing it so
-/// composite commands can act on the new task. `created_date` comes from
-/// `stamp`, read once at the command edge.
+/// The core of [`run_create`], returning the id instead of printing it.
 ///
 /// # Errors
 ///
@@ -105,24 +84,15 @@ pub fn create_task(
     opts: &CreateOptions,
     stamp: &UtcStamp,
 ) -> anyhow::Result<Created> {
-    // Held until this function returns: the number scan and the publish
-    // must be one critical section for every create, not just keyed ones.
-    // The filename carries the title slug, so two unlocked creates with
-    // different titles derive different paths for the same number and the
-    // no-clobber publish cannot tell them apart. Keyed creates also need it
-    // around the key check, or two runs both see "no task" and both file.
+    // One critical section for scan and publish on every create: the filename
+    // carries the title slug, so unlocked creates with different titles could
+    // share a number; keyed creates also need it around the key check.
     let lock = store.lock_allocation()?;
     create_task_locked(store, cfg, opts, stamp, &lock)
 }
 
-/// [`create_task`] for a caller already holding the store's allocation
-/// lock — `wave create`, which must check and link its members in the same
-/// critical section. The `_held` guard is the proof: taking the lock a
-/// second time from one process would block on itself.
-///
-/// # Errors
-///
-/// As [`create_task`], except the lock, which the caller already holds.
+/// [`create_task`] for a caller already holding the allocation lock; the
+/// `_held` guard is the proof, since relocking would self-deadlock.
 pub(crate) fn create_task_locked(
     store: &Store,
     cfg: &BacklogConfig,
@@ -131,11 +101,8 @@ pub(crate) fn create_task_locked(
     _held: &AllocationLock,
 ) -> anyhow::Result<Created> {
     validate_frontmatter_inputs(opts)?;
-    // Resolve --parent before anything is written (the dedup check
-    // included): the link must name an existing task, stored in the
-    // parent's canonical id — `find` normalizes case, prefix padding and
-    // the bare `N` / `N.M` forms. A blank parent is ignored, matching
-    // `task edit --parent`.
+    // Resolve --parent before anything is written; a blank parent is ignored,
+    // matching `task edit --parent`.
     let parent_id = match opts.parent.as_deref() {
         Some(parent) if !parent.trim().is_empty() => Some(
             store
@@ -155,8 +122,7 @@ pub(crate) fn create_task_locked(
             return Ok(Created::Exists(id));
         }
     }
-    // Publish without clobbering: a writer that does not take the lock (a
-    // hand-copied file, an older binary) can still own the derived name.
+    // Publish without clobbering: a writer outside the lock may own the name.
     // On `DestinationTaken`, re-scan and take the next number.
     let mut attempts_left = CREATE_ATTEMPTS;
     loop {
@@ -175,13 +141,8 @@ pub(crate) fn create_task_locked(
     }
 }
 
-/// Refuse every option that lands in frontmatter as a bare token — list
-/// items and the priority — when it cannot be written and read back
-/// unchanged, before anything is locked or written.
-///
-/// # Errors
-///
-/// The first offending value; the error names its field.
+/// Refuse bare-token frontmatter values that would not read back unchanged,
+/// before anything is locked or written.
 fn validate_frontmatter_inputs(opts: &CreateOptions) -> anyhow::Result<()> {
     let lists: [(&str, &[String]); 4] = [
         ("assignee", &opts.assignees),
@@ -200,11 +161,6 @@ fn validate_frontmatter_inputs(opts: &CreateOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rendered task file for a would-be `id`: the frontmatter with every
-/// option applied (defaults from `cfg`, the `dedup_key` extra when
-/// `unless_exists` is set, `parent_task_id` when `parent` was resolved)
-/// around the body with description, acceptance criteria, definition of
-/// done, plan and notes.
 fn render_new_task(
     opts: &CreateOptions,
     cfg: &BacklogConfig,
@@ -223,8 +179,7 @@ fn render_new_task(
         dependencies: opts.dependencies.clone(),
         priority: Some(opts.priority.clone().unwrap_or_else(|| "low".to_string())),
         modified_files: opts.modified_files.clone(),
-        // The ordinal the backlog CLI assigns a freshly created parent
-        // task, pinned by the create-review-tasks golden tests.
+        // The ordinal the backlog CLI assigns a freshly created parent task.
         ordinal: Some("1000".to_string()),
         extras: Vec::new(),
     };
@@ -247,9 +202,6 @@ fn render_new_task(
 }
 
 /// The id of an open task in `tasks/` whose `dedup_key` equals `key`.
-///
-/// "Open" is any status but the terminal one (the last configured column);
-/// relocated tasks in `completed/` and the archives are never open.
 fn open_task_with_key(
     store: &Store,
     cfg: &BacklogConfig,
@@ -307,11 +259,9 @@ mod tests {
         assert!(written.contains("- [ ] #1 criterion one"));
     }
 
-    /// `created_date` is the injected stamp, exactly.
     #[test]
     fn create_stamps_created_date_from_the_injected_clock() {
         let (_dir, store, cfg) = scratch();
-        // 2026-03-04 05:06 UTC.
         let stamp = UtcStamp::from_unix_secs(1_772_600_760).expect("stamp");
         let opts = CreateOptions { title: "stamped".to_string(), ..CreateOptions::default() };
         let Created::New(id) = create_task(&store, &cfg, &opts, &stamp).expect("create") else {
@@ -371,7 +321,6 @@ mod tests {
         assert_eq!(create_to_string(&store, &cfg, &keyed("first", KEY)), "Created TASK-0001\n");
         assert_eq!(create_to_string(&store, &cfg, &keyed("again", KEY)), "Exists TASK-0001\n");
         assert_eq!(task_count(&dir), 1);
-        // A different key files normally.
         assert_eq!(
             create_to_string(&store, &cfg, &keyed("other", "other-key")),
             "Created TASK-0002\n"
@@ -424,8 +373,8 @@ mod tests {
         assert_eq!(outputs.iter().filter(|o| *o == "Exists TASK-0001\n").count(), 7);
     }
 
-    /// Unkeyed creates with distinct titles derive distinct filenames, so
-    /// only the allocation lock keeps them from sharing a number.
+    /// Distinct titles derive distinct filenames, so only the lock keeps them
+    /// from sharing a number.
     #[test]
     fn concurrent_unkeyed_creates_get_distinct_ids() {
         const RACERS: usize = 12;
@@ -462,8 +411,6 @@ mod tests {
         assert_eq!(ids_on_disk, ids);
     }
 
-    /// A list item or priority that would inject a key or leave an
-    /// unparseable file is refused before anything is written.
     #[test]
     fn hostile_list_items_and_priority_are_refused_before_writing() {
         let (dir, store, cfg) = scratch();
@@ -494,8 +441,6 @@ mod tests {
         .expect("seed parent");
     }
 
-    /// `--parent` writes `parent_task_id` in the new task's frontmatter,
-    /// resolved to the parent's canonical id whatever form was passed.
     #[test]
     fn parent_links_the_new_task_in_the_same_call() {
         let (dir, store, cfg) = scratch();
@@ -523,8 +468,6 @@ mod tests {
         assert_eq!(task_count(&dir), 3);
     }
 
-    /// A parent id that resolves to nothing is refused before anything is
-    /// written — no task file, not even with `--unless-exists` pending.
     #[test]
     fn an_unknown_parent_is_refused_before_anything_is_written() {
         let (dir, store, cfg) = scratch();
@@ -553,13 +496,10 @@ mod tests {
         assert_eq!(task_count(&dir), 1, "only the seed parent exists");
     }
 
-    /// With `--unless-exists`, an `Exists` hit re-parents nothing and says
-    /// so on the `Exists` line.
     #[test]
     fn an_exists_hit_leaves_the_existing_tasks_parent_untouched() {
         let (dir, store, cfg) = scratch();
         seed_parent(&dir);
-        // The keyed task already carries a different parent.
         std::fs::write(
             dir.path().join(".backlog/tasks/task-0011 - keyed.md"),
             "---\nid: TASK-0011\ntitle: 'keyed'\nstatus: To Do\nassignee: []\ncreated_date: '2026-01-01 00:00'\nlabels: []\ndependencies: []\ndedup_key: k\n---\n",

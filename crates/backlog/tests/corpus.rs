@@ -1,22 +1,13 @@
-//! Corpus invariants over COPIES of real task files from this repository's
-//! own `.backlog` tree — the read-compatibility contract in executable form.
-//!
-//! The fixtures are snapshots, insulated from live-tree edits: a task moving
-//! to `completed/` in the real tree must not break this suite. Refresh them
-//! deliberately when a new shape appears in the wild that the parser should
-//! accept.
-//!
-//! One exception to "from this tree": the Definition of Done fixture was
-//! written by the backlog CLI v1.51.0 itself, because no task here had ever
-//! carried that section when `ops backlog` learned to read it.
+//! Corpus invariants over copies of real task files from this repository's
+//! `.backlog` tree, snapshotted so live-tree edits cannot break the suite.
+//! The Definition of Done fixture was written by the backlog CLI v1.51.0.
 
 use ops_backlog::model::TaskDoc;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
-/// The exact fixture set, pinned: a fixture deleted from the tree must fail
-/// the corpus test, not silently shrink coverage. Refresh deliberately
-/// alongside the fixtures when a new shape joins the corpus.
+/// The exact fixture set, pinned so a deleted fixture fails rather than
+/// silently shrinking coverage.
 const EXPECTED_FIXTURES: &[&str] = &[
     "archive-tasks/task-0059 - TQ-5-config-merge.rs-has-zero-test-coverage-for-core-merge-logic.md",
     "completed/task-0001 - Box-leak-for-dynamic-command-strings-is-intentional-but-undocumented-lifetime.md",
@@ -29,8 +20,6 @@ const EXPECTED_FIXTURES: &[&str] = &[
     "tasks/task-2069 - DUP-3-six-more-hand-rolled-tracing-capture-scaffolds-outside-the-TASK-2058-enumeration.md",
 ];
 
-/// Every fixture parses, and re-rendering then re-parsing is a fixed point:
-/// nothing the writer emits can confuse the reader.
 #[test]
 fn every_fixture_parses_and_round_trips() {
     let mut seen: Vec<String> = Vec::new();
@@ -56,8 +45,7 @@ fn every_fixture_parses_and_round_trips() {
     );
 }
 
-/// task-1834: YAML-looking text inside a fenced code block must not confuse
-/// the frontmatter split — only the first `---` pair bounds it.
+/// YAML-looking text in a fenced code block must not confuse the split.
 #[test]
 fn fenced_yaml_block_is_inert() {
     let src = fixture("tasks", |n| n.starts_with("task-1834"));
@@ -69,9 +57,8 @@ fn fenced_yaml_block_is_inert() {
     );
 }
 
-/// task-0001 (completed): the oldest files carry `:SS` seconds in
-/// `created_date`; task-0059 predates `updated_date` entirely and must read
-/// without it.
+/// The oldest files carry `:SS` in `created_date`, and some lack
+/// `updated_date` entirely.
 #[test]
 fn oldest_files_keep_seconds_dates_and_missing_update() {
     let src = fixture("completed", |n| n.starts_with("task-0001 "));
@@ -87,8 +74,7 @@ fn oldest_files_keep_seconds_dates_and_missing_update() {
     assert!(doc.frontmatter.updated_date.is_none());
 }
 
-/// task-1692: one of the 29 frontmatter-only `Run-the-code-review…` files —
-/// no body at all.
+/// A frontmatter-only file with no body at all.
 #[test]
 fn frontmatter_only_file_has_empty_body() {
     let src = fixture("tasks", |n| n.starts_with("task-1692"));
@@ -96,7 +82,6 @@ fn frontmatter_only_file_has_empty_body() {
     assert!(doc.body.raw.is_empty(), "expected empty: {:?}", doc.body.raw);
 }
 
-/// task-2069: block-list `modified_files`, labels, AC checkboxes.
 #[test]
 fn modified_files_and_ac_counts_survive() {
     let src = fixture("tasks", |n| n.starts_with("task-2069"));
@@ -112,8 +97,7 @@ fn modified_files_and_ac_counts_survive() {
     assert_eq!(doc.frontmatter.labels, vec!["code-review-rust", "duplication"]);
 }
 
-/// task-0100 (completed): a bare unquoted title — the old style ~239 files
-/// carry.
+/// A bare unquoted title, the old style.
 #[test]
 fn bare_scalar_title_parses() {
     let src = fixture("completed", |n| n.starts_with("task-0100"));
@@ -122,8 +106,7 @@ fn bare_scalar_title_parses() {
 }
 
 // Panicking helpers outside `#[test]` fns are not covered by the
-// workspace's allow-in-tests clippy keys, so each helper below carries the
-// narrow exception it needs (AGENTS.md: narrowest scope, reason beside it).
+// allow-in-tests clippy keys, so each carries its own narrow exception.
 #[allow(clippy::expect_used)]
 fn fixture_files(dir: &str) -> Vec<std::path::PathBuf> {
     let root = std::path::Path::new(FIXTURES).join(dir);
@@ -154,9 +137,6 @@ fn parse(src: &str) -> TaskDoc {
     TaskDoc::parse(src).unwrap_or_else(|e| panic!("fixture must parse: {e:#}"))
 }
 
-/// The Definition of Done fixture, written by the backlog CLI v1.51.0: both
-/// checkbox sections parse with their own numbering, and the checked states
-/// survive a render round trip.
 #[test]
 fn definition_of_done_fixture_parses_both_checkbox_sections() {
     let path =

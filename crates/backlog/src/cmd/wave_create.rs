@@ -1,10 +1,6 @@
 //! `wave create`: create a wave parent and link its members in one step.
-//!
-//! One invocation writes every link of the wave convention (see
-//! [`super::wave`]) at once: the parent's marker label and `dependencies:`,
-//! and each member's `parent_task_id` and status. Every check runs before
-//! the first write, so a refused create leaves the tree untouched (see
-//! [`run_wave_create`]).
+//! Every check runs before the first write, so a refused create leaves the
+//! tree untouched.
 
 use std::io::Write;
 
@@ -17,22 +13,18 @@ use crate::clock::UtcStamp;
 use crate::config::BacklogConfig;
 use crate::store::{same_task_id, Store, TaskEntry};
 
-/// The status a new wave parent takes when none is given: a wave is
-/// created ready to be claimed.
+/// The status a new wave parent takes when none is given.
 pub const DEFAULT_WAVE_STATUS: &str = "To Do";
 
 /// Arguments of `wave create`.
 #[derive(Debug, Clone, Default)]
 pub struct WaveCreateOptions {
-    /// The wave parent's title (e.g. `code-review-plan-wave29`).
     pub title: String,
     /// Member task ids; duplicates (case-insensitive) collapse to one.
     pub members: Vec<String>,
-    /// The marker label identifying a wave.
     pub marker: String,
     /// The wave parent's status; [`DEFAULT_WAVE_STATUS`] when unset.
     pub status: Option<String>,
-    /// The status every member is flipped to.
     pub member_status: String,
     pub description: Option<String>,
     pub priority: Option<String>,
@@ -41,32 +33,17 @@ pub struct WaveCreateOptions {
     pub modified_files: Vec<String>,
 }
 
-/// Create the wave parent and link every member, then print
-/// `Created TASK-NNNN` and one `Linked TASK-MMMM` line per member.
+/// Create the wave parent and link every member.
 ///
-/// The output is written only after every write has landed, so an output
-/// failure (a closed pipe) is still returned but never cuts the linking
-/// short.
-///
-/// Every check runs before the first write: each member must be a task in
-/// `tasks/` (resolved with [`same_task_id`], so bare and padded forms work),
-/// must not already belong to another wave — a `parent_task_id`, or any
-/// link `is_member` honours to an open wave — and must not itself be a
-/// wave (`is_wave`). A failure there writes nothing and names every
-/// offending id. Only an I/O failure after that point can leave a partial
-/// result, and its error says which members were linked and which were not.
-///
-/// The check, the parent's creation and the member rewrites run under the
-/// store's allocation lock — the one `task edit` holds — so two concurrent
-/// wave creates cannot both claim one member, and a member edited
-/// meanwhile is rewritten from its current content, never a stale copy.
+/// Prints `Created` and one `Linked` line per member. Output comes after every write, so a closed
+/// pipe never cuts the linking short. Runs under the allocation lock so
+/// concurrent creates cannot both claim one member.
 ///
 /// # Errors
 ///
-/// No members were given, a member is missing / already in a wave / itself
-/// a wave, a task file in `tasks/` does not parse, the clock is unreadable,
-/// the lock cannot be taken, or a file cannot be written — errors name the
-/// ids or paths involved.
+/// No members; a member is missing, already in a wave, or itself a wave; a
+/// task file does not parse; the clock or lock is unavailable; or a write
+/// fails (the error names which members were linked).
 pub fn run_wave_create<W: Write>(
     store: &Store,
     cfg: &BacklogConfig,
@@ -76,12 +53,6 @@ pub fn run_wave_create<W: Write>(
     wave_create_with(store, cfg, opts, &UtcStamp::now()?, out)
 }
 
-/// [`run_wave_create`] stamping every write from `stamp`, read once at the
-/// command edge.
-///
-/// # Errors
-///
-/// As [`run_wave_create`], except the clock, which the caller already read.
 fn wave_create_with<W: Write>(
     store: &Store,
     cfg: &BacklogConfig,
@@ -97,8 +68,7 @@ fn wave_create_with<W: Write>(
     let wanted = dedup_ids(&opts.members);
     anyhow::ensure!(!wanted.is_empty(), "wave create needs at least one member");
 
-    // Held across check → create → link: the snapshot the members are
-    // checked and rewritten from stays current until the last write.
+    // Held across check, create and link so the member snapshot stays current.
     let lock = store.lock_allocation()?;
     let entries = store.scan_tasks()?;
     let terminal = super::cleanup::terminal_status(&cfg.statuses);
@@ -119,13 +89,9 @@ fn wave_create_with<W: Write>(
     };
     let wave_id = match create_task_locked(store, cfg, &parent, stamp, &lock)? {
         Created::New(id) => id,
-        // `unless_exists` is never set above, so no existing task can match.
         Created::Exists(id) => anyhow::bail!("wave create unexpectedly matched {id}"),
     };
 
-    // Every rewrite lands before the first progress line: a closed stdout
-    // (`wave create … | head -1`) must not leave the parent listing members
-    // that were never linked back to it.
     let updated = format!("{} {}", stamp.date, stamp.minutes);
     for (done, member) in members.into_iter().enumerate() {
         let mut doc = member.doc;
@@ -149,8 +115,6 @@ fn wave_create_with<W: Write>(
     Ok(())
 }
 
-/// `ids` trimmed, blank entries dropped, duplicates ([`same_task_id`])
-/// collapsed to their first spelling, order kept.
 fn dedup_ids(ids: &[String]) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     for id in ids.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
@@ -161,14 +125,9 @@ fn dedup_ids(ids: &[String]) -> Vec<String> {
     kept
 }
 
-/// Resolve every wanted id to its entry in `tasks/`, or fail naming every
-/// id that is missing, already in a wave, or a wave itself — all problems at
-/// once, so one retry fixes them.
-///
-/// "Already in a wave" is a `parent_task_id`, or membership of an open wave
-/// (any status but `terminal`) by the same links `wave members` reads
-/// ([`is_member`]); "a wave" is [`is_wave`]. Sharing both predicates keeps
-/// this check identical to what `wave list` / `wave members` report.
+/// Resolve every wanted id in `tasks/`, or fail naming every missing,
+/// already-membered or wave id at once. Shares [`is_member`] and [`is_wave`]
+/// so the check matches what `wave list` / `wave members` report.
 fn resolve_members(
     entries: Vec<TaskEntry>,
     wanted: &[String],
@@ -269,7 +228,6 @@ mod tests {
             ("task-0002 - b.md", member("TASK-0002", "")),
         ]);
         let mut out = Vec::new();
-        // Lower-case and duplicated ids resolve to the canonical id once.
         run_wave_create(
             &store,
             &BacklogConfig::default(),
@@ -338,10 +296,6 @@ mod tests {
         assert!(file_names(&dir).is_empty(), "expected empty: {:?}", file_names(&dir));
     }
 
-    /// The shared predicates: a marker label in another case is still a
-    /// wave, a task listed in an open wave's `dependencies:` is already a
-    /// member (no `parent_task_id` needed), and members resolve by the bare
-    /// and padded forms `Store::find` accepts.
     #[test]
     fn membership_and_wave_checks_match_wave_list_and_members() {
         let seeded = [
@@ -379,7 +333,6 @@ mod tests {
         assert_eq!(String::from_utf8(out).expect("utf8"), "Created TASK-0005\nLinked TASK-0001\n");
     }
 
-    /// Accepts the first line, then fails every write like a closed pipe.
     struct ClosesAfterFirstLine {
         written: Vec<u8>,
     }
@@ -398,8 +351,6 @@ mod tests {
         }
     }
 
-    /// A progress line that cannot be written is reported, but every member
-    /// is still linked: the output is cosmetic, the links are not.
     #[test]
     fn a_failing_writer_still_links_every_member() {
         let (dir, store) = scratch(&[
@@ -424,11 +375,9 @@ mod tests {
         }
     }
 
-    /// Every write is stamped from the clock read once at the edge.
     #[test]
     fn parent_and_members_carry_the_injected_stamp() {
         let (dir, store) = scratch(&[("task-0001 - a.md", member("TASK-0001", ""))]);
-        // 2026-03-04 05:06 UTC.
         let stamp = UtcStamp::from_unix_secs(1_772_600_760).expect("stamp");
         wave_create_with(
             &store,
@@ -444,8 +393,6 @@ mod tests {
         assert_eq!(linked.frontmatter.updated_date.as_deref(), Some("2026-03-04 05:06"));
     }
 
-    /// Wave create and a member edit racing: whichever goes first, the
-    /// member carries both its wave link and the appended note.
     #[test]
     fn racing_member_edit_and_wave_create_both_survive() {
         for _ in 0..20 {

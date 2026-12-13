@@ -1,8 +1,5 @@
 //! Command handlers: plain option structs (no clap), writer-injectable
-//! cores following the CLI crate's `_to` idom.
-//!
-//! Errors are `anyhow` with the file path attached; the CLI prints
-//! them as `ops: error: …`.
+//! cores. Errors are `anyhow` with the file path attached.
 
 pub mod about;
 pub mod cleanup;
@@ -35,14 +32,9 @@ pub use wave_create::{run_wave_create, WaveCreateOptions, DEFAULT_WAVE_STATUS};
 use std::io::Write;
 
 /// Output mode for `task view` / `task list`: exactly one renderer.
-///
-/// The two-bool (`plain`, `json`) form this replaces could represent
-/// "plain and json at once", a state that is not a valid output mode;
-/// the enum makes it unrepresentable, and the CLI rejects `--plain --json`
-/// at parse time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// Human-readable rendering; also the mode when no flag is passed.
+    /// Human-readable rendering; the default.
     #[default]
     Plain,
     /// The machine-readable JSON envelope.
@@ -50,11 +42,8 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
-    /// The format the CLI's flag pair selects: `--json` picks
-    /// [`OutputFormat::Json`]; no flag — and `--plain`, which renders
-    /// identically to the default — picks [`OutputFormat::Plain`]. Owning
-    /// the mapping here keeps the `--plain`≡default equivalence contract
-    /// out of per-action CLI handlers.
+    /// The format the CLI's flag pair selects; `--plain` renders identically
+    /// to the default.
     #[must_use]
     pub const fn from_json_flag(json: bool) -> Self {
         if json {
@@ -65,34 +54,21 @@ impl OutputFormat {
     }
 }
 
-/// The host wall clock as a UTC instant, read once at the command edge and
-/// threaded down so the handlers stay testable against a fixed clock.
-///
-/// # Errors
-///
-/// The host clock reads outside the range `jiff` can represent (before year
-/// -9999 or after 9999) — reported instead of panicking.
+/// The host wall clock as a UTC instant, read once at the command edge so
+/// handlers stay testable.
 pub(crate) fn wall_clock() -> anyhow::Result<jiff::Timestamp> {
     use anyhow::Context as _;
     jiff::Timestamp::try_from(std::time::SystemTime::now())
         .context("system clock reads outside the representable date range")
 }
 
-/// `days` UTC calendar days as an elapsed duration. In UTC a calendar day is
-/// exactly 24 hours (no DST), so this equals calendar-day arithmetic; the
-/// helper exists so callers never spell the `* 24` themselves.
+/// `days` UTC calendar days as a duration (a UTC day is exactly 24 hours).
 pub(crate) const fn utc_days(days: i64) -> jiff::SignedDuration {
     jiff::SignedDuration::from_hours(days.saturating_mul(24))
 }
 
-/// Ask `<prompt> [y/N] ` and read one answer line. `y`/`yes`
-/// (case-insensitive) proceeds; empty input — including EOF on a closed
-/// stdin — and anything else cancels. No is the default, matching the
-/// backlog CLI's confirm prompt.
-///
-/// # Errors
-///
-/// Writing the prompt or reading the answer failed.
+/// Ask `<prompt> [y/N] ` and read one answer line; only `y`/`yes`
+/// (case-insensitive) proceeds, so EOF cancels.
 pub(crate) fn confirm<W: Write>(
     prompt: &str,
     input: &mut dyn std::io::BufRead,
@@ -107,24 +83,11 @@ pub(crate) fn confirm<W: Write>(
 }
 
 /// Write `contents` to `path` so the destination is never observable
-/// half-written: the bytes land in a staging file next to the destination
-/// first, and a same-directory `rename` — atomic on POSIX — swaps it in.
+/// half-written: stage next to it, then `rename` over it.
 ///
-/// The staging name carries this process's id and is created exclusively
-/// (`O_EXCL` via `create_new`), so it can neither follow a symlink
-/// pre-planted at a predictable path nor be truncated by a concurrent
-/// process's staging attempt: both surface as an error naming the staging
-/// path instead of silently writing through the wrong file. A crash
-/// mid-write leaves the previous document intact and at most one leftover
-/// staging file, whose dot-prefixed name keeps it invisible to task scans.
-/// The CLI's write paths are sequential, so two in-process writers staging
-/// the same destination do not occur; if one ever does, the exclusive
-/// creation fails loudly rather than letting the writers interleave.
-///
-/// # Errors
-///
-/// The staging file cannot be created or written, or the rename over the
-/// destination fails — each error names the destination path.
+/// The staging file is created exclusively, so it can't follow a planted
+/// symlink or be truncated by another writer; its dot-prefixed name keeps a
+/// crash leftover invisible to task scans.
 pub(crate) fn atomic_write(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let staging = stage_contents(path, contents)?;
@@ -135,16 +98,9 @@ pub(crate) fn atomic_write(path: &std::path::Path, contents: &str) -> anyhow::Re
     Ok(())
 }
 
-/// Write `contents` to a fully synced staging file next to `path` and
-/// return the staging path, ready to be published under the destination
-/// name. The staging name is `.{name}.{pid}.tmp` — truncated and hashed
-/// when that would overflow `NAME_MAX`, see [`staging_name`] — created
-/// exclusively; a failed write removes it again.
-///
-/// # Errors
-///
-/// `path` has no file name, or the staging file cannot be created, written
-/// or synced — each error names the destination path.
+/// Write `contents` to a synced, exclusively created staging file next to
+/// `path` (see [`staging_name`]) and return its path; a failed write
+/// removes it.
 fn stage_contents(path: &std::path::Path, contents: &str) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::Context as _;
     use std::io::Write as _;
@@ -165,18 +121,12 @@ fn stage_contents(path: &std::path::Path, contents: &str) -> anyhow::Result<std:
     Ok(staging)
 }
 
-/// `NAME_MAX` on every filesystem a backlog tree plausibly lives on (ext4,
-/// xfs, btrfs, tmpfs, APFS): a longer staging name fails to create with
-/// `ENAMETOOLONG`, which is the bug this bound exists to avoid. Names on
-/// exotic filesystems with a smaller limit still fail loudly at `create`,
-/// naming the destination.
+/// `NAME_MAX` on every filesystem a backlog tree plausibly lives on; a
+/// longer staging name fails with `ENAMETOOLONG`.
 const NAME_MAX: usize = 255;
 
-/// Build the staging file name for a destination `name`:
-/// `.{name}.{pid}.tmp`. When that would not fit in [`NAME_MAX`], the name
-/// is truncated on a char boundary and a hash of the full name is
-/// appended, so two long names that share a prefix still stage under
-/// distinct files while the staging name always fits.
+/// `.{name}.{pid}.tmp`, truncated and suffixed with a hash of the full name
+/// when it would exceed [`NAME_MAX`], so long names stay distinct.
 fn staging_name(name: &str, pid: u32) -> String {
     let plain = format!(".{name}.{pid}.tmp");
     if plain.len() <= NAME_MAX {
@@ -187,9 +137,7 @@ fn staging_name(name: &str, pid: u32) -> String {
     name.hash(&mut hasher);
     let digest = hasher.finish();
     let tail = format!(".{digest:016x}.{pid}.tmp");
-    // The budget leaves room for the tail and the leading dot; truncation
-    // stays on a char boundary so `to_string_lossy` output is never split
-    // mid-character.
+    // Truncate on a char boundary so a character is never split.
     let budget = NAME_MAX.saturating_sub(tail.len()).saturating_sub(1);
     let mut end = budget.min(name.len());
     while end > 0 && !name.is_char_boundary(end) {
@@ -199,15 +147,10 @@ fn staging_name(name: &str, pid: u32) -> String {
     format!(".{prefix}{tail}")
 }
 
-/// A no-clobber claim found its destination already taken: another file
-/// owns the name, and it was left untouched.
-///
-/// Carried as the error's typed source so a caller that can recover — an
-/// allocator that takes the next free number — matches it with
-/// `anyhow::Error::downcast_ref` instead of parsing the message.
+/// A no-clobber claim found its destination already taken. A typed source
+/// so a recovering caller can `downcast_ref` instead of parsing messages.
 #[derive(Debug)]
 pub struct DestinationTaken {
-    /// The destination name that is already taken.
     pub path: std::path::PathBuf,
 }
 
@@ -222,17 +165,8 @@ impl std::error::Error for DestinationTaken {}
 /// Claim the name `to` for the file at `from` without ever replacing an
 /// existing `to`.
 ///
-/// `rename` silently replaces a destination that appears between a check
-/// and the move, so the name is claimed with a hard link instead: `link(2)`
-/// fails with `EEXIST` when the name is taken, with no window in between.
-/// The source name is left in place; each caller decides when to drop it.
-/// A crash after the claim leaves both names pointing at one file:
-/// recoverable, never destructive.
-///
-/// # Errors
-///
-/// The destination is taken ([`DestinationTaken`], naming it), or the link
-/// itself fails (the error names both paths).
+/// `rename` would replace a file appearing after a check; `link(2)` fails
+/// with `EEXIST` atomically. The source name stays for the caller to drop.
 pub(crate) fn link_noclobber(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
     match std::fs::hard_link(from, to) {
         Ok(()) => Ok(()),
@@ -247,27 +181,20 @@ pub(crate) fn link_noclobber(from: &std::path::Path, to: &std::path::Path) -> an
     }
 }
 
-/// `atomic_write` for a destination that must not already exist: new task
-/// files and the config-creation path (`backlog.config.yml`).
+/// `atomic_write` for a destination that must not already exist.
 ///
-/// The content is fully written and synced to a staging file first and the
-/// committed name is then claimed with `link_noclobber`, so the
-/// destination is either absent or complete — never empty or half-written
-/// to a concurrent reader — and an existing file is never replaced. A crash
-/// before the staging name is removed leaves one recoverable copy under the
-/// dot-prefixed staging name, invisible to task scans.
+/// Stages and syncs first, then claims the name with `link_noclobber`, so
+/// the destination is absent or complete and never replaced.
 ///
 /// # Errors
 ///
-/// The destination already exists ([`DestinationTaken`], naming it), or
-/// staging or linking failed — each error names the path.
+/// The destination already exists ([`DestinationTaken`]), or staging or
+/// linking failed.
 pub fn atomic_write_noclobber(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
     let staging = stage_contents(path, contents)?;
     let claimed = link_noclobber(&staging, path);
-    // Whether or not the claim succeeded, the staging name is now
-    // redundant: on success the link holds the content, on failure nothing
-    // was published. Removal is best-effort — a leftover keeps the
-    // dot-prefixed staging name, invisible to task scans.
+    // Best-effort: the staging name is redundant either way, and a leftover
+    // is invisible to task scans.
     std::fs::remove_file(&staging).ok();
     claimed
 }
@@ -276,8 +203,6 @@ pub fn atomic_write_noclobber(path: &std::path::Path, contents: &str) -> anyhow:
 mod tests {
     use super::*;
 
-    /// A taken destination surfaces as the typed [`DestinationTaken`],
-    /// leaves the existing file untouched and no staging file behind.
     #[test]
     fn noclobber_publish_refuses_a_taken_name_with_a_typed_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -304,8 +229,6 @@ mod tests {
         );
     }
 
-    /// A destination at the `NAME_MAX` limit stages under a name that still
-    /// fits, and two long names sharing a prefix stay distinct (the hash).
     #[test]
     fn long_names_truncate_to_fit_and_stay_distinct() {
         let base = "task-0002 - ";
@@ -319,11 +242,9 @@ mod tests {
         assert_ne!(staged, staging_name(&b, 1234), "shared prefix must not collide");
     }
 
-    /// Truncation never splits a multi-byte character.
     #[test]
     fn truncation_respects_char_boundaries() {
-        // 'é' is two bytes; 130 of them overflow NAME_MAX with the tail,
-        // and the cut lands mid-character for most budgets.
+        // 'é' is two bytes, so most budgets cut mid-character.
         let name = "é".repeat(130);
         let staged = staging_name(&name, 1234);
         assert!(staged.len() <= NAME_MAX);

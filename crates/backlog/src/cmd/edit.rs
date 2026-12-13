@@ -16,8 +16,7 @@ pub struct EditOptions {
     pub task_id: String,
     pub status: Option<String>,
     pub assignees: Option<Vec<String>>,
-    /// Replace the label list, like `assignees` above; `Some(vec![""])`
-    /// (from `--set-label ""`) clears it.
+    /// Replace the label list; `Some(vec![""])` clears it.
     pub set_labels: Option<Vec<String>>,
     pub add_labels: Vec<String>,
     /// Remove individual labels without restating the list.
@@ -33,8 +32,7 @@ pub struct EditOptions {
     pub dod: Option<Vec<String>>,
     pub check_dod: Vec<usize>,
     pub uncheck_dod: Vec<usize>,
-    /// Set `parent_task_id` — the structural member→parent link the backlog
-    /// CLI can only set at create time.
+    /// Set `parent_task_id`, which the backlog CLI can only set at create.
     pub parent: Option<String>,
     /// Remove `parent_task_id` entirely.
     pub clear_parent: bool,
@@ -44,31 +42,19 @@ pub struct EditOptions {
     pub remove_dep: Vec<String>,
 }
 
-/// Apply the edits and print `Updated TASK-NNNN`.
-///
-/// The read, the in-memory edit and the write run under the store's
-/// allocation lock, so concurrent edits of one task compose instead of the
-/// last rename silently discarding the others.
+/// Apply the edits and print `Updated TASK-NNNN`. Runs under the store's
+/// allocation lock so concurrent edits of one task compose.
 ///
 /// # Errors
 ///
-/// A label, assignee, dependency or the priority cannot be stored in
-/// frontmatter (the error names the field), the lock cannot be taken, the
-/// task id or `--parent` resolves to nothing (the error names the id), a
-/// lookup directory cannot be read, the clock is unreadable, an
-/// acceptance-criterion or definition-of-done index is out of range, or the
-/// file cannot be written — write errors name the path.
+/// A value cannot be stored in frontmatter, the lock cannot be taken, the
+/// id or `--parent` resolves to nothing, a directory cannot be read, the
+/// clock is unreadable, a check index is out of range, or the write fails.
 pub fn run_edit<W: Write>(store: &Store, opts: &EditOptions, out: &mut W) -> anyhow::Result<()> {
     edit_with(store, opts, &UtcStamp::now()?, out)
 }
 
-/// [`run_edit`] stamping `updated_date` from `stamp`, read once at the
-/// command edge — the seam composite commands (`wave claim`/`park`) and the
-/// fixed-clock tests drive.
-///
-/// # Errors
-///
-/// As [`run_edit`], except the clock, which the caller already read.
+/// [`run_edit`] stamping `updated_date` from `stamp`.
 pub(crate) fn edit_with<W: Write>(
     store: &Store,
     opts: &EditOptions,
@@ -80,9 +66,8 @@ pub(crate) fn edit_with<W: Write>(
     let entry = store
         .find(&opts.task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {} not found", opts.task_id))?;
-    // Same contract as `create --parent`: the link must name an existing
-    // task and is stored in the parent's canonical id, because consumers
-    // match it against canonical ids. A blank parent is ignored.
+    // Like `create --parent`: must name an existing task, stored canonically.
+    // A blank parent is ignored.
     let parent_id = match opts.parent.as_deref() {
         Some(parent) if !parent.trim().is_empty() => Some(
             store
@@ -102,8 +87,6 @@ pub(crate) fn edit_with<W: Write>(
     let rendered = doc.render();
 
     if opts.title.is_some() {
-        // A title change moves the slug: write the new file and remove the
-        // old one so only one task owns the id.
         rename_to_new_slug(&entry.path, &doc.frontmatter.title, &rendered)?;
     } else {
         atomic_write(&entry.path, &rendered)?;
@@ -113,14 +96,8 @@ pub(crate) fn edit_with<W: Write>(
     Ok(())
 }
 
-/// Refuse every option that lands in frontmatter as a bare token — added
-/// list items and the priority — when it cannot be written and read back
-/// unchanged. Blank assignees and dependencies are skipped: the edit drops
-/// them rather than storing them.
-///
-/// # Errors
-///
-/// The first offending value; the error names its field.
+/// Refuse added list items or a priority that cannot round-trip through
+/// frontmatter. Blank assignees and dependencies are dropped, not checked.
 fn validate_frontmatter_inputs(opts: &EditOptions) -> anyhow::Result<()> {
     use crate::model::{validate_list_item, validate_priority};
     for assignee in opts.assignees.iter().flatten().filter(|a| !a.trim().is_empty()) {
@@ -141,10 +118,8 @@ fn validate_frontmatter_inputs(opts: &EditOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The frontmatter-level field edits: scalar and list mutations on the
-/// document's header, in the historical option order. `parent_id` is the
-/// already-resolved canonical `--parent`. Infallible — every branch is a
-/// plain assignment or retain.
+/// The frontmatter-level field edits; `parent_id` is the resolved
+/// canonical `--parent`.
 fn apply_frontmatter_edits(
     fm: &mut crate::model::Frontmatter,
     opts: &EditOptions,
@@ -171,8 +146,7 @@ fn apply_frontmatter_edits(
         }
     }
     for label in &opts.remove_labels {
-        // Same case rule as the wave marker match (`wave::has_label`): a
-        // label differing only by case is the same label.
+        // Case-insensitive, like the wave marker match.
         fm.labels.retain(|existing| !existing.eq_ignore_ascii_case(label));
     }
     if let Some(parent) = parent_id {
@@ -182,8 +156,7 @@ fn apply_frontmatter_edits(
         fm.remove_extra("parent_task_id");
     }
     for dep in &opts.add_dep {
-        // Same case rule as the remove below: a dep differing only by case
-        // must not slip past the duplicate check and then be removed twice.
+        // Case-blind like the remove, so a case variant is not added twice.
         let already = fm.dependencies.iter().any(|existing| same_task_id(existing, dep));
         if !dep.trim().is_empty() && !already {
             fm.dependencies.push(dep.clone());
@@ -200,9 +173,7 @@ fn apply_frontmatter_edits(
     }
 }
 
-/// The body-section edits: description, acceptance criteria, definition of
-/// done, and notes. Fails when a check/uncheck index names an item the
-/// section does not carry (the error names the section).
+/// The body-section edits; fails when a check/uncheck index is out of range.
 fn apply_body_edits(doc: &mut crate::model::TaskDoc, opts: &EditOptions) -> anyhow::Result<()> {
     if let Some(description) = &opts.description {
         doc.body.set_description(description);
@@ -231,28 +202,13 @@ fn apply_body_edits(doc: &mut crate::model::TaskDoc, opts: &EditOptions) -> anyh
     Ok(())
 }
 
-/// Write the task under its new title slug, in the directory the task
-/// already lives in (`completed/` and `archive/tasks/` included — a rename
-/// must never resurrect a cleaned-up task into `tasks/`), and drop the old
-/// file. The id
-/// portion of the old filename is carried over verbatim — re-deriving it
-/// from the bare number would drop a dotted subtask suffix (`task-0042.03`)
-/// and aim the write at the parent task's file, truncating it.
+/// Write the task under its new title slug in its current directory (a
+/// rename must not resurrect a cleaned-up task into `tasks/`), and drop the
+/// old file. The old id portion is kept verbatim to preserve subtask suffixes.
 ///
-/// The new name is claimed before it is written with [`link_noclobber`],
-/// which refuses when the slug is already taken by another file — the same
-/// claim `cleanup`'s move-to-completed makes. A crash between
-/// the claim and the removal of the old name leaves both files carrying
-/// the task — re-running the same edit rewrites the new slug and drops the
-/// old name — recoverable, never destructive. A write that *fails* (as
-/// opposed to a crash) drops the claim before returning, so only the old
-/// file remains.
-///
-/// # Errors
-///
-/// The old filename carries no derivable id portion (the error names the
-/// path), the new slug is already taken by another file (the error names
-/// it), or the write/remove fails — each error names its path.
+/// The new name is claimed with [`link_noclobber`] first; a crash leaves
+/// both files (re-running the edit recovers), and a failed write drops the
+/// claim.
 fn rename_to_new_slug(
     old_path: &std::path::Path,
     title: &str,
@@ -271,14 +227,8 @@ fn rename_to_new_slug(
     }
     if let Err(write_err) = atomic_write(&new_path, rendered) {
         if new_path != old_path {
-            // The no-clobber claim above left a hard link at the new slug
-            // aliasing the *old* content. Drop it so a failed write leaves
-            // the store as it was found — only the old file — instead of
-            // stranding a stale duplicate under the new name. Every failure
-            // mode of `atomic_write` aborts before the rename, so the link
-            // (not a half-written document) is what sits at `new_path`.
-            // The write error is the actionable one; a failed cleanup is
-            // appended to it rather than replacing it.
+            // The claim left a hard link to the old content at the new slug; drop it
+            // so a failed write leaves only the old file. The write error stays primary.
             if let Err(cleanup_err) = std::fs::remove_file(&new_path) {
                 return Err(write_err).context(format!(
                     "also failed to remove the claimed {}: {cleanup_err}",
@@ -401,8 +351,6 @@ body text
         assert_eq!(doc.frontmatter.labels, vec!["code-review-wave"]);
     }
 
-    /// `--set-label` replaces the whole list; `--set-label ""` clears it —
-    /// the same replace contract as `-a ""`.
     #[test]
     fn set_label_replaces_then_clears() {
         let (dir, store) =
@@ -431,10 +379,6 @@ body text
         assert!(doc.frontmatter.labels.is_empty(), "expected empty: {:?}", doc.frontmatter.labels);
     }
 
-    /// `--remove-label` unlinks individual labels without restating the
-    /// list — the surgical mirror of `--remove-dep` — matching
-    /// case-insensitively like the wave marker, and a label not carried is
-    /// a no-op, not an error.
     #[test]
     fn remove_label_unlinks_individually() {
         let (dir, store) =
@@ -499,8 +443,7 @@ body text
         assert!(!tasks.join("task-0001 - original.md").exists(), "old file must be gone");
     }
 
-    /// A title edit of a task living in `completed/` renames it there: the
-    /// cleaned-up task must not be resurrected into `tasks/`.
+    /// A cleaned-up task must not be resurrected into `tasks/`.
     #[test]
     fn title_change_keeps_a_completed_task_in_completed() {
         let (dir, store) = scratch_with(TASK);
@@ -524,7 +467,6 @@ body text
         assert!(live.is_empty(), "nothing may appear in tasks/, found {live:?}");
     }
 
-    /// `updated_date` is the injected stamp, exactly.
     #[test]
     fn edit_stamps_updated_date_from_the_injected_clock() {
         let (dir, store) = scratch_with(TASK);
@@ -542,8 +484,6 @@ body text
         assert_eq!(doc.frontmatter.updated_date.as_deref(), Some("2026-03-04 05:06"));
     }
 
-    /// The rewrite is staged and renamed into place: no `.tmp` staging file
-    /// survives an edit, in the plain-rewrite path or the rename path.
     #[test]
     fn edit_and_rename_leave_no_staging_file_behind() {
         let (dir, store) = scratch_with(TASK);
@@ -568,9 +508,6 @@ body text
         );
     }
 
-    /// A task file named at the `NAME_MAX` limit (255 bytes) is editable: the
-    /// staging name truncates and hashes instead of overflowing, so the
-    /// write no longer fails with `File name too long`.
     #[test]
     fn edit_succeeds_when_the_file_name_is_at_name_max() {
         let (dir, store) = scratch_with(TASK);
@@ -593,9 +530,6 @@ body text
         assert_eq!(files, vec![name], "no staging leftovers under a long name");
     }
 
-    /// The new slug is claimed before it is written: a title rename refuses
-    /// to clobber an unrelated file that already owns the slug instead of
-    /// truncating it.
     #[test]
     fn title_rename_refuses_to_clobber_an_existing_file() {
         let (dir, store) = scratch_with(TASK);
@@ -624,9 +558,7 @@ body text
         );
     }
 
-    /// A dotted subtask keeps its dotted file name through a title edit:
-    /// re-deriving the name from the bare number would aim the write at the
-    /// parent's `task-0001` file and truncate it.
+    /// Re-deriving the name from the bare number would truncate the parent.
     #[test]
     fn subtask_title_edit_keeps_the_dotted_file_name() {
         let (dir, store) = scratch_with(TASK);
@@ -661,8 +593,6 @@ body text
         );
     }
 
-    /// `--parent` sets, `--clear-parent` removes — the structural link the
-    /// backlog CLI cannot edit after create.
     #[test]
     fn parent_set_and_clear() {
         let (dir, store) = scratch_with(TASK);
@@ -692,9 +622,6 @@ body text
         .expect("seed parent");
     }
 
-    /// `--parent` follows the `create --parent` contract: a bare number is
-    /// stored in canonical form, an unknown id is refused and nothing is
-    /// written.
     #[test]
     fn parent_is_resolved_to_its_canonical_id_or_refused() {
         let (dir, store) = scratch_with(TASK);
@@ -718,7 +645,6 @@ body text
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before, "nothing written");
     }
 
-    /// Concurrent edits of one task compose: every appended note survives.
     #[test]
     fn concurrent_note_appends_all_survive() {
         const EDITORS: usize = 8;
@@ -742,7 +668,6 @@ body text
         }
     }
 
-    /// A hostile label or priority is refused before the file is touched.
     #[test]
     fn hostile_label_or_priority_is_refused() {
         let (dir, store) = scratch_with(TASK);
@@ -758,8 +683,6 @@ body text
         assert_eq!(std::fs::read_to_string(&path).expect("read"), TASK);
     }
 
-    /// `--add-dep` appends without duplicating; `--remove-dep` unlinks
-    /// individually without restating the list.
     #[test]
     fn add_and_remove_individual_dependencies() {
         let (dir, store) = scratch_with(TASK);
@@ -769,8 +692,7 @@ body text
             run_edit(&store, &EditOptions { add_dep: vec![dep.to_string()], ..opts() }, &mut out)
                 .expect("edit");
         }
-        // Appending a dep that is already there must not duplicate it —
-        // even when the casing differs (the remove rule is case-blind too).
+        // Case-differing duplicate must not be appended.
         run_edit(
             &store,
             &EditOptions { add_dep: vec!["TASK-0010".to_string()], ..opts() },
@@ -842,7 +764,6 @@ body text
         .expect("set dod");
         let doc = reparse(&path);
         assert_eq!(doc.body.dod_items().len(), 2);
-        // A DoD write leaves the criteria section alone.
         assert_eq!(doc.body.ac_items().len(), 1);
 
         // Reopen: the store holds parsed copies, and the file just changed.
