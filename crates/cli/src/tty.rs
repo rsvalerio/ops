@@ -2,30 +2,16 @@
 
 use std::io::IsTerminal;
 
-/// Check whether stdout is connected to a terminal.
-///
-/// Delegates to the shared memoised probe `ops_core::style::stdout_is_terminal`
-/// so this gate can never disagree with the table/colour gates after a
-/// redirect — see the single-source-of-truth contract documented there.
-///
-/// Use this only to decide how to *render to stdout* (colour, table width).
-/// It is the wrong predicate for gating a prompt: `inquire` never touches
-/// stdout — see [`is_prompt_tty`].
+/// Check whether stdout is connected to a terminal; for rendering decisions only,
+/// never for gating a prompt (see [`is_prompt_tty`]).
 pub fn is_stdout_tty() -> bool {
     ops_core::style::stdout_is_terminal()
 }
 
 /// Check whether an interactive prompt can be rendered and answered.
 ///
-/// `inquire` builds its terminal from **stderr** (its crossterm backend uses
-/// `IO::Std(stderr())`, the console backend `Term::stderr()`) and reads key
-/// events from the controlling terminal — stdin. stdout is the one stream it
-/// never touches, so gating on [`is_stdout_tty`] is wrong in both directions:
-/// `ops theme select > out.txt` would be refused even though the picker would
-/// work, and `ops theme select 2>/dev/null` would be allowed and then render
-/// the picker into `/dev/null`, leaving an apparently-hung terminal.
-///
-/// Both streams are required: stderr to draw the prompt, stdin to answer it.
+/// `inquire` draws on stderr and reads keys from stdin; stdout is never touched,
+/// so both of those must be terminals.
 pub fn is_prompt_tty() -> bool {
     std::io::stderr().is_terminal() && std::io::stdin().is_terminal()
 }
@@ -73,10 +59,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// Stand-in for the process's stream states, so a test can express
-    /// "stdout is a terminal but stderr is not" without touching the real
-    /// process. `prompt_gate` is the predicate `require_tty` uses in
-    /// production (`is_prompt_tty`), expressed over the fake streams.
+    /// Fake stream states; `prompt_gate` mirrors `is_prompt_tty`.
     struct Streams {
         stdout: bool,
         stderr: bool,
@@ -91,8 +74,7 @@ mod tests {
 
     #[test]
     fn prompt_gate_refuses_when_prompt_stream_is_not_a_terminal_but_stdout_is() {
-        // `ops theme select 2>/dev/null`: the old stdout-based gate let this
-        // through and inquire drew the picker into /dev/null.
+        // `ops theme select 2>/dev/null` would draw the picker into /dev/null.
         let streams = Streams { stdout: true, stderr: false, stdin: true };
         assert!(streams.stdout, "stdout is a terminal in this scenario");
         let result = require_tty_with("theme select", || streams.prompt_gate());
@@ -102,8 +84,6 @@ mod tests {
 
     #[test]
     fn prompt_gate_permits_when_prompt_stream_is_a_terminal_but_stdout_is_not() {
-        // `ops theme select > out.txt`: the terminal is fully attached, so the
-        // picker works and the command must not be refused.
         let streams = Streams { stdout: false, stderr: true, stdin: true };
         assert!(!streams.stdout, "stdout is redirected in this scenario");
         assert!(require_tty_with("theme select", || streams.prompt_gate()).is_ok());

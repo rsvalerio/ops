@@ -1,17 +1,7 @@
 //! `ops explain <cmd>...`: the resolved execution plan, never executed.
 //!
-//! The plan comes from the same [`super::plan::plans_for_names`] expansion the run path
-//! uses, so what is printed is what `ops <cmd>...` would schedule: each named
-//! command's plan tree, every composite's `parallel` / `fail_fast`, the
-//! stages a parallel group splits into at its `exclusive` steps, the `after`
-//! edges between its steps, and each step's wrapper, program, args, env, cwd
-//! and origin. Nothing here spawns a process:
-//! the module only resolves specs and renders them. The one exception is
-//! opt-in: `--json --tool-versions` hands [`write_json`] a version prober
-//! that runs each listed tool's `--version`.
-//!
-//! The subcommand is `explain` rather than `plan` because the terraform
-//! stack ships a `plan` command, which a builtin `plan` would shadow.
+//! `explain` rather than `plan`: the terraform stack ships a `plan` command a
+//! builtin would shadow. Only the opt-in `--json --tool-versions` spawns anything.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -29,9 +19,8 @@ use super::tools::{exec_tools, Tool};
 /// Version of the `--json` document; bump on any breaking shape change.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Answers the installed version of one tool, for `installedVersion`.
-/// `Sync` so the probes for a whole plan can run concurrently — each is an
-/// independent subprocess and they dominate the flag's latency.
+/// Answers the installed version of one tool, for `installedVersion`. `Sync`
+/// so a plan's probes can run concurrently.
 pub type VersionProbe<'a> = &'a (dyn Fn(&Tool) -> Option<String> + Sync);
 
 /// Render the plans as the versioned JSON document.
@@ -54,18 +43,8 @@ pub fn write_json(
 
 /// Build the `--json` document (see [`write_json`]).
 ///
-/// `steps` and `composites` are keyed by canonical name and listed once each
-/// in first-use order, so a step shared by two named commands is described
-/// once and referenced by id from each plan.
-///
-/// `tools` lists every external binary the plan needs on `PATH`,
-/// once each in first-use order, with the steps that need it (see
-/// [`super::tools`] for how they are derived). With a `probe`
-/// (`--tool-versions`) each tool also carries `installedVersion`:
-/// what the probe answered, or `null` when the tool is missing or its
-/// version could not be read. Without one the key is absent and nothing is
-/// spawned. ops declares no minimum version for any tool, so none is
-/// reported.
+/// `steps` and `composites` are listed once each in first-use order, so a
+/// shared step is described once and referenced by id from each plan.
 ///
 /// # Errors
 ///
@@ -101,12 +80,8 @@ pub fn plan_document(
         }));
     }
 
-    // Probe every tool concurrently — each probe is an independent
-    // subprocess (`--version`), and a typical plan lists 4–8 of them; run
-    // in parallel they cost the slowest one instead of the sum. Order is
-    // preserved: entry i reads versions[i]. A probe thread that panics
-    // reads as "no version" — the probes themselves return `Option`, so a
-    // panic would be a bug in the probe plumbing, not a missing tool.
+    // Probes run concurrently so they cost the slowest, not the sum; entry i
+    // reads versions[i]. A panicking probe thread reads as no version.
     let versions: Vec<Option<String>> = probe.map_or_else(Vec::new, |probe| {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(tools.len());
@@ -194,10 +169,8 @@ fn node_json(runner: &CommandRunner, plan: &CommandPlan) -> Value {
     }
 }
 
-/// Split a stage's steps the way the executor does: a sequential stage runs
-/// one step at a time; a parallel stage splits at every `exclusive` step
-/// (see [`stage_lengths`]), and each run of consecutive non-exclusive steps
-/// shares one concurrent batch.
+/// Split a stage's steps the way the executor does: one at a time when
+/// sequential, else at every `exclusive` step (see [`stage_lengths`]).
 fn stages(
     runner: &CommandRunner,
     leaf_ids: &[ops_core::config::CommandId],
@@ -247,10 +220,8 @@ fn is_exclusive(runner: &CommandRunner, id: &str) -> bool {
     matches!(runner.resolve(id), Some(CommandSpec::Exec(e)) if e.exclusive)
 }
 
-/// Walk `id`'s composite tree, recording each composite once with its own
-/// scheduling flags, entries and origin. Unknown names and cycles cannot
-/// occur here: [`super::plan::plans_for_names`] already expanded the same
-/// tree and would have failed first.
+/// Walk `id`'s composite tree, recording each composite once. Unknown names
+/// and cycles cannot occur: [`super::plan::plans_for_names`] already failed on them.
 fn collect_composites(
     runner: &CommandRunner,
     config: &Config,
@@ -318,8 +289,6 @@ fn step_json(
                 );
             }
         }
-        // Expansion only yields exec leaves; anything else is an internal
-        // inconsistency worth surfacing rather than hiding.
         other => anyhow::bail!(
             "internal error: plan step '{id}' does not resolve to an exec command ({})",
             match other {
@@ -342,8 +311,7 @@ fn merge_tools(tools: &mut Vec<Tool>, more: Vec<Tool>) {
 }
 
 /// Wrapper, program, args, env, cwd, timeout and the tools they need, expanded
-/// exactly as the dry-run preview expands them, with the dry-run's
-/// env-secret redaction. Returns the tools too, for the plan-level list.
+/// and redacted exactly as the dry-run preview does.
 fn exec_fields(
     obj: &mut Map<String, Value>,
     e: &ExecCommandSpec,
@@ -384,10 +352,8 @@ fn exec_fields(
     Ok(tools)
 }
 
-/// Where a command's spec came from: the store it resolves from, refined by
-/// the loader's provenance — a `clone` (with its source and whether it
-/// overrides `exclusive`) or a stack default copied in by `[extend]` — and
-/// whether an `[extend.<name>]` section applied to it.
+/// Where a command's spec came from: its store, refined by the loader's
+/// provenance (`clone`, `[extend]` stack default) and any `[extend.<name>]`.
 fn origin_json(runner: &CommandRunner, config: &Config, id: &str) -> Value {
     let Some((name, source)) = runner.locate(id) else {
         return json!({ "source": "unknown" });
@@ -416,9 +382,7 @@ fn origin_json(runner: &CommandRunner, config: &Config, id: &str) -> Value {
 }
 
 /// Human-readable rendering: each named command's tree with its stages, the
-/// `after` edges between steps and any wrapper a step runs inside.
-/// Per-step program/args/env detail is what `--json` (or `--dry-run`) is
-/// for; this view answers "what runs together, and in what order".
+/// `after` edges and any wrapper. Per-step detail is what `--json` is for.
 ///
 /// # Errors
 ///
@@ -435,11 +399,8 @@ pub fn write_text(
     Ok(())
 }
 
-/// A step as the text view names it: a matrix step by its labelled cells
-/// (`clippy [workspace=.], clippy [workspace=fuzz]`), so the plan shows
-/// everything that runs; anything else by its id. A matrix whose cells do
-/// not expand falls back to the id — the JSON view and the run itself
-/// report that error.
+/// A step as the text view names it: a matrix step by its labelled cells,
+/// anything else (or a matrix whose cells do not expand) by its id.
 fn step_text(runner: &CommandRunner, id: &str) -> String {
     if let Some(CommandSpec::Exec(e)) = runner.resolve(id) {
         if let Ok(cells) = e.matrix_cells(id) {
@@ -528,9 +489,7 @@ mod tests {
         String::from_utf8(out).expect("utf8")
     }
 
-    /// `ops explain` never executes a step, for any command —
-    /// including the hook commands. Every exec here touches a marker, so a
-    /// single spawn anywhere leaves evidence.
+    /// Every exec here touches a marker, so a single spawn leaves evidence.
     #[test]
     #[serial_test::serial]
     fn explain_executes_no_step_for_any_command() {
@@ -568,9 +527,6 @@ commands = ["touch-a"]
         assert!(!dir.path().join("ran-marker").exists(), "ops explain must never run a step");
     }
 
-    /// The JSON document carries the schema version, each composite's
-    /// flags, the exclusive-split stages, each step's resolved fields, and
-    /// the origin of cloned, extended and stack-default commands.
     #[test]
     #[serial_test::serial]
     fn explain_json_reports_stages_flags_env_and_origin() {
@@ -652,10 +608,6 @@ args = ["--locked"]
         );
     }
 
-    /// `tools` lists each binary the plan needs once, in
-    /// first-use order, with the steps that need it — cargo plugins and the
-    /// tools `ops` builtins spawn included, `ops` itself and path programs
-    /// excluded.
     #[test]
     #[serial_test::serial]
     fn explain_json_lists_required_tools() {
@@ -711,8 +663,6 @@ commands = ["nt", "lint", "bld", "script", "sec", "end-of-file-fixer"]
         assert_eq!(step("end-of-file-fixer"), serde_json::json!([]));
     }
 
-    /// `--tool-versions` adds each tool's `installedVersion` —
-    /// the `--version` banner when the tool runs, `null` when it is missing.
     #[test]
     #[serial_test::serial]
     fn explain_tool_versions_reports_installed_versions() {
@@ -743,8 +693,6 @@ commands = ["bld", "missing"]
         assert_eq!(version("ops-no-such-tool-2335"), serde_json::Value::Null);
     }
 
-    /// A sequential composite is a sequence node whose entries keep their
-    /// own schedules, and the text view names every stage.
     #[test]
     #[serial_test::serial]
     fn explain_renders_sequences_in_json_and_text() {
@@ -779,7 +727,6 @@ commands = ["pair", "one"]
         assert!(text.contains("stage 1 [concurrent]: one, two"), "{text}");
     }
 
-    /// A matrix step is one entry in its stage, named by every cell.
     #[test]
     #[serial_test::serial]
     fn explain_text_names_each_matrix_cell() {
@@ -825,9 +772,6 @@ commands = ["next", "build"]
 parallel = true
 "#;
 
-    /// Both views show the edges, the plan is listed in
-    /// dependency order, and a name outside the stage is no edge.
-    /// The wrapper stays apart from the wrapped command.
     #[test]
     #[serial_test::serial]
     fn explain_shows_after_edges_and_wrapper() {
@@ -853,8 +797,6 @@ parallel = true
         assert!(text.contains("next wrapped by ./svc.sh --pg --\n"), "{text}");
     }
 
-    /// A wrapper named on `PATH` is a tool the plan needs; a script path is
-    /// not, like any other path program.
     #[test]
     #[serial_test::serial]
     fn explain_lists_the_wrapper_as_a_tool() {
@@ -872,8 +814,6 @@ wrap = ["direnv", "exec", "."]
         assert_eq!(step["tools"], serde_json::json!(["direnv", "cargo"]));
     }
 
-    /// An unknown command fails the whole explain rather than printing a
-    /// partial plan.
     #[test]
     #[serial_test::serial]
     fn explain_unknown_command_errors() {

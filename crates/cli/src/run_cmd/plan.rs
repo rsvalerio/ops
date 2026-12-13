@@ -5,17 +5,9 @@ use ops_runner::command::{CommandPlan, StepResult};
 
 /// One named command's own execution plan.
 ///
-/// `ops run a b` expands each name independently, so `parallel`, `fail_fast`
-/// (and, for builtins, `exclusive`) come from each name's own composite tree
-/// and are never merged across names. Folding every name into one flat plan
-/// would make a single parallel name (a rust-stack `verify`) promote the
-/// steps of every other named command — including ones that declared
-/// `parallel = false` — into concurrent execution.
-///
-/// The plan is a [`CommandPlan`] tree, not one flat leaf list —
-/// a sequential group's entries are separate stages with their own
-/// schedules, so `ops <seq-group>` runs exactly what typing its entries on
-/// the command line runs.
+/// Each name keeps its own composite tree's `parallel` / `fail_fast`; folding
+/// names into one flat plan would let one parallel name run every other name's
+/// steps concurrently.
 #[derive(Debug, Clone)]
 pub struct NamePlan {
     /// The name exactly as the user invoked it, for diagnostics.
@@ -26,20 +18,8 @@ pub struct NamePlan {
 
 /// Expand each named command into its own plan tree.
 ///
-/// Aggregation walks each name's composite tree so a nested composite
-/// with `parallel = true` or `fail_fast = false` is honoured: inspecting
-/// only the top-level composite for each `name` would silently drop
-/// nested parallelism / fail-fast semantics for
-/// `umbrella = { commands = ["inner"] }` where `inner.parallel = true`.
-///
-/// An empty `names` slice is rejected with an error: an empty plan would
-/// have the executor run zero steps and report success, a silent
-/// "ran nothing, success" outcome that masks upstream
-/// filtering bugs (callers that ended up with an empty argv after CLI
-/// parsing or hook filtering). The single production caller
-/// [`super::run_external_command`] rejects empty argv before reaching
-/// here, so the error path is a defensive fail-loud guard rather than
-/// a behavioural change for the happy path.
+/// An empty `names` slice is an error: an empty plan would run nothing and
+/// report success.
 pub fn plans_for_names(
     runner: &ops_runner::command::CommandRunner,
     names: &[&str],
@@ -51,13 +31,8 @@ pub fn plans_for_names(
              upstream filtering bug)"
         );
     }
-    // A single traversal per name returns the whole plan tree, so the
-    // executed leaf set and every stage's scheduling flags are derived from
-    // the same walk (no risk of independent walks drifting in cycle/
-    // ordering semantics). Every name is expanded up front, before the
-    // executor starts, so an unknown or cyclic name anywhere in the
-    // invocation fails the whole run instead of surfacing after earlier
-    // names have already executed.
+    // Expand every name up front so an unknown or cyclic name fails the whole run
+    // before any name executes.
     let mut plans = Vec::with_capacity(names.len());
     for name in names {
         let plan = runner.expand_to_plan(name).map_err(anyhow::Error::from)?;
@@ -66,14 +41,9 @@ pub fn plans_for_names(
     Ok(plans)
 }
 
-/// The display string for command `id` in plan rows, matching each
-/// `CommandSpec` variant explicitly so a new variant fails to compile here.
+/// The display string for command `id` in plan rows.
 pub fn display_cmd_for(runner: &ops_runner::command::CommandRunner, id: &str) -> String {
-    // Match every CommandSpec variant explicitly so a
-    // future variant fails to compile here rather than silently falling
-    // back to the bare id in plan rows. Composites surface a comma-joined
-    // child list (mirrors `display_cmd_fallback`) which is what plan
-    // display rows want — the bare id told the user nothing.
+    // Exhaustive match: a new `CommandSpec` variant must fail to compile here.
     match runner.resolve(id) {
         Some(CommandSpec::Exec(e)) => e.display_cmd().into_owned(),
         Some(CommandSpec::Composite(c)) => c.commands.join(", "),

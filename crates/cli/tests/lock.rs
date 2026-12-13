@@ -2,8 +2,7 @@
 //! worktree of a repository, and it is released when the holder is
 //! signalled or its command fails.
 
-// An integration-test target is its own crate (docs/clippy.md layer 2): the
-// helpers below are fixtures where a panic is the desired failure mode.
+// Test fixtures: a panic is the desired failure mode.
 #![allow(clippy::expect_used)]
 #![cfg(unix)]
 
@@ -83,9 +82,8 @@ fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// AC #3 and AC #1 (SIGTERM): a lock taken in the main checkout is seen as
-/// held from the linked worktree, blocks an acquirer there, and is released
-/// — record cleared — when the holder is sent SIGTERM.
+/// A lock taken in the main checkout blocks the linked worktree, and SIGTERM
+/// to the holder clears the record.
 #[test]
 fn lock_is_shared_across_worktrees_and_released_on_sigterm() {
     let (_dir, repo, wt) = repo_with_worktree();
@@ -118,8 +116,6 @@ fn lock_is_shared_across_worktrees_and_released_on_sigterm() {
     assert!(status(&wt, "merge").contains("merge: free"));
 }
 
-/// AC #1 (non-zero exit): the command's failure is the exit code, and the
-/// lock is free afterwards.
 #[test]
 fn a_failing_command_releases_the_lock_and_propagates_its_code() {
     let (_dir, repo, _wt) = repo_with_worktree();
@@ -131,9 +127,8 @@ fn a_failing_command_releases_the_lock_and_propagates_its_code() {
     assert!(status(&repo, "merge").contains("merge: free"));
 }
 
-/// A holder killed outright (SIGKILL: no cleanup runs) leaves its record;
-/// the OS released the lock, so status reports it stale and a new acquirer
-/// is not blocked.
+/// SIGKILL leaves the record but the OS released the lock: status reports it
+/// stale and a new acquirer is not blocked.
 #[test]
 fn a_killed_holder_is_reported_stale_and_does_not_block() {
     let (_dir, repo, _wt) = repo_with_worktree();
@@ -147,7 +142,7 @@ fn a_killed_holder_is_reported_stale_and_does_not_block() {
     wait_until("the holder to take the lock", || status(&repo, "merge").contains("held (alive)"));
     holder.kill().expect("SIGKILL");
     holder.wait().expect("reap");
-    // The orphaned `sleep` does not inherit the lock (the fd is CLOEXEC).
+    // The orphaned `sleep` does not inherit the lock (CLOEXEC).
     let seen = status(&repo, "merge");
     assert!(seen.contains("merge: stale"), "got: {seen}");
     let out = ops_core::subprocess::output_locked(ops(&repo).args([
@@ -162,22 +157,18 @@ fn a_killed_holder_is_reported_stale_and_does_not_block() {
     assert!(out.status.success(), "stale record must not block: {out:?}");
 }
 
-/// Send `signo` to `child`.
 #[expect(unsafe_code, reason = "libc::kill FFI to signal the child under test")]
 fn signal(child: &std::process::Child, signo: libc::c_int) {
     let pid = libc::pid_t::try_from(child.id()).expect("pid");
-    // SAFETY: `kill(2)` on our own not-yet-reaped child with a plain signal
-    // number.
+    // SAFETY: `kill(2)` on our own not-yet-reaped child with a plain signal number.
     unsafe {
         libc::kill(pid, signo);
     }
 }
 
-/// a SIGTERM sent the moment the holder's record appears —
-/// before `ops` has started the command — still exits `128 + SIGTERM` and
-/// leaves the lock free, not stale. The record file is polled directly
-/// (spawning `ops lock status` is too slow to land in that window), and the
-/// run is repeated to hit it reliably.
+/// SIGTERM the moment the record appears, before the command starts, still
+/// exits `128 + SIGTERM` with the lock free. The record is polled directly
+/// (`ops lock status` is too slow) and the run repeated to hit the window.
 #[test]
 fn sigterm_right_after_the_lock_is_taken_still_releases_it() {
     let (_dir, repo, _wt) = repo_with_worktree();
@@ -202,8 +193,7 @@ fn sigterm_right_after_the_lock_is_taken_still_releases_it() {
     }
 }
 
-/// a signal while waiting for a held lock ends the wait with
-/// `128 + signo`; the command never runs and the holder keeps the lock.
+/// A signal while waiting ends the wait with `128 + signo`; the holder keeps the lock.
 #[test]
 fn a_signal_while_waiting_ends_the_wait_without_running_the_command() {
     use std::io::BufRead as _;
@@ -243,20 +233,16 @@ fn a_signal_while_waiting_ends_the_wait_without_running_the_command() {
     holder.wait().expect("holder exit");
 }
 
-/// A pseudo-terminal pair: `(master, slave)`.
 #[expect(unsafe_code, reason = "openpty FFI to give the holder a real terminal")]
 fn openpty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     use std::os::fd::FromRawFd as _;
     let (mut master, mut slave) = (-1, -1);
-    // SAFETY: `openpty` writes two descriptors into the out-pointers, which
-    // point at live locals; the name/termios/winsize arguments are null,
-    // which it documents as "use the defaults".
+    // SAFETY: out-pointers point at live locals; null name/termios/winsize mean defaults.
     let rc = unsafe {
         libc::openpty(
             &raw mut master,
             &raw mut slave,
-            // `null_mut` for `termp`/`winp`: macOS declares them `*mut`,
-            // Linux `*const`, and `*mut` coerces to `*const`.
+            // `*mut`: macOS declares these `*mut`, Linux `*const`.
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -267,21 +253,18 @@ fn openpty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     unsafe { (std::os::fd::OwnedFd::from_raw_fd(master), std::os::fd::OwnedFd::from_raw_fd(slave)) }
 }
 
-/// Run `cmd` as the session leader of the terminal behind its stdin, the
-/// way a shell runs a foreground job: its process group is the terminal's
-/// foreground group, so a Ctrl-C written to the master reaches the group.
+/// Runs `cmd` as session leader of the pty on its stdin, like a shell's
+/// foreground job, so a Ctrl-C written to the master reaches the group.
 #[expect(unsafe_code, reason = "setsid/ioctl in pre_exec to take the pty as controlling tty")]
 fn as_terminal_session(cmd: &mut Command) {
     use std::os::unix::process::CommandExt as _;
-    // macOS types `TIOCSCTTY` as `c_uint` while `ioctl` takes a `c_ulong`
-    // request; on Linux the two already match.
+    // macOS types `TIOCSCTTY` as `c_uint`; `ioctl` takes `c_ulong`.
     #[cfg(target_vendor = "apple")]
     let request = libc::c_ulong::from(libc::TIOCSCTTY);
     #[cfg(not(target_vendor = "apple"))]
     let request = libc::TIOCSCTTY;
-    // SAFETY: the closure runs in the forked child before exec and calls
-    // only async-signal-safe functions (`setsid`, `ioctl`) on plain
-    // integers; stdin is already the pty slave by then.
+    // SAFETY: runs in the forked child before exec, calling only
+    // async-signal-safe functions on plain integers.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() < 0 || libc::ioctl(0, request, 0) < 0 {
@@ -292,9 +275,7 @@ fn as_terminal_session(cmd: &mut Command) {
     }
 }
 
-/// Reads a trap's counter file. The trap's `echo > file` truncates before it
-/// writes, so a poll can observe the file empty mid-update; that reads as "not
-/// counted yet" rather than a parse failure.
+/// The trap's `echo > file` truncates first, so an empty file reads as not counted yet.
 fn read_count(path: &Path) -> u32 {
     std::fs::read_to_string(path).map_or(0, |s| {
         let s = s.trim();
@@ -306,10 +287,8 @@ fn read_count(path: &Path) -> u32 {
     })
 }
 
-/// A single Ctrl-C at the terminal reaches the locked command exactly once:
-/// the tty already delivers it to the whole foreground group, so `ops` must
-/// not forward a second copy. A SIGTERM sent to `ops` alone is still
-/// forwarded, once.
+/// A terminal Ctrl-C already reaches the whole foreground group, so `ops` must
+/// not forward a second copy; a SIGTERM to `ops` alone is forwarded once.
 #[test]
 fn one_ctrl_c_at_the_terminal_reaches_the_locked_command_once() {
     use std::io::Write as _;
@@ -317,11 +296,8 @@ fn one_ctrl_c_at_the_terminal_reaches_the_locked_command_once() {
     let (dir, repo, _wt) = repo_with_worktree();
     let [ints, terms, ready, stop] =
         ["ints", "terms", "ready", "stop"].map(|name| dir.path().join(name));
-    // Counts each SIGINT / SIGTERM it receives into a file, then spins until
-    // told to stop. The loop is builtins only: a shell runs a trap only
-    // between commands, so waiting on an external `sleep` would let the tty
-    // copy and a forwarded duplicate coalesce into one pending trap and hide
-    // the bug this test exists to catch.
+    // Builtins only: a trap runs between commands, so an external `sleep` would
+    // let the tty copy and a forwarded duplicate coalesce and hide the bug.
     let script = r#"n=0; t=0
 trap 'n=$((n+1)); echo $n > "$1"' INT
 trap 't=$((t+1)); echo $t > "$2"' TERM
@@ -341,18 +317,14 @@ while [ ! -e "$4" ]; do :; done"#;
     wait_until("the locked command to start", || ready.exists());
 
     let mut tty = std::fs::File::from(master);
-    // Drain the master like a terminal emulator would. On macOS a session
-    // leader's exit blocks until its tty's output queue (here the `^C` echo)
-    // is read, so an unread master parks `ops` in exit and `holder.wait()`
-    // never returns. Linux discards the queue instead. The reader ends with
-    // EIO/EOF once the last slave closes.
+    // On macOS a session leader's exit blocks until its tty output queue is
+    // read, so an undrained master hangs `holder.wait()`.
     let mut drain = tty.try_clone().expect("dup master");
     let drainer = std::thread::spawn(move || {
         let _ = std::io::copy(&mut drain, &mut std::io::sink());
     });
     tty.write_all(&[0x03]).expect("type Ctrl-C");
     wait_until("the SIGINT to arrive", || read_count(&ints) > 0);
-    // Leave room for a forwarded duplicate to land before counting.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(read_count(&ints), 1, "one Ctrl-C must deliver exactly one SIGINT");
 
@@ -365,9 +337,7 @@ while [ ! -e "$4" ]; do :; done"#;
     assert_eq!(read_count(&ints), 1, "no SIGINT arrives late");
 }
 
-/// `ops backlog commit` waits while a wave holds `code-review-merge`, so a
-/// bookkeeping commit cannot land between a wave's integration verify and
-/// its fast-forward merge.
+/// A bookkeeping commit cannot land between a wave's verify and its merge.
 #[test]
 fn backlog_commit_waits_for_the_merge_lock() {
     let (_dir, repo, wt) = repo_with_worktree();
@@ -399,8 +369,6 @@ fn backlog_commit_waits_for_the_merge_lock() {
     assert!(stderr.contains("waiting for code-review-merge"), "got: {stderr}");
 }
 
-/// Under an enclosing `ops lock code-review-merge`, `ops backlog commit`
-/// does not wait on its own parent.
 #[test]
 fn backlog_commit_inside_the_merge_lock_does_not_deadlock() {
     let (_dir, repo, _wt) = repo_with_worktree();
@@ -418,10 +386,8 @@ fn backlog_commit_inside_the_merge_lock_does_not_deadlock() {
     assert!(!stderr.contains("waiting for"), "got: {stderr}");
 }
 
-/// The held lock is matched by its lock file, not by how the path to it is
-/// spelled: a lock taken from the main checkout (where git reports the
-/// common dir as a relative `.git`) still covers a nested commit run from a
-/// linked worktree (where it is absolute).
+/// Held locks match by lock file, not path spelling: git reports the common
+/// dir as relative `.git` in the main checkout, absolute in a worktree.
 #[test]
 fn backlog_commit_in_a_linked_worktree_inside_the_merge_lock_does_not_deadlock() {
     let (_dir, repo, wt) = repo_with_worktree();
@@ -443,9 +409,6 @@ fn backlog_commit_in_a_linked_worktree_inside_the_merge_lock_does_not_deadlock()
     assert!(!stderr.contains("waiting for"), "got: {stderr}");
 }
 
-/// Holding `code-review-merge` in one repository does not exempt a commit
-/// in another: that repository's own merge lock is still taken, so the
-/// commit waits for its holder.
 #[test]
 fn a_merge_lock_held_in_one_repository_does_not_cover_another() {
     let (_dir_a, repo_a, _wt_a) = repo_with_worktree();
@@ -486,10 +449,8 @@ fn a_merge_lock_held_in_one_repository_does_not_cover_another() {
     assert!(stderr.contains("waiting for code-review-merge"), "got: {stderr}");
 }
 
-/// A job started under `ops lock` that outlives it (a background job) keeps
-/// the holder's `OPS_LOCKS_HELD`. Once that holder has exited and another
-/// process holds the lock, the inherited entry no longer covers the job:
-/// its `ops backlog commit` waits like any other.
+/// An inherited `OPS_LOCKS_HELD` stops covering a background job once its
+/// holder exits and another process takes the lock.
 #[test]
 fn an_inherited_lock_does_not_cover_a_job_that_outlives_its_holder() {
     let (_dir, repo, wt) = repo_with_worktree();

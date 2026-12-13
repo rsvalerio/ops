@@ -1,72 +1,13 @@
 //! `ops sec` — run [Trivy](https://trivy.dev) security scans, auto-selected by
 //! the file types detected in the workspace.
 //!
-//! The command is a thin wrapper: it never bundles or reimplements a scanner.
-//! It decides *which* scans make sense for the project and shells out to the
-//! `trivy` CLI for each. Output is quiet by design — one `scanning <scan> ✓`
-//! line per scan — and Trivy's full report is shown only when a scan actually
-//! finds something (or errors).
+//! Secret always runs; vulnerability runs when a dependency lockfile is present;
+//! misconfiguration when a Dockerfile or other `IaC` marker is. Output is one line per
+//! scan, with Trivy's report only on findings. The scan root is the invoking directory
+//! (`--repo` for the git toplevel); `IaC` files elsewhere in the repo are named, not scanned.
 //!
-//! Scan selection:
-//! - **Secret** — always run. Every project can leak credentials.
-//! - **Vulnerability** — run when a dependency manifest/lockfile is present
-//!   (`Cargo.lock`, `package-lock.json`, `go.sum`, `requirements.txt`, …).
-//! - **Misconfiguration / `IaC`** — run when a Dockerfile or other
-//!   infrastructure-as-code marker is present (`*.tf`, `compose.yaml`,
-//!   `Chart.yaml`, `kustomization.yaml`, …).
-//!
-//! `--dry-run` (the global flag) prints the resolved plan — both the scans that
-//! *will* run and the ones that *won't*, each with the reason — without
-//! requiring `trivy` to be installed. That is the "check what to run" preview.
-//!
-//! Every scan skips each stack's default build/dependency directories at any
-//! depth plus `.git` (see [`shared_skip_dirs`]): build output is
-//! generated artefact, not source, and Trivy aborts a scan when a concurrent
-//! build deletes a file mid-walk. Generic names — `build`, `dist` — are
-//! plausible checked-in source paths too, so they are skipped only where a
-//! stack manifest beside them says they are generated output (see
-//! [`WalkOutcome::generated`]). `--no-default-skips` opts out.
-//!
-//! # Scan root, ignore file, dev dependencies
-//!
-//! - **Scan root** is the invoking directory. Inside a subproject of a git
-//!   repo, files elsewhere in the repo (a root `Dockerfile`, `packaging/`)
-//!   are *not* scanned — a monorepo whose `qa` runs `sec` in every
-//!   subproject would otherwise scan them once per subproject. Instead the
-//!   plan names the `IaC` files left out (see [`outside_iac_markers`]) and
-//!   how to include them: `--repo` scans the git toplevel.
-//! - **Ignore file**: the first of `.trivyignore.yaml` / `.trivyignore` found
-//!   at the scan root, then at the git toplevel, is passed via
-//!   `--ignorefile` to every scan (see [`find_ignore_file`]). Trivy's own
-//!   default only looks for a plain `.trivyignore` in its cwd.
-//! - **Dev dependencies** are included in the vulnerability scan
-//!   (`--include-dev-deps`; Trivy supports it for npm, yarn and gradle), so
-//!   the gate covers build tooling and test runners too. `--no-dev-deps`
-//!   opts out.
-//! - **Workspace members** are left out of the vulnerability scan
-//!   (`--pkg-relationships root,direct,indirect,unknown`): they are the
-//!   project's own unpublished packages, but Trivy matches them by name, so a
-//!   member sharing a name with an unrelated published crate or package would
-//!   be reported with that package's advisories. Dependencies stay fully
-//!   scanned. A `trivy.yaml` in the working directory, or `TRIVY_CONFIG` or
-//!   `TRIVY_PKG_RELATIONSHIPS` in the environment, is the repo's own choice,
-//!   and ops then passes nothing.
-//!
-//! # Exit code
-//!
-//! `ops sec` is the terminal step of `ops qa`, so its exit code is what a CI
-//! gate or pre-push hook keys off. It **fails closed**:
-//!
-//! - non-zero when any scan reports findings, errors, or times out;
-//! - non-zero when *zero* scans ran: an all-skipped run is indistinguishable
-//!   — to every automated consumer — from "all scans ran and found nothing",
-//!   and a silently inert security gate reporting healthy is the fail-open
-//!   shape, so the empty selection is reported explicitly and treated as a
-//!   failure. `--dry-run` remains the way to preview a plan without running
-//!   anything.
-//!
-//! Each `trivy` invocation is bounded by [`DEFAULT_SCAN_TIMEOUT`], overridable
-//! via the [`SCAN_TIMEOUT_ENV`] environment variable.
+//! It fails closed, as the terminal step of `ops qa`: non-zero on findings, errors,
+//! timeouts, and when zero scans ran, since an all-skipped gate would read as healthy.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
@@ -75,34 +16,18 @@ use std::time::Duration;
 use anyhow::Context as _;
 use ops_core::subprocess::{run_with_timeout, RunError};
 
-/// Directories never worth walking, for detection *and* for Trivy — the
-/// *unambiguous* half of the skip policy.
+/// Directories never worth walking, for detection and for Trivy: build output is
+/// generated, slow to walk, and races the builds producing it (Trivy aborts when a
+/// file vanishes mid-walk). Generic names (`build`, `dist`) are excluded here and
+/// skipped only where a stack manifest marks them generated.
 ///
-/// The single shared list is `ops_core::stack::scan_skip_dirs` — every
-/// stack's declared build/dependency directories plus `.git`, minus the
-/// generic names — so the detection walk and the Trivy invocations cannot
-/// drift apart. Build output is generated artefact, not source:
-/// walking it is slow (~16s on a Rust project, mostly `target/`), scans
-/// generated files rather than the code the user wrote, and races the
-/// builds producing it (Trivy aborts when a file vanishes mid-walk).
-///
-/// The generic names (`build`, `dist`) are *not* in this list: they are
-/// plausible checked-in source paths (`services/build`), so the walk skips
-/// them only where [`ops_core::stack::is_generated_build_dir`] says the
-/// directory beside a stack manifest is generated output, and Trivy receives
-/// those as discovered per-path `--skip-dirs` entries rather than a blanket
-/// `**/build`.
-///
-/// `--no-default-skips` (see [`run_sec_to`]) removes the list from the
-/// Trivy invocations only; detection keeps skipping, because a marker file
-/// inside build output (a `Cargo.lock` under `target/package/`) says nothing
-/// about the project's own dependency manifests.
+/// `--no-default-skips` affects Trivy only; detection keeps skipping, since a marker
+/// inside build output says nothing about the project's own manifests.
 fn shared_skip_dirs() -> Vec<&'static str> {
     ops_core::stack::scan_skip_dirs()
 }
 
-/// One Trivy scan `ops sec` can run. Declaration order is the order scans run
-/// in: the cheap, universally-relevant secret scan first.
+/// One Trivy scan `ops sec` can run. Declaration order is run order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scan {
     /// Secret scan — always enabled.
@@ -113,9 +38,7 @@ pub enum Scan {
     Misconfig,
 }
 
-/// CLI-facing scan selector for `--skip` / `--force`. A separate `ValueEnum`
-/// keeps the clap surface (stable flag spellings + aliases) decoupled from the
-/// internal [`Scan`] variants.
+/// CLI-facing scan selector for `--skip` / `--force`, decoupled from [`Scan`].
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanArg {
     #[value(name = "secrets", alias = "secret")]
@@ -139,10 +62,8 @@ impl ScanArg {
 }
 
 impl Scan {
-    /// All scans in run order. Selection filters this down per project.
     const ALL: &'static [Self] = &[Self::Secret, Self::Vuln, Self::Misconfig];
 
-    /// Short human label used in the plan and section headers.
     const fn label(self) -> &'static str {
         match self {
             Self::Secret => "secrets",
@@ -151,11 +72,8 @@ impl Scan {
         }
     }
 
-    /// Trivy argv preceding the target path. `--exit-code 1` makes Trivy report
-    /// a non-zero status when it *finds* something (its default is to exit 0
-    /// even on findings), so the aggregated `ops sec` exit code reflects
-    /// findings as the user expects in CI. `--quiet` drops Trivy's progress/INFO
-    /// logs so the only noise on a findings result is the report itself.
+    /// Trivy argv preceding the target path. `--exit-code 1` because Trivy exits 0
+    /// on findings by default.
     const fn trivy_args(self) -> &'static [&'static str] {
         match self {
             Self::Secret => &["fs", "--quiet", "--scanners", "secret", "--exit-code", "1"],
@@ -165,9 +83,7 @@ impl Scan {
     }
 }
 
-/// Whether a scan is selected for this project, and why. The `reason` is shown
-/// for both selected and skipped scans so `--dry-run` documents the full
-/// decision, not just the affirmative half.
+/// Whether a scan is selected for this project, and why (shown for skipped scans too).
 #[derive(Debug, Clone)]
 pub struct PlanEntry {
     pub scan: Scan,
@@ -175,8 +91,7 @@ pub struct PlanEntry {
     pub reason: &'static str,
 }
 
-/// Markers that justify a vulnerability scan — dependency manifests and
-/// lockfiles Trivy knows how to read.
+/// Dependency manifests and lockfiles that justify a vulnerability scan.
 fn is_vuln_marker(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "Cargo.lock",
@@ -196,11 +111,8 @@ fn is_vuln_marker(name: &str) -> bool {
     EXACT.iter().any(|m| m.eq_ignore_ascii_case(name))
 }
 
-/// Markers that justify a misconfiguration / `IaC` scan — Dockerfiles and common
-/// infrastructure-as-code files. Trivy's `config` scan then walks the tree for
-/// every `IaC` file it understands; we only need one marker to switch it on.
-// The comparisons below run against `name.to_ascii_lowercase()`, so the
-// case-sensitivity the lint warns about is already handled.
+/// Dockerfiles and common `IaC` files that switch the misconfiguration scan on.
+// `name` is lowercased before comparison.
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn is_misconfig_marker(name: &str) -> bool {
     const EXACT: &[&str] = &[
@@ -217,7 +129,6 @@ fn is_misconfig_marker(name: &str) -> bool {
     if EXACT.iter().any(|m| m.eq_ignore_ascii_case(name)) {
         return true;
     }
-    // `Dockerfile.dev`, `prod.Dockerfile`, `app.dockerfile`, `*.tf`, `*.tofu`.
     let lower = name.to_ascii_lowercase();
     lower.starts_with("dockerfile.")
         || lower.ends_with(".dockerfile")
@@ -225,20 +136,16 @@ fn is_misconfig_marker(name: &str) -> bool {
         || lower.ends_with(".tofu")
 }
 
-/// Whether `name` is a YAML file by extension. Used to decide which files are
-/// worth sniffing for a Kubernetes manifest signature.
-// As in `is_misconfig_marker`: `name` is lowercased before comparison.
+/// Whether `name` is a YAML file by extension.
+// `name` is lowercased before comparison.
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn is_yaml_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".yaml") || lower.ends_with(".yml")
 }
 
-/// Heuristically decide whether `path` is a Kubernetes manifest. Generic k8s
-/// YAML is indistinguishable from any other YAML by filename, so we sniff a
-/// bounded prefix for the two root-mapping keys every manifest declares —
-/// `apiVersion:` and `kind:`. Reading is capped so a giant YAML data file can't
-/// turn detection into a full-file read.
+/// Heuristically decide whether `path` is a Kubernetes manifest by sniffing a
+/// bounded prefix for root-level `apiVersion:` and `kind:` keys.
 fn is_k8s_manifest(path: &Path) -> bool {
     use std::io::Read as _;
     const SNIFF_BYTES: u64 = 4096;
@@ -247,28 +154,21 @@ fn is_k8s_manifest(path: &Path) -> bool {
     };
     let mut buf = String::new();
     if file.take(SNIFF_BYTES).read_to_string(&mut buf).is_err() {
-        // Non-UTF-8 (binary) content is not a manifest.
         return false;
     }
     let mut has_api_version = false;
     let mut has_kind = false;
-    // Indentation of the current document's root mapping, fixed by its first
-    // content line. YAML allows a uniformly indented root, so the root is not
-    // assumed to sit at column zero.
+    // YAML allows a uniformly indented root, so it is fixed by the first content line.
     let mut root_indent: Option<usize> = None;
     for line in buf.lines() {
-        // Only root mapping keys count: a `kind:` / `apiVersion:` indented
-        // deeper than the root belongs to a nested mapping (a CI config, an
-        // OpenAPI spec, Helm values) and is not a signature. A `---` document
-        // marker starts a new document whose root is measured afresh; one
-        // written inline (`--- apiVersion: v1`) puts that root at column zero.
+        // A deeper `kind:` belongs to a nested mapping (CI config, OpenAPI, Helm values).
+        // `---` starts a new document; inline (`--- apiVersion: v1`) puts its root at column zero.
         let (key, indent) = if line == "---" || line.starts_with("--- ") {
             root_indent = None;
             let rest = line.get(3..).unwrap_or_default().trim_start();
             (rest, 0)
         } else {
-            // Blank and comment-only lines may carry any YAML whitespace,
-            // tabs included; they must not fix the root's indentation.
+            // Blank and comment-only lines must not fix the root's indentation.
             let content = line.trim_start_matches([' ', '\t']);
             if content.is_empty() || content.starts_with('#') {
                 continue;
@@ -294,22 +194,15 @@ fn is_k8s_manifest(path: &Path) -> bool {
     false
 }
 
-/// What a detection walk found. Tracked as two bools so file inspection can
-/// stop once both categories are present.
+/// Which scan categories a detection walk found a marker for.
 #[derive(Debug, Default, Clone, Copy)]
 struct Detected {
     vuln: bool,
     misconfig: bool,
 }
 
-/// A detection walk's full result: the scan categories with a marker file,
-/// plus every *generated* build directory discovered on the way (paths
-/// relative to `root`, e.g. `build` or `app/dist`).
-///
-/// The inventory is what Trivy skips for the generic names: a blanket
-/// `**/build` would also exclude checked-in source directories
-/// (`services/build`), so those names reach Trivy only as the exact
-/// discovered paths.
+/// A detection walk's result, plus every generated build directory found (relative
+/// to `root`), which Trivy gets as exact paths so checked-in `services/build` stays scanned.
 #[derive(Debug)]
 struct WalkOutcome {
     found: Detected,
@@ -320,10 +213,9 @@ struct WalkOutcome {
 enum DirVerdict {
     /// Descend into it.
     Walk,
-    /// Unambiguous skip dir (`target`, `node_modules`, `.git`, …).
+    /// Unambiguous skip dir.
     Skip,
-    /// Generic-named dir (`build`, `dist`) a stack manifest beside it marks
-    /// as generated output — skipped, and recorded for Trivy.
+    /// Generic-named dir a stack manifest beside it marks as generated output.
     Generated,
 }
 
@@ -337,28 +229,21 @@ fn classify_dir(skip: &[&str], generic: &[&str], parent: &Path, name: &str) -> D
     }
 }
 
-/// Whether `name` (inside `dir`) is a file that switches the misconfig scan
-/// on: a named `IaC` marker, or a YAML file sniffed as a Kubernetes manifest.
+/// Whether `name` is a named `IaC` marker or a sniffed Kubernetes manifest.
 fn is_iac_file(dir: &Path, name: &str) -> bool {
     is_misconfig_marker(name) || (is_yaml_file(name) && is_k8s_manifest(&dir.join(name)))
 }
 
-/// The git toplevel containing `start`: the nearest ancestor (inclusive)
-/// holding a `.git` entry — a directory, or a file for worktrees and
-/// submodules. Found by walking up rather than spawning `git`, so detection
-/// works without git installed and stays deterministic in tests.
+/// The nearest ancestor (inclusive) holding a `.git` entry. Walks up rather than
+/// spawning `git`, so detection works without git installed.
 fn git_toplevel(start: &Path) -> Option<PathBuf> {
     start.ancestors().find(|dir| dir.join(".git").exists()).map(Path::to_path_buf)
 }
 
-/// Trivy ignore-file names, in preference order: the YAML format first, since
-/// it is the only one supporting path-scoped rules.
+/// Trivy ignore-file names in preference order; only YAML supports path-scoped rules.
 const IGNORE_FILE_NAMES: &[&str] = &[".trivyignore.yaml", ".trivyignore"];
 
-/// The ignore file every scan receives via `--ignorefile`: the first of
-/// [`IGNORE_FILE_NAMES`] at the scan root, then at the git toplevel. The
-/// scan root wins so a subproject can carry its own suppressions; the
-/// toplevel fallback covers a monorepo keeping one file at the repo root.
+/// The first of [`IGNORE_FILE_NAMES`] at the scan root, then at the git toplevel.
 fn find_ignore_file(scan_root: &Path, toplevel: Option<&Path>) -> Option<PathBuf> {
     std::iter::once(scan_root)
         .chain(toplevel.filter(|t| *t != scan_root))
@@ -366,14 +251,9 @@ fn find_ignore_file(scan_root: &Path, toplevel: Option<&Path>) -> Option<PathBuf
         .find(|p| p.is_file())
 }
 
-/// `IaC` files in the git `toplevel` that a scan of `scan_root` leaves out,
-/// as toplevel-relative paths (sorted).
-///
-/// Excluded from the walk: the `scan_root` subtree itself, the default skip
-/// dirs, and every *other* directory holding its own `.ops.toml` (one that
-/// is not an ancestor of `scan_root`) — that is a sibling ops project whose own `ops sec` covers it, so listing its files
-/// here would be noise. What remains is exactly what no per-project scan
-/// reaches (a root `Dockerfile`, `packaging/docker/Dockerfile.build`).
+/// `IaC` files in `toplevel` that a scan of `scan_root` leaves out, sorted and
+/// toplevel-relative. Sibling directories with their own `.ops.toml` are excluded:
+/// their own `ops sec` covers them.
 fn outside_iac_markers(toplevel: &Path, scan_root: &Path) -> Vec<PathBuf> {
     let skip = shared_skip_dirs();
     let generic = ops_core::stack::generic_build_dirs();
@@ -393,9 +273,7 @@ fn outside_iac_markers(toplevel: &Path, scan_root: &Path) -> Vec<PathBuf> {
             if file_type.is_dir() {
                 let walk = matches!(classify_dir(&skip, &generic, &dir, &name), DirVerdict::Walk)
                     && path != scan_root
-                    // An ancestor of the scan root is walked even with its
-                    // own `.ops.toml`: its files outside the scan root are
-                    // left out all the same (`ops sec` from `backend/src`).
+                    // An ancestor with its own `.ops.toml` is still walked (`ops sec` from `backend/src`).
                     && (!path.join(".ops.toml").is_file() || scan_root.starts_with(&path));
                 if walk {
                     stack.push(path);
@@ -411,19 +289,10 @@ fn outside_iac_markers(toplevel: &Path, scan_root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Walk `root` (skipping VCS/build/vendor directories via
-/// [`shared_skip_dirs`]; generic names via
-/// [`ops_core::stack::is_generated_build_dir`]) and report which scan
-/// categories have a marker file.
+/// Walk `root` and report which scan categories have a marker file.
 ///
-/// The walk no longer early-exits once both categories are found: it must also
-/// produce the complete generated-directory inventory for Trivy's
-/// `--skip-dirs`, and a partial inventory would let Trivy walk — and race
-/// the builds deleting files in — the very directories the skip list exists
-/// to avoid. Only the *file* work stays bounded: marker checks are gated on
-/// the category still being unfound, so the (content-reading) Kubernetes
-/// manifest probe stops as early as it ever did; directory enumeration is
-/// getdents-cheap next to the Trivy scans this walk feeds.
+/// No early exit: the generated-dir inventory for `--skip-dirs` must be complete.
+/// Marker checks stop once a category is found.
 fn detect(root: &Path) -> WalkOutcome {
     let skip = shared_skip_dirs();
     let generic = ops_core::stack::generic_build_dirs();
@@ -448,8 +317,6 @@ fn detect(root: &Path) -> WalkOutcome {
                     DirVerdict::Walk => stack.push(entry.path()),
                     DirVerdict::Skip => {}
                     DirVerdict::Generated => {
-                        // Record the path relative to the scan root: that is
-                        // the exact `--skip-dirs` entry Trivy gets.
                         if let Ok(rel) = entry.path().strip_prefix(root) {
                             generated.push(rel.to_path_buf());
                         }
@@ -468,22 +335,13 @@ fn detect(root: &Path) -> WalkOutcome {
     WalkOutcome { found, generated }
 }
 
-/// Resolve the full scan plan for `root`: every known scan with its selected
-/// flag and the reason behind it. `--force`/`--skip` overrides win over the
-/// auto-detection default; conflicting overrides are rejected upstream in
-/// [`run_sec_to`], so a scan never appears in both lists here.
-/// Test-facing convenience: walk + plan in one call. Production paths go
-/// through [`build_plan_from`] on a walk whose generated-dir inventory they
-/// also reuse for the Trivy invocations.
+/// Walk + plan in one call.
 #[cfg(test)]
 fn build_plan(root: &Path, skip: &[Scan], force: &[Scan]) -> Vec<PlanEntry> {
     build_plan_from(detect(root).found, skip, force)
 }
 
-/// The plan computation proper, over an already-run detection walk. Split
-/// from the `build_plan` wrapper so [`run_sec_to`] can reuse one walk's outcome —
-/// including its generated-directory inventory — for both the plan and the
-/// Trivy invocations instead of walking twice.
+/// The scan plan over an already-run detection walk; `--force`/`--skip` win over detection.
 fn build_plan_from(found: Detected, skip: &[Scan], force: &[Scan]) -> Vec<PlanEntry> {
     Scan::ALL
         .iter()
@@ -516,7 +374,6 @@ fn build_plan_from(found: Detected, skip: &[Scan], force: &[Scan]) -> Vec<PlanEn
         .collect()
 }
 
-/// Render the resolved plan, marking each scan run/skip with its reason.
 fn write_plan(w: &mut dyn std::io::Write, plan: &[PlanEntry]) -> std::io::Result<()> {
     writeln!(w, "ops sec — scan plan:")?;
     for entry in plan {
@@ -526,9 +383,7 @@ fn write_plan(w: &mut dyn std::io::Write, plan: &[PlanEntry]) -> std::io::Result
     Ok(())
 }
 
-/// Best-effort check that `trivy` is resolvable on `PATH`. Used to fail with a
-/// clear, actionable message *before* any scan starts, rather than letting the
-/// first spawn surface a bare `No such file or directory`.
+/// Best-effort check that `trivy` is on `PATH`, to fail clearly before any scan starts.
 fn trivy_on_path() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
@@ -548,8 +403,7 @@ fn trivy_on_path() -> bool {
     false
 }
 
-/// One literal behind both the missing-Trivy error and the install hint
-/// `ops explain --json` reports, so the two cannot drift.
+/// Shared by the missing-Trivy error and `ops explain --json`.
 macro_rules! trivy_install {
     () => {
         "https://trivy.dev/latest/getting-started/installation/ (e.g. `brew install trivy`)"
@@ -565,29 +419,14 @@ const TRIVY_MISSING_HELP: &str = concat!(
     "."
 );
 
-/// Wall-clock budget for a single `trivy` invocation.
-///
-/// `Command::output()` waits forever and buffers
-/// the whole report in memory. `ops sec` is the terminal step of `ops qa`, so
-/// an unbounded wait here is a hung CI job or a hung pre-push hook with no
-/// diagnostic beyond a half-written `scanning vulnerabilities ` line.
-///
-/// Ten minutes is deliberately generous: a cold `trivy fs --scanners vuln`
-/// downloads and unpacks the vulnerability DB from a remote registry, which
-/// legitimately takes minutes on a slow link, while a warm scan is seconds.
-/// The budget exists to bound a *hang* — an unreachable registry, a
-/// captive-portal proxy, a stalled TLS handshake — not to police a slow but
-/// progressing scan. Operators on a slower link raise it via
-/// [`SCAN_TIMEOUT_ENV`].
+/// Wall-clock budget for a single `trivy` invocation. Generous because a cold vuln
+/// scan downloads the DB; it bounds a hang, not a slow scan.
 const DEFAULT_SCAN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Environment variable overriding [`DEFAULT_SCAN_TIMEOUT`], in whole seconds.
-/// A missing, unparsable, or zero value falls back to the default with a
-/// warning rather than silently arming a zero-second deadline.
 const SCAN_TIMEOUT_ENV: &str = "OPS_SEC_TIMEOUT_SECS";
 
-/// Resolve the per-scan timeout from [`SCAN_TIMEOUT_ENV`], falling back to
-/// [`DEFAULT_SCAN_TIMEOUT`].
+/// Resolve the per-scan timeout from [`SCAN_TIMEOUT_ENV`].
 fn scan_timeout() -> Duration {
     let Some(raw) = std::env::var_os(SCAN_TIMEOUT_ENV) else {
         return DEFAULT_SCAN_TIMEOUT;
@@ -606,24 +445,10 @@ fn scan_timeout() -> Duration {
     }
 }
 
-/// Full Trivy argv for `scan` over `root`: the scan's own subcommand and
-/// flags, then one `--skip-dirs` pair per skip pattern, then the target
-/// path.
+/// Full Trivy argv for `scan` over `root`.
 ///
-/// Patterns come in two shapes: unambiguous skip dirs go as
-/// `**/<name>`, which matches at any depth — verified against Trivy 0.74:
-/// `--skip-dirs '**/target'` skips both a top-level `target/` and a nested
-/// workspace's `nested/target/` — so a monorepo's inner Cargo workspaces
-/// are covered without per-manifest discovery. The generic names arrive as
-/// exact discovered paths (`build`, `app/dist`): a bare name matches only
-/// at the scan root and a relative path only itself (both verified against
-/// Trivy 0.74), which is what keeps a checked-in `services/build` scanned
-/// while generated output is skipped.
-/// An empty pattern list passes no `--skip-dirs` at all, leaving Trivy's
-/// own built-in defaults in charge (`--no-default-skips`).
-///
-/// Every scan also gets `--ignorefile` when one was discovered,
-/// and the vulnerability scan gets `--include-dev-deps` unless opted out.
+/// `**/<name>` matches at any depth; a bare name matches only at the scan root and a
+/// relative path only itself (Trivy 0.74). No patterns means no `--skip-dirs`.
 fn trivy_argv(scan: Scan, root: &Path, opts: &TrivyOpts) -> Vec<String> {
     let mut args: Vec<String> = scan.trivy_args().iter().map(|s| (*s).to_string()).collect();
     if scan == Scan::Vuln && opts.include_dev_deps {
@@ -645,8 +470,7 @@ fn trivy_argv(scan: Scan, root: &Path, opts: &TrivyOpts) -> Vec<String> {
     args
 }
 
-/// Everything besides the scan and target that shapes a Trivy invocation,
-/// resolved once per `ops sec` run and shared by every scan.
+/// Options shaping every Trivy invocation, resolved once per run.
 #[derive(Debug, Default)]
 struct TrivyOpts {
     /// `--skip-dirs` patterns; empty under `--no-default-skips`.
@@ -655,28 +479,23 @@ struct TrivyOpts {
     ignore_file: Option<PathBuf>,
     /// Pass `--include-dev-deps` to the vulnerability scan.
     include_dev_deps: bool,
-    /// Pass [`PKG_RELATIONSHIPS`] to the vulnerability scan, from
-    /// [`repo_sets_relationships`].
+    /// Pass [`PKG_RELATIONSHIPS`] to the vulnerability scan.
     skip_workspace_members: bool,
 }
 
-/// Every package relationship Trivy knows except `workspace`: the
-/// project's own members, matched by name against published packages they
-/// are not.
+/// Every relationship except `workspace`: Trivy matches members by name against
+/// unrelated published packages.
 const PKG_RELATIONSHIPS: &str = "root,direct,indirect,unknown";
 
-/// Whether the repo configures Trivy's relationships itself: a `trivy.yaml`
-/// in `cwd`, where Trivy looks for one, or either environment variable that
-/// would set them. A flag from ops would override that choice.
+/// Whether the repo configures Trivy's relationships itself (`trivy.yaml` in `cwd`
+/// or env vars); a flag from ops would override that choice.
 fn repo_sets_relationships(cwd: &Path) -> bool {
     cwd.join("trivy.yaml").exists()
         || std::env::var_os("TRIVY_CONFIG").is_some()
         || std::env::var_os("TRIVY_PKG_RELATIONSHIPS").is_some()
 }
 
-/// The `--skip-dirs` patterns for every scan: `**/<name>` for each
-/// unambiguous shared skip dir, plus the exact discovered paths of
-/// generated `build`/`dist` directories.
+/// `**/<name>` per unambiguous skip dir, plus the discovered generated paths.
 fn trivy_skip_patterns(generated: &[PathBuf]) -> Vec<String> {
     shared_skip_dirs()
         .iter()
@@ -685,14 +504,7 @@ fn trivy_skip_patterns(generated: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Spawn `trivy <args> <root>`, capturing its output rather than inheriting
-/// stdio. Capturing lets the caller stay silent on a clean scan and only print
-/// Trivy's report when something is actually found.
-///
-/// Goes through `ops_core::subprocess::run_with_timeout` rather than
-/// `Command::output()` so the wait has a deadline and each captured stream has
-/// a byte cap — the workspace's established answer for spawning a callee whose
-/// runtime and output volume we do not control.
+/// Spawn `trivy <args> <root>` with captured, byte-capped output and a deadline.
 fn run_trivy(
     root: &Path,
     scan: Scan,
@@ -704,11 +516,8 @@ fn run_trivy(
     run_with_timeout(&mut cmd, timeout, &format!("trivy {} scan", scan.label()))
 }
 
-/// Run one scan and report it on a single quiet line: `scanning <scan> ✓` when
-/// clean. On a non-zero result (findings or a Trivy error) the line ends with
-/// `✗` and Trivy's captured report is printed beneath it — stdout (the report)
-/// to `w`, stderr (logs/errors) to the process stderr. Returns whether the scan
-/// was clean.
+/// Run one scan, printing `scanning <scan> ✓` or `✗` plus Trivy's report.
+/// Returns whether the scan was clean.
 fn run_scan(
     root: &Path,
     scan: Scan,
@@ -719,8 +528,7 @@ fn run_scan(
     report_scan(scan, timeout, w, || run_trivy(root, scan, timeout, opts))
 }
 
-/// Render one scan's outcome. Split from [`run_scan`] so tests can drive the
-/// timeout branch against a blocking stand-in program instead of Trivy.
+/// Render one scan's outcome; split out so tests can drive the timeout branch.
 fn report_scan(
     scan: Scan,
     timeout: Duration,
@@ -732,10 +540,7 @@ fn report_scan(
     w.flush()?;
     let output = match run() {
         Ok(output) => output,
-        // A timeout is reported as a scan outcome, not as a command failure:
-        // the line still closes with the failure marker, the operator is told
-        // what timed out and how to raise the budget, and the run keeps going
-        // so the remaining scans still report. Fails closed via `Ok(false)`.
+        // A timeout is a failed scan outcome, not a command error, so the remaining scans still run.
         Err(RunError::Timeout(_)) => {
             writeln!(w, "✗")?;
             writeln!(
@@ -767,19 +572,14 @@ fn report_scan(
     Ok(false)
 }
 
-/// The `ops sec` CLI overrides in one group, mirroring `run_cmd`'s
-/// `RunOptions`: `--skip` / `--force` scan selection plus the
-/// `--no-default-skips` / `--no-dev-deps` / `--repo` switches. Grouping them keeps [`run_sec_to`] under the
-/// argument count the workspace clippy gate enforces, and removes the
-/// adjacent-bool swap risk a bare `no_default_skips: bool` parameter adds.
+/// The `ops sec` CLI overrides, grouped to keep [`run_sec_to`] under the argument limit.
 #[derive(Debug, Default, Clone)]
 pub struct SecOverrides {
     /// Scans to drop even if detection would select them (`--skip`).
     pub skip: Vec<Scan>,
     /// Scans to run even if detection would skip them (`--force`).
     pub force: Vec<Scan>,
-    /// Do not pass the default build/dependency skip dirs to Trivy
-    /// (`--no-default-skips`).
+    /// Do not pass the default skip dirs to Trivy (`--no-default-skips`).
     pub no_default_skips: bool,
     /// Exclude dev dependencies from the vulnerability scan (`--no-dev-deps`).
     pub no_dev_deps: bool,
@@ -787,10 +587,7 @@ pub struct SecOverrides {
     pub repo: bool,
 }
 
-/// Entry point: build the plan, preview-or-run it, and return an aggregated
-/// exit code. `overrides` carries the CLI flags. Splitting the testable core
-/// into [`run_sec_to`] keeps the plan output assertable without spawning
-/// Trivy.
+/// Entry point: build the plan, preview-or-run it, and return an aggregated exit code.
 pub fn run_sec(root: &Path, dry_run: bool, overrides: &SecOverrides) -> anyhow::Result<ExitCode> {
     run_sec_to(root, dry_run, overrides, &mut std::io::stdout())
 }
@@ -802,8 +599,6 @@ fn run_sec_to(
     w: &mut dyn std::io::Write,
 ) -> anyhow::Result<ExitCode> {
     let SecOverrides { skip, force, repo, .. } = overrides;
-    // A scan named in both lists is contradictory intent — reject it loudly
-    // rather than silently letting one side win.
     if let Some(conflict) = skip.iter().find(|s| force.contains(s)) {
         anyhow::bail!("scan `{}` was passed to both --skip and --force", conflict.label());
     }
@@ -825,9 +620,7 @@ fn run_sec_to(
     }
 }
 
-/// Everything one `ops sec` invocation resolved before either previewing or
-/// running: the scan plan, where it scans, the out-of-scope `IaC` files, and
-/// the options every Trivy invocation receives.
+/// Everything one `ops sec` invocation resolved before previewing or running.
 struct SecRun<'a> {
     plan: Vec<PlanEntry>,
     selected: Vec<Scan>,
@@ -845,17 +638,11 @@ impl<'a> SecRun<'a> {
         dry_run: bool,
         overrides: &SecOverrides,
     ) -> Self {
-        // One walk feeds everything: the scan plan and the generated-build-dir
-        // inventory the Trivy invocations skip per-path.
         let walk = detect(scan_root);
         let plan = build_plan_from(walk.found, &overrides.skip, &overrides.force);
         let selected: Vec<Scan> = plan.iter().filter(|e| e.selected).map(|e| e.scan).collect();
 
-        // Out-of-scope IaC files matter only to the misconfig scan — enumerate
-        // them when it is selected, or in the dry-run preview where the plan
-        // display is the point. With `--skip misconfig` a subproject scan no
-        // longer walks the rest of the repository to list files nothing will
-        // look at.
+        // Out-of-scope files matter only to the misconfig scan or the preview.
         let outside: Vec<PathBuf> = if dry_run || selected.contains(&Scan::Misconfig) {
             match toplevel {
                 Some(top) if top != scan_root => outside_iac_markers(top, scan_root),
@@ -873,8 +660,7 @@ impl<'a> SecRun<'a> {
             },
             ignore_file: find_ignore_file(scan_root, toplevel),
             include_dev_deps: !overrides.no_dev_deps,
-            // Trivy reads `trivy.yaml` from its working directory, which is
-            // ours: the command sets none.
+            // Trivy reads `trivy.yaml` from its cwd, which is ours.
             skip_workspace_members: !std::env::current_dir()
                 .is_ok_and(|cwd| repo_sets_relationships(&cwd)),
         };
@@ -882,10 +668,7 @@ impl<'a> SecRun<'a> {
     }
 }
 
-/// The `--dry-run` preview: print the full plan (run + skip, with reasons)
-/// and what the scans would walk, and never execute Trivy, so do not require
-/// it installed. A heads-up keeps the preview honest when it would have
-/// failed live.
+/// The `--dry-run` preview; never executes Trivy, so does not require it installed.
 fn write_dry_run(
     w: &mut dyn std::io::Write,
     run: &SecRun<'_>,
@@ -909,16 +692,10 @@ fn write_dry_run(
     Ok(())
 }
 
-/// The live run: refuse an empty plan, require Trivy, run every selected
-/// scan, and aggregate — success only when every scan was clean.
+/// The live run: success only when every selected scan was clean.
 fn run_live(w: &mut dyn std::io::Write, run: &SecRun<'_>) -> anyhow::Result<ExitCode> {
-    // Zero scans selected must not fall through the loop
-    // into SUCCESS. `run_cmd/plan.rs::plans_for_names` refuses the same shape for
-    // the same reason — "executed zero steps, reported success" masks an
-    // upstream filtering bug — and here the blast radius is a security gate
-    // that reports healthy without scanning anything. Checked before the
-    // `trivy` probe so an all-skipped run says what is actually wrong rather
-    // than complaining about a tool it would never have spawned.
+    // Zero scans must not report success: a security gate that scanned nothing would
+    // read as healthy. Checked before the `trivy` probe so the real problem is reported.
     if run.selected.is_empty() {
         write_no_scans_ran(w, &run.plan).context("failed to write empty-plan report")?;
         return Ok(ExitCode::FAILURE);
@@ -928,15 +705,11 @@ fn run_live(w: &mut dyn std::io::Write, run: &SecRun<'_>) -> anyhow::Result<Exit
         anyhow::bail!(TRIVY_MISSING_HELP);
     }
 
-    // A live run is quiet, but files silently left out of a security gate
-    // deserve their one line.
     if let Some(top) = run.toplevel {
         write_outside(w, top, &run.outside).context("failed to write out-of-scope files")?;
     }
 
-    // Stay quiet by default: one `scanning <scan> ✓` line per scan. Run every
-    // applicable scan even after one reports findings, then aggregate: success
-    // only when every scan was clean.
+    // Run every scan even after one reports findings.
     let mut all_ok = true;
     for &scan in &run.selected {
         if !run_scan(run.scan_root, scan, w, &run.opts)? {
@@ -947,11 +720,7 @@ fn run_live(w: &mut dyn std::io::Write, run: &SecRun<'_>) -> anyhow::Result<Exit
     Ok(if all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-/// Render the directories every Trivy scan will skip, so
-/// `ops sec --dry-run` previews not just *which* scans run but *what* they
-/// walk. Each entry is the pattern actually passed to Trivy: `**/<dir>` for
-/// the unambiguous names (any depth), the exact discovered path for each
-/// generated `build`/`dist` directory.
+/// Render the `--skip-dirs` patterns every scan will receive.
 fn write_skip_dirs(
     w: &mut dyn std::io::Write,
     no_default_skips: bool,
@@ -967,8 +736,7 @@ fn write_skip_dirs(
     writeln!(w, "  skipping dirs: {}", patterns.join(", "))
 }
 
-/// Name the ignore file every scan receives, or say none
-/// was found and where it was looked for.
+/// Name the ignore file every scan receives, or say none was found.
 fn write_ignore_file(
     w: &mut dyn std::io::Write,
     opts: &TrivyOpts,
@@ -990,8 +758,7 @@ fn write_ignore_file(
     )
 }
 
-/// Say whether the vulnerability scan covers dev
-/// dependencies and how to flip it.
+/// Say whether the vulnerability scan covers dev dependencies.
 fn write_dev_deps(w: &mut dyn std::io::Write, include: bool) -> std::io::Result<()> {
     if include {
         writeln!(
@@ -1016,11 +783,9 @@ fn write_workspace_members(w: &mut dyn std::io::Write, skip: bool) -> std::io::R
     }
 }
 
-/// How many out-of-scope paths [`write_outside`] names before summarising.
 const OUTSIDE_LISTED: usize = 5;
 
-/// Name the `IaC` files elsewhere in the repo that this scan
-/// leaves out, and how to include them. Silent when there are none.
+/// Name the `IaC` files this scan leaves out; silent when there are none.
 fn write_outside(
     w: &mut dyn std::io::Write,
     toplevel: &Path,
@@ -1048,9 +813,7 @@ fn write_outside(
     )
 }
 
-/// Report an all-skipped run on the same writer the scan lines use, naming
-/// every scan and why it was dropped, so the operator can see the state that
-/// produced the non-zero exit.
+/// Report an all-skipped run, naming every scan and why it was dropped.
 fn write_no_scans_ran(w: &mut dyn std::io::Write, plan: &[PlanEntry]) -> std::io::Result<()> {
     writeln!(w, "ops sec: no scans ran — every scan was skipped:")?;
     for entry in plan {
@@ -1072,7 +835,6 @@ mod tests {
         std::fs::write(dir.join(name), b"x").expect("write marker");
     }
 
-    /// Selected scans for `root` under the given overrides, in run order.
     fn selected_scans(root: &Path, skip: &[Scan], force: &[Scan]) -> Vec<Scan> {
         build_plan(root, skip, force).into_iter().filter(|e| e.selected).map(|e| e.scan).collect()
     }
@@ -1209,7 +971,6 @@ mod tests {
     fn skip_removes_an_auto_selected_scan() {
         let dir = tempfile::tempdir().unwrap();
         touch(dir.path(), "Cargo.lock");
-        // Vuln would auto-select; --skip vuln must drop it. Secret stays.
         let selected = selected_scans(dir.path(), &[Scan::Vuln], &[]);
         assert_eq!(selected, vec![Scan::Secret]);
     }
@@ -1227,7 +988,6 @@ mod tests {
     #[test]
     fn force_enables_a_scan_detection_would_skip() {
         let dir = tempfile::tempdir().unwrap();
-        // No IaC markers, so misconfig would auto-skip; --force misconfig runs it.
         let selected = selected_scans(dir.path(), &[], &[Scan::Misconfig]);
         assert!(selected.contains(&Scan::Misconfig));
     }
@@ -1289,7 +1049,6 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         let code = run_sec_to(dir.path(), true, &SecOverrides::default(), &mut buf)
             .expect("dry-run must not error");
-        // ExitCode is opaque; compare Debug form against SUCCESS.
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("scan plan"));
@@ -1305,9 +1064,6 @@ mod tests {
         assert_eq!(plan.len(), Scan::ALL.len());
     }
 
-    /// A scan that outruns its deadline must be reported
-    /// as a timed-out scan — failure marker, the elapsed budget, and the
-    /// escape hatch — not as a bare `RunError`, and it must fail closed.
     #[cfg(unix)]
     #[test]
     fn timed_out_scan_reports_the_timeout_and_fails_closed() {
@@ -1331,9 +1087,6 @@ mod tests {
         assert!(out.contains(SCAN_TIMEOUT_ENV), "message must name the escape hatch: {out}");
     }
 
-    /// AC#4: the non-zero outcome of a timed-out scan reaches the aggregate.
-    /// `report_scan` returning `false` is exactly what `run_sec_to`'s loop
-    /// turns into `ExitCode::FAILURE`, so pin the mapping directly.
     #[cfg(unix)]
     #[test]
     fn a_timed_out_scan_makes_the_aggregate_exit_code_non_zero() {
@@ -1349,7 +1102,6 @@ mod tests {
         assert_eq!(format!("{aggregate:?}"), format!("{:?}", ExitCode::FAILURE));
     }
 
-    /// A clean scan still reports `✓` and counts as clean.
     #[test]
     fn clean_scan_reports_the_success_marker() {
         let mut buf: Vec<u8> = Vec::new();
@@ -1365,8 +1117,6 @@ mod tests {
         assert!(String::from_utf8(buf).unwrap().contains('✓'));
     }
 
-    /// A spawn failure is still a hard error naming the scan, not a silent
-    /// "unclean scan".
     #[test]
     fn spawn_failure_propagates_naming_the_scan() {
         let mut buf: Vec<u8> = Vec::new();
@@ -1395,8 +1145,6 @@ mod tests {
         }
     }
 
-    /// `--skip` on every scan must not exit 0 with no
-    /// output — that is indistinguishable from "everything ran and was clean".
     #[test]
     fn all_scans_skipped_reports_zero_scans_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1434,8 +1182,7 @@ mod tests {
         );
     }
 
-    /// The `--dry-run` preview is unaffected: it still exits 0 for an
-    /// all-skipped plan, because previewing a plan is not a scan.
+    /// Previewing a plan is not a scan, so an all-skipped dry run still exits 0.
     #[test]
     fn dry_run_of_an_all_skipped_plan_still_succeeds() {
         let dir = tempfile::tempdir().unwrap();
@@ -1453,10 +1200,6 @@ mod tests {
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
     }
 
-    /// Every scan type (secret, vuln, config) receives the
-    /// unambiguous shared skip dirs as `--skip-dirs **/<dir>` before the
-    /// target path. The `**/` form is what makes a nested workspace's
-    /// `target/` skip too (verified against Trivy 0.74).
     #[test]
     fn trivy_argv_passes_shared_skip_dirs_to_every_scan() {
         let opts = TrivyOpts { skip_patterns: trivy_skip_patterns(&[]), ..Default::default() };
@@ -1469,8 +1212,6 @@ mod tests {
                     "{scan:?} argv must skip {pattern}: {argv:?}"
                 );
             }
-            // The generic names never appear in their blanket form — they
-            // reach Trivy only as discovered per-path entries.
             for generic in ops_core::stack::generic_build_dirs() {
                 let blanket = format!("**/{generic}");
                 assert!(
@@ -1478,7 +1219,6 @@ mod tests {
                     "{scan:?} argv must not blanket-skip {blanket}: {argv:?}"
                 );
             }
-            // `--skip-dirs` precedes its value, and the root comes last.
             assert_eq!(argv.last().unwrap(), "/proj");
             for (i, a) in argv.iter().enumerate() {
                 if a == "--skip-dirs" {
@@ -1491,9 +1231,6 @@ mod tests {
         }
     }
 
-    /// A generated `build/` (Gradle manifest beside it) reaches
-    /// Trivy as its exact discovered path — never as `**/build`, which would
-    /// also exclude a checked-in `services/build`.
     #[test]
     fn trivy_argv_skips_generated_build_dirs_by_exact_path() {
         let generated = vec![PathBuf::from("build"), PathBuf::from("app/dist")];
@@ -1518,8 +1255,6 @@ mod tests {
         }
     }
 
-    /// `--no-default-skips` passes no `--skip-dirs` at all,
-    /// leaving Trivy's own built-in defaults in charge.
     #[test]
     fn trivy_argv_with_no_default_skips_passes_no_skip_dirs() {
         for scan in Scan::ALL {
@@ -1531,8 +1266,6 @@ mod tests {
         }
     }
 
-    /// The dry-run preview names the directories every scan
-    /// will skip, in the `**/<dir>` form actually passed to Trivy.
     #[test]
     fn dry_run_lists_the_skipped_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -1548,8 +1281,6 @@ mod tests {
         );
     }
 
-    /// AC #5 counterpart: with `--no-default-skips` the preview says the
-    /// default list is off instead of silently keeping it.
     #[test]
     fn dry_run_with_no_default_skips_says_so() {
         let dir = tempfile::tempdir().unwrap();
@@ -1572,10 +1303,6 @@ mod tests {
         );
     }
 
-    /// Detection and Trivy derive from the one shared
-    /// policy, so a marker inside *generated* build output is invisible to
-    /// detection — pinned for a Gradle `build/` declared by a
-    /// `build.gradle` beside it.
     #[test]
     fn markers_inside_gradle_build_dirs_ignored_by_detection() {
         let dir = tempfile::tempdir().unwrap();
@@ -1587,10 +1314,6 @@ mod tests {
         assert!(!misconfig.selected, "markers under build/ must not trigger a scan");
     }
 
-    /// A `build/` with no declaring manifest beside it is
-    /// checked-in source, not generated output — its markers stay
-    /// detectable and it never lands in the generated inventory Trivy
-    /// skips.
     #[test]
     fn checked_in_build_dirs_stay_detectable() {
         let dir = tempfile::tempdir().unwrap();
@@ -1610,9 +1333,6 @@ mod tests {
         );
     }
 
-    /// Generated `build`/`dist` directories land in the walk's
-    /// inventory as root-relative paths — top-level and nested alike — and
-    /// that inventory is what `trivy_skip_patterns` passes per-path.
     #[test]
     fn walk_collects_generated_dirs_as_relative_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -1639,10 +1359,8 @@ mod tests {
             "no blanket generic pattern: {patterns:?}"
         );
     }
-    /// A monorepo fixture: a git root
-    /// with a root `Dockerfile`, `packaging/docker/Dockerfile.build`, and two
-    /// ops subprojects (`backend/` scanned here, `frontend/` a sibling with
-    /// its own `.ops.toml` and `Dockerfile`).
+    /// Git root with a root `Dockerfile`, `packaging/docker/Dockerfile.build`, and ops
+    /// subprojects `backend/` and `frontend/` (a sibling with its own `Dockerfile`).
     fn monorepo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path();
@@ -1672,16 +1390,11 @@ mod tests {
         assert_eq!(git_toplevel(&backend).as_deref(), Some(repo.path()));
         assert_eq!(git_toplevel(repo.path()).as_deref(), Some(repo.path()));
 
-        // A worktree/submodule `.git` *file* counts too.
         let wt = tempfile::tempdir().unwrap();
         touch(wt.path(), ".git");
         assert_eq!(git_toplevel(wt.path()).as_deref(), Some(wt.path()));
     }
 
-    /// A subproject run stays scoped — no sibling or
-    /// root files in its own plan — and names the root-level `IaC` files it
-    /// leaves out, excluding the sibling ops project (its own `sec` covers
-    /// it, so reporting it would mean two owners for the same files).
     #[test]
     fn subproject_run_reports_outside_iac_files_without_scanning_them() {
         let repo = monorepo();
@@ -1704,9 +1417,7 @@ mod tests {
         assert!(!out.contains("frontend"), "sibling project is not ours: {out}");
     }
 
-    /// An ops project that *contains* the scan root is not a sibling: run
-    /// from `backend/src`, the `backend/Dockerfile` beside it is left out
-    /// too and must be named, while `frontend/` stays excluded.
+    /// An ops project containing the scan root is not a sibling: its files are named.
     #[test]
     fn ancestor_ops_project_is_walked_for_outside_files() {
         let repo = monorepo();
@@ -1724,8 +1435,6 @@ mod tests {
         );
     }
 
-    /// `--repo` scans the git toplevel, so the root
-    /// Dockerfile switches the misconfig scan on and nothing is left out.
     #[test]
     fn repo_flag_scans_the_git_toplevel() {
         let repo = monorepo();
@@ -1752,7 +1461,6 @@ mod tests {
         assert!(format!("{err:#}").contains("not inside a git repository"));
     }
 
-    /// Run from the toplevel itself there is nothing outside the scan root.
     #[test]
     fn toplevel_run_reports_nothing_outside() {
         let repo = monorepo();
@@ -1760,8 +1468,6 @@ mod tests {
         assert!(!out.contains("not scanned:"), "{out}");
     }
 
-    /// Both formats, both locations, YAML preferred, the
-    /// scan root winning over the toplevel.
     #[test]
     fn ignore_file_discovery_covers_both_formats_and_locations() {
         let repo = monorepo();
@@ -1788,8 +1494,6 @@ mod tests {
         assert_eq!(find_ignore_file(&backend, Some(top)), Some(backend.join(".trivyignore.yaml")));
     }
 
-    /// The ignore file reaches every scan as
-    /// `--ignorefile <path>`, and the dry-run names it — or says none.
     #[test]
     fn ignore_file_is_passed_to_every_scan_and_previewed() {
         let repo = monorepo();
@@ -1816,8 +1520,6 @@ mod tests {
         assert!(!argv.iter().any(|a| a == "--ignorefile"), "{argv:?}");
     }
 
-    /// Dev deps are on by default for the vuln scan only;
-    /// `--no-dev-deps` drops the flag.
     #[test]
     fn dev_deps_are_included_in_the_vuln_scan_by_default() {
         let on = TrivyOpts { include_dev_deps: true, ..Default::default() };
@@ -1841,8 +1543,6 @@ mod tests {
         assert!(out.contains("dev dependencies: excluded (--no-dev-deps)"), "{out}");
     }
 
-    /// Workspace members are left out of the vulnerability scan only, and
-    /// only when the repo does not configure Trivy itself.
     #[test]
     fn workspace_members_are_left_out_of_the_vuln_scan_unless_configured() {
         let on = TrivyOpts { skip_workspace_members: true, ..Default::default() };
@@ -1862,7 +1562,6 @@ mod tests {
         let configured = repo_sets_relationships(dir.path());
         std::fs::write(dir.path().join("trivy.yaml"), "pkg: {}\n").unwrap();
         assert!(repo_sets_relationships(dir.path()));
-        // Unless the environment configures Trivy, an empty dir does not.
         if std::env::var_os("TRIVY_CONFIG").is_none()
             && std::env::var_os("TRIVY_PKG_RELATIONSHIPS").is_none()
         {
