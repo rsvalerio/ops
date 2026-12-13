@@ -1,9 +1,4 @@
-//! Registry keys of data providers that stack-agnostic consumers name.
-//!
-//! A generic crate (the about subpages, for example) warms providers that a
-//! stack crate produces but cannot depend on that stack crate. Both sides read
-//! the key from here instead, so renaming a provider is one edit that every
-//! warm call follows, not a literal that compiles and silently warms nothing.
+//! Provider keys shared by stack crates and generic consumers that cannot depend on them.
 
 /// Registry and context-cache key of the `cargo metadata` data provider.
 pub const CARGO_METADATA: &str = "metadata";
@@ -20,7 +15,5 @@ pub const RUST_LOC: &str = "rust-loc";
 /// Registry key of the per-unit test-coverage data provider.
 pub const COVERAGE: &str = "coverage";
 
-/// Registry key of the parsed `Cargo.toml` data provider.
-///
-/// Underscore spelling, unlike the producing extension's hyphenated name.
+/// Registry key of the parsed `Cargo.toml` data provider (underscore spelling).
 pub const CARGO_TOML: &str = "cargo_toml";

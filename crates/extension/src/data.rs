@@ -1,11 +1,5 @@
 //! Data provider surface: the [`DataProvider`] trait, the [`DataRegistry`],
 //! and the schema descriptor types providers publish.
-//!
-//! The per-invocation state ([`crate::context::Context`])
-//! lives in `context.rs`, the dispatch budget ([`crate::deadline::Deadline`])
-//! in `deadline.rs`, and the feature-gated database erasure trait
-//! (`SqliteHandle`) in `db_handle.rs`; this module keeps
-//! the registry and schema surface.
 
 use crate::context::Context;
 use crate::error::DataProviderError;
@@ -14,31 +8,9 @@ use ops_core::project_identity::AboutFieldDef;
 
 /// Describes a field provided by a data provider.
 ///
-/// Marked `#[non_exhaustive]` so future fields (e.g. units, examples) can be
-/// added without breaking external extensions that construct via the
-/// [`crate::data_field!`] macro or [`DataField::new`].
-///
-/// # Why `&'static str`?
-///
-/// `name`, `type_name`, and `description` are intentionally
-/// `&'static str` rather than `String` or `Cow<'static, str>`. Field
-/// descriptors are part of an extension's *compile-time identity* — they
-/// describe a stable schema surface that tooling (`cargo ops data info`,
-/// about-card rendering) reads to document the extension. In every
-/// in-tree usage and in the [`crate::data_field!`] macro the values are
-/// string literals baked into the binary; making the type owned would
-/// imply a per-call allocation profile that does not exist in practice.
-///
-/// **For runtime-generated field descriptions**: do *not* reach for
-/// `Box::leak`. Instead, build your provider so that schemas are produced
-/// by `match`-ing over a closed enum of supported field shapes whose
-/// descriptions are static literals, or change [`DataProvider::schema`]
-/// to compute the dynamic data through a different surface (e.g. a
-/// separate `Vec<String>`-shaped accessor). If a future use case
-/// genuinely needs runtime-owned strings, migrate the type to
-/// `Cow<'static, str>` rather than leaking — but coordinate with the
-/// extension framework owner because every implementer's `data_field!`
-/// invocations and `schema()` returns must move together.
+/// Fields are `&'static str`: descriptors are a provider's compile-time schema
+/// identity. For runtime-generated text, do not `Box::leak`; match over a closed
+/// set of static descriptions, or migrate the type to `Cow<'static, str>`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DataField {
@@ -48,11 +20,8 @@ pub struct DataField {
 }
 
 impl DataField {
-    /// Construct a [`DataField`]. Preferred over struct literals because the
-    /// type is `#[non_exhaustive]`.
-    ///
-    /// All three arguments are `&'static str`; see the type-level docs for
-    /// the rationale and guidance on runtime-generated descriptions.
+    /// Construct a [`DataField`]; prefer it to a struct literal, as the type is
+    /// `#[non_exhaustive]`.
     #[must_use]
     pub const fn new(
         name: &'static str,
@@ -65,14 +34,7 @@ impl DataField {
 
 /// Schema for a data provider, describing what data it provides.
 ///
-/// `#[non_exhaustive]`: external extensions must construct via
-/// [`DataProviderSchema::new`] / [`DataProviderSchema::default`] so new
-/// schema fields (e.g. examples, units) stay a non-breaking change.
-///
-/// `description` is `&'static str` for the same reason
-/// described on [`DataField`] — schema text is a compile-time identity for
-/// the provider. See [`DataField`]'s type-level docs for guidance when a
-/// caller needs runtime-generated text.
+/// `description` is `&'static str` for the same reason as on [`DataField`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DataProviderSchema {
@@ -82,8 +44,6 @@ pub struct DataProviderSchema {
 
 impl DataProviderSchema {
     /// Construct a [`DataProviderSchema`].
-    ///
-    /// `description` is `&'static str`; see [`DataField`] for the rationale.
     #[must_use]
     pub const fn new(description: &'static str, fields: Vec<DataField>) -> Self {
         Self { description, fields }
@@ -92,109 +52,37 @@ impl DataProviderSchema {
 
 /// Trait for data providers that supply JSON data to extensions.
 ///
-/// Data providers are registered by extensions and can be queried by name.
-/// The context provides caching to avoid redundant computation.
+/// No `Debug` supertrait: providers often hold handles and credentials whose
+/// derived `Debug` must not reach a log; the registry names them by key instead.
 ///
-/// # Example
-///
-/// ```text
-/// struct MetadataProvider;
-///
-/// impl DataProvider for MetadataProvider {
-///     fn name(&self) -> &'static str { "metadata" }
-///     fn provide(&self, ctx: &mut Context) -> Result<serde_json::Value, DataProviderError> {
-///         // Load or compute data, possibly using `ctx.db()` (available
-///         // only with the `sqlite` feature)
-///         Ok(serde_json::json!({"version": "1.0"}))
-///     }
-/// }
-/// ```
-///
-/// # Why no `Debug` supertrait
-///
-/// [`DataRegistry`]'s `Debug` impl names providers by their registered key —
-/// the identity every diagnostic in this crate already reports — and
-/// providers commonly hold connection handles and credentials whose derived
-/// `Debug` output is exactly what should not reach a log. Implementers who
-/// want a representation may derive `Debug` on their own type; nothing here
-/// prevents it.
-///
-/// # Why [`DataProvider::provide`] stays synchronous and on the caller's thread
-///
-/// The tree walkers behind providers are CPU- and syscall-bound, not
-/// `await`-bound, so making the trait `async` would move the cancellation
-/// point without creating one — they would still need exactly the per-entry
-/// [`Context::check_deadline`] the cooperative bound uses. Running the
-/// dispatch on a worker thread and timing out the join would bound the
-/// *caller* but not the *work*: a thread blocked in `readdir` on a wedged
-/// mount cannot be cancelled in Rust, so the stalled thread would be leaked,
-/// still holding the provider's resources — a visible stall converted into
-/// an invisible one.
-///
-/// The residual risk — a provider already blocked in a syscall — is
-/// therefore accepted rather than solved. It is bounded in practice by the
-/// per-entry check (the walk stops at the *next* entry) and reported by
-/// [`DataRegistry::provide`], which refuses to return a value produced after
-/// the deadline.
+/// `provide` stays synchronous: the walkers are syscall-bound, and a worker thread
+/// blocked in `readdir` on a wedged mount cannot be cancelled, only leaked. The
+/// residual stall is bounded by per-entry [`Context::check_deadline`] polls and
+/// reported by [`DataRegistry::provide`].
 pub trait DataProvider: Send + Sync {
-    /// Returns the unique name of this data provider.
-    ///
-    /// This name is used to register and query the provider via `DataRegistry`.
+    /// Returns the unique name this provider is registered and queried under.
     fn name(&self) -> &'static str;
 
     /// Provides data, potentially using context for caching or configuration.
     ///
-    /// Implementations may:
-    /// - Use `ctx.db()` to query an attached database handle
-    /// - Use `ctx.config()` to access configuration
-    /// - Run external commands or read files
-    ///
-    /// The result is cached by `Context::get_or_provide` for subsequent calls.
-    ///
     /// # Errors
     ///
-    /// See [`DataProviderError`] for the variants returned here:
     /// - [`DataProviderError::ComputationFailed`] for command/IO/SQL failures.
-    /// - [`DataProviderError::Serialization`] when constructing the returned
-    ///   JSON value fails.
-    /// - [`DataProviderError::NotFound`] is *not* returned by `provide`
-    ///   itself; it originates from `DataRegistry::provide` /
-    ///   `Context::get_or_provide` when the requested provider name is not
-    ///   registered.
-    /// - [`DataProviderError::Cycle`] is returned by
-    ///   [`DataRegistry::provide`] — and therefore by
-    ///   [`Context::get_or_provide`], which dispatches through it — when a
-    ///   provider transitively re-requests a key already in flight.
-    ///   Implementations that compose other providers should propagate this
-    ///   variant rather than swallowing it, so the cycle surfaces at the
-    ///   originating call site.
-    /// - [`DataProviderError::TimedOut`] when the dispatch outlives the
-    ///   budget on the context.
+    /// - [`DataProviderError::Serialization`] when building the JSON value fails.
+    /// - [`DataProviderError::Cycle`] from a composed provider; propagate it so the
+    ///   cycle surfaces at the originating call site.
+    /// - [`DataProviderError::TimedOut`] when the dispatch outlives the budget.
     ///
-    /// # Honouring the deadline
-    ///
-    /// This method is synchronous and runs on the caller's thread, so nothing
-    /// can interrupt it. An implementation whose cost scales with the
-    /// operator's tree — a directory walk, a per-file read, a loop over
-    /// external commands — must therefore call
-    /// [`Context::check_deadline`] once per unit of work and propagate the
-    /// error with `?`. Implementations that do not are still bounded at the
-    /// dispatch point, but only after the fact: the caller gets `TimedOut`
-    /// instead of a late value, and the stall itself still happened.
+    /// Nothing can interrupt this call, so work that scales with the tree must call
+    /// [`Context::check_deadline`] once per unit and propagate the error with `?`.
     fn provide(&self, ctx: &mut Context) -> Result<serde_json::Value, DataProviderError>;
 
-    /// Returns a schema describing what data this provider exposes.
-    ///
-    /// Used by `cargo ops data info <name>` to show documentation.
-    /// Default implementation returns an empty schema.
+    /// Returns a schema describing what data this provider exposes; empty by default.
     fn schema(&self) -> DataProviderSchema {
         DataProviderSchema::default()
     }
 
-    /// Returns the about-card fields this provider supports.
-    ///
-    /// Stack-specific `project_identity` providers override this to declare
-    /// which fields appear in `ops about setup`. Default: empty (no fields).
+    /// Returns the about-card fields this provider supports; empty by default.
     fn about_fields(&self) -> Vec<AboutFieldDef> {
         vec![]
     }
@@ -202,30 +90,17 @@ pub trait DataProvider: Send + Sync {
 
 /// Registry of provider name → `DataProvider`.
 ///
-/// Backed by [`IndexMap`] so iteration (including the public
-/// [`IntoIterator`] impl) yields entries in registration order, matching
-/// the insertion-order policy of [`crate::CommandRegistry`] and keeping
-/// warning order and CLI output reproducible. [`DataRegistry::provider_names`]
-/// returns a sorted view for surfaces that prefer alphabetical ordering.
+/// Iterates in registration order, keeping warning and CLI output reproducible.
 #[derive(Default)]
 pub struct DataRegistry {
     providers: IndexMap<String, Box<dyn DataProvider>>,
-    /// Per-instance audit trail of names that were
-    /// rejected by [`DataRegistry::register`] because the registry was
-    /// already first-write-wins owned. The CLI wiring layer drains this via
-    /// [`DataRegistry::take_duplicate_inserts`] after each extension's
-    /// `register_data_providers` call so a single extension that registers
-    /// the same provider name twice surfaces a `tracing::warn!` event
-    /// instead of silently dropping the second registration.
+    /// Names rejected by [`DataRegistry::register`] as duplicates, drained by
+    /// [`DataRegistry::take_duplicate_inserts`] so the CLI can warn about each.
     duplicate_inserts: Vec<String>,
 }
 
 impl DataRegistry {
-    /// Creates an empty registry with a cleared duplicate-insert audit trail.
-    ///
-    /// Mirrors [`crate::CommandRegistry::new`]: no providers registered, and
-    /// [`DataRegistry::take_duplicate_inserts`] returns empty until
-    /// [`DataRegistry::register`] refuses a duplicate name.
+    /// Creates an empty registry.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -233,42 +108,13 @@ impl DataRegistry {
 
     /// Register a data provider under `name`.
     ///
-    /// Duplicate registrations are refused: the first provider wins, so a
-    /// later extension cannot replace a trusted built-in (identity,
-    /// metadata) by registering the same name.
+    /// First write wins, so a later extension cannot shadow a trusted built-in
+    /// (`identity`, `metadata`); [`crate::CommandRegistry::insert`] is last-write-wins
+    /// because overriding commands is the feature there. A rejected name is recorded
+    /// for [`take_duplicate_inserts`](Self::take_duplicate_inserts).
     ///
-    /// Duplicate-registration policy for the two registries in this crate:
-    ///
-    /// | Registry | Policy | Return value on collision | Why |
-    /// |---|---|---|---|
-    /// | [`DataRegistry::register`] | **first-write-wins** | `Some(rejected)` | Providers are security-trusted built-ins (`identity`, `metadata`); a later extension must not be able to shadow one by registering the same name. |
-    /// | [`crate::CommandRegistry::insert`] | **last-write-wins** | `Some(previous)` | Shadowing is the feature: config-defined `[commands.*]` are merged after extension commands specifically so a user can override them. |
-    ///
-    /// Both record the colliding key on a per-instance audit trail that the
-    /// CLI wiring layer drains via `take_duplicate_inserts` and reports as
-    /// one `tracing::warn!` per entry. The audit trail is the *aggregated*
-    /// signal; the return value is the per-call one. `register` is
-    /// additionally `#[must_use]` because a dropped provider surfaces much
-    /// later as an unrelated `NotFound`, whereas a shadowed command at
-    /// least still runs something.
-    ///
-    /// A rejected `Box<dyn DataProvider>` is handed back to the caller as
-    /// `Some(provider)` rather than dropped here — it is dropped only if the
-    /// caller discards the return value, which mirrors
-    /// [`crate::CommandRegistry::insert`]'s shape and makes ignoring the
-    /// outcome an explicit `let _ = …`. A `tracing::debug!` breadcrumb at
-    /// the rejection site names the rejected provider, so constructor side
-    /// effects (DB handles, file descriptors) opened by a provider the
-    /// caller then drops are observable in logs; the `tracing::warn!` the
-    /// CLI wiring layer emits from
-    /// [`take_duplicate_inserts`](Self::take_duplicate_inserts) is the
-    /// aggregated user-facing signal. A collision never panics, so an
-    /// extension registering the same name twice surfaces as that one
-    /// warning.
-    ///
-    /// Returns `None` when `name` was free and the provider was installed,
-    /// or `Some(provider)` handing back the rejected value when a provider
-    /// was already registered under `name`.
+    /// Returns `None` when the provider was installed, or `Some(provider)` handing
+    /// back the rejected value.
     #[must_use = "a returned provider was rejected as a duplicate and is about to be dropped; \
                   bind it with `let _ = …` to accept that, or keep it"]
     pub fn register(
@@ -277,20 +123,10 @@ impl DataRegistry {
         provider: Box<dyn DataProvider>,
     ) -> Option<Box<dyn DataProvider>> {
         let name = name.into();
-        // `IndexMap::entry` consults the inner map exactly once on the happy
-        // path, as the sibling `CommandRegistry::insert` does; the duplicate
-        // path pays a clone of the key already stored in the map, because
-        // `entry` consumed the incoming `name`.
         match self.providers.entry(name) {
             indexmap::map::Entry::Occupied(occupied) => {
-                // `name` is `impl Into<String>` and may be
-                // runtime-generated by an extension reading external data
-                // (e.g. a name pulled from a manifest). Format via Debug so
-                // newlines / ANSI sequences cannot forge log entries. The
-                // sister `dropped_provider_reports_name` flows from
-                // `DataProvider::name()`, which is `&'static str` for every
-                // provider in this codebase, so the Display formatter is
-                // safe there.
+                // `name` may come from external data: Debug-format it so newlines
+                // and ANSI sequences cannot forge log entries.
                 tracing::debug!(
                     provider_name = ?occupied.key(),
                     dropped_provider_reports_name = %provider.name(),
@@ -306,28 +142,17 @@ impl DataRegistry {
         }
     }
 
-    /// Drain provider names that were rejected as duplicates since the last
-    /// drain. Parallel to
-    /// [`crate::CommandRegistry::take_duplicate_inserts`]. The CLI wiring
-    /// layer calls this after each extension's `register_data_providers`
-    /// invocation and emits one `tracing::warn!` per entry.
+    /// Drain provider names rejected as duplicates since the last drain.
     pub fn take_duplicate_inserts(&mut self) -> Vec<String> {
         std::mem::take(&mut self.duplicate_inserts)
     }
 
-    /// Returns the provider registered under `name`, if any.
-    ///
-    /// Unlike [`DataRegistry::provide`], this neither dispatches the provider
-    /// nor consults the context cache — it is a plain map lookup for callers
-    /// that only need the registered instance (e.g. to read its schema).
+    /// Returns the provider registered under `name`, without dispatching it.
     pub fn get(&self, name: &str) -> Option<&dyn DataProvider> {
         self.providers.get(name).map(std::convert::AsRef::as_ref)
     }
 
     /// Returns the registered provider names in sorted order.
-    ///
-    /// Returns a `Vec` rather than an iterator because sorting the names
-    /// requires materialising them; the signature matches the cost.
     pub fn provider_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.providers.keys().map(String::as_str).collect();
         names.sort_unstable();
@@ -335,9 +160,6 @@ impl DataRegistry {
     }
 
     /// Returns every registered provider's schema, sorted by provider name.
-    ///
-    /// Providers are not filtered: one that keeps the default (empty) schema
-    /// is listed with that empty schema.
     #[must_use]
     pub fn schemas(&self) -> Vec<(&str, DataProviderSchema)> {
         let mut result: Vec<_> =
@@ -353,41 +175,17 @@ impl DataRegistry {
 
     /// Dispatch to the provider registered under `name`.
     ///
-    /// The re-entrancy guard lives **here**, at the single dispatch point,
-    /// rather than in the caching wrapper [`Context::get_or_provide`]. Both
-    /// public entry points cross this function, so a provider composing
-    /// others through either one is guarded: an A -> B -> A cycle returns
-    /// [`DataProviderError::Cycle`] instead of recursing until stack
-    /// overflow, and the guard cannot be bypassed by picking the other
-    /// entry point.
-    ///
-    /// The in-flight marker is cleared on every exit path — success, error
-    /// return, and panic (via the dispatch `Drop` guard) — so a provider that
-    /// fails or panics does not poison later requests for the same key.
-    ///
-    /// The wall-clock bound lives here too, for the same
-    /// reason the re-entrancy guard does — it is the one place both public
-    /// entry points cross, so no provider can acquire an unbounded dispatch
-    /// by being reached through the other one, and no new provider has to
-    /// remember to opt in.
-    ///
-    /// The bound is cooperative. A synchronous `provide` running on this
-    /// thread cannot be preempted, so the deadline installed on `ctx` is what
-    /// providers doing long chunked work poll via
-    /// [`Context::check_deadline`]. For providers that do not poll, this
-    /// function still refuses to return a value produced after the deadline:
-    /// an over-budget `Ok` becomes [`DataProviderError::TimedOut`] rather
-    /// than a silent late success, which is what keeps the overrun visible in
-    /// an operator log instead of only in the wall clock. What it cannot do
-    /// is shorten the stall itself — see the [`DataProvider`] trait docs.
+    /// The re-entrancy guard and the wall-clock bound live here, the one point both
+    /// public entry points cross, so neither can be bypassed. The bound is
+    /// cooperative: providers poll [`Context::check_deadline`], and an `Ok` produced
+    /// past the deadline becomes [`DataProviderError::TimedOut`] so the overrun stays
+    /// visible.
     ///
     /// # Errors
     ///
-    /// [`DataProviderError::NotFound`] if no provider is registered under
-    /// `name`, [`DataProviderError::Cycle`] if a provider for `name` is
-    /// already executing on `ctx`, whatever error the provider itself returns,
-    /// or [`DataProviderError::TimedOut`] if a provider that would otherwise
-    /// have *succeeded* ran past its budget.
+    /// [`DataProviderError::NotFound`] if `name` is unregistered,
+    /// [`DataProviderError::Cycle`] if `name` is already executing on `ctx`, the
+    /// provider's own error, or [`DataProviderError::TimedOut`] for a late success.
     pub fn provide(
         &self,
         name: &str,
@@ -397,23 +195,14 @@ impl DataRegistry {
             self.providers.get(name).ok_or_else(|| DataProviderError::not_found(name))?;
         ctx.enter_provider(name)?;
         let owns_deadline = ctx.begin_deadline(name);
-        // Teardown lives in the DispatchGuard's Drop,
-        // not in fall-through code below — a panicking provider unwinds
-        // through this frame, and statements after the call would never run.
+        // Teardown lives in the guard's Drop so a panicking provider still runs it.
         let dispatch = DispatchGuard { ctx, name, owns_deadline };
         let result = provider.provide(&mut *dispatch.ctx);
-        // Read the overrun before the guard drops: the deadline is gone
-        // afterwards.
+        // Read the overrun before the guard drops the deadline.
         let overrun = dispatch.ctx.overrun();
         drop(dispatch);
         match (result, overrun) {
-            // A provider error is the specific answer and is returned
-            // verbatim, whether or not the dispatch also ran past its budget.
-            // That covers the provider that polled `check_deadline` and
-            // already built an identical `TimedOut` naming the same owner, and
-            // equally the command or I/O failure that happens to have taken
-            // too long: reporting the overrun instead would replace the reason
-            // the dispatch failed with the fact that it was slow.
+            // A provider error is the specific reason and wins over the overrun.
             (Err(err), _) => Err(err),
             (Ok(_), Some(timed_out)) => Err(timed_out),
             (Ok(value), None) => Ok(value),
@@ -421,14 +210,9 @@ impl DataRegistry {
     }
 }
 
-/// Unwind-safe teardown for one provider dispatch.
-/// [`DataRegistry::provide`] sets up in-flight and deadline state before the
-/// provider runs and must tear it down afterwards; holding that teardown in
-/// `Drop` rather than in statements after the call means a panicking provider
-/// — extension-supplied code this workspace cannot audit — cannot leak the
-/// in-flight marker (which would make every later request for the key read as
-/// a phantom [`DataProviderError::Cycle`]) or strand a deadline this dispatch
-/// owned (which would shadow every later dispatch's budget).
+/// Unwind-safe teardown for one provider dispatch: a panicking provider must not
+/// leak the in-flight marker (a phantom [`DataProviderError::Cycle`] later) or
+/// strand a deadline this dispatch owned.
 struct DispatchGuard<'a> {
     ctx: &'a mut Context,
     name: &'a str,
@@ -442,10 +226,7 @@ impl Drop for DispatchGuard<'_> {
     }
 }
 
-/// Hand-written because `Box<dyn DataProvider>` is not `Debug`; having the
-/// impl lets downstream types holding a `DataRegistry` derive `Debug`.
-/// Prints the provider names in registration order plus any audit-trail
-/// entries not yet drained.
+/// Hand-written because `Box<dyn DataProvider>` is not `Debug`.
 impl std::fmt::Debug for DataRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DataRegistry")
@@ -458,9 +239,7 @@ impl std::fmt::Debug for DataRegistry {
 impl IntoIterator for DataRegistry {
     type Item = (String, Box<dyn DataProvider>);
     type IntoIter = indexmap::map::IntoIter<String, Box<dyn DataProvider>>;
-    /// Yields entries in registration order, matching the audit trail
-    /// drained by [`DataRegistry::take_duplicate_inserts`] and the
-    /// insertion-order policy of [`crate::CommandRegistry`].
+    /// Yields entries in registration order.
     fn into_iter(self) -> Self::IntoIter {
         self.providers.into_iter()
     }

@@ -1,34 +1,11 @@
 //! Extension framework macros: `impl_extension`!, `data_field`!, `test_datasource_extension`!.
 
-/// Macro to reduce boilerplate when implementing the Extension trait.
+/// Implements `Extension` from constants plus registration blocks.
 ///
-/// Single variant with optional `command_names` arm.
-///
-/// Generates the simple accessor methods (name, description, shortname, types,
-/// `data_provider_name`) from the provided constants, and accepts custom blocks
-/// for `register_commands` and `register_data_providers`.
-///
-/// # Example
-///
-/// ```text
-/// impl_extension! {
-///     MyExtension,
-///     name: NAME,
-///     description: DESCRIPTION,
-///     shortname: SHORTNAME,
-///     types: ExtensionType::DATASOURCE,
-///     data_provider_name: Some(DATA_PROVIDER_NAME),
-///     register_commands: |_self, _registry| {},
-///     register_data_providers: |_self, registry| {
-///         // `register` is `#[must_use]`: it hands back a provider it
-///         // rejected as a duplicate. `let _ =` accepts the drop.
-///         let _ = registry.register(DATA_PROVIDER_NAME, Box::new(MyProvider));
-///     },
-/// }
-/// ```
+/// Optional `stack:` and `command_names:` arms; the `factory:` arm also registers
+/// the extension in `EXTENSION_REGISTRY`.
 #[macro_export]
 macro_rules! impl_extension {
-    // Internal rule: shared accessor methods
     (@accessors $name:expr, $desc:expr, $short:expr, $types:expr, $dp:expr $(, stack: $stack:expr)? $(, command_names: $cn:expr)?) => {
         fn name(&self) -> &'static str {
             $name
@@ -58,17 +35,8 @@ macro_rules! impl_extension {
     };
 
     // Internal rule: the auto-registration static shared by both factory arms.
-    //
-    // linkme is reached through this crate's hidden re-export, so invoking
-    // crates need no direct `linkme` dependency. linkme's distributed_slice
-    // expansion emits `#[link_section]` (an unsafe attribute wrapper) on the
-    // static — unsafe tokens the compiler counts into the invoking crate. The
-    // allow must live here, on the generated item: rustc ignores `#[allow]`
-    // applied to the macro *invocation*. In crates where `unsafe_code` is not
-    // denied this is inert. The expansion requires `deny(unsafe_code)` or a
-    // less restrictive level in the invoking crate: under `forbid(unsafe_code)`
-    // the generated `#[allow]` is itself rejected (E0451 — an allow cannot
-    // override a forbid).
+    // linkme emits `#[link_section]` (unsafe) on the static, and rustc ignores an `#[allow]` on
+    // the invocation, so it sits here; invoking crates must not `forbid(unsafe_code)` (E0451).
     (@factory $factory_ident:ident = $factory_fn:expr) => {
         #[allow(unsafe_code)]
         #[$crate::__private::linkme::distributed_slice($crate::EXTENSION_REGISTRY)]
@@ -105,7 +73,7 @@ macro_rules! impl_extension {
         $crate::impl_extension!(@factory $factory_ident = $factory_fn);
     };
 
-    // Full form with register_commands (no factory — legacy)
+    // Full form with register_commands, no factory
     (
         $struct:ty,
         name: $name:expr,
@@ -160,7 +128,7 @@ macro_rules! impl_extension {
         $crate::impl_extension!(@factory $factory_ident = $factory_fn);
     };
 
-    // Short form without register_commands (no factory — legacy)
+    // Short form without register_commands, no factory
     (
         $struct:ty,
         name: $name:expr,
@@ -186,8 +154,6 @@ macro_rules! impl_extension {
 
 /// Shorthand macro for constructing a [`crate::data::DataField`].
 ///
-/// Reduces verbose struct initialization from 5 lines to 1.
-///
 /// # Example
 ///
 /// ```ignore
@@ -206,11 +172,6 @@ macro_rules! data_field {
 }
 
 /// Macro to generate standard extension registration tests for datasource extensions.
-///
-/// Generates two tests:
-/// - `extension_name`: Verifies the extension returns the expected name
-/// - `extension_registers_data_provider`: Verifies the extension registers a data provider
-///
 /// # Example
 ///
 /// ```ignore
