@@ -1,10 +1,10 @@
 ---
 id: TASK-2933
 title: 'CMT: Cut comments in cli commands (about…row)'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:17'
 labels:
   - comments
   - cleanup
@@ -83,8 +83,15 @@ operator prose. Measure with `comment-cleanup`'s `scripts/comments.py measure <p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Comment lines in these files are cut by at least half
-- [ ] #2 No code change: the diff touches comment and blank lines only
-- [ ] #3 Every remaining comment says something the code does not
-- [ ] #4 The repo's gate passes
+- [x] #1 Comment lines in these files are cut by at least half
+- [x] #2 No code change: the diff touches comment and blank lines only
+- [x] #3 Every remaining comment says something the code does not
+- [x] #4 The repo's gate passes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Comment lines 2814 -> 1256 (55% cut), measured with comment-cleanup comments.py. args.rs cut only 692 -> 541: most of it is clap /// help text, which is user-facing --help output and was left untouched; clippy_findings_cmd.rs, init_rust_cmd.rs, cargo_check_cmd.rs, msrv_cmd.rs, config_cmd.rs and doc_ids_cmd.rs were already lean (pub one-liners, # Errors sections, short whys). check-diff ok; ops verify and cargo nextest -p ops pass.
+<!-- SECTION:NOTES:END -->
