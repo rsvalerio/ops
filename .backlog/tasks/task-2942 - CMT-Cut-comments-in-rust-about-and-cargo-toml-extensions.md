@@ -1,10 +1,10 @@
 ---
 id: TASK-2942
 title: 'CMT: Cut comments in rust about and cargo-toml extensions'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:29'
 labels:
   - comments
   - cleanup
@@ -75,8 +75,18 @@ operator prose. Measure with `comment-cleanup`'s `scripts/comments.py measure <p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Comment lines in these files are cut by at least half
-- [ ] #2 No code change: the diff touches comment and blank lines only
-- [ ] #3 Every remaining comment says something the code does not
-- [ ] #4 The repo's gate passes
+- [x] #1 Comment lines in these files are cut by at least half
+- [x] #2 No code change: the diff touches comment and blank lines only
+- [x] #3 Every remaining comment says something the code does not
+- [x] #4 The repo's gate passes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Comment lines 2676 -> 843 (-68%). check-diff ok; ops-about-rust and ops-cargo-toml tests pass (245). types.rs (185->124) and deps_provider.rs (152->85) cut less than half: what remains is the one-line docs required by missing_docs on pub fields/variants and short platform-filter rationale.
+
+Final count after fmt fixes: 2676 -> 845 (two variant docs on MemberShape restored so rustfmt keeps the enum layout unchanged).
+
+<!-- SECTION:NOTES:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-2944
 title: 'CMT: Cut comments in rust loc, metadata and test-coverage extensions'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:29'
 labels:
   - comments
   - cleanup
@@ -87,8 +87,15 @@ operator prose. Measure with `comment-cleanup`'s `scripts/comments.py measure <p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Comment lines in these files are cut by at least half
-- [ ] #2 No code change: the diff touches comment and blank lines only
-- [ ] #3 Every remaining comment says something the code does not
-- [ ] #4 The repo's gate passes
+- [x] #1 Comment lines in these files are cut by at least half
+- [x] #2 No code change: the diff touches comment and blank lines only
+- [x] #3 Every remaining comment says something the code does not
+- [x] #4 The repo's gate passes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Comment lines 1788 -> 574 (-68%). check-diff ok; loc, metadata and test-coverage tests pass; ops verify clean. The CONC-16 id inside an #[expect(reason = ...)] string literal in loc/src/lib.rs was left since string literals are code.
+<!-- SECTION:NOTES:END -->

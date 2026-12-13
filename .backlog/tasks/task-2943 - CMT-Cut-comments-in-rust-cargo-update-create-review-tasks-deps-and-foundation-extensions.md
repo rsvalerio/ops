@@ -1,10 +1,10 @@
 ---
 id: TASK-2943
 title: 'CMT: Cut comments in rust cargo-update, create-review-tasks, deps and foundation extensions'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:25'
 labels:
   - comments
   - cleanup
@@ -93,8 +93,15 @@ operator prose. Measure with `comment-cleanup`'s `scripts/comments.py measure <p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Comment lines in these files are cut by at least half
-- [ ] #2 No code change: the diff touches comment and blank lines only
-- [ ] #3 Every remaining comment says something the code does not
-- [ ] #4 The repo's gate passes
+- [x] #1 Comment lines in these files are cut by at least half
+- [x] #2 No code change: the diff touches comment and blank lines only
+- [x] #3 Every remaining comment says something the code does not
+- [x] #4 The repo's gate passes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Comment lines 2490 -> 908 (-64%). check-diff ok; cargo-update, create-review-tasks, deps and foundation tests pass (399). Files cut by less than half (deps types.rs, machete.rs, foundation compare.rs, ci.rs, release/dist_cli.rs, gitignore.rs) were already lean: what remains is mostly the one-line docs missing_docs requires on pub items, # Errors sections, and the format/security rationale the parsers depend on.
+<!-- SECTION:NOTES:END -->
