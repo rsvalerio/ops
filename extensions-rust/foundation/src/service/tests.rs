@@ -208,13 +208,13 @@ fn a_ci_yml_the_job_cannot_be_appended_to_is_refused_before_anything_is_written(
 #[test]
 fn the_check_reports_a_rust_tag_other_than_the_mise_pin() {
     let dir = scaffolded();
-    let text = read(&dir, DOCKERFILE).replace("FROM rust:1.100.0-", "FROM rust:1.99.0-");
+    let text = read(&dir, DOCKERFILE).replace("FROM rust:1.100.1-", "FROM rust:1.99.0-");
     put(&dir, DOCKERFILE, &text);
     let drift = drift(&dir);
     let messages = at(&drift, DOCKERFILE_RUST_LOCATION);
     assert_eq!(messages.len(), 1, "{drift:?}");
     assert!(messages[0].contains("rust:1.99.0-slim-trixie"), "{}", messages[0]);
-    assert!(messages[0].contains("pins rust 1.100.0"), "{}", messages[0]);
+    assert!(messages[0].contains("pins rust 1.100.1"), "{}", messages[0]);
 }
 
 #[test]

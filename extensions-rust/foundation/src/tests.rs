@@ -409,8 +409,8 @@ fn mise_pin_drift_is_reported_and_tool_additions_are_not() {
     let dir = workspace();
     scaffold(dir.path(), false).expect("scaffold");
     let mise = read(&dir, "mise.toml")
-        .replace("trivy = \"0.76.2\"", "trivy = \"0.69.0\"")
-        .replace("cargo-deny = \"0.22.0\"\n", "")
+        .replace("trivy = \"0.77.0\"", "trivy = \"0.69.0\"")
+        .replace("cargo-deny = \"0.22.3\"\n", "")
         + "cocogitto = \"7.0.0\"\n";
     std::fs::write(dir.path().join("mise.toml"), mise).expect("edit");
 
@@ -419,7 +419,7 @@ fn mise_pin_drift_is_reported_and_tool_additions_are_not() {
         report.drift,
         vec![
             Drift::new("mise.toml:tools.cargo-deny", "missing"),
-            Drift::new("mise.toml:tools.trivy", "expected \"0.76.2\", found \"0.69.0\""),
+            Drift::new("mise.toml:tools.trivy", "expected \"0.77.0\", found \"0.69.0\""),
         ]
     );
 
