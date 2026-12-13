@@ -1,9 +1,6 @@
-# The service .deb, written by `ops init --rust --service` and read by forge's
-# deb-from-dist: the release builds it through
-# .github/workflows/publish-deb-dist.yml, and the CI deb job (ci.yml) builds
-# it from a cargo build binary, so the package CI tests is the one the release
-# ships. Keys are deb-from-dist's input names; where the binary comes from,
-# its architecture and version stay with each caller. See
+# The service .deb, written by `ops init --rust --service`. Both the release and
+# the CI deb job build from this spec, so CI tests the package the release ships.
+# Keys are forge deb-from-dist's input names. See
 # https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#one-spec-for-ci-and-the-release
 app: __APP__
 # ops:package-metadata

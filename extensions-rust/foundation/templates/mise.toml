@@ -5,17 +5,9 @@
 # any release from the floor named here on. Tools you add are yours. Record a
 # deliberate divergence under `[foundation.waivers]` in `.ops.toml`.
 #
-# The tools a Rust repo's gates and pipelines run, at the versions CI and
-# laptops share: forge's rust-ci installs exactly this file with
-# jdx/mise-action, and `mise install` gives a laptop the same. Kept at forge's
-# pins (forge docs/foundation.md, "Pipeline tools"). The scaffold pins ops to
-# the release that wrote this file; the template's ops version is the floor the
-# check holds that pin to: 0.102.0 is the oldest release that runs every gate
-# the scaffold writes (`ops init --rust --release --check` and
-# `--service --check`, `ops msrv --install`, `ops release-check`, and
-# `ops lint-actions` accepting the `$/` calls in dist's release.yml).
-# `ops init --rust --release` adds a cargo-dist pin at dist-workspace.toml's
-# cargo-dist-version, so CI has the `dist` its release check runs.
+# forge's rust-ci installs exactly this file with jdx/mise-action, so CI and
+# laptops share these versions. The ops floor is the oldest release that runs
+# every gate the scaffold writes.
 
 # Names mise's registry does not know, or knows by another name.
 [tool_alias]

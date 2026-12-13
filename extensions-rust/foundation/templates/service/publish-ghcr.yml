@@ -1,12 +1,8 @@
 name: Publish image
 
-# Written by `ops init --rust --service`. A custom publish job, called by
-# dist's release.yml (`publish-jobs = ["./publish-ghcr"]` in
-# dist-workspace.toml) before the GitHub Release is announced. The body lives
-# in forge: it builds the Dockerfile on a native runner per architecture,
-# pushes each image by digest, then tags one multi-arch manifest as
-# <image>:<version> and, for a release, :latest. GHCR creates the package
-# private; make it public once after the first release. See
+# Written by `ops init --rust --service`. A custom publish job called by dist's
+# release.yml; the body lives in forge. GHCR creates the package private: make
+# it public once after the first release. See
 # https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#publish-ghcr
 on:
   workflow_call:

@@ -13,11 +13,8 @@
 # backlog is clear.
 [lints.rust]
 elided_lifetimes_in_paths = "warn"
-# A mechanical unsafe policy: the check reports a repo with no `unsafe_code`
-# level, and `deny` or `forbid` passes as stricter. `warn` rather than `deny`
-# so a repo with FFI adopts the policy first and scopes its exceptions with a
-# local `#[allow(unsafe_code, reason = "..")]`; a crate with no unsafe at all
-# tightens to `#![forbid(unsafe_code)]` at its root.
+# `warn` so a repo with FFI can adopt the policy and allow it locally with a
+# reason; a crate with no unsafe tightens to `#![forbid(unsafe_code)]` at its root.
 unsafe_code = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
@@ -41,9 +38,8 @@ nursery = { level = "warn", priority = -1 }
 # Anything not listed here is on. `allow` is the floor, so the check never
 # reports one of these: leave it out, or set it to `warn`, to be held to it.
 #
-# `as_conversions`, set to warn below, is stricter than the pedantic cast
-# lints: every `as` is gone or allowed with a reason where it stands, and these
-# four would only flag those allowed sites a second time.
+# `as_conversions` (warn below) already flags every `as`, so these four would
+# only flag the same sites a second time.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"

@@ -13,20 +13,16 @@ cognitive-complexity-threshold = 25
 too-many-arguments-threshold = 5
 type-complexity-threshold = 250
 
-# Builder and extension patterns legitimately take many lines; this only fires
-# as a lint when the pedantic `too_many_lines` lint is enabled.
+# Applies only when the pedantic `too_many_lines` lint is enabled.
 too-many-lines-threshold = 100
 
-# Short binding names that are clearer than any expansion in loops, closures
-# and channels.
 allowed-idents-below-min-chars = ["x", "y", "i", "j", "k", "n", "id", "tx", "rx", "db", "ok"]
 
 # Renaming a public item is a breaking change, so clippy should not propose one.
 avoid-breaking-exported-api = true
 
-# Panic-adjacent lints are denied in production code but fine in tests. These
-# four keys cover exactly `unwrap_used`, `expect_used`, `panic` and
-# `indexing_slicing`; clippy has no equivalent key for any other lint.
+# Panic-adjacent lints are denied in production code but fine in tests; clippy
+# has no such key for any other lint.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

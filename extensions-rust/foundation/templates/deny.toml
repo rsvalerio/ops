@@ -4,11 +4,8 @@
 # running ops: every key below must keep its value, and keys you add are yours.
 # Record a deliberate divergence under `[foundation.waivers]` in `.ops.toml`.
 #
-# Deliberately carries NO `advisories.ignore` entries and no
-# `[[licenses.clarify]]` tables. Each is a judgement about one crate in one
-# dependency tree: it belongs in the consuming repo, where it can be checked
-# against a real Cargo.lock. A shared ignore list silently widens every other
-# repo's exposure. Add them below; the check accepts additions.
+# No `advisories.ignore` or `[[licenses.clarify]]` entries: each is a judgement
+# about one crate in your dependency tree. Add them below; the check accepts them.
 
 [graph]
 targets = []
@@ -18,9 +15,8 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
 
 [licenses]
-# Permissive and weak-copyleft only. Anything reciprocal (GPL, AGPL) must be an
-# explicit per-crate `[[licenses.exceptions]]` entry with a written reason, not
-# an addition to this list.
+# Permissive and weak-copyleft only. A reciprocal license (GPL, AGPL) goes in a
+# per-crate `[[licenses.exceptions]]` entry with a written reason.
 allow = [
     "0BSD",
     "Apache-2.0",
