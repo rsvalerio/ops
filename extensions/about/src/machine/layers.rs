@@ -1,6 +1,4 @@
-//! Cargo config layer discovery: the `.cargo/config[.toml]` files of `cwd`
-//! and its ancestors, `$CARGO_HOME`'s, and the files their `include`
-//! arrays name, each parsed into a [`ConfigLayer`].
+//! Cargo config layer discovery: ancestor, `$CARGO_HOME` and included `.cargo/config[.toml]` files.
 
 use std::path::{Path, PathBuf};
 
@@ -9,20 +7,14 @@ use std::path::{Path, PathBuf};
 pub struct ConfigLayer {
     /// The file, as reported in `source`.
     pub path: PathBuf,
-    /// The directory relative config paths resolve against: the parent of
-    /// the `.cargo` directory holding the file.
+    /// The directory relative config paths resolve against (parent of `.cargo`).
     pub base: PathBuf,
     /// The parsed TOML table.
     pub table: toml::Table,
 }
 
 /// Find and parse every cargo config layer for `cwd`, highest precedence first.
-///
-/// `cwd` and each ancestor's `.cargo/config` or `.cargo/config.toml` (the
-/// legacy `config` when both exist, as cargo picks), then `$CARGO_HOME`'s
-/// when no ancestor already covered it. Each file's `include`s follow it as
-/// layers of their own (see `push_with_includes`). Unreadable or malformed
-/// files are skipped with a warning.
+/// Unreadable or malformed files are skipped with a warning.
 #[must_use]
 pub fn config_layers(cwd: &Path, cargo_home: Option<&Path>) -> Vec<ConfigLayer> {
     let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|a| a.join(".cargo")).collect();
@@ -33,12 +25,8 @@ pub fn config_layers(cwd: &Path, cargo_home: Option<&Path>) -> Vec<ConfigLayer> 
     }
     let mut layers = Vec::new();
     for dir in &dirs {
-        // Cargo reads the legacy extensionless `config` when both exist
-        // (and warns), so it is tried first. Selection follows *existence*,
-        // not parse success: a present-but-malformed `config` contributes
-        // no layer (the parse warning fires) rather than silently falling
-        // through to `config.toml`, matching cargo's refusal to load a
-        // config whose chosen file does not parse.
+        // Cargo picks the legacy `config` when both exist, by existence: a malformed
+        // `config` contributes no layer rather than falling through to `config.toml`.
         let base = dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf);
         let selected = ["config", "config.toml"].iter().find(|name| dir.join(name).exists());
         let layer = selected.and_then(|name| read_layer(dir.join(name), base.clone()));
@@ -49,15 +37,9 @@ pub fn config_layers(cwd: &Path, cargo_home: Option<&Path>) -> Vec<ConfigLayer> 
     layers
 }
 
-/// Push `layer`, then the files its `include` array names, highest
-/// precedence first — cargo merges includes in listed order and the
-/// including file on top, so the last include ranks right below `layer`.
-/// Each include is expanded the same way, its path resolved against the
-/// including file's directory.
-///
-/// Where cargo refuses to load the configuration — a missing non-optional
-/// include, a malformed `include` entry, a path not ending in `.toml`, an
-/// include cycle — the offending include is skipped with a warning.
+/// Push `layer`, then its includes: cargo merges them in listed order under the
+/// including file, so the last include ranks right below `layer`. Includes cargo
+/// would refuse (missing, malformed, non-`.toml`, cyclic) are skipped with a warning.
 fn push_with_includes(layer: ConfigLayer, out: &mut Vec<ConfigLayer>, chain: &mut Vec<PathBuf>) {
     let includes = include_paths(&layer);
     chain.push(identity(&layer.path));
@@ -67,22 +49,15 @@ fn push_with_includes(layer: ConfigLayer, out: &mut Vec<ConfigLayer>, chain: &mu
             tracing::warn!(path = ?path.display(), "about/machine: cargo config include cycle");
             continue;
         }
-        // Cargo resolves an included file's relative paths like any other
-        // config file's: against the parent of the directory holding it.
         let base =
             path.parent().and_then(Path::parent).map_or_else(PathBuf::new, Path::to_path_buf);
-        // Optionality is decided by the read result rather than an
-        // `is_file` pre-probe: the probe and the read re-resolve the path
-        // separately, and a swap between them races. A missing optional
-        // include is an expected miss; a non-optional one that did not
-        // load is warned about here (matching cargo's refusal to load a
-        // config whose required include is absent).
+        // Optionality is decided by the read result, not an `is_file` pre-probe
+        // that would race with the read.
         match read_layer(path.clone(), base) {
             Some(included) => push_with_includes(included, out, chain),
             None if optional => {}
             None => tracing::warn!(
-                // Debug, not Display: a path is filesystem-controlled data,
-                // and `?` escapes any newline or ANSI sequence it carries.
+                // Debug, not Display: `?` escapes newlines/ANSI in repo-controlled paths.
                 path = ?path.display(),
                 "about/machine: cargo config include not loaded"
             ),
@@ -91,9 +66,7 @@ fn push_with_includes(layer: ConfigLayer, out: &mut Vec<ConfigLayer>, chain: &mu
     chain.pop();
 }
 
-/// A file's identity for cycle detection: its canonical path (so `..` and
-/// symlinks cannot disguise a revisit), or the path itself when it cannot
-/// be resolved.
+/// Canonical path for cycle detection, so `..` and symlinks cannot disguise a revisit.
 fn identity(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
@@ -117,10 +90,8 @@ fn fold_dots(path: &Path) -> PathBuf {
     out
 }
 
-/// The `include` entries of `layer`, in listed order, as `(path, optional)`
-/// with each path resolved against the including file's directory. Cargo
-/// accepts an array of strings or of `{ path, optional }` tables, each
-/// path ending in `.toml`; anything else is skipped with a warning.
+/// The `include` entries of `layer` as `(path, optional)`, resolved against the
+/// including file's directory; malformed entries are skipped with a warning.
 fn include_paths(layer: &ConfigLayer) -> Vec<(PathBuf, bool)> {
     let Some(value) = layer.table.get("include") else {
         return Vec::new();
@@ -165,8 +136,7 @@ fn include_paths(layer: &ConfigLayer) -> Vec<(PathBuf, bool)> {
         .collect()
 }
 
-/// The workspace root from `cargo locate-project`, and its parsed
-/// `Cargo.toml` when readable.
+/// The workspace root from `cargo locate-project`, and its parsed `Cargo.toml`.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkspaceRoot<'a> {
     /// The workspace root directory.
@@ -182,10 +152,8 @@ pub fn workspace_manifest(workspace_root: &Path) -> Option<ConfigLayer> {
     read_layer(workspace_root.join("Cargo.toml"), workspace_root.to_path_buf())
 }
 
-/// Read and parse one TOML file. A file that is simply absent is a silent
-/// `None` — absence is an expected miss for config-layer discovery and
-/// optional includes; unreadable or malformed files are skipped with a
-/// warning.
+/// Read and parse one TOML file: absent is a silent `None`; unreadable or
+/// malformed files are skipped with a warning.
 fn read_layer(path: PathBuf, base: PathBuf) -> Option<ConfigLayer> {
     let text = match read_capped_regular_file(&path) {
         Ok(text) => text,
@@ -205,24 +173,10 @@ fn read_layer(path: PathBuf, base: PathBuf) -> Option<ConfigLayer> {
     Some(ConfigLayer { path, base, table })
 }
 
-/// Read `path` to a string, refusing anything but a regular file and
-/// anything over [`ops_core::text::manifest_max_bytes`].
-///
-/// The paths are repo-controlled (ancestor `.cargo/config[.toml]` files and
-/// whatever their `include` arrays name, absolute paths included), so a FIFO
-/// must not block the page and a huge file must not be read whole. The read
-/// goes through [`ops_core::text::read_capped_bytes_following`], which opens
-/// without blocking on a FIFO and type-checks the opened handle.
-///
-/// Unlike [`ops_core::text::read_capped_to_string`] this follows symlinks:
-/// cargo does, and a symlinked `~/.cargo/config.toml` (a dotfiles checkout)
-/// is ordinary. The report must describe the config cargo actually loads,
-/// and reading through a link only ever reports on the file, never writes it.
-///
-/// Errors keep the `io::Error` shape the caller matches on: an absent file is
-/// [`std::io::ErrorKind::NotFound`], an oversized or non-UTF-8 file is
-/// [`std::io::ErrorKind::InvalidData`], and open or read failures pass
-/// through verbatim.
+/// Read `path` to a string, refusing anything but a regular file and anything
+/// over [`ops_core::text::manifest_max_bytes`]: the paths are repo-controlled, so a
+/// FIFO must not block and a huge file must not be read whole. Symlinks are
+/// followed, as cargo does. Absent is `NotFound`; oversized or non-UTF-8 is `InvalidData`.
 fn read_capped_regular_file(path: &Path) -> std::io::Result<String> {
     use ops_core::text::CappedReadError;
     use std::io::{Error, ErrorKind};
@@ -274,8 +228,6 @@ mod tests {
         assert_eq!(layers[1].base, root);
     }
 
-    /// With both `.cargo/config` and `.cargo/config.toml` in one directory,
-    /// cargo uses `config` (and warns); so does the report, value and source.
     #[test]
     fn legacy_config_wins_over_config_toml_in_one_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -301,10 +253,6 @@ mod tests {
         );
     }
 
-    /// A malformed legacy `config` must not fall through to `config.toml`:
-    /// cargo picks by existence, so a present-but-unparseable file
-    /// contributes no layer at all rather than silently switching to the
-    /// other name.
     #[test]
     fn malformed_legacy_config_does_not_fall_through_to_config_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -320,10 +268,8 @@ mod tests {
         );
     }
 
-    /// Cargo merges `include = ["a.toml", "b.toml"]` in listed order with
-    /// the including file on top, so layers rank: including file, `b`,
-    /// `b`'s own includes (relative to `b`), then `a`. Optional missing
-    /// files, non-`.toml` paths and cycles are skipped.
+    /// Layers rank: including file, `b`, `b`'s own includes, then `a`; optional
+    /// missing files, non-`.toml` paths and cycles are skipped.
     #[test]
     fn config_includes_follow_their_file_in_cargo_precedence() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -387,18 +333,13 @@ mod tests {
         assert_eq!(fold_dots(Path::new("../x.toml")), PathBuf::from("../x.toml"));
     }
 
-    /// Path fields in this module's tracing calls are recorded with `?`, so
-    /// a repo-controlled config or include path carrying a newline or ANSI
-    /// escape cannot forge a log record.
+    /// `?` path fields keep a newline or ANSI escape from forging a log record.
     #[test]
     fn config_path_debug_escapes_control_characters() {
         let path = PathBuf::from("/w/.cargo/evil\n\u{1b}[31mWARN forged.toml");
         crate::test_support::assert_debug_escapes_control_chars(path.display());
     }
 
-    /// An `include` naming a FIFO is skipped promptly (with a warning)
-    /// instead of blocking the page on `open(2)`; the including file and
-    /// its other includes still load.
     #[cfg(unix)]
     #[test]
     fn fifo_include_is_skipped_without_blocking() {
@@ -428,7 +369,6 @@ mod tests {
         assert_eq!(paths, [cargo.join("config.toml"), cargo.join("ok.toml")]);
     }
 
-    /// A directory where a config file is expected is refused, not read.
     #[test]
     fn non_regular_config_file_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");

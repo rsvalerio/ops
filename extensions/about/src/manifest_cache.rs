@@ -1,175 +1,66 @@
-//! Shared process-local cache for raw manifest text.
+//! Shared process-local cache for raw manifest text, handing out a shared `Arc<str>`.
 //!
-//! Node's `package.json` and Python's `pyproject.toml` providers both need
-//! the same primitive: read a manifest once per process per project root,
-//! hand subsequent callers a shared `Arc<str>` so they parse-without-clone
-//! into their typed projection.
-//!
-//! This module owns the policy — cap, poison propagation, log wording — so the
-//! per-stack wrappers reduce to a one-liner naming a filename.
-//!
-//! # Tests
-//!
-//! Tests must construct a local [`ArcTextCache`] rather than reuse a static,
-//! otherwise the `OnceLock<Mutex<...>>` is shared across the entire test
-//! binary and ordering / poisoning bleeds between tests. Production code
-//! keeps its `static ArcTextCache::new(...)` and benefits from the
-//! cross-call dedup.
-//!
-//! # Eviction policy
-//!
-//! Residency is hard-capped at [`CACHE_MAX_ENTRIES`]. When the cap is hit
-//! and a new key arrives, only the least-recently-used entry is evicted, so
-//! long-running embedders (LSP-style hosts, watchers) re-entering paths at
-//! a steady rate do not pay a full re-read of every manifest at once.
-//!
-//! The entry map is [`crate::lru::BoundedLruCache`], shared with the sibling
-//! `typed_manifest_cache` in `extensions-rust/about/src/manifest_cache.rs`. Both
-//! caches own their own value type and cap, but the eviction policy
-//! (monotonic tick + min-heap victim queue with lazy invalidation) has a
-//! single definition. The one policy specific to this cache, in-flight-entry
-//! pinning, is expressed as the shared type's eviction-candidate filter
-//! (see `is_evictable`).
-//!
-//! # Freshness policy
-//!
-//! The cache has **no TTL and no automatic invalidation**, by design. An
-//! entry is read once and its `Arc<str>` is pinned until the entry is
-//! evicted at the cap or the process exits; no mtime is recorded and none
-//! is re-checked. That is correct for the CLI, where a process is one
-//! command and a manifest cannot change underneath it, and it is what makes
-//! the `Arc::ptr_eq` dedup contract hold.
-//!
-//! The consequence falls on long-running embedders: an LSP-style host or
-//! watcher that keeps one process alive across edits to a `package.json`
-//! keeps being handed the pre-edit text indefinitely.
-//! [`ArcTextCache::invalidate`] is the remedy — such a host should call it
-//! for a root when it observes a write to that root's manifest. `read` does
-//! not check the mtime itself: that would put a `stat` on the hot path of
-//! every cache hit for a staleness window only daemon hosts can observe,
-//! and only they know when their own edits land.
+//! Residency is capped at [`CACHE_MAX_ENTRIES`] with LRU eviction via
+//! [`crate::lru::BoundedLruCache`]. There is no TTL and no mtime check: correct for a
+//! one-command CLI process, while long-running hosts must call
+//! [`ArcTextCache::invalidate`] when they see a manifest change. Tests construct a local
+//! [`ArcTextCache`] so poisoning and ordering do not bleed between tests.
 
 use crate::lru::BoundedLruCache;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Per-key cache value: a shared slot whose `OnceLock` holds the read text.
-///
-/// The per-key `OnceLock` lets distinct paths run their
-/// `read_optional_text` IO in parallel — only same-path readers serialise on
-/// the inner once-init while the outer cache mutex is released across the
-/// (potentially multi-megabyte) read, so unrelated readers never stall on
-/// the disk IO of each other's manifests.
-///
-/// A `None` payload inside the `OnceLock` marks an already-attempted read
-/// of a missing/unreadable manifest so the negative result is also
-/// amortised across calls.
+/// Per-key slot. Its own `OnceLock` lets distinct paths read in parallel with the outer
+/// mutex released; a `None` payload caches a missing manifest too.
 type CacheSlot = Arc<OnceLock<Option<Arc<str>>>>;
 
-/// Entry map plus the LRU victim queue that bounds it — the shared
-/// [`BoundedLruCache`] scaffold.
-///
-/// The victim queue is a min-heap of
-/// `(last_accessed, path)` pairs, so cap-bound eviction picks the
-/// least-recently-used entry in `O(log n)` (heap pop with lazy
-/// invalidation) instead of an `O(n)` `min_by_key` scan over the whole map.
-/// The heap may contain stale `(tick, path)` pairs (a hit pushes a fresh
-/// entry but leaves the older one in place); the shared eviction loop
-/// discards those by comparing the popped tick against the entry's
-/// `last_accessed` before removing.
-///
-/// The value type is the per-key slot; eviction candidacy is
-/// `is_evictable` below.
+/// Entry map plus its LRU victim queue; eviction candidacy is `is_evictable`.
 type CacheMap = BoundedLruCache<PathBuf, CacheSlot>;
 
 /// Whether `slot` may be evicted: only once its read has completed.
 ///
-/// An entry whose `OnceLock` has not been initialised yet is *in flight* —
-/// another thread inserted it, released the outer mutex, and is currently
-/// reading the file. Evicting it there would break the per-process Arc
-/// dedup contract: the next reader for the same root finds no entry,
-/// inserts a second slot, and re-reads the file, so the two callers get
-/// `Arc`s that are equal but not `ptr_eq`.
-///
-/// In-flight entries are therefore pinned — not eviction candidates until
-/// initialisation completes. The cache may sit transiently above its cap
-/// rather than duplicate a read; the overshoot is bounded by the number of
-/// concurrent first-time readers. The pin is passed to
-/// [`BoundedLruCache::insert_filtered`] as its eviction-candidate filter.
+/// Evicting an in-flight entry would make the next reader insert a second slot and re-read,
+/// breaking `Arc::ptr_eq` dedup. The cache may briefly exceed its cap instead.
 fn is_evictable(slot: &CacheSlot) -> bool {
     slot.get().is_some()
 }
 
-/// Hard cap on cached manifests.
-///
-/// Far above the realistic distinct-root count of a single `ops`
-/// invocation, so the cap never trips on the CLI happy path;
-/// long-running embedders see a bounded high-water mark instead of an
-/// unbounded leak.
+/// Hard cap on cached manifests; far above one CLI run, it bounds long-running embedders.
 pub const CACHE_MAX_ENTRIES: usize = 1024;
 
-/// Process-local cache mapping `<root>/<filename>` → `Arc<str>` of the raw
-/// file text.
-///
-/// Construct once as a `static` per consumer (e.g. one per stack) so the
-/// dedup spans calls within a process; tests should construct a fresh
-/// local instance for isolation.
+/// Process-local cache mapping `<root>/<filename>` → `Arc<str>` of the raw file text.
 pub struct ArcTextCache {
     filename: &'static str,
     cache: OnceLock<Mutex<CacheMap>>,
 }
 
 impl ArcTextCache {
-    /// Create a new cache that reads `<root>/<filename>` on demand.
-    /// `filename` is also used in log breadcrumbs and in the poisoned-lock
-    /// panic so either is attributable to the right manifest type.
+    /// Create a new cache that reads `<root>/<filename>`; `filename` also labels logs and panics.
     #[must_use = "keep the returned cache; a dropped one loses its memoised manifests"]
     pub const fn new(filename: &'static str) -> Self {
         Self { filename, cache: OnceLock::new() }
     }
 
-    /// Read `<root>/<self.filename>` once per process per `root`,
-    /// returning the raw text as a shared `Arc<str>`. Returns `None` when
-    /// the file is missing or unreadable (the read goes through
-    /// `manifest_io::read_optional_text` which logs non-NotFound IO errors
-    /// at warn).
+    /// Read `<root>/<self.filename>` once per process per `root`; `None` when missing or
+    /// unreadable.
     pub fn read(&self, root: &Path) -> Option<Arc<str>> {
         let cache = self.cache.get_or_init(|| Mutex::new(BoundedLruCache::new(CACHE_MAX_ENTRIES)));
         let path = root.join(self.filename);
-        // Take the outer mutex only long enough to get-or-insert a per-key
-        // OnceLock and bump the LRU tick. The file read happens *outside*
-        // this lock so distinct paths run their `read_optional_text` IO in
-        // parallel — only same-path readers serialise on the inner OnceLock
-        // and observe a single Arc, preserving the dedup contract. The
-        // guard leaves scope — hit branch and miss branch alike — at the
-        // end of the block below.
-        //
-        // Poison propagates (CONC-16): `insert_filtered` evicts a victim,
-        // inserts and stamps the victim queue in separate steps, so a panic
-        // in an earlier holder can leave the map and queue out of step.
+        // Hold the outer mutex only to get-or-insert the per-key slot; the read runs outside it.
+        // Poison propagates: `insert_filtered` updates map and queue in separate steps, so a
+        // panicked holder can leave them out of step.
         let entry_slot: CacheSlot = {
             let mut guard = ops_core::sync::lock(cache, self.filename);
-            // `map_or_else` cannot replace this if/else: the miss branch
-            // needs `&mut guard` (insert_filtered) while the scrutinee's
-            // `Option<&CacheSlot>` still borrows it, so the closure form
-            // does not borrow-check. The if/else is load-bearing.
+            // `map_or_else` would not borrow-check: the miss branch needs `&mut guard`.
             #[allow(clippy::option_if_let_else)]
             if let Some(slot) = guard.touch(&path) {
-                // `touch` bumps the LRU tick on hit so frequently accessed
-                // manifests survive eviction in a daemon visiting many
-                // roots. It also pushes the fresh tick onto the victim heap
-                // (the older `(prev_tick, path)` entry stays behind as
-                // stale) and compacts the queue on the growth threshold, so
-                // stamping cannot leak one queue entry per hit while the map
-                // sits below the cap.
+                // `touch` bumps the LRU tick so hot manifests survive eviction.
                 Arc::clone(slot)
             } else {
                 insert_slot(&mut guard, &path, self.filename)
             }
         };
-        // Same-path readers race here; OnceLock guarantees the closure runs
-        // exactly once per slot, and all callers observe the same
-        // `Option<Arc<str>>` (so `Arc::ptr_eq` still holds).
+        // OnceLock runs the read once per slot, so all callers share one `Arc`.
         entry_slot
             .get_or_init(|| {
                 crate::manifest_io::read_optional_text(&path, root, self.filename)
@@ -178,49 +69,28 @@ impl ArcTextCache {
             .clone()
     }
 
-    /// Drop any cached text for `<root>/<self.filename>`, so the next
-    /// [`Self::read`] re-reads the file.
+    /// Drop any cached text for `<root>/<self.filename>`, so the next [`Self::read`] re-reads it.
     ///
-    /// The explicit half of the "no TTL" policy documented at the module
-    /// level. A long-running embedder that watches
-    /// the filesystem calls this when it sees the manifest change; nothing
-    /// else invalidates an entry short of cap eviction. Returns `true` when
-    /// an entry was actually removed, so a caller can tell a real
-    /// invalidation from a no-op.
-    ///
-    /// The entry's stale stamp is left in the victim queue; it is discarded
-    /// as stale by the next eviction sweep or compaction, exactly like the
-    /// superseded stamps a re-read leaves behind.
-    ///
-    /// Callers already holding an `Arc<str>` from an earlier read keep it —
-    /// invalidation affects future reads only, and the next reader gets a
-    /// fresh `Arc` that is deliberately *not* `ptr_eq` with the old one.
+    /// Returns `true` when an entry was removed. Existing `Arc`s are unaffected; the next reader
+    /// gets a fresh, non-`ptr_eq` one.
     pub fn invalidate(&self, root: &Path) -> bool {
         let Some(cache) = self.cache.get() else {
             return false;
         };
         let path = root.join(self.filename);
-        // Poison propagates, naming the filename (`ops_core::sync` policy).
         let mut guard = ops_core::sync::lock(cache, self.filename);
         guard.remove(&path).is_some()
     }
 
-    /// Return the underlying mutex if it has been initialised. Test-only
-    /// hook used by poison-propagation and cap tests on a local instance.
+    /// Return the underlying mutex if it has been initialised (test-only hook).
     #[cfg(any(test, feature = "test-support"))]
     pub fn raw_mutex(&self) -> Option<&Mutex<CacheMap>> {
         self.cache.get()
     }
 }
 
-/// Insert a fresh, uninitialised slot for `path` into `map` on a cache
-/// miss, evicting the LRU evictable entry when the cap is reached.
-///
-/// The insert cap-evicts the entry with the smallest `last_accessed` tick
-/// (LRU, O(log n) via the min-heap with lazy invalidation). Entries whose
-/// read is still in flight are pinned by the `is_evictable` filter, never
-/// evicted. The slot's `OnceLock` is initialised by the caller after the
-/// outer mutex has been released, so the file read runs outside the lock.
+/// Insert a fresh slot for `path` on a miss, evicting the LRU evictable entry at the cap.
+/// The caller initialises the slot after releasing the outer mutex.
 fn insert_slot(map: &mut CacheMap, path: &Path, filename: &'static str) -> CacheSlot {
     let slot: CacheSlot = Arc::new(OnceLock::new());
     if let Some(victim) = map.insert_filtered(path.to_path_buf(), Arc::clone(&slot), is_evictable) {
@@ -238,30 +108,20 @@ fn insert_slot(map: &mut CacheMap, path: &Path, filename: &'static str) -> Cache
     slot
 }
 
-/// Per-process accessor returning the cached text for
-/// `<root>/<filename>`.
+/// Per-process accessor returning the cached text for `<root>/<filename>`.
 ///
-/// The single entry point for per-stack manifest text (`package.json`,
-/// `pyproject.toml`, ...). The registry is keyed by `&'static str`
-/// filename, so every consumer naming the same filename shares the same
-/// `ArcTextCache`, preserving the per-process Arc dedup contract.
-///
-/// A filename's cache is created on its first call; subsequent calls reuse
-/// the same `ArcTextCache` instance.
+/// Keyed by `&'static str` filename, so every consumer of a filename shares one cache.
 #[must_use = "read through the returned cache handle; it is the process-wide instance"]
 pub fn for_filename(filename: &'static str) -> &'static ArcTextCache {
     use std::collections::HashMap as StdHashMap;
     static REGISTRY: OnceLock<Mutex<StdHashMap<&'static str, &'static ArcTextCache>>> =
         OnceLock::new();
     let registry = REGISTRY.get_or_init(|| Mutex::new(StdHashMap::new()));
-    // Poison propagates via the shared policy (CONC-16).
     let mut guard = ops_core::sync::lock(registry, "manifest cache registry");
     if let Some(cache) = guard.get(filename) {
         return cache;
     }
-    // Leak is intentional: per-process `ArcTextCache` instances are the
-    // analogue of a `static`, just dynamically registered. The set of
-    // filenames is bounded by the number of stacks ops supports.
+    // Intentional leak: a dynamically registered `static`, bounded by the number of stacks.
     let leaked: &'static ArcTextCache = Box::leak(Box::new(ArcTextCache::new(filename)));
     guard.insert(filename, leaked);
     leaked
@@ -282,17 +142,8 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
     }
 
-    /// Eviction must not reclaim a slot whose `OnceLock` is still being
-    /// initialised. Were an in-flight LRU entry evicted while its reader
-    /// held no lock, the next reader for the same root would allocate a
-    /// *second* slot and re-read the file — two live `Arc`s for one path,
-    /// breaking `Arc::ptr_eq` dedup.
-    ///
-    /// Driven through `CacheMap` directly rather than through threads: the
-    /// window only exists between "slot inserted" and "read finished", and
-    /// pinning that window open with real file IO is inherently racy. Here the
-    /// in-flight state is expressed exactly — an entry whose `OnceLock` has no
-    /// value yet.
+    /// Eviction must not reclaim a slot whose `OnceLock` is still being initialised.
+    /// Driven through `CacheMap` directly, since the window is racy to hold open with real IO.
     #[test]
     fn eviction_skips_in_flight_entry_and_keeps_it_evictable_after_init() {
         let mut cache: CacheMap = BoundedLruCache::new(CACHE_MAX_ENTRIES);
@@ -300,8 +151,7 @@ mod tests {
         let in_flight = PathBuf::from("/in-flight/manifest.txt");
         let settled = PathBuf::from("/settled/manifest.txt");
 
-        // The in-flight entry is inserted first, so it is the *oldest* and
-        // the natural LRU victim.
+        // Inserted first, so it is the natural LRU victim.
         let in_flight_slot: CacheSlot = Arc::new(OnceLock::new());
         cache.insert(in_flight.clone(), Arc::clone(&in_flight_slot));
 
@@ -309,7 +159,6 @@ mod tests {
         let _ = settled_slot.set(Some(Arc::<str>::from("done")));
         cache.insert(settled.clone(), settled_slot);
 
-        // The initialised entry is evicted even though it is newer.
         assert_eq!(cache.evict_lru_where(is_evictable), Some(settled));
         assert!(
             cache.contains_key(&in_flight),
@@ -320,18 +169,14 @@ mod tests {
         assert_eq!(cache.evict_lru_where(is_evictable), None);
         assert!(cache.contains_key(&in_flight));
 
-        // Once initialisation completes the pin lifts and the entry is a
-        // normal victim again — the queue entry was pushed back, not dropped.
+        // Once initialised, the pin lifts and the entry is a normal victim again.
         let _ = in_flight_slot.set(Some(Arc::<str>::from("now here")));
         assert_eq!(cache.evict_lru_where(is_evictable), Some(in_flight));
         assert_eq!(cache.len(), 0);
     }
 
-    /// Below the cap the eviction sweep never runs, so only compaction
-    /// drains the victim queue; without it the queue would grow by one stamp
-    /// per read for the process lifetime. Hammer a handful of roots well below
-    /// `CACHE_MAX_ENTRIES` and pin that the queue stays proportional to the
-    /// live entry count rather than to the read count.
+    /// Below the cap only compaction drains the victim queue; it must stay proportional to
+    /// the live entry count, not the read count.
     #[test]
     fn repeated_reads_below_cap_keep_the_victim_queue_bounded() {
         let cache = ArcTextCache::new("manifest.txt");
@@ -358,8 +203,6 @@ mod tests {
         let guard = mutex.lock().expect("cache mutex not poisoned");
         let map_len = guard.len();
         let queue_len = guard.victim_queue_len();
-        // Release the cache mutex before asserting so a failing
-        // assert panics without holding it.
         drop(guard);
 
         assert_eq!(map_len, ROOTS, "no eviction should have happened below cap");
@@ -367,8 +210,7 @@ mod tests {
             map_len < CACHE_MAX_ENTRIES,
             "the test must stay below the cap or it stops covering the leak"
         );
-        // The bound record_access enforces. Without compaction this is
-        // ROOTS * PASSES == 1500 stamps.
+        // Without compaction this would be ROOTS * PASSES == 1500 stamps.
         let bound = map_len * 2 + VICTIM_QUEUE_SLACK;
         assert!(
             queue_len <= bound,
@@ -378,9 +220,7 @@ mod tests {
         );
     }
 
-    /// The cache has no TTL, so `invalidate` is the only
-    /// way a long-running host can pick up an edited manifest. Pin that it
-    /// forces a re-read and that it reports whether anything was dropped.
+    /// `invalidate` forces a re-read and reports whether anything was dropped.
     #[test]
     fn invalidate_forces_a_reread_of_edited_text() {
         let cache = ArcTextCache::new("manifest.txt");
@@ -391,8 +231,7 @@ mod tests {
         let first = cache.read(dir.path()).expect("manifest present");
         assert_eq!(&*first, "before");
 
-        // Without invalidation the edit is invisible — the documented
-        // stale-read consequence, pinned so it cannot change silently.
+        // Without invalidation the edit is invisible (no TTL).
         std::fs::write(&manifest, "after").unwrap();
         let stale = cache.read(dir.path()).expect("manifest present");
         assert!(Arc::ptr_eq(&first, &stale), "no TTL: the old Arc is reused");
@@ -402,7 +241,6 @@ mod tests {
         assert_eq!(&*fresh, "after");
         assert!(!Arc::ptr_eq(&first, &fresh), "invalidation must re-read");
 
-        // Invalidating an uncached root is a no-op, not an error.
         let other = tempfile::tempdir().unwrap();
         assert!(!cache.invalidate(other.path()));
     }
@@ -424,11 +262,7 @@ mod tests {
         assert!(cache.read(dir.path()).is_none());
     }
 
-    /// Concurrent readers for the same uncached path
-    /// must observe the same Arc — `Arc::ptr_eq` is the dedup contract
-    /// callers rely on. Spawn many threads that all hit
-    /// `read` with no warmup and verify every returned Arc is pointer-
-    /// equal.
+    /// Concurrent first readers of one path must all get a `ptr_eq` Arc.
     #[test]
     fn concurrent_first_reads_return_same_arc() {
         let dir = tempfile::tempdir().unwrap();
@@ -436,9 +270,7 @@ mod tests {
         let cache = Arc::new(ArcTextCache::new("manifest.txt"));
         let root: Arc<PathBuf> = Arc::new(dir.path().to_path_buf());
         let barrier = Arc::new(std::sync::Barrier::new(8));
-        // The collect is load-bearing: every thread must be spawned before any
-        // is joined, or the barrier below deadlocks and the test stops proving
-        // concurrent reads.
+        // Spawn every thread before joining any, or the barrier deadlocks.
         #[allow(clippy::needless_collect)]
         let handles: Vec<_> = (0..8)
             .map(|_| {
@@ -461,17 +293,12 @@ mod tests {
         }
     }
 
-    /// When the cap is hit, eviction must pick the LRU
-    /// entry, not full-flush the map. Warm `CACHE_MAX_ENTRIES` distinct paths,
-    /// touch one of the early entries to make it most-recently-used, then
-    /// trigger eviction by reading a fresh path. The recently-touched entry
-    /// must survive while the never-touched LRU victim is dropped.
+    /// At the cap, eviction drops the LRU entry, not the whole map.
     #[test]
     fn cap_eviction_drops_lru_not_whole_map() {
         let cache = ArcTextCache::new("manifest.txt");
         let dir = tempfile::tempdir().unwrap();
 
-        // Warm CACHE_MAX_ENTRIES distinct roots; each gets a manifest file.
         let mut roots: Vec<PathBuf> = Vec::with_capacity(CACHE_MAX_ENTRIES);
         for i in 0..CACHE_MAX_ENTRIES {
             let root = dir.path().join(format!("root-{i}"));
@@ -487,7 +314,6 @@ mod tests {
         let touched_ptr = Arc::as_ptr(&touched);
         drop(touched);
 
-        // Trigger cap-eviction with a fresh root.
         let fresh = dir.path().join("fresh");
         std::fs::create_dir(&fresh).unwrap();
         std::fs::write(fresh.join("manifest.txt"), "fresh-body").unwrap();
@@ -502,12 +328,10 @@ mod tests {
              a full-flush regression would re-read the file and yield a new Arc"
         );
 
-        // The map size never exceeds the cap.
         let mutex = cache.raw_mutex().expect("initialised");
         let guard = mutex.lock().expect("cache mutex not poisoned");
         let cached_len = guard.len();
-        // Release the cache mutex before asserting so a failing
-        // assert panics without holding it.
+        // Release the mutex before asserting so a failing assert does not hold it.
         drop(guard);
         assert!(
             cached_len <= CACHE_MAX_ENTRIES,
@@ -515,32 +339,20 @@ mod tests {
         );
     }
 
-    /// Distinct uncached paths must NOT serialise on the outer cache mutex:
-    /// with the per-key `OnceLock` design the outer lock only spans the
-    /// get-or-insert, and the file IO runs outside it.
-    ///
-    /// There is deliberately no wall-clock assertion: a deadlock does not
-    /// present as slow elapsed time, it presents as `join` never returning.
-    /// The threads completing is the deadlock evidence; the `Arc::ptr_eq`
-    /// assertions below are what pin the dedup contract.
+    /// Distinct uncached paths must not serialise on the outer cache mutex. No wall-clock
+    /// assertion: a deadlock shows as `join` never returning.
     #[test]
     fn concurrent_distinct_path_reads_do_not_block_each_other() {
-        // Two distinct uncached paths under the same cache instance.
         let cache = Arc::new(ArcTextCache::new("manifest.txt"));
         let dir = tempfile::tempdir().unwrap();
         let root_a = dir.path().join("a");
         let root_b = dir.path().join("b");
         std::fs::create_dir(&root_a).unwrap();
         std::fs::create_dir(&root_b).unwrap();
-        // Make each manifest reasonably large so the read takes
-        // measurable time without flaking on fast machines.
         let big = "x".repeat(64 * 1024);
         std::fs::write(root_a.join("manifest.txt"), &big).unwrap();
         std::fs::write(root_b.join("manifest.txt"), &big).unwrap();
 
-        // Spawn two threads racing on distinct paths. Each thread reads
-        // many times to amplify any serialisation overhead while keeping
-        // each individual read cheap.
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let runs: u32 = 200;
 
@@ -567,16 +379,10 @@ mod tests {
             })
         };
 
-        // Both threads returning is the deadlock evidence: a serialising
-        // outer lock plus a panicking reader would hang here rather than
-        // report a slow elapsed time.
         h_a.join().expect("reader thread a must not panic");
         h_b.join().expect("reader thread b must not panic");
 
-        // After the first read each thread is on the warm path and
-        // should not contend on IO. The behavioural assertion is the
-        // dedup contract: subsequent reads must observe the same Arc
-        // for each path.
+        // Warm reads must observe the same Arc per path.
         let a1 = cache.read(&root_a).unwrap();
         let a2 = cache.read(&root_a).unwrap();
         assert!(Arc::ptr_eq(&a1, &a2));
@@ -588,15 +394,11 @@ mod tests {
         assert!(!Arc::ptr_eq(&a1, &b1));
     }
 
-    /// A panic while holding the cache lock is propagated to the
-    /// next reader, naming the manifest, instead of recovered — the LRU map
-    /// and its victim queue may be torn. Uses a local instance so poisoning
-    /// cannot bleed into other tests in the binary.
+    /// A panic while holding the cache lock propagates to the next reader, naming the manifest.
     #[test]
     fn poisoned_cache_lock_is_propagated() {
         let cache = ArcTextCache::new("manifest.txt");
-        // Force the OnceLock to initialise so the poisoning thread can
-        // acquire the inner mutex.
+        // Initialise the OnceLock so the poisoning thread can take the inner mutex.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("manifest.txt"), "warmup").unwrap();
         let _ = cache.read(dir.path());

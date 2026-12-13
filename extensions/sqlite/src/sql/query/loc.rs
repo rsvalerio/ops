@@ -13,7 +13,6 @@ use super::helpers::{
     PerCrateI64Query, QuerySpec,
 };
 
-/// Identifiers of the per-crate `tokei_files` join, validated at build time.
 const TOKEI_FILES: TableName = TableName::from_static("tokei_files");
 const FILE_ALIAS: ColumnAlias = ColumnAlias::from_static("f");
 const FILE_COLUMN: ColumnName = ColumnName::from_static("file");
@@ -34,9 +33,6 @@ pub fn query_project_file_count(db: &Sqlite) -> anyhow::Result<i64> {
 }
 
 /// Query per-crate file counts from `tokei_files`.
-///
-/// Returns a map of member path -> file count. Members with no matching
-/// files get 0.
 ///
 /// # Errors
 ///
@@ -72,14 +68,9 @@ pub fn query_project_loc(db: &Sqlite) -> anyhow::Result<i64> {
     )
 }
 
-/// Query per-language breakdown from `tokei_files`: LOC, file count, and
-/// percentages of both. Ordered by LOC descending.
+/// Query per-language LOC and file counts from `tokei_files`, LOC descending.
 ///
-/// Languages whose `loc_pct` rounds below 0.1% are
-/// omitted, *including* the case where every language is sub-threshold.
-/// The empty return is the signal callers rely on to distinguish
-/// "no tokei data" from "every language tiny", matching the documented
-/// "omit < 0.1%" contract.
+/// Languages below 0.1% are omitted even when that leaves the vec empty.
 ///
 /// # Errors
 ///
@@ -127,41 +118,25 @@ pub fn query_project_languages(db: &Sqlite) -> anyhow::Result<Vec<LanguageStat>>
             filtered.push(stat);
         }
     }
-    // Release the connection guard before returning the result vec.
-    // `stmt` borrows `conn`, so it has to go first.
     drop(stmt);
     drop(conn);
     Ok(filtered)
 }
 
-/// One row of the `rust_loc_summary` view: the totals for a single region
-/// (`main`, `test`, or `example`) of the Rust sources.
+/// One row of the `rust_loc_summary` view: totals for a single region.
 ///
-/// `region` stays a `String` rather than an enum because the canonical
-/// region list lives in the `ops-rust-loc` crate, which depends on this
-/// one — modelling it here would invert that edge. Renderers map the raw
-/// value to a label and treat an unrecognised region as displayable data
-/// rather than an error, so a future region added upstream shows up
-/// instead of disappearing.
-///
-/// Constructed by struct literal rather than a `new` — six same-typed
-/// `i64` counts behind a positional constructor read as an unlabelled
-/// number soup at every callsite (and trip `too_many_arguments`), while
-/// field names make a transposed `docs`/`comments` pair obvious. That
-/// rules out `#[non_exhaustive]`, which would block literal construction
-/// from the sibling crates that render and test this row; nothing here is
-/// published, so the compatibility guarantee it buys has no consumer.
+/// `region` is a `String` because the region list lives in `ops-rust-loc`,
+/// which depends on this crate. Not `#[non_exhaustive]`: sibling crates
+/// build it by struct literal, which labels the six same-typed counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustLocStat {
-    /// Region name (`main`, `test`, `example`); the three regions partition
-    /// a workspace's files, so counts never overlap between rows.
+    /// Region name (`main`, `test`, `example`).
     pub region: String,
     /// Number of files counted in the region.
     pub files: i64,
     /// Lines of executable code.
     pub code: i64,
-    /// Doc-comment lines (`///`, `//!`) — a separate bucket from
-    /// `comments`.
+    /// Doc-comment lines (`///`, `//!`).
     pub docs: i64,
     /// Non-doc comment lines.
     pub comments: i64,
@@ -172,17 +147,7 @@ pub struct RustLocStat {
 }
 
 /// Query the Rust production / test / example line breakdown from the
-/// `rust_loc_summary` view, which the `rust-loc` data provider creates
-/// alongside the `rust_loc_files` table it ingests.
-///
-/// Returns an empty `Vec` when the view is absent. That is the normal
-/// state for every non-Rust workspace — `rust-loc` only registers on the
-/// Rust stack — so it is reported as "no data" rather than an error, the
-/// same contract [`query_project_languages`] uses for a missing
-/// `tokei_files`.
-///
-/// Rows come back in the view's own order (code descending); callers that
-/// need a fixed region order sort at the point of display.
+/// `rust_loc_summary` view, in the view's order (code descending).
 ///
 /// # Errors
 ///
@@ -220,8 +185,6 @@ pub fn query_rust_loc_summary(db: &Sqlite) -> anyhow::Result<Vec<RustLocStat>> {
 
     let stats =
         rows.map(|row| row.context("reading rust loc row")).collect::<anyhow::Result<Vec<_>>>()?;
-    // Release the connection guard before returning the result vec.
-    // `stmt` borrows `conn`, so it has to go first.
     drop(stmt);
     drop(conn);
     Ok(stats)
@@ -229,13 +192,8 @@ pub fn query_rust_loc_summary(db: &Sqlite) -> anyhow::Result<Vec<RustLocStat>> {
 
 /// Count the distinct `.rs` files behind `rust_loc_files`.
 ///
-/// Regions overlap within a file — a module with a `#[cfg(test)]` block
-/// contributes both a `main` and a `test` row — so summing the summary
-/// view's per-region `files` column counts such a file twice. This is the
-/// honest denominator for "N files scanned".
-///
-/// Returns 0 when the table is absent, matching
-/// [`query_rust_loc_summary`]'s empty result for the same workspace.
+/// A file with a `#[cfg(test)]` block has both `main` and `test` rows, so
+/// summing the summary's per-region `files` would count it twice.
 ///
 /// # Errors
 ///
@@ -253,10 +211,7 @@ pub fn query_rust_loc_file_count(db: &Sqlite) -> anyhow::Result<i64> {
 /// Every `rust_loc_files` row as `(workspace-relative file, region stat)`,
 /// each stat's `files` set to `1`.
 ///
-/// Callers that need a per-crate split assign each file to its owning
-/// crate themselves (longest member-path prefix): doing it in Rust rather
-/// than SQL lets a root crate and nested members share one pass without
-/// double counting. Returns an empty vec when the table is absent.
+/// Empty vec when the table is absent.
 ///
 /// # Errors
 ///
@@ -290,9 +245,6 @@ pub fn query_rust_loc_files(db: &Sqlite) -> anyhow::Result<Vec<(String, RustLocS
 }
 
 /// Query per-crate lines of code from `tokei_files`.
-///
-/// Returns a map of member path -> total code lines. Members with no matching
-/// files get 0.
 ///
 /// # Errors
 ///

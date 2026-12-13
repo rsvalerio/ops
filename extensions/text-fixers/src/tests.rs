@@ -1,10 +1,4 @@
 //! End-to-end tests for the two fixers.
-//!
-//! The happy path is the cheap half. The half that matters for a tool which
-//! rewrites the user's files in place on a pre-commit path is everything
-//! below it: unreadable and unwritable files, symlinks, oversized files,
-//! binary payloads past the old sniff window, mode preservation, and the
-//! fixed-point property the exit-code contract depends on.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,11 +7,8 @@ use super::*;
 use crate::discovery::Scope;
 use crate::test_support::{ReadOnlyDir, UnreadableFile, git_add, git_init, skip_precondition};
 
-/// Resolve a tempdir root through its symlinked prefix (macOS: `/var` →
-/// `/private/var`), per the caller-canonicalizes-once rule
-/// `ops_core::text::open_refusing_symlinks` documents: the shared bounded
-/// read refuses symlinked directory components, so a raw tempdir path would
-/// be refused for the prefix, not for anything the fixture set up.
+/// Tempdir root with the macOS `/var` symlink resolved; the bounded read
+/// refuses symlinked directory components.
 fn canon(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().canonicalize().unwrap()
 }
@@ -66,8 +57,6 @@ fn trailing_whitespace_rewrites_dirty_files() {
     );
 }
 
-/// Check mode reports the files a fix would change, keeps the
-/// exit-code contract (`changed()`), and writes nothing.
 #[test]
 fn check_mode_reports_without_writing() {
     let dir = tempfile::tempdir().unwrap();
@@ -127,10 +116,7 @@ fn every_discovered_file_is_accounted_for() {
     );
 }
 
-/// A file whose rewrite fails belongs in exactly one bucket. Tallying it as
-/// *scanned* on the way in and as *failed* on the way out would double-count
-/// it, making `scanned + skipped + failed` overshoot the number of paths
-/// discovery handed the runner.
+/// A failed rewrite must not also be tallied as scanned.
 #[test]
 fn a_file_whose_write_fails_is_counted_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -173,8 +159,6 @@ fn both_fixers_over_a_mixed_tree_reach_a_fixed_point() {
 
     let o = opts(root);
     let mut buf = Vec::new();
-    // `FixerReport` is `#[must_use]`, so the first-pass
-    // reports are consumed rather than discarded.
     let first = run_trailing_whitespace(&o, &mut buf).unwrap();
     let first_eof = run_end_of_file_fixer(&o, &mut buf).unwrap();
     assert!(first.changed() || first_eof.changed());
@@ -274,10 +258,7 @@ fn file_mode_survives_the_rewrite() {
 #[cfg(unix)]
 #[test]
 fn a_read_only_target_is_still_rewritten_with_its_mode_intact() {
-    // A consequence of rename-based writes: an in-place `fs::write` fails
-    // with EACCES on a 0444 file, while `rename(2)` only needs a writable
-    // *directory*. The mode is carried onto the new inode, so the file stays
-    // read-only afterwards.
+    // `rename(2)` needs only a writable directory, and the mode is carried over.
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -445,9 +426,6 @@ fn a_tracked_run_outside_a_repository_announces_the_downgrade() {
     assert_eq!(report.files_changed, vec![PathBuf::from("untracked.txt")]);
 }
 
-/// A traversal error hides an unknown number of candidates. Printing it and
-/// dropping it left `FixerReport::failed()` false, so the CLI exited 0 over a
-/// tree it had only partly seen.
 #[test]
 #[cfg(unix)]
 fn a_walk_error_reaches_the_report_and_the_summary() {
@@ -493,10 +471,6 @@ fn extension_constants_kebab_case() {
     }
 }
 
-/// The registered fixers spawn an absolute
-/// `current_exe()`-derived program, never a bare PATH-resolved `"ops"`, and
-/// render as `ops <fixer>`. They rewrite files other steps read, so they must
-/// be exclusive in a parallel plan.
 #[test]
 fn registered_fixers_spawn_absolute_ops_and_are_exclusive() {
     use ops_core::config::CommandSpec;
@@ -519,8 +493,6 @@ fn registered_fixers_spawn_absolute_ops_and_are_exclusive() {
     }
 }
 
-/// Each fixer has a registered `--check` twin that never writes,
-/// so it is not exclusive and can run in `verify`'s parallel stage.
 #[test]
 fn registered_check_twins_pass_check_and_are_not_exclusive() {
     use ops_core::config::CommandSpec;

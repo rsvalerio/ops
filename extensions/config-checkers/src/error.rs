@@ -5,11 +5,8 @@ use std::str::Utf8Error;
 
 /// A validator-imposed bound was exceeded.
 ///
-/// Distinct from a parser error: the input may be perfectly well-formed and
-/// still be rejected because validating it would cost more than the checker
-/// is willing to spend — the bound keeps a tiny input from amplifying into
-/// unbounded memory use during validation. Surfaced through
-/// [`CheckError::Parse`] so callers keep a single failure shape.
+/// The input may be well-formed: the bound keeps a tiny input from amplifying
+/// into unbounded memory use during validation.
 #[derive(Debug, Clone, Copy)]
 pub struct LimitExceeded {
     /// What was bounded, e.g. `"nesting depth"`.
@@ -30,21 +27,14 @@ impl std::error::Error for LimitExceeded {}
 /// [`crate::yaml::check_yaml`].
 #[derive(Debug)]
 pub enum CheckError {
-    /// File bytes were not valid UTF-8 (only meaningful for parsers that
-    /// require a `&str`).
+    /// File bytes were not valid UTF-8.
     InvalidUtf8(Utf8Error),
-    /// Underlying parser rejected the input, or a checker bound
-    /// ([`LimitExceeded`]) was hit. The concrete parser error types
-    /// (`serde_json::Error`, `json5::Error`, `saphyr::ScanError`) diverge, so
-    /// the cause is type-erased rather than rendered to a `String` — that
-    /// keeps `source()` walkable and preserves the positional data
-    /// (`serde_json::Error::line`, `saphyr::Marker`) a structured report
-    /// would need.
+    /// Underlying parser rejected the input, or a [`LimitExceeded`] bound was
+    /// hit. Type-erased rather than stringified so `source()` stays walkable.
     Parse(Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 
 impl CheckError {
-    /// Wrap a parser error (or a [`LimitExceeded`]) as [`CheckError::Parse`].
     pub(crate) fn parse<E>(err: E) -> Self
     where
         E: std::error::Error + Send + Sync + 'static,
@@ -57,11 +47,8 @@ impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidUtf8(e) => write!(f, "invalid UTF-8: {e}"),
-            // Delegates rather than wrapping, so the rendered line stays
-            // byte-identical to the parser's own message: this variant adds
-            // no information of its own, and interpolating the source into a
-            // longer sentence would print the same text twice for any
-            // printer that walks the error chain.
+            // Delegates so a printer walking the error chain does not print
+            // the parser's message twice.
             Self::Parse(e) => fmt::Display::fmt(e, f),
         }
     }

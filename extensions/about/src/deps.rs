@@ -1,6 +1,4 @@
 //! Stack-agnostic `about dependencies` subpage: per-unit dependency tree.
-//!
-//! Calls the `project_dependencies` data provider registered by the active stack.
 
 use std::io::{IsTerminal, Write};
 
@@ -12,33 +10,24 @@ use ops_extension::DataRegistry;
 use crate::providers::{load_or_default, warm_providers};
 use crate::text_util::tty_style;
 
-/// Registry key of the `project_dependencies` provider that supplies the
-/// per-unit dependency tree rendered on this subpage.
-///
-/// When no stack registers it, the page falls back to "No dependency data
-/// available."
+/// Registry key of the `project_dependencies` provider rendered on this subpage.
 pub const PROJECT_DEPENDENCIES_PROVIDER: &str = "project_dependencies";
 
 /// Render `ops about dependencies`: each unit's dependency tree, to stdout.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a required data provider
-/// fails, or writing the rendered output fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_deps(data_registry: &DataRegistry) -> anyhow::Result<()> {
     let is_tty = std::io::stdout().is_terminal();
     run_about_deps_with(data_registry, &mut std::io::stdout(), is_tty)
 }
 
-/// Render the dependency trees to `writer`.
-///
-/// `is_tty` reflects the `writer` the caller hands in.
-/// See [`crate::units::run_about_units_with`] for the rationale.
+/// Render the dependency trees to `writer`; `is_tty` describes `writer`, not stdout.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a required data provider
-/// fails, or writing the rendered output fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_deps_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -93,9 +82,7 @@ pub struct DepsDocument {
     pub units: Vec<UnitDepsRecord>,
 }
 
-/// Build the dependency document: every unit (including ones with no
-/// dependencies, so absence is explicit), sorted by name, each unit's
-/// dependencies sorted by name.
+/// Build the dependency document, sorted by name; units without dependencies stay.
 #[must_use]
 pub fn deps_json(deps: &ProjectDependencies) -> DepsDocument {
     let mut units: Vec<UnitDepsRecord> = deps
@@ -122,8 +109,7 @@ pub fn deps_json(deps: &ProjectDependencies) -> DepsDocument {
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, the provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, the provider fails, or writing fails.
 pub fn run_about_deps_json(data_registry: &DataRegistry) -> anyhow::Result<()> {
     run_about_deps_json_with(data_registry, &mut std::io::stdout())
 }
@@ -132,8 +118,7 @@ pub fn run_about_deps_json(data_registry: &DataRegistry) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, the provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, the provider fails, or writing fails.
 pub fn run_about_deps_json_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -145,13 +130,10 @@ pub fn run_about_deps_json_with(
     crate::write_json_document(writer, &deps_json(&deps))
 }
 
-/// Registry key of the provider answering `ops about dependencies
-/// --duplicates`: crates locked at two or more distinct versions.
+/// Registry key of the `--duplicates` provider: crates locked at several versions.
 pub const PROJECT_DUPLICATES_PROVIDER: &str = "project_duplicate_dependencies";
 
-/// Registry key of the provider answering `ops about dependencies
-/// --duplicates --include-dev`: as [`PROJECT_DUPLICATES_PROVIDER`], but
-/// dev-dependency edges count too, so dev-only duplicates are listed.
+/// As [`PROJECT_DUPLICATES_PROVIDER`], but dev-dependency edges count too.
 pub const PROJECT_DUPLICATES_WITH_DEV_PROVIDER: &str = "project_duplicate_dependencies_with_dev";
 
 /// Version of the `ops about dependencies --duplicates --json` document.
@@ -181,8 +163,7 @@ pub struct DuplicateCrate {
 pub struct OlderVersion {
     /// The locked older version.
     pub version: String,
-    /// The workspace's direct dependencies whose (non-dev) dependency tree
-    /// contains this version.
+    /// Direct workspace dependencies whose non-dev tree contains this version.
     pub pulled_by: Vec<PullingDependency>,
 }
 
@@ -194,9 +175,8 @@ pub struct PullingDependency {
     pub name: String,
     /// Version of that dependency as locked.
     pub version: String,
-    /// Whether a semver-compatible update of this dependency (`cargo update
-    /// --dry-run -p`, which never writes `Cargo.lock`) drops the older
-    /// version. `None` when the dry run could not be performed.
+    /// Whether a semver-compatible `cargo update --dry-run -p` drops the older
+    /// version; `None` when the dry run failed.
     pub update_removes_duplicate: Option<bool>,
 }
 
@@ -222,8 +202,7 @@ pub const fn duplicates_json(report: &DuplicateReport) -> DuplicatesDocument<'_>
     }
 }
 
-/// Render the duplicates as plain text lines; empty report → one line
-/// saying so.
+/// Render the duplicates as text lines; an empty report yields one line saying so.
 #[must_use]
 pub fn format_duplicates_section(report: &DuplicateReport, is_tty: bool) -> Vec<String> {
     if report.crates.is_empty() {
@@ -260,15 +239,11 @@ pub fn format_duplicates_section(report: &DuplicateReport, is_tty: bool) -> Vec<
     lines
 }
 
-/// Context argument carrying `--duplicates --target` to the provider.
-///
-/// Read through [`ops_extension::Context::arg`]: the requested triples
-/// joined with `,`, or [`DUPLICATES_ALL_TARGETS`]. Absent means the host
-/// target.
+/// Context argument carrying `--duplicates --target`: triples joined with `,`,
+/// or [`DUPLICATES_ALL_TARGETS`]; absent means the host target.
 pub const DUPLICATES_TARGET_ARG: &str = "target";
 
-/// `--target` value that disables the platform filter: every edge counts,
-/// whatever target it is gated on.
+/// `--target` value that disables the platform filter.
 pub const DUPLICATES_ALL_TARGETS: &str = "all";
 
 /// What `--duplicates` was asked for.
@@ -284,15 +259,9 @@ pub struct DuplicatesOptions<'a> {
 
 /// `ops about dependencies --duplicates [--json] [--include-dev] [--target <triple>...]`.
 ///
-/// `include_dev` also follows dev-dependency edges, so duplicates reachable
-/// only through dev-dependencies are listed too. `targets` restricts the
-/// graph to edges active on any of those triples (`all` for no filter);
-/// empty means the host target.
-///
 /// # Errors
 ///
-/// If the current directory cannot be determined, the provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, the provider fails, or writing fails.
 pub fn run_about_duplicates(
     data_registry: &DataRegistry,
     options: DuplicatesOptions<'_>,
@@ -305,8 +274,7 @@ pub fn run_about_duplicates(
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, the provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, the provider fails, or writing fails.
 pub fn run_about_duplicates_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -332,10 +300,7 @@ pub fn run_about_duplicates_with(
     Ok(())
 }
 
-/// Formats the `DEPENDENCIES` section lines for the given dependency report.
-///
-/// Units with no dependencies are skipped; returns an empty vector when no
-/// unit has dependencies.
+/// Format the `DEPENDENCIES` section; empty when no unit has dependencies.
 pub fn format_dependencies_section(deps: &ProjectDependencies, is_tty: bool) -> Vec<String> {
     let mut units: Vec<&ops_core::project_identity::UnitDeps> =
         deps.units.iter().filter(|u| !u.deps.is_empty()).collect();
@@ -376,8 +341,6 @@ mod tests {
     use super::*;
     use ops_core::project_identity::UnitDeps;
 
-    /// Same gap as the other runners — the empty-state
-    /// string had no assertion behind it.
     #[test]
     fn run_about_deps_with_reports_no_data_for_an_empty_registry() {
         let registry = DataRegistry::new();
@@ -386,7 +349,6 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "No dependency data available.\n");
     }
 
-    /// Pins the `ops about dependencies --json` shape.
     #[test]
     fn deps_json_pins_the_document_shape() {
         let deps = ProjectDependencies::new(vec![
@@ -437,7 +399,6 @@ mod tests {
         }
     }
 
-    /// Pins the `--duplicates --json` shape.
     #[test]
     fn duplicates_json_pins_the_document_shape() {
         let report = sample_duplicates();
@@ -507,13 +468,9 @@ mod tests {
         assert!(out.contains("ops-core"));
         assert!(out.contains("\u{251c}\u{2500}\u{2500} anyhow"));
         assert!(out.contains("\u{2514}\u{2500}\u{2500} serde"));
-        // Sorted alphabetically
         assert!(out.find("ops-cli").unwrap() < out.find("ops-core").unwrap());
     }
 
-    /// When the caller declares the writer is not a TTY,
-    /// the rendered output must not contain ANSI escape bytes — even if the
-    /// process's stdout happens to be a real terminal at test time.
     #[test]
     fn format_dependencies_section_emits_no_ansi_when_is_tty_false() {
         let deps = ProjectDependencies::new(vec![UnitDeps::new(
@@ -524,9 +481,7 @@ mod tests {
         assert!(!out.contains('\x1b'), "non-TTY writer must receive plain text: {out:?}");
     }
 
-    /// Pass a unit with empty deps directly and verify
-    /// no panic. The outer filter currently skips it, but the inner loop
-    /// must be safe for an empty slice on its own merits.
+    /// The inner loop must be safe on an empty slice even if the outer filter changes.
     #[test]
     fn format_dependencies_section_unit_with_empty_deps_does_not_panic() {
         let deps = ProjectDependencies::new(vec![UnitDeps::new("lonely", vec![])]);

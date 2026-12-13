@@ -8,27 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The SQLite in-memory connection string, stored as `Sqlite::path()` for
-/// handles opened via [`Sqlite::open_in_memory`].
-///
-/// it is **not** a filesystem path. Code that derives a
-/// path from `Sqlite::path()` must reject it rather than treat it as one.
+/// The in-memory connection string stored as `Sqlite::path()`; not a filesystem
+/// path, so path-deriving code must reject it.
 pub const IN_MEMORY_PATH: &str = ":memory:";
 
 /// How long a statement waits for a competing SQLite lock before failing.
 ///
-/// ops is single-process today, so this never fires in practice; it is cheap
-/// insurance for the day two ops invocations (or an ops run plus an
-/// interactive `sqlite3` session) overlap on the same file. Without it,
-/// SQLite's default is to fail *immediately* with `SQLITE_BUSY`.
+/// Without it SQLite fails immediately with `SQLITE_BUSY` when two processes overlap.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Process-wide monotonic counter that mints a fresh
-/// `Sqlite::id` per instance. Stable for the lifetime of the instance, and
-/// guaranteed distinct from every earlier-minted id, so callers keying
-/// caches on the id avoid the pointer-address ABA hazard a key derived
-/// from `std::ptr::from_ref(db) as usize` would carry: the allocator can
-/// hand a dropped instance's address to its replacement.
+/// Mints distinct per-instance ids; unlike address-derived keys, immune to ABA
+/// when the allocator reuses a dropped instance's address.
 fn mint_db_id() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -36,38 +26,21 @@ fn mint_db_id() -> u64 {
 
 /// Thread-safe SQLite connection wrapper.
 ///
-/// # Concurrency Design
-///
-/// All database operations serialize on one `Mutex<Connection>`:
-/// `rusqlite::Connection` is `Send` but not `Sync`, which rules out sharing
-/// a handle across threads, and ops runs one command at a time, so
-/// serialization costs nothing in the expected workload.
+/// `rusqlite::Connection` is `Send` but not `Sync`, so all access serializes on one mutex.
 pub struct Sqlite {
     conn: Mutex<rusqlite::Connection>,
     db_path: PathBuf,
-    /// Stable per-instance identity used by callers
-    /// that key process-local caches by `Sqlite` identity. A key derived
-    /// from the instance's address (`std::ptr::from_ref(db) as usize`)
-    /// is vulnerable to pointer-address ABA — a dropped-and-replaced
-    /// `Sqlite` can re-allocate at the same address and silently surface
-    /// the earlier instance's cached value. Minted from a process-wide
-    /// monotonic counter so two distinct instances always receive distinct
-    /// ids regardless of allocation reuse.
+    /// Stable per-instance identity for keying process-local caches.
     id: u64,
     /// Per-table ingest locks scoped to this `Sqlite` instance.
-    ///
-    /// Keyed by table name and owned by the instance, so the map is bounded
-    /// by the database schema and every entry is released when the instance
-    /// is dropped. Keys are `&'static str`, so a lookup of an existing entry
-    /// allocates nothing.
+    /// Per-table ingest locks, bounded by the schema and dropped with the instance.
     ingest_locks: Mutex<HashMap<&'static str, Arc<Mutex<()>>>>,
 }
 
 impl Sqlite {
     /// Open (or create) a database at the given path, read-write.
     ///
-    /// The path is always a literal file name: SQLite URI filenames are not
-    /// interpreted, by this opener or by [`Self::open_readonly`].
+    /// SQLite URI filenames are never interpreted.
     ///
     /// # Errors
     ///
@@ -82,10 +55,8 @@ impl Sqlite {
                 ))
             })?;
         }
-        // Explicit flags rather than `OpenFlags::default()`, which adds
-        // SQLITE_OPEN_URI; `open_conn` keeps a `file:` path literal for both
-        // openers (see `literal_path`). SQLITE_OPEN_NO_MUTEX: the handle is
-        // already serialized behind the crate's own `Mutex`.
+        // Explicit flags: the default adds SQLITE_OPEN_URI. NO_MUTEX: the crate's own
+        // `Mutex` already serializes the handle.
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -100,15 +71,8 @@ impl Sqlite {
 
     /// Open a database at the given path in read-only mode.
     ///
-    /// Unlike [`Self::open`], this does **not**
-    /// `create_dir_all` the parent directory. A read-only opener that
-    /// creates writable directories on disk would contradict the access
-    /// mode the caller requested — an unresolvable path is the caller's
-    /// signal that the DB has not been provisioned yet, not an invitation
-    /// for the read path to mutate the filesystem. The asymmetry with
-    /// `open` is intentional and the resulting `Sqlite`-level error
-    /// (rather than a more friendly mkdir error) is the price of that
-    /// honesty.
+    /// Unlike [`Self::open`], never creates the parent directory: the read path must
+    /// not mutate the filesystem.
     ///
     /// # Errors
     ///
@@ -116,10 +80,7 @@ impl Sqlite {
     /// the database cannot be opened.
     pub fn open_readonly(path: &Path) -> DbResult<Self> {
         let path = path.to_path_buf();
-        // SQLITE_OPEN_NO_MUTEX: the handle is already serialized behind the
-        // crate's own `Mutex`, so SQLite's internal mutex is redundant.
-        // SQLITE_OPEN_READ_ONLY implies no-create; the URI flag is off and
-        // `open_conn` keeps a `file:` path literal, as in `open`.
+        // NO_MUTEX: serialized by the crate's own `Mutex`; READ_ONLY implies no-create.
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = open_conn(&path, flags)?;
@@ -133,10 +94,7 @@ impl Sqlite {
 
     /// Open an in-memory database (for tests).
     ///
-    /// `db_path` is set to the `IN_MEMORY_PATH`
-    /// sentinel, which is a SQLite connection string rather than a
-    /// filesystem path. Anything deriving a path from `path()` must reject
-    /// it — see `data_dir_for_db`.
+    /// `path()` is the `IN_MEMORY_PATH` sentinel, not a filesystem path.
     ///
     /// # Errors
     ///
@@ -152,17 +110,12 @@ impl Sqlite {
         })
     }
 
-    /// Stable per-instance identity for keying
-    /// process-local caches by `Sqlite` identity. Distinct instances always
-    /// receive distinct ids regardless of allocation reuse, eliminating
-    /// the pointer-address ABA hazard.
+    /// Stable per-instance identity, distinct even across allocation reuse.
     pub const fn id(&self) -> u64 {
         self.id
     }
 
-    /// The path this handle was opened with, as given: a file path (absolute
-    /// or relative) for [`Self::open`] / [`Self::open_readonly`], or the
-    /// `IN_MEMORY_PATH` sentinel for [`Self::open_in_memory`].
+    /// The path this handle was opened with, or the `IN_MEMORY_PATH` sentinel.
     pub fn path(&self) -> &Path {
         &self.db_path
     }
@@ -174,18 +127,12 @@ impl Sqlite {
     /// [`DbError::MutexPoisoned`] if another thread panicked while holding the
     /// connection lock.
     pub fn lock(&self) -> DbResult<std::sync::MutexGuard<'_, rusqlite::Connection>> {
-        // Intentionally no logging here: callers know the query/operation
-        // context and are responsible for either propagating or logging;
-        // a library primitive should not double-log.
         self.conn.lock().map_err(|e| DbError::MutexPoisoned(e.to_string()))
     }
 
     /// Return the per-table ingest mutex, creating it on first use.
     ///
-    /// Poisoning propagates, matching [`Self::lock`]: a poisoned
-    /// registry means a holder panicked mid-update, so the map is not
-    /// trusted and the caller gets [`DbError::MutexPoisoned`] instead.
-    ///
+    /// Poisoning propagates: a panicked holder leaves the map untrusted.
     /// # Errors
     ///
     /// [`DbError::MutexPoisoned`] if another thread panicked while holding
@@ -193,8 +140,6 @@ impl Sqlite {
     pub(crate) fn ingest_mutex_for(&self, table_name: &'static str) -> DbResult<Arc<Mutex<()>>> {
         let mut map =
             self.ingest_locks.lock().map_err(|e| DbError::MutexPoisoned(e.to_string()))?;
-        // The `&'static str` key is `Copy`, so `entry` allocates nothing and
-        // the hot path (entry already present) is alloc-free.
         Ok(Arc::clone(map.entry(table_name).or_default()))
     }
 
@@ -204,8 +149,7 @@ impl Sqlite {
     }
 
     /// Resolve the DB path from config and workspace root.
-    /// If config.data.path is set, resolve it (absolute or relative to `workspace_root`).
-    /// Otherwise default to `workspace_root/target/ops/data.db`.
+    /// Relative `config.data.path` joins `workspace_root`; unset defaults to `target/ops/data.db`.
     #[must_use]
     pub fn resolve_path(config: &DataConfig, workspace_root: &Path) -> PathBuf {
         config.path.as_ref().map_or_else(
@@ -235,12 +179,9 @@ fn open_conn(path: &Path, flags: rusqlite::OpenFlags) -> DbResult<rusqlite::Conn
 /// `path` in a form SQLite cannot parse as a URI filename.
 ///
 /// The bundled SQLite is compiled with `SQLITE_USE_URI`, which turns URI
-/// interpretation on for every connection whatever the open flags say, so a
-/// name beginning with `file:` would be parsed as a URI whose query
-/// parameters (`mode=memory`, `vfs=…`, `nolock=1`) change what is opened.
-/// Only a name that *begins* with `file:` is parsed that way, and such a
-/// path is always relative, so prefixing `./` names the same file without
-/// the URI reading.
+/// The bundled SQLite enables URI parsing regardless of open flags, so a name
+/// starting with `file:` could carry `mode=memory`/`vfs=` parameters. Such a name
+/// is always relative, so a `./` prefix names the same file literally.
 fn literal_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     if path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
         std::borrow::Cow::Owned(Path::new(".").join(path))
@@ -251,11 +192,7 @@ fn literal_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 
 /// Apply connection-level settings shared by every open mode.
 ///
-/// `busy_timeout` converts a would-be immediate `SQLITE_BUSY` failure into a
-/// bounded wait (see [`BUSY_TIMEOUT`]). `foreign_keys` is on because the
-/// schema uses composite primary keys rather than FKs today, but leaving the
-/// default (off) would surprise the first future FK with silent referential
-/// drift.
+/// `foreign_keys` is on so a future FK does not silently drift.
 fn tune(conn: rusqlite::Connection) -> DbResult<rusqlite::Connection> {
     conn.busy_timeout(BUSY_TIMEOUT)
         .and_then(|()| conn.pragma_update(None, "foreign_keys", "ON"))
@@ -297,9 +234,7 @@ mod tests {
         assert_eq!(path, PathBuf::from("/absolute/shared.db"));
     }
 
-    /// Child half of `sqlite_open_takes_a_file_prefix_literally`: does the
-    /// work only when re-executed by it, inside a scratch working directory,
-    /// because a literal `file:` name is relative and lands in the cwd.
+    /// Child half of `sqlite_open_takes_a_file_prefix_literally`, run in a scratch cwd.
     #[cfg(unix)]
     #[test]
     #[ignore = "run in a child process by sqlite_open_takes_a_file_prefix_literally"]
@@ -316,9 +251,7 @@ mod tests {
     #[cfg(unix)]
     const FILE_PREFIX_NAME: &str = "file:literal.db?mode=memory";
 
-    /// `Sqlite::open` takes a `file:`-prefixed path as a literal file name:
-    /// with URI parsing on, `?mode=memory` would open an in-memory database
-    /// and nothing would reach the disk.
+    /// A `file:` path is literal: with URI parsing, `?mode=memory` would write nothing to disk.
     #[cfg(unix)]
     #[test]
     fn sqlite_open_takes_a_file_prefix_literally() {
@@ -358,7 +291,6 @@ mod tests {
             assert!(db_path.exists(), "db file should exist");
         }
 
-        /// a failure creating the database's directory names it.
         #[test]
         fn sqlite_open_names_the_directory_it_could_not_create() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -392,9 +324,7 @@ mod tests {
             assert!(result.is_err(), "readonly open of nonexistent should fail");
         }
 
-        /// Pin the asymmetry — `open_readonly` does not
-        /// create parent directories, and the resulting error is a rusqlite
-        /// error rather than the parent-mkdir IO error `open` produces.
+        /// `open_readonly` does not create parent directories.
         #[test]
         fn sqlite_open_readonly_does_not_create_parent_dir() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -408,14 +338,11 @@ mod tests {
             );
         }
 
-        /// A poisoned registry mutex surfaces as
-        /// `DbError::MutexPoisoned` on every acquire; the poison is never
-        /// cleared.
+        /// A poisoned registry errors on every acquire and is never cleared.
         #[test]
         fn ingest_mutex_for_surfaces_a_poisoned_registry_as_an_error() {
             let db = Sqlite::open_in_memory().expect("open");
 
-            // Poison the registry mutex: panic while holding its guard.
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = db.ingest_locks.lock().expect("registry lock");
                 panic!("poison the registry mutex");

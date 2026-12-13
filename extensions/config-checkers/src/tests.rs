@@ -1,9 +1,4 @@
 //! Tests for the checking engine and the report it produces.
-//!
-//! The parser-level cases (depth caps, alias budgets, error variants) live
-//! next to the parsers in `json.rs` and `yaml.rs`; what is covered here is
-//! everything the engine decides — which files are read at all, how each
-//! outcome is counted, and what the user-facing lines say.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,11 +10,8 @@ use super::{
     run_check_yaml, write_summary,
 };
 
-/// Resolve a tempdir root through its symlinked prefix (macOS: `/var` →
-/// `/private/var`), per the caller-canonicalizes-once rule
-/// `ops_core::text::open_refusing_symlinks` documents: the shared bounded
-/// read refuses symlinked directory components, so a raw tempdir path would
-/// be refused for the prefix, not for anything the fixture set up.
+/// Canonicalize the tempdir (macOS `/var` is a symlink), since the bounded
+/// read refuses symlinked directory components.
 fn canon(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().canonicalize().unwrap()
 }
@@ -33,13 +25,8 @@ fn write(p: &Path, content: &[u8]) {
 
 /// Stage everything under `root` in a fresh git repo.
 ///
-/// `false` means exactly one thing — this
-/// environment has no git binary, and the skip has already been surfaced on
-/// stderr, so a caller's `return` is visible in the test output instead of a
-/// vacuous pass. A git that *runs* and fails (spawn error, non-zero exit)
-/// panics here: a present-but-refusing git is a broken fixture, not a
-/// missing capability, and bailing out over it would delete the tracked-mode
-/// coverage this suite exists to hold.
+/// `false` only when git is absent (skip already surfaced); a git that runs
+/// and fails panics, since that is a broken fixture.
 fn stage_all(root: &Path) -> bool {
     for args in [["init", "--quiet"], ["add", "-A"]] {
         if let Err(e) = ops_core::test_utils::git_fixture(root, &args) {
@@ -132,8 +119,6 @@ fn extension_constants_kebab_case() {
 fn oversized_files_are_skipped_not_parsed() {
     let dir = tempfile::tempdir().unwrap();
     let root = &canon(&dir);
-    // A file that would fail strict JSON parse, but exceeds a tiny cap
-    // — must be reported as skipped, never reach the parser.
     write(&root.join("huge.json"), b"not valid json at all");
 
     let opts = CheckerOptions::new(root.clone(), Scope::Walk).with_max_bytes(4);
@@ -168,10 +153,7 @@ fn parse_failures_are_recorded_with_the_parse_kind() {
 fn unreadable_file_is_reported_as_a_read_failure_not_a_parse_failure() {
     use std::os::unix::fs::PermissionsExt;
 
-    // Root bypasses the permission bits entirely, so the assertion below
-    // would invert rather than fail — the guard is mandatory, not cosmetic.
-    // The skip is surfaced, so a root-container run that never
-    // executes these assertions is distinguishable from one that did.
+    // Root bypasses permission bits, so the assertions would invert.
     if ops_core::test_utils::is_root_euid() {
         ops_core::test_utils::skip_precondition(
             "unreadable-file fixture",
@@ -199,7 +181,6 @@ fn unreadable_file_is_reported_as_a_read_failure_not_a_parse_failure() {
         report.files_failed[0].kind,
         FailureKind::Read(std::io::ErrorKind::PermissionDenied)
     );
-    // The file was never read, so it was never scanned.
     assert_eq!(report.files_scanned, 0);
     let out = String::from_utf8(buf).unwrap();
     assert!(out.contains("locked.json"), "out was {out:?}");
@@ -233,8 +214,7 @@ fn tracked_but_deleted_file_is_skipped_rather_than_failing_the_hook() {
     if !stage_all(root) {
         return;
     }
-    // `git ls-files` reports index entries, so an unstaged deletion (or a
-    // sparse checkout) still lists the path. That is not a parse failure.
+    // `git ls-files` still lists an unstaged deletion.
     std::fs::remove_file(root.join("gone.json")).unwrap();
 
     let opts = CheckerOptions::new(root.clone(), Scope::Tracked);
@@ -251,8 +231,6 @@ fn tracked_but_deleted_file_is_skipped_rather_than_failing_the_hook() {
 fn tracked_symlink_to_a_character_device_is_never_a_candidate() {
     let device = Path::new("/dev/zero");
     if !device.exists() {
-        // The skip is surfaced, so a run without the device is
-        // distinguishable from one that exercised the guard.
         ops_core::test_utils::skip_precondition(
             "/dev/zero fixture",
             "character device absent; the device-symlink assertions did not run",
@@ -263,15 +241,8 @@ fn tracked_symlink_to_a_character_device_is_never_a_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let root = &canon(&dir);
     write(&root.join("ok.json"), br#"{"a": 1}"#);
-    // A committed symlink to an endless device: `metadata()` reports length
-    // 0, so a size gate lets it past, and an unbounded read never reaches
-    // EOF. It must be rejected on file *type*, before any read.
-    //
-    // `ops_text_fixers::discovery` applies that type test in both of its
-    // modes, so the symlink is dropped from the candidate set before this
-    // crate sees it and never reaches the checker's own `NotRegularFile`
-    // skip. The property under test is that the device is not read and the
-    // run stays clean.
+    // An endless device reports length 0, so only a file-type check, before
+    // any read, keeps it out.
     std::os::unix::fs::symlink(device, root.join("evil.json")).unwrap();
     if !stage_all(root) {
         return;
@@ -288,10 +259,6 @@ fn tracked_symlink_to_a_character_device_is_never_a_candidate() {
     assert!(!out.contains("evil.json"), "out was {out:?}");
 }
 
-/// A walk error means the traversal silently omitted candidates, so the run
-/// cannot honestly report "clean": printing the error is not enough, it has to
-/// make `failed()` true so the CLI does not exit 0 over directories it never
-/// read.
 #[test]
 fn walk_errors_make_the_report_fail() {
     let report = CheckerReport {
@@ -331,9 +298,6 @@ fn write_summary_reports_each_counter_in_its_own_slot() {
     );
 }
 
-/// A run whose only problem is a traversal error must say so in the summary:
-/// `failed()` is true (the walk hid candidates), so a line reporting only
-/// "0 failed" would contradict the non-zero exit.
 #[test]
 fn the_summary_reports_walk_errors() {
     let report = CheckerReport {
@@ -353,8 +317,6 @@ fn the_summary_reports_walk_errors() {
     );
 }
 
-/// A `Write` that fails on the first byte — used to assert writer
-/// errors surface from `run_checker` instead of being dropped.
 struct FailingWriter;
 impl Write for FailingWriter {
     fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
@@ -377,8 +339,6 @@ fn writer_errors_propagate() {
     assert!(err.to_string().contains("check-json"), "context missing: {err}");
 }
 
-/// A git failure other than "not a repository" is a discovery error, and it
-/// reaches the caller with the checker label and the root attached.
 #[test]
 fn a_discovery_failure_carries_the_label_and_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -396,9 +356,7 @@ fn a_discovery_failure_carries_the_label_and_root() {
     assert!(rendered.contains(&root.display().to_string()), "root missing: {rendered}");
 }
 
-/// Tracked paths discovery could not decode (non-Unix only) are announced
-/// and counted as skipped, never dropped in silence. The count cannot be
-/// produced on Unix, so the `Discovery` is constructed.
+/// Undecodable paths cannot be produced on Unix, so the `Discovery` is built.
 #[test]
 fn undecodable_tracked_paths_are_announced_and_counted_as_skipped() {
     let discovered =
@@ -419,12 +377,6 @@ fn undecodable_tracked_paths_are_announced_and_counted_as_skipped() {
     );
 }
 
-// -- extension registration --
-
-/// The extension-registered specs spawn an
-/// absolute program derived from `current_exe()` (not a bare, PATH-resolved
-/// `"ops"` that any earlier `ops` shim could shadow), while the rendered
-/// step line still reads `ops check-json` / `ops check-yaml`.
 #[test]
 fn registered_checkers_spawn_absolute_ops_and_display_as_ops() {
     use ops_core::config::CommandSpec;
@@ -437,9 +389,6 @@ fn registered_checkers_spawn_absolute_ops_and_display_as_ops() {
         let Some(CommandSpec::Exec(exec)) = registry.get(id) else {
             panic!("{id} must be registered as an Exec spec");
         };
-        // `current_exe()` succeeds under the test harness, so the program
-        // must resolve absolute here; the literal "ops" is only the
-        // fallback for when that lookup fails.
         assert!(
             std::path::Path::new(&exec.program).is_absolute(),
             "{id} must spawn an absolute current_exe()-derived program, got {:?}",

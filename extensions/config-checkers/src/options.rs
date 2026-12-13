@@ -9,27 +9,18 @@ use crate::DEFAULT_MAX_BYTES;
 /// Options shared by both checkers.
 #[derive(Debug, Clone)]
 pub struct CheckerOptions {
-    /// Directory the discovery walk descends from; every reported failure
-    /// path is relative to it.
+    /// Discovery root; reported paths are relative to it.
     pub root: PathBuf,
-    /// Selects the candidate set: [`Scope::Tracked`] consults the git index
-    /// (`git ls-files`, tracked files only, honouring skip-worktree), while
-    /// [`Scope::Walk`] walks the directory tree honouring gitignore rules —
-    /// the two sets differ on untracked and ignored files.
+    /// Selects the candidate set: the git index or a gitignore-aware walk.
     pub scope: Scope,
-    /// JSON only: accept JSON5 (a strict superset of JSONC — comments and
-    /// trailing commas, plus unquoted keys, single-quoted strings, hex
-    /// numbers, etc.).
+    /// JSON only: accept JSON5 (a superset of JSONC).
     pub allow_json5: bool,
-    /// Per-file size cap. Files larger than this are skipped without being
-    /// parsed, and the cap is enforced on the read itself, not only on a
-    /// prior `metadata()` call.
+    /// Per-file size cap, enforced on the read itself; larger files are skipped.
     pub max_bytes: u64,
 }
 
 impl CheckerOptions {
-    /// Creates options for `root` with `scope` selecting the candidate set,
-    /// JSON5 off, and the default byte cap.
+    /// Creates options with JSON5 off and the default byte cap.
     #[must_use]
     pub const fn new(root: PathBuf, scope: Scope) -> Self {
         Self { root, scope, allow_json5: false, max_bytes: DEFAULT_MAX_BYTES }

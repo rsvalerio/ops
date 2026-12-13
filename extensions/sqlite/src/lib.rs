@@ -1,7 +1,6 @@
 //! `Sqlite` extension: per-project `SQLite` database for data collection.
 //!
-//! Tests require `--all-features` or `--features sqlite` to compile.
-//! CI must enable the `sqlite` feature flag to run these tests.
+//! Tests require the `sqlite` feature (or `--all-features`).
 
 #![cfg_attr(
     test,
@@ -22,8 +21,7 @@ pub mod sql;
 pub use connection::Sqlite;
 pub use error::{io_context, DbError, DbResult};
 pub use ingestor::{DataIngestor, LoadResult, SidecarIngestorConfig};
-// `IngestDir` is in `DataIngestor`'s signature, so it must be reachable
-// wherever the trait is implemented.
+// `IngestDir` is in `DataIngestor`'s signature, so implementors need it.
 pub use schema::{
     init_schema, upsert_data_source, upsert_data_source_with, DataSourceMetadata, SourceName,
     WorkspaceRoot,
@@ -34,22 +32,9 @@ use ops_extension::{Context, DataProvider, DataProviderError, ExtensionType};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The `as_ref()` reborrow is load-bearing.
-///
-/// `ops_extension` gives `SqliteHandle` a blanket impl over every
-/// `'static + Send + Sync` type, and `Arc<dyn SqliteHandle>` is itself one of
-/// them. Wherever the trait is in scope, method resolution on an `Arc` (or
-/// `&Arc`) receiver matches that blanket impl *for the smart pointer* before it
-/// derefs, so `as_any()` erases the `Arc` and every downcast to [`Sqlite`]
-/// returns `None` — silently, with no error and no compile failure.
-///
-/// This module happens not to import `SqliteHandle` by name, which is the only
-/// reason a bare `h.as_any()` resolves through to the trait object's own method
-/// today. That is an accident of the import list, not a contract: a single
-/// `use ops_extension::SqliteHandle;` anywhere in this module would flip every
-/// downcast to `None`. Reborrowing to `&dyn SqliteHandle` first names the
-/// receiver explicitly and drops the dependency on scope entirely. The
-/// `sqlite_handle_in_scope` tests below pin both halves.
+/// The `as_ref()` reborrow is load-bearing: with `SqliteHandle` in scope, its
+/// blanket impl matches the `Arc` receiver itself, so `as_any()` would erase the
+/// `Arc` and every downcast would silently return `None`.
 fn downcast_sqlite(handle: Option<&Arc<dyn ops_extension::SqliteHandle>>) -> Option<&Sqlite> {
     handle.and_then(|h| {
         let erased: &dyn ops_extension::SqliteHandle = h.as_ref();
@@ -59,8 +44,7 @@ fn downcast_sqlite(handle: Option<&Arc<dyn ops_extension::SqliteHandle>>) -> Opt
 
 /// Try to provide data from `SQLite` first, falling back to a direct computation.
 ///
-/// Clones the `ctx.db()` Arc to split the borrow so `db_fn` can hold `&Sqlite`
-/// while `ctx` is still accessible. Arc refcount bump is negligible vs I/O cost.
+/// Clones the `ctx.db()` Arc so `db_fn` can hold `&Sqlite` alongside `ctx`.
 ///
 /// # Errors
 ///
@@ -88,19 +72,14 @@ pub fn get_db(ctx: &Context) -> Option<&Sqlite> {
     downcast_sqlite(ctx.db())
 }
 
-/// Extension identifier used to register this crate in the engine's
-/// extension registry.
+/// Extension identifier in the engine registry.
 pub const NAME: &str = "sqlite";
 /// One-line description shown by `ops about` for this extension.
 pub const DESCRIPTION: &str = "Per-project SQLite database for data collection";
 /// CLI-facing short name (`db`) used in commands and user-facing output.
 pub const SHORTNAME: &str = "db";
-/// Registry key of the `sqlite` data provider this crate registers —
-/// the key the about code/loc subpages look the database handle up by.
+/// Registry key of the `sqlite` data provider.
 pub const DATA_PROVIDER_NAME: &str = ops_extension::provider_names::SQLITE;
-
-// `Sqlite` gets `SqliteHandle` from the blanket impl over
-// `'static + Send + Sync` in `ops_extension::data`.
 
 /// Datasource extension opening the per-project `SQLite` database at the
 /// configured path and attaching it to the run's [`Context`].
@@ -109,8 +88,7 @@ pub struct SqliteExtension {
 }
 
 impl SqliteExtension {
-    /// Creates an extension that opens (or creates) the database at
-    /// `db_path`.
+    /// Creates an extension that opens (or creates) the database at `db_path`.
     #[must_use = "register the returned extension; constructing it opens nothing"]
     pub const fn new(db_path: PathBuf) -> Self {
         Self { db_path }
@@ -207,8 +185,6 @@ mod tests {
         let db = Sqlite::open_in_memory().expect("should open");
         let guard = db.lock().expect("lock should succeed");
         drop(guard);
-        // The guard must yield a usable connection: re-acquire after the
-        // drop and run a statement through it.
         let version: String = {
             let conn = db.lock().expect("re-lock after drop should succeed");
             conn.query_row("SELECT sqlite_version()", [], |row| row.get(0))
@@ -242,13 +218,6 @@ mod tests {
         assert!(ctx.db().is_some(), "ctx.db() should be set after provide()");
         assert!(db_path.exists(), "database file should be created");
     }
-
-    // try_provide_from_db / get_db (TEST-5 / TASK-1870):
-    //
-    // Both sit on the boundary between this crate and every consumer of it,
-    // and both fail *softly* — a regression shows up as a slower path or a
-    // blank about-page section, never as a red test. Pin the branch
-    // contracts.
 
     #[test]
     fn get_db_returns_some_for_a_context_carrying_a_sqlite_handle() {
@@ -335,13 +304,7 @@ mod tests {
         );
     }
 
-    /// The accessors above happen to be exercised from a
-    /// module where `SqliteHandle` is *not* imported, which is exactly the
-    /// condition under which a bare `as_any()` on an `Arc` receiver resolves
-    /// correctly. This module imports the trait, so the blanket impl for
-    /// `Arc<dyn SqliteHandle>` wins method resolution here — the state the
-    /// whole crate is one `use` statement away from. `get_db` and
-    /// `try_provide_from_db` must be immune to it.
+    /// With `SqliteHandle` imported, `get_db` and `try_provide_from_db` must still downcast.
     mod sqlite_handle_in_scope {
         use super::{get_db, try_provide_from_db, Sqlite};
         use ops_extension::{Context, SqliteHandle};

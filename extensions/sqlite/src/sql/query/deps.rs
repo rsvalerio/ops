@@ -7,20 +7,7 @@ use super::helpers::{query_project_scalar, query_rows_fold, QuerySpec};
 
 /// Query total normal-dependency count from `crate_dependencies`.
 ///
-/// a negative i64 from COUNT (which `SQLite` should never
-/// emit but a future cast or schema bug could) is surfaced via `tracing::warn`
-/// before falling back to 0, so a misbehaving view doesn't impersonate
-/// "no dependencies".
-///
-/// Filter to `dependency_kind = 'normal'` so the
-/// scalar matches the "Dependencies" identity-card label rendered by
-/// `extensions-rust/about/src/identity/metrics.rs`. Without the filter,
-/// the count silently includes dev- and build-deps (often 2-3× normal
-/// — `serde-test`, `tempfile`, …), producing operator-visible
-/// misreporting. Sister queries `query_crate_deps` and
-/// `query_crate_dep_counts` already filter on `dependency_kind =
-/// 'normal'`; this brings the project-total scalar into line with that
-/// policy.
+/// Normal deps only, to match the "Dependencies" identity-card label.
 ///
 /// # Errors
 ///
@@ -37,10 +24,8 @@ pub fn query_dependency_count(db: &Sqlite) -> anyhow::Result<usize> {
     Ok(coerce_count_to_usize(count))
 }
 
-/// Convert a `COUNT(*)` scalar to `usize`, logging anomalous (negative)
-/// values via `tracing::warn` instead of silently returning 0. Negative
-/// values from `SQLite` COUNT should be impossible; surfacing them lets a
-/// schema bug be diagnosed instead of presenting as "no data".
+/// Converts a `COUNT` scalar to `usize`, warning on an (impossible) negative
+/// so a schema bug does not pass as "no data".
 fn coerce_count_to_usize(count: i64) -> usize {
     match usize::try_from(count) {
         Ok(n) => n,
@@ -57,8 +42,7 @@ fn coerce_count_to_usize(count: i64) -> usize {
 
 /// Query per-crate external dependencies (name + `version_req`) from `crate_dependencies` view.
 ///
-/// Returns a map of `crate_name` -> Vec<(`dep_name`, `version_req`)>, sorted by dep name.
-/// Returns an empty map if the view doesn't exist (graceful degradation).
+/// Empty map if the view doesn't exist.
 ///
 /// # Errors
 ///
@@ -85,16 +69,8 @@ pub fn query_crate_deps(db: &Sqlite) -> anyhow::Result<HashMap<String, Vec<(Stri
 
 /// Query per-crate external dependency counts from `crate_dependencies` view.
 ///
-/// Returns a map of `crate_manifest_path` -> normal dependency count.
-/// Returns an empty map if the view doesn't exist (graceful degradation).
-///
-/// Keyed by `crate_manifest_path` (uniquely identifying a
-/// workspace member) rather than bare `crate_name`, which would
-/// mis-attribute counts for renamed packages (`[package] name = "alt-name"`)
-/// and collapse members that share a `package.name` into a single map entry.
-/// When the same `crate_name` maps to multiple manifest paths we emit a
-/// `tracing::debug` breadcrumb so an operator chasing a None `dep_count` for a
-/// duplicate-named member sees the diagnosis.
+/// Keyed by `crate_manifest_path`, not `crate_name`, so members sharing a
+/// package name do not collapse. Empty map if the view doesn't exist.
 ///
 /// # Errors
 ///
@@ -120,8 +96,6 @@ pub fn query_crate_dep_counts(db: &Sqlite) -> anyhow::Result<HashMap<String, i64
 
     let mut name_seen: HashMap<&str, usize> = HashMap::new();
     for (_, name, _) in &rows {
-        // Tallies entries of the in-memory `rows` vec, so the count is bounded
-        // by `rows.len()` and the saturation arm is unreachable.
         let seen = name_seen.entry(name.as_str()).or_default();
         *seen = seen.saturating_add(1);
     }
@@ -144,9 +118,6 @@ pub fn query_crate_dep_counts(db: &Sqlite) -> anyhow::Result<HashMap<String, i64
 mod tests {
     use super::coerce_count_to_usize;
 
-    /// a negative scalar coerces to 0 (the safe degraded
-    /// value) but does not panic. The accompanying warn covers the alerting
-    /// requirement; this test pins the value-level contract.
     #[test]
     fn negative_count_coerces_to_zero() {
         assert_eq!(coerce_count_to_usize(-1), 0);

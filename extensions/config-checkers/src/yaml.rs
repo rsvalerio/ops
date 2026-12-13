@@ -1,26 +1,9 @@
-//! Parse-only YAML validation via the `saphyr` event parser. Accepts
-//! multi-document streams (one document per `---`); we only care that all
-//! documents parse.
+//! Parse-only YAML validation via the `saphyr` event parser.
 //!
-//! The parser is driven at the **event** level rather than through
-//! `Yaml::load_from_str`, and that is a security property, not a style
-//! choice. `saphyr`'s loader materialises every alias by *cloning* the
-//! anchored node, so nested anchors expand multiplicatively — the classic
-//! "billion laughs" bomb, where 324 bytes of YAML exhaust the address space
-//! and abort the process with `SIGABRT` before any error can be reported.
-//! An input byte cap cannot express that bound, because the input is tiny.
-//!
-//! Walking events instead means nothing is ever materialised: memory is
-//! O(depth + anchors) regardless of what the document would expand to. On
-//! top of that, an internal expansion budget computes the expanded node count the
-//! loader *would* have produced and rejects the document past
-//! [`MAX_EXPANDED_NODES`], so a bomb is reported as a normal
-//! [`CheckError::Parse`] failure against the file that contains it.
-//!
-//! Three things reach the caller as a failure: the parser's own `ScanError`s,
-//! with the parser's messages, and the two limits — input past
-//! [`MAX_NESTING_DEPTH`] or [`MAX_EXPANDED_NODES`] is rejected even though it
-//! is well-formed YAML.
+//! Events, not `Yaml::load_from_str`, for security: the loader clones every
+//! alias, so a few hundred bytes of nested anchors ("billion laughs") abort the
+//! process. The event walk materialises nothing and rejects documents past
+//! [`MAX_EXPANDED_NODES`] or [`MAX_NESTING_DEPTH`].
 
 use std::collections::HashMap;
 
@@ -32,19 +15,9 @@ use crate::error::{CheckError, LimitExceeded};
 /// Maximum number of nodes the **stream** would hold once every alias is
 /// expanded.
 ///
-/// Sized above what the per-file byte cap can produce without aliases (a
-/// 16 MiB document needs at least two bytes per node) so only genuine alias
-/// amplification trips it.
-///
-/// The budget is *stream-wide*, not per document: the internal budget is
-/// created once per `check_yaml` call and nothing about it is reset at
-/// `DocumentEnd`, so the documents of a multi-document stream share one
-/// allowance. That is deliberate. The resource this cap protects — the
-/// memory a loader would need — is a property of the whole file, and a
-/// per-document reset would let an attacker multiply the ceiling by the
-/// number of `---` separators they care to type, which costs four bytes
-/// each. Since the cap sits far above what any honest 16 MiB file reaches,
-/// sharing it across documents costs real inputs nothing.
+/// Sized above what a 16 MiB file can reach without aliases. Stream-wide, not
+/// per document: a per-document reset would let each `---` multiply the
+/// ceiling.
 pub const MAX_EXPANDED_NODES: u64 = 20_000_000;
 
 /// `saphyr` numbers anchors from 1; 0 means "this node has no anchor".
@@ -70,25 +43,14 @@ pub fn check_yaml(bytes: &[u8]) -> Result<(), CheckError> {
     Ok(())
 }
 
-/// Tracks what the event stream would cost if a loader expanded it.
-///
-/// Every node counts as one, and an alias counts as whatever its anchor
-/// expands to — which is exactly the product a nested-anchor bomb grows.
-///
-/// One budget covers the whole stream. `DocumentEnd` clears nothing:
-/// `level_cost` keeps accumulating and `anchors` keeps its entries across
-/// `---` boundaries, so the documents of a multi-document file share the
-/// single [`MAX_EXPANDED_NODES`] allowance rather than each getting a fresh
-/// one. See that constant for why.
+/// Tracks what the event stream would cost if a loader expanded it: a node
+/// counts one, an alias what its anchor expands to. Never reset between
+/// documents.
 #[derive(Default)]
 struct ExpansionBudget {
-    /// Expanded node count accumulated at the current nesting level, and —
-    /// at the top level — across every document in the stream.
     level_cost: u64,
-    /// For each open collection: its anchor id, and the enclosing level's
-    /// cost, restored when the collection closes.
+    /// For each open collection: its anchor id and the enclosing level's cost.
     open: Vec<(usize, u64)>,
-    /// Expanded node count of each anchor seen so far.
     anchors: HashMap<usize, u64>,
 }
 
@@ -111,9 +73,8 @@ impl ExpansionBudget {
                     self.add(anchor, cost)?;
                 }
             }
-            // An alias to an anchor that is still open (a recursive
-            // reference) has no recorded cost yet; charge it as one node —
-            // the loader rejects it rather than expanding it.
+            // A recursive alias has no recorded cost yet; the loader rejects
+            // it, so charge one node.
             Event::Alias(id) => {
                 let cost = self.anchors.get(&id).copied().unwrap_or(1);
                 self.add(NO_ANCHOR, cost)?;
@@ -170,9 +131,7 @@ mod tests {
     fn nested_anchor_bomb_is_rejected_instead_of_aborting_the_process() {
         use std::fmt::Write as _;
 
-        // "Billion laughs": nine levels, each aliasing the previous nine
-        // times. A few hundred bytes that `Yaml::load_from_str` expands until
-        // the allocator aborts.
+        // Nine levels, each aliasing the previous one nine times.
         let mut doc = String::from("a0: &a0 \"lol\"\n");
         for level in 1..=9 {
             let aliases = (0..9).map(|_| format!("*a{}", level - 1)).collect::<Vec<_>>().join(",");

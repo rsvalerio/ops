@@ -1,12 +1,5 @@
-//! The throwaway review worktree.
-//!
-//! A detached checkout of HEAD switched to an orphan branch whose only
-//! commit is empty, so every file of the crate is untracked and `coderabbit review --uncommitted --include-untracked` reviews
-//! the whole of it.
-//!
-//! [`ReviewWorktree`] owns the worktree, the temp branch and the temp
-//! directory holding them; dropping it removes all three, so an error or an
-//! interrupted review never leaves them behind in the main checkout.
+//! The throwaway review worktree: HEAD on an orphan branch with an empty
+//! commit, so every file is untracked and reviewed in full.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -17,19 +10,15 @@ use ops_backlog::cmd::git;
 /// A review worktree and its orphan branch, removed again on drop.
 #[derive(Debug)]
 pub struct ReviewWorktree {
-    /// Top level of the main checkout the worktree was added from.
     top: PathBuf,
-    /// The worktree's own directory.
     path: PathBuf,
     /// The orphan branch, once `checkout --orphan` created it.
     branch: Option<String>,
-    /// The temp directory holding `path`; deleted after the worktree is
-    /// unregistered (field order: dropped after [`Drop::drop`] runs).
+    /// Dropped after [`Drop::drop`] unregisters the worktree.
     _scratch: tempfile::TempDir,
 }
 
-/// Ref- and path-safe form of a target name: ASCII alphanumerics, `.`, `_`
-/// and `-` kept, anything else turned into `-`.
+/// Ref- and path-safe form of a target name.
 pub fn slug(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
@@ -44,15 +33,13 @@ pub fn branch_name(target: &str) -> String {
 }
 
 impl ReviewWorktree {
-    /// Add the worktree and turn it into an empty-base orphan branch: steps
-    /// 1 and 2 of the review. Anything created before a failing step is
-    /// removed again before the error returns.
+    /// Add the worktree on an empty-base orphan branch; a failing step
+    /// removes what was created before it.
     ///
     /// # Errors
     ///
-    /// The orphan branch already exists (an earlier run was killed before it
-    /// could clean up; the error names the commands that remove it), the
-    /// temp directory cannot be created, or a git step fails.
+    /// The orphan branch already exists (left by a killed run), the temp
+    /// directory cannot be created, or a git step fails.
     pub fn create(top: &Path, target: &str) -> anyhow::Result<Self> {
         let branch = branch_name(target);
         if git::branch_exists(top, &branch)? {
@@ -90,9 +77,7 @@ impl ReviewWorktree {
         worktree.branch = Some(branch);
         // Files stay on disk, untracked; only the index is emptied.
         git::run(&worktree.path, ["rm", "-r", "--cached", "--quiet", "."])?;
-        // A fixed identity, no signing and no hooks: this commit never leaves
-        // the throwaway branch, and must not fail on a host with no identity
-        // or a signing setup that prompts.
+        // Must not fail on a host with no identity or a prompting signer.
         git::run(
             &worktree.path,
             [
@@ -121,9 +106,7 @@ impl ReviewWorktree {
 
 impl Drop for ReviewWorktree {
     fn drop(&mut self) {
-        // Best effort, both steps: the caller is already returning (an error
-        // or the run's result) and a failed cleanup must not mask it. Each
-        // failure is surfaced with the command that finishes the job by hand.
+        // Best effort: a failed cleanup must not mask the caller's result.
         if let Err(err) = git::run(
             &self.top,
             [

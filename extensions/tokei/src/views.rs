@@ -2,20 +2,12 @@
 //!
 //! # Security
 //!
-//! Identifier validation is handled by `ops_sqlite::sql` (shared
-//! defense-in-depth validation), and the staged JSON reaches the engine as
-//! a bound parameter — never interpolated. This module only contains
-//! tokei-specific SQL specs.
+//! Identifiers are validated by `ops_sqlite::sql`; the staged JSON is bound, never interpolated.
 
 use ops_sqlite::sql::{CreateViewSql, JsonColumn, JsonTableLoad, TableName};
 
-/// The `tokei_files` load spec.
-///
-/// The staged sidecar is a flat array with one record per file, produced by
-/// `report_to_json` — the column list mirrors that record shape exactly
-/// (`language`/`file` text, the five counts integers). A record missing one
-/// of these keys fails the `NOT NULL` insert loudly, so a collector/output
-/// drift surfaces as an ingest error rather than a silent NULL column.
+/// The `tokei_files` load spec, mirroring `report_to_json`'s record shape.
+/// A missing key fails the `NOT NULL` insert, so drift surfaces as an ingest error.
 pub const TOKEI_FILES_LOAD: JsonTableLoad = JsonTableLoad::flat_array(
     "tokei_files",
     &[
@@ -29,14 +21,8 @@ pub const TOKEI_FILES_LOAD: JsonTableLoad = JsonTableLoad::flat_array(
 );
 
 /// Builds the `tokei_languages` view statement aggregating `tokei_files`
-/// into per-language totals.
-///
-/// Identifiers are const-validated [`TableName`] newtypes — the assert in
-/// `from_static` fires at build time on a typo, so the builder is
-/// infallible and needs no `Result`. The statement is returned as the
-/// gated [`CreateViewSql`] newtype, whose only constructor takes
-/// const-validated [`TableName`]s plus a `&'static str` body, so only
-/// builder-produced SQL reaches `load_with_sidecar`.
+/// into per-language totals. Infallible: [`TableName::from_static`] asserts at
+/// build time.
 pub fn tokei_languages_view_sql() -> CreateViewSql {
     CreateViewSql::create_or_replace(
         TableName::from_static("tokei_languages"),
@@ -51,8 +37,6 @@ pub fn tokei_languages_view_sql() -> CreateViewSql {
 mod tests {
     use super::*;
 
-    /// The load spec's DDL quotes every identifier and declares the
-    /// typed columns the queries decode against.
     #[test]
     fn tokei_files_load_declares_typed_quoted_columns() {
         let sql = TOKEI_FILES_LOAD.create_table_sql().to_string();
@@ -70,8 +54,6 @@ mod tests {
         );
     }
 
-    /// Identifiers must be double-quoted, matching the parity policy
-    /// of the load spec's DDL.
     #[test]
     fn tokei_languages_view_sql_quotes_identifiers() {
         let sql = tokei_languages_view_sql().to_string();

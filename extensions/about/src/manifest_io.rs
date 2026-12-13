@@ -1,49 +1,13 @@
-//! Shared "read this manifest if it exists" helper for the about extensions.
-//!
-//! Every per-stack about crate reads its manifests through this one helper,
-//! so they all share the same policy: a missing manifest is silent, a
-//! manifest that resolves outside the workspace root — a root-level manifest
-//! that is itself a symlink (`package.json -> /some/other/file`), or one
-//! reached through a symlink that escapes — is refused with a
-//! `tracing::warn!`, any other failure logs at `tracing::warn!` (visible at
-//! default log levels), the read is size-capped, and only regular files are
-//! read.
+//! Shared "read this manifest if it exists" helper for the about extensions:
+//! missing is silent, anything escaping the workspace root or non-regular is refused.
 
 use std::path::Path;
 
 /// Read a manifest's text content if it exists and stays inside `root`.
 ///
-/// The manifest path is canonicalized (which follows symlinks) and must sit
-/// under the canonicalized `root` — the same `read_contained` boundary the
-/// workspace-member read in `ops_about::workspace` uses: a root manifest that is a symlink out of the
-/// workspace is skipped with a `tracing::warn!` rather than having its
-/// fields surfaced, while a symlink that stays inside the root is followed.
-/// The read itself goes through [`ops_core::text::read_capped_to_string`] on
-/// the canonical path: that open refuses a symlink at every component and any
-/// non-regular file, so an entry swapped in after the containment check
-/// cannot redirect the read, and a FIFO named like a manifest cannot block
-/// `ops about` waiting for a writer.
-///
-/// The size cap is the process-wide [`ops_core::text::manifest_max_bytes`]
-/// (default 4 MiB, override via `OPS_MANIFEST_MAX_BYTES`) — the same cap the
-/// workspace-member read uses, so root and member manifests share one
-/// policy.
-///
-/// Returns `Some(content)` on success, `None` when the file is absent,
-/// resolves outside `root`, is not a regular file, exceeds the cap, or could
-/// not be read:
-///
-/// - `ErrorKind::NotFound` → silent `None` (a missing manifest is not an
-///   error; the caller falls back to defaults).
-/// - resolves outside the workspace root → `tracing::warn!`, returns `None`.
-/// - a non-regular file (FIFO, device, directory) → `tracing::warn!`,
-///   returns `None`.
-/// - any other IO error → emits `tracing::warn!` with `path` and `error`,
-///   returns `None`: a permission-denied or EIO manifest read is a real
-///   environment problem that the user needs to be told about.
-///
-/// `kind` is included in the log event so operators can grep by manifest
-/// type ("package.json" vs "go.mod") without scraping paths.
+/// Symlinks are followed only while they stay under `root`. `None` when absent
+/// (silent), outside `root`, not a regular file, over
+/// [`ops_core::text::manifest_max_bytes`], or unreadable (logged at `warn` with `kind`).
 #[must_use]
 pub fn read_optional_text(path: &Path, root: &Path, kind: &str) -> Option<String> {
     // Both sides are canonicalized so a symlinked operator prefix (`/var` on
@@ -54,19 +18,9 @@ pub fn read_optional_text(path: &Path, root: &Path, kind: &str) -> Option<String
 
 /// Read `path` only if it resolves inside `canonical_root`, size-capped.
 ///
-/// The single implementation of the about crates' manifest containment
-/// boundary, shared by [`read_optional_text`] and the workspace-member read
-/// in `ops_about::workspace` (which memoises `canonical_root`). `path` is
-/// canonicalized (following symlinks) and must sit under `canonical_root`;
-/// the read then goes through [`ops_core::text::read_capped_to_string`] on
-/// the canonical path, which refuses a symlink at every component and any
-/// non-regular file.
-///
-/// `canonical_root` must already be canonical; `None` means the root could
-/// not be canonicalized, and the read fails closed because containment
-/// cannot be shown. `NotFound` at either step is a silent `None`; every
-/// other failure, including a containment refusal, logs at `tracing::warn!`
-/// with `path` and `kind` and yields `None`.
+/// The open refuses a symlink at every component and any non-regular file, so an
+/// entry swapped in after the containment check cannot redirect the read. A `None`
+/// root fails closed; `NotFound` is silent, every other failure warns.
 pub(crate) fn read_contained(
     path: &Path,
     canonical_root: Option<&Path>,
@@ -99,10 +53,8 @@ pub(crate) fn read_contained(
     }
 }
 
-/// Log a manifest that exists but could not be read.
-///
-/// The path and error are Debug-formatted so embedded newlines / ANSI
-/// escapes cannot forge log lines.
+/// Log a manifest that exists but could not be read; Debug formatting keeps
+/// newlines and ANSI escapes from forging log lines.
 fn warn_failed_to_read(path: &Path, kind: &str, error: &std::io::Error) {
     tracing::warn!(
         path = ?path.display(),
@@ -142,9 +94,6 @@ mod tests {
         assert!(result.is_none());
     }
 
-    /// Files larger than the effective cap must not be slurped into memory.
-    /// Use a sentinel-byte content larger than the cap and assert the helper
-    /// bails to None.
     #[test]
     fn oversize_file_returns_none() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -167,9 +116,6 @@ mod tests {
         assert_eq!(got.len(), at_cap);
     }
 
-    /// a root-level manifest that is itself a symlink
-    /// pointing outside the workspace root must be refused (with a warn),
-    /// not read and surfaced in `ops about` output.
     #[cfg(unix)]
     #[test]
     fn root_manifest_symlinked_outside_the_root_is_refused() {
@@ -186,8 +132,6 @@ mod tests {
         );
     }
 
-    /// The inside-root counterpart: a symlink that stays inside the workspace
-    /// is followed, matching the workspace-member read policy.
     #[cfg(unix)]
     #[test]
     fn root_manifest_symlinked_inside_the_root_is_followed() {
@@ -200,9 +144,7 @@ mod tests {
         assert_eq!(read_optional_text(&link, dir.path(), "test").as_deref(), Some("hello"));
     }
 
-    /// A FIFO named like a manifest must be rejected promptly instead of
-    /// blocking on a writer that never appears. The read runs on its own
-    /// thread so a regression fails the test rather than hanging the suite.
+    /// Runs on its own thread so a regression fails rather than hangs the suite.
     #[cfg(unix)]
     #[test]
     fn fifo_returns_none_without_blocking() {
@@ -224,15 +166,7 @@ mod tests {
         assert!(result.is_none(), "a FIFO must not be read as a manifest");
     }
 
-    /// Paths must be Debug-formatted in log fields so
-    /// embedded newlines/ANSI escapes cannot forge log lines. This test
-    /// pins the formatting choice without requiring a tracing-subscriber
-    /// dependency: the same `?` formatter used in the `tracing::warn!` call
-    /// site escapes control characters at the value layer.
-    /// `io::Error` messages flowing through the Debug
-    /// formatter must escape control characters so a hostile filename or
-    /// symlink-target whose error message contains `\n` or `\u{1b}[31m`
-    /// cannot forge log lines.
+    /// Debug formatting of paths and `io::Error`s must escape control characters.
     #[test]
     fn io_error_debug_escapes_control_characters() {
         let e = std::io::Error::other("rogue\nINJECTED line\u{1b}[31m");

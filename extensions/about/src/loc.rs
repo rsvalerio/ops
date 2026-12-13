@@ -1,13 +1,7 @@
 //! `about loc` subpage: Rust production / test / example line counts.
 //!
-//! Reads the `rust_loc_summary` `SQLite` view (populated by the `rust-loc`
-//! data provider) and renders a per-region table plus a totals line.
-//!
-//! Complements [`crate::code`], which reports cross-language LOC from
-//! `tokei_files`: tokei has no model for test versus production code, so
-//! the two pages answer different questions over the same sources and the
-//! numbers are not expected to match — this page counts only `.rs` files
-//! and splits `#[cfg(test)]` blocks out of the file that contains them.
+//! Unlike [`crate::code`] (tokei, no test/production split), this counts only
+//! `.rs` files and splits `#[cfg(test)]` blocks out, so the numbers differ.
 
 use std::io::Write;
 
@@ -20,11 +14,8 @@ use ops_sqlite::sql::RustLocStat;
 
 use crate::providers::warm_providers;
 
-/// Everything the page renders, read from one `SQLite` snapshot.
-///
-/// `files` is a separate figure rather than a sum of the rows' own
-/// `files`: a module with a `#[cfg(test)]` block appears in both the
-/// `main` and `test` rows, so adding those columns counts it twice.
+/// Everything the page renders, read from one `SQLite` snapshot; `files` is counted
+/// separately because a file with a `#[cfg(test)]` block sits in two rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustLocPage {
     /// Per-region LOC statistics.
@@ -33,14 +24,8 @@ pub struct RustLocPage {
     pub files: i64,
 }
 
-/// Fetch the per-region Rust LOC breakdown, or `None` when it is
-/// unavailable.
-///
-/// `None` covers every "this workspace has no Rust LOC data" case —
-/// non-Rust stack (the provider is not registered), a build without
-/// `SQLite` support, or a failed query — because the page renders the same
-/// message for all of them. Query failures are warn-logged so a real
-/// error is still diagnosable.
+/// Fetch the per-region Rust LOC breakdown, or `None` for every no-data cause
+/// (non-Rust stack, no `SQLite`, failed query); query failures are warn-logged.
 pub fn query_rust_loc_stats(
     ctx: &mut Context,
     data_registry: &DataRegistry,
@@ -57,11 +42,8 @@ pub fn query_rust_loc_stats(
         }
     };
 
-    // The file count is a second query against the same connection, so a
-    // concurrent re-ingest between the two could pair regions with a file
-    // count from a different snapshot. Accepted for the same reason as the
-    // about card's five-query enrich (see `lib::enrich_from_db`): the page
-    // re-renders on every invocation, so a stale frame self-corrects.
+    // A second query: a concurrent re-ingest could pair it with another
+    // snapshot; accepted since the page re-renders every invocation.
     let files = ops_sqlite::sql::query_rust_loc_file_count(db).unwrap_or_else(|e| {
         tracing::warn!(error = ?e, "about/loc: query_rust_loc_file_count failed");
         0
@@ -70,10 +52,7 @@ pub fn query_rust_loc_stats(
     Some(RustLocPage { regions, files })
 }
 
-/// Format the region breakdown as displayable lines.
-///
-/// Returns `None` when there is nothing to show, signalling the caller to
-/// emit a user-facing message instead of an empty table.
+/// Format the region breakdown as lines, or `None` when there is nothing to show.
 #[must_use = "render the returned section; a `None` means emit the fallback message"]
 pub fn format_rust_loc_section(page: Option<&RustLocPage>) -> Option<Vec<String>> {
     let page = match page {
@@ -118,12 +97,8 @@ fn format_region_table(stats: &[&RustLocStat]) -> String {
     table.to_string()
 }
 
-/// Render the totals line: absolute code lines and files, then each
-/// region's share of code.
-///
-/// The share clause is omitted when the total is zero (a workspace whose
-/// `.rs` files hold only comments and blanks), since every percentage
-/// would be a division by zero dressed up as `0.0%`.
+/// Render the totals line: code lines and files, then each region's share of
+/// code (omitted when total code is zero).
 fn format_totals_line(stats: &[&RustLocStat], files: i64) -> String {
     let total_code: i64 = stats.iter().map(|s| s.code).sum();
 
@@ -138,10 +113,8 @@ fn format_totals_line(stats: &[&RustLocStat], files: i64) -> String {
             .iter()
             .map(|s| {
                 let (_, name) = region_display(&s.region);
-                // `i64 -> f64` has no `From` impl, so these two casts stay.
-                // Line counts never approach f64's 2^53 exact-integer range
-                // (~9e15 lines of Rust), so both conversions are exact, and
-                // the result is rendered to one decimal place anyway.
+                // `i64 -> f64` has no `From` impl; line counts stay far below
+                // 2^53, so both casts are exact.
                 #[allow(clippy::cast_precision_loss, clippy::as_conversions)]
                 let pct = s.code as f64 * 100.0 / total_code as f64;
                 format!("{pct:.1}% {name}")
@@ -158,8 +131,7 @@ fn format_totals_line(stats: &[&RustLocStat], files: i64) -> String {
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a required data provider
-/// fails, or writing the rendered output fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_loc(data_registry: &DataRegistry) -> anyhow::Result<()> {
     run_about_loc_with(data_registry, &mut std::io::stdout())
 }
@@ -168,8 +140,7 @@ pub fn run_about_loc(data_registry: &DataRegistry) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a required data provider
-/// fails, or writing the rendered output fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_loc_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -189,13 +160,11 @@ pub fn run_about_loc_with(
 /// Version of the `ops about loc --json` document shape.
 pub const LOC_JSON_SCHEMA_VERSION: u32 = 1;
 
-/// One region's counts in the `ops about loc --json` document. `region` is
-/// the display name (`production`, `test`, `example`, or an unknown raw
-/// key), matching the table.
+/// One region's counts in the `ops about loc --json` document.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocRegionRecord {
-    /// Region display name (see the struct docs).
+    /// Region display name (`production`, `test`, `example`, or the raw key).
     pub region: String,
     /// Distinct `.rs` files with code in this region.
     pub files: i64,
@@ -225,8 +194,7 @@ pub struct LocCrateRecord {
     pub regions: Vec<LocRegionRecord>,
 }
 
-/// The `ops about loc --json` document: workspace totals plus the
-/// per-crate split, both computed from one read of `rust_loc_files`.
+/// The `ops about loc --json` document: workspace totals plus the per-crate split.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocDocument {
@@ -273,8 +241,7 @@ impl RegionTally {
         i64::try_from(self.files.len()).unwrap_or(i64::MAX)
     }
 
-    /// Region records in display order (production, test, example, then
-    /// unknown regions by raw key).
+    /// Region records in display order, unknown regions last by raw key.
     fn records(&self) -> Vec<LocRegionRecord> {
         let mut stats: Vec<&RustLocStat> = self.regions.values().collect();
         stats.sort_by(|a, b| {
@@ -298,9 +265,8 @@ impl RegionTally {
     }
 }
 
-/// Assign each `(file, stat)` row to the in-tree crate whose manifest dir
-/// is the longest prefix of the file (a `"."` root crate owns whatever no
-/// nested member claims) and total the workspace alongside.
+/// Assign each `(file, stat)` row to the in-tree crate with the longest manifest-dir
+/// prefix (a `"."` root owns the rest) and total the workspace alongside.
 #[must_use]
 pub fn build_loc_document(
     rows: &[(String, RustLocStat)],
@@ -350,20 +316,17 @@ pub fn build_loc_document(
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_loc_json(data_registry: &DataRegistry) -> anyhow::Result<()> {
     run_about_loc_json_with(data_registry, &mut std::io::stdout())
 }
 
-/// [`run_about_loc_json`] against an explicit writer. A workspace with no
-/// Rust LOC data yields the document with empty lists, not an error, so a
-/// consumer can parse every answer the same way.
+/// [`run_about_loc_json`] against an explicit writer; no Rust LOC data yields
+/// empty lists, not an error.
 ///
 /// # Errors
 ///
-/// If the current directory cannot be determined, a provider fails, or
-/// writing fails.
+/// If the current directory cannot be determined, a provider fails, or writing fails.
 pub fn run_about_loc_json_with(
     data_registry: &DataRegistry,
     writer: &mut dyn Write,
@@ -415,9 +378,7 @@ mod tests {
         )
     }
 
-    /// Pins the `ops about loc --json` shape and the
-    /// longest-prefix crate assignment (a nested member wins over the root
-    /// crate; the root owns the rest).
+    /// Longest-prefix assignment: a nested member wins over the root crate.
     #[test]
     fn build_loc_document_pins_shape_and_assignment() {
         let rows = vec![
@@ -467,10 +428,6 @@ mod tests {
         assert_eq!(value["crates"], serde_json::json!([]));
     }
 
-    /// With no `SQLite` handle on the context,
-    /// `query_rust_loc_stats` yields `None` and the runner takes its
-    /// Rust-only "not applicable here" branch. That string had no assertion
-    /// behind it.
     #[test]
     fn run_about_loc_with_reports_no_data_for_an_empty_registry() {
         let registry = DataRegistry::new();
@@ -479,9 +436,6 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "No Rust LOC data available.\n");
     }
 
-    /// A region row carrying only the fields the ordering and totals
-    /// assertions read; the per-line-kind columns get their own fixture
-    /// in `format_rust_loc_section_renders_all_columns`.
     fn stat(region: &str, files: i64, code: i64) -> RustLocStat {
         RustLocStat {
             region: region.to_string(),
@@ -511,16 +465,13 @@ mod tests {
         assert_eq!(region_display("example"), (2, "example"));
     }
 
-    /// An unrecognised region keeps its raw name and ranks after the
-    /// known ones, so upstream additions surface instead of disappearing.
     #[test]
     fn region_display_passes_through_unknown_region() {
         assert_eq!(region_display("bench").0, region_display("example").0 + 1);
         assert_eq!(region_display("bench").1, "bench");
     }
 
-    /// The view orders by code descending; the page must not inherit that
-    /// — production/test/example is the order the reader expects.
+    /// The view orders by code descending; the page must not inherit that.
     #[test]
     fn format_rust_loc_section_orders_regions_canonically() {
         let stats =
@@ -536,10 +487,7 @@ mod tests {
         );
     }
 
-    /// The file count is the distinct-file figure the caller supplies, not
-    /// the sum of the per-region `files` columns: a file holding both
-    /// production code and a `#[cfg(test)]` block appears in two rows, so
-    /// summing them (10 + 5 = 15 here) would over-report a 10-file crate.
+    /// A file with production and test code sits in two rows; totals must not sum them.
     #[test]
     fn format_rust_loc_section_totals_line_uses_distinct_file_count() {
         let stats = page(vec![stat("main", 10, 750), stat("test", 5, 250)], 10);
@@ -555,8 +503,6 @@ mod tests {
         );
     }
 
-    /// Structural contract, mirroring `coverage::format_coverage_section`:
-    /// leading blank, indented table block, blank, totals line.
     #[test]
     fn format_rust_loc_section_structure() {
         let stats = page(vec![stat("main", 10, 500)], 10);
@@ -571,9 +517,6 @@ mod tests {
         );
     }
 
-    /// A `.rs` tree of pure comments has zero code lines; the shares
-    /// clause must be dropped rather than printing `NaN%` or a row of
-    /// meaningless zeroes.
     #[test]
     fn format_rust_loc_section_omits_shares_when_no_code() {
         let stats = page(
@@ -595,8 +538,6 @@ mod tests {
         assert!(!total.contains("NaN"), "no NaN: {total}");
     }
 
-    /// Docs, comments and blanks reach the table — the doc-comment split
-    /// is the reason this page exists next to `about code`.
     #[test]
     fn format_rust_loc_section_renders_all_columns() {
         let stats = page(
@@ -617,8 +558,6 @@ mod tests {
         }
     }
 
-    /// Mirrors `code::query_language_stats_returns_none_when_db_lock_poisoned`:
-    /// a poisoned `Sqlite` mutex degrades to `None` (warn-logged), not a panic.
     #[test]
     fn query_rust_loc_stats_returns_none_when_db_lock_poisoned() {
         use ops_core::config::Config;

@@ -6,10 +6,8 @@ use std::collections::HashMap;
 use super::super::ingest::table_exists;
 use super::super::validation::{is_valid_identifier_const, validate_path_chars, TableName};
 
-/// Const-validated SQL identifier wrappers for the per-crate query
-/// scaffolding. Built with `from_static` in a `const` item, so an invalid
-/// literal fails the build and the inner `&str` can be interpolated without
-/// re-validation or an error path.
+/// Const-validated SQL identifier wrappers: built in a `const` item, an
+/// invalid literal fails the build, so the inner `&str` is safe to interpolate.
 macro_rules! sql_ident_newtype {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
@@ -17,13 +15,11 @@ macro_rules! sql_ident_newtype {
         pub struct $name(&'static str);
 
         impl $name {
-            /// Wraps `s`, which must be a valid SQL identifier
-            /// (`[A-Za-z_][A-Za-z0-9_]*`).
+            /// Wraps `s`, a valid SQL identifier.
             ///
             /// # Panics
             ///
-            /// If `s` is not a valid identifier. In a `const` context this
-            /// is a compile-time error.
+            /// If `s` is not a valid identifier (a compile error in `const`).
             pub(crate) const fn from_static(s: &'static str) -> Self {
                 assert!(
                     is_valid_identifier_const(s),
@@ -48,18 +44,14 @@ macro_rules! sql_ident_newtype {
 sql_ident_newtype!(ColumnAlias, "A validated SQL column/table alias.");
 sql_ident_newtype!(ColumnName, "A validated SQL column name.");
 
-/// Per-crate coverage data from `coverage_files`.
-///
-/// The counts are crate totals. Each file is attributed to exactly one
-/// crate — the member with the longest matching path prefix — so nested
-/// members do not double-count and the per-crate totals sum to at most the
-/// project total.
+/// Per-crate coverage data from `coverage_files`; each file counts toward
+/// exactly one crate (longest matching prefix).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CrateCoverage {
-    /// Total measured lines in the crate (denominator).
+    /// Total measured lines.
     pub lines_count: i64,
-    /// Of those, the lines executed by the test suite (numerator).
+    /// Lines executed by the tests.
     pub lines_covered: i64,
     /// `lines_covered / lines_count` as a percentage (0–100).
     pub lines_percent: f64,
@@ -79,13 +71,8 @@ impl CrateCoverage {
     }
 }
 
-/// Returns the SELECT column expressions for coverage SUM/CASE aggregation.
-///
-/// The prefix is typed as `Option<&ColumnAlias>` rather than `&str`
-/// so callers cannot forward an unvalidated alias into the formatted SQL.
-/// `None` produces direct column references (e.g. `SUM(lines_count)`),
-/// `Some(alias)` produces `SUM(<alias>.lines_count)` after the alias has
-/// already been validated by `ColumnAlias::from_static`.
+/// SELECT expressions for coverage aggregation. The prefix is a
+/// `ColumnAlias`, not `&str`, so no unvalidated alias reaches the SQL.
 pub(super) fn coverage_col_select(prefix: Option<&ColumnAlias>) -> String {
     let prefix = prefix.map_or_else(String::new, |alias| format!("{}.", alias.as_str()));
     format!(
@@ -97,15 +84,13 @@ pub(super) fn coverage_col_select(prefix: Option<&ColumnAlias>) -> String {
     )
 }
 
-/// Query spec bundling table name, SQL, and diagnostic label for `query_rows_fold`.
 pub(super) struct QuerySpec<'a> {
     pub table: &'a str,
     pub sql: &'a str,
     pub label: &'a str,
 }
 
-/// Lock, check-table, execute no-param SQL, accumulate rows into T.
-/// Returns `init` when the table doesn't exist.
+/// Runs no-param SQL folding rows into `init`; `init` if the table is missing.
 pub(super) fn query_rows_fold<V, T, RM, FA>(
     db: &Sqlite,
     spec: &QuerySpec<'_>,
@@ -131,19 +116,12 @@ where
         let v = row.with_context(|| format!("reading {label} row"))?;
         fold_fn(&mut acc, v);
     }
-    // Release the connection guard before handing the accumulator
-    // back to the caller. `stmt` borrows `conn`, so it has to go first.
     drop(stmt);
     drop(conn);
     Ok(acc)
 }
 
-/// Shared scaffolding for project-level queries that
-/// fetch a single row. Acquires the DB lock, returns `default` when the
-/// table is missing, otherwise runs `sql` with no parameters and maps the
-/// resulting row via `row_mapper`. Centralises the lock + `table_exists` +
-/// `query_row` + `with_context` prologue shared by `query_project_scalar`
-/// and `query_project_coverage`.
+/// Single-row project query; `default` when the table is missing.
 pub(super) fn query_project_row<T, F>(
     db: &Sqlite,
     spec: &QuerySpec<'_>,
@@ -163,16 +141,11 @@ where
     }
 
     conn.query_row(spec.sql, [], row_mapper)
-        // Lazy `with_context`, so the success path of every project-level
-        // query allocates nothing.
+        // Lazy `with_context`: the success path allocates nothing.
         .with_context(|| label.to_string())
 }
 
-/// Shared scaffolding: lock db, check table exists, run a scalar aggregate query.
-/// Returns `Ok(0)` if the table doesn't exist.
-///
-/// Delegates to [`query_project_row`] so the lock +
-/// table-exists + `with_context` prologue lives in exactly one place.
+/// Scalar aggregate query; `Ok(0)` if the table doesn't exist.
 pub(super) fn query_project_scalar(
     db: &Sqlite,
     table: &str,
@@ -182,10 +155,7 @@ pub(super) fn query_project_scalar(
     query_project_row(db, &QuerySpec { table, sql, label }, 0, |row| row.get(0))
 }
 
-/// Result of preparing per-crate query scaffolding.
-/// `Ready` carries the lock and a `(?),...,(?)` placeholder clause; the
-/// caller binds `member_paths` (or a chain that adds extra bound params)
-/// directly via `rusqlite::params_from_iter`.
+/// `Ready` carries the lock and a `(?),...,(?)` placeholder clause.
 pub(super) enum PerCrateSetup<'a> {
     Empty,
     NoTable,
@@ -215,10 +185,6 @@ pub(super) fn prepare_per_crate<'a>(
         return Ok(PerCrateSetup::NoTable);
     }
 
-    // Build the placeholder string in place. A
-    // `iter().map(...).collect::<Vec<_>>().join(", ")` shape would allocate
-    // an intermediate `Vec<&'static str>` per call, and this path is hit
-    // once per per-crate query and multiple times per about-units render.
     let n = member_paths.len();
     let mut placeholders = String::with_capacity(n.saturating_mul(5)); // "(?), " is 5 bytes
     for i in 0..n {
@@ -231,17 +197,13 @@ pub(super) fn prepare_per_crate<'a>(
     Ok(PerCrateSetup::Ready(conn, placeholders))
 }
 
-/// Outcome of resolving a [`PerCrateSetup`] against a default-value function.
-/// `Done` carries the early-return map; `Continue` hands back the lock and
-/// placeholders so the caller can build and execute its query.
+/// `Done` is the early-return map; `Continue` hands back lock and placeholders.
 pub(super) enum Resolved<'a, T> {
     Done(HashMap<String, T>),
     Continue(std::sync::MutexGuard<'a, rusqlite::Connection>, String),
 }
 
-/// Single source of truth for the Empty / `NoTable` / Ready branching that every
-/// per-crate query needs. `default_fn` produces the value used to zero-fill the
-/// `NoTable` branch.
+/// `default_fn` zero-fills every member when the table is missing.
 pub(super) fn resolve_per_crate<'a, T, F>(
     setup: PerCrateSetup<'a>,
     member_paths: &[&str],
@@ -259,17 +221,11 @@ where
     }
 }
 
-/// Build the shared `WITH members(path) AS (VALUES (?), ...)` CTE prefix.
-/// Callers append their `SELECT m.path, ... FROM members m ...` clause.
 pub(super) fn members_cte_prefix(placeholders: &str) -> String {
     format!("WITH members(path) AS (VALUES {placeholders})")
 }
 
 /// Execute a per-crate SQL with bound params and collect rows via a row-mapper.
-///
-/// `params` is an iterator of `&str` references — callers pass
-/// `member_paths.iter().copied()` (and `chain` extra `&str` refs as needed)
-/// to avoid allocating an intermediate `Vec<String>` per query.
 pub(super) fn collect_per_crate_map<'p, T, F, I>(
     conn: &rusqlite::Connection,
     sql: &str,
@@ -289,10 +245,7 @@ where
     let mut result = HashMap::new();
     for row in rows {
         let (path, val) = row.with_context(|| format!("reading {label} row"))?;
-        // A duplicate key is a query-shape invariant violation (workspace
-        // glob bug, dropped GROUP BY). The map still takes the later value —
-        // `HashMap::insert` overwrites — so this warns *and* overwrites; it
-        // does not prevent the overwrite.
+        // A duplicate key means a broken query shape; warn, later value wins.
         if result.insert(path.clone(), val).is_some() {
             tracing::warn!(
                 label,
@@ -304,28 +257,20 @@ where
     Ok(result)
 }
 
-/// Parameters for a per-crate i64 query. Identifier fields are newtyped so
-/// that swapping `join_alias` and `join_column` at construction is a type
-/// error and validation is enforced once at construction time.
+/// Parameters for a per-crate i64 query; identifiers are newtyped so they are
+/// validated once and cannot be swapped.
 pub(super) struct PerCrateI64Query<'a> {
     pub db: &'a Sqlite,
     pub table: TableName,
     pub member_paths: &'a [&'a str],
-    /// a SQL fragment interpolated alongside
-    /// the surrounding `TableName` / `ColumnAlias` / `ColumnName`
-    /// newtypes. Constrained to `&'static str` so the compiler rejects
-    /// any future dynamic source (e.g. config-derived `String`) at the
-    /// call site — making "static-vetted SQL fragment" a build-time
-    /// property rather than a code-review one.
+    /// Interpolated SQL fragment; `&'static str` so no dynamic source can reach it.
     pub select_expr: &'static str,
     pub join_alias: ColumnAlias,
     pub join_column: ColumnName,
     pub label: &'a str,
 }
 
-/// Shared scaffolding: validate paths, lock db, check table exists, build VALUES CTE,
-/// LEFT JOIN on `starts_with`, GROUP BY, collect into `HashMap`<String, i64>.
-/// Returns zeroed map if table doesn't exist, empty map if no `member_paths`.
+/// Zeroed map if the table doesn't exist, empty map if no `member_paths`.
 pub(super) fn query_per_crate_i64(
     q: &PerCrateI64Query<'_>,
 ) -> anyhow::Result<HashMap<String, i64>> {
@@ -355,16 +300,9 @@ pub(super) fn query_per_crate_i64(
     })
 }
 
-/// Join condition attributing the file in `file_expr` (a workspace-relative
-/// path) to the member `m` that owns it: the member whose path is the
-/// **longest** prefix of the file. Without the `NOT EXISTS`, a file under a
-/// nested member (`a/b/src/lib.rs` with members `a` and `a/b`) would match
-/// both and be counted twice. `query_rust_loc_files` applies the same
-/// longest-prefix rule in Rust.
-///
-/// The prefix test is a `substr` comparison with the trailing '/' included,
-/// so a member "crates/foo" does not match "crates/foobar/…". `file_expr`
-/// must be a vetted column reference, never input.
+/// Join condition attributing `file_expr` to the member with the **longest**
+/// matching prefix, so nested members do not double-count. The trailing '/'
+/// keeps "crates/foo" off "crates/foobar". `file_expr` must never be input.
 pub(super) fn member_owns_file(file_expr: &str) -> String {
     format!(
         "substr({file_expr}, 1, length(m.path || '/')) = m.path || '/' \
@@ -374,11 +312,7 @@ pub(super) fn member_owns_file(file_expr: &str) -> String {
     )
 }
 
-/// SUM(...)/COUNT(*) over a per-crate LEFT JOIN cannot legitimately
-/// go negative; if it does, the underlying view has been corrupted or its
-/// shape has drifted. Mirror `coerce_count_to_usize` on the
-/// per-crate path: warn loudly and clamp to 0 so a schema bug surfaces as
-/// "no data + log entry" rather than as `-123 lines of code`.
+/// Per-crate aggregates cannot legitimately go negative; warn and clamp to 0.
 pub(super) fn clamp_non_negative_i64(value: i64, label: &str, path: &str) -> i64 {
     if value < 0 {
         tracing::warn!(
@@ -397,17 +331,14 @@ pub(super) fn clamp_non_negative_i64(value: i64, label: &str, path: &str) -> i64
 mod tests {
     use super::*;
 
-    /// Legitimate "no prefix" form selects the bare columns.
     #[test]
     fn coverage_col_select_with_no_prefix() {
         let sql = coverage_col_select(None);
         assert!(sql.contains("SUM(lines_count)"));
         assert!(sql.contains("SUM(lines_covered)"));
-        // Crucially does not introduce a leading dot.
         assert!(!sql.contains(".lines_count"), "got: {sql}");
     }
 
-    /// Legitimate aliased form uses the validated alias.
     #[test]
     fn coverage_col_select_with_validated_alias() {
         const ALIAS: ColumnAlias = ColumnAlias::from_static("c");
@@ -416,10 +347,6 @@ mod tests {
         assert!(sql.contains("SUM(c.lines_covered)"));
     }
 
-    /// a query that returns the same key twice (e.g. dropped GROUP BY)
-    /// must not silently produce a single row in the resulting map. Pinning
-    /// behaviour via in-memory `SQLite` so the regression is visible without a
-    /// tracing-subscriber dev-dep.
     #[test]
     fn collect_per_crate_map_keeps_one_entry_for_duplicate_keys() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -437,7 +364,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.len(), 2, "duplicate-key collision must collapse to one entry per key");
-        // The insert-overwrite contract is preserved: the second row wins.
         assert_eq!(res.get("a").copied(), Some(2));
     }
 
@@ -449,9 +375,6 @@ mod tests {
         assert_eq!(clamp_non_negative_i64(42, "label", "path"), 42);
     }
 
-    /// a synthetic negative row from a corrupted view is folded
-    /// into the result map as 0, not as a negative value reaching downstream
-    /// rendering (e.g. `unit.loc = Some(-123)` in extensions/about).
     #[test]
     fn collect_per_crate_map_clamps_negative_value_to_zero() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -476,8 +399,6 @@ mod tests {
         assert_eq!(res.get("b").copied(), Some(5));
     }
 
-    /// An attacker-shaped "prefix" cannot reach the formatted SQL: the
-    /// identifier rule `ColumnAlias::from_static` asserts rejects it.
     #[test]
     fn column_alias_rejects_non_identifier_prefix() {
         for bad in ["c.", "c; DROP TABLE coverage_files; --", "", "1c", "c d"] {

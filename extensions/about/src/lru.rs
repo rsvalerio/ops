@@ -1,24 +1,6 @@
-//! Shared LRU primitives for manifest-style caches.
-//!
-//! Two layers:
-//!
-//! - [`next_lru_tick`] and [`LruVictimQueue`]: a monotonic access-tick stamp
-//!   and an `O(log n)` LRU victim queue with lazy invalidation.
-//! - [`BoundedLruCache`]: the complete bounded cache built on them — the
-//!   record/compact/evict loop, the compaction slack and the
-//!   cap-check-then-evict insert.
-//!
-//! The caches in `extensions-rust/about` (typed manifests, project coverage,
-//! workspace-root memoization) and the raw-text `ArcTextCache` in
-//! [`crate::manifest_cache`] all use [`BoundedLruCache`], so the eviction
-//! policy has a single definition. A cache-specific policy such as
-//! `ArcTextCache`'s in-flight-entry pinning is expressed as an
-//! eviction-candidate filter ([`BoundedLruCache::insert_filtered`]) rather
-//! than a per-cache eviction loop.
-//!
-//! Caches own their value type (a typed `LoadedManifest` pairs with
-//! freshness metadata; raw text pairs with a per-key `OnceLock`) and their
-//! cap; only the *policy shape* is shared.
+//! Shared LRU primitives for manifest-style caches: a monotonic access tick,
+//! an `O(log n)` victim queue with lazy invalidation, and [`BoundedLruCache`],
+//! the single eviction policy every about cache uses.
 
 use std::borrow::Borrow;
 use std::cmp::Reverse;
@@ -26,25 +8,17 @@ use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Strictly-increasing per-process access tick. Stamped on every cache hit
-/// or insert. The smallest tick recorded against a live entry is the
-/// least-recently-used.
+/// Strictly-increasing per-process access tick; the smallest live tick is the LRU.
 ///
-/// `Relaxed` is sufficient: cross-thread ordering is irrelevant for victim
-/// selection. We only need each access to receive a strictly increasing
-/// stamp under whatever lock the caller already holds.
+/// `Relaxed` suffices: callers only need distinct increasing stamps under their own lock.
 #[must_use = "stamp the returned tick on the entry; calling again yields a different tick"]
 pub fn next_lru_tick() -> u64 {
     static LRU_TICK: AtomicU64 = AtomicU64::new(0);
     LRU_TICK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Min-heap of `(last_accessed_tick, key)` pairs with lazy invalidation.
-///
-/// Cache hits push a fresh `(tick, key)` entry without removing the older
-/// stamp; the eviction loop discards stale heads by comparing the popped
-/// tick against the caller-supplied freshness check. This keeps `push`
-/// `O(log n)` and amortises eviction at `O(log n)` for the common case.
+/// Min-heap of `(last_accessed_tick, key)` pairs with lazy invalidation: hits
+/// push a fresh stamp and eviction skips stale heads.
 pub struct LruVictimQueue<K: Ord> {
     heap: BinaryHeap<Reverse<(u64, K)>>,
 }
@@ -62,28 +36,18 @@ impl<K: Ord> LruVictimQueue<K> {
         Self { heap: BinaryHeap::new() }
     }
 
-    /// Drop every queued entry. Intended for test-only resets where the
-    /// caller is also clearing the authoritative entry map.
+    /// Drop every queued entry.
     pub fn clear(&mut self) {
         self.heap.clear();
     }
 
-    /// Stamp a fresh `(tick, key)` access. The key's earlier stamp is left
-    /// in the heap and discarded as stale on the next eviction sweep.
-    ///
-    /// Pushing alone never shrinks the queue, and the
-    /// eviction sweep only runs when the caller's map is at its cap. A cache
-    /// that stamps on every access therefore grows this heap without bound
-    /// for as long as it sits *below* the cap. Callers must pair `push` with
-    /// [`Self::retain_fresh`], triggered off [`Self::len`], to keep the queue
-    /// proportional to the live entry count.
+    /// Stamp a fresh `(tick, key)` access; pair with [`Self::retain_fresh`] (off
+    /// [`Self::len`]) or the heap grows without bound below the cap.
     pub fn push(&mut self, tick: u64, key: K) {
         self.heap.push(Reverse((tick, key)));
     }
 
-    /// Number of queued stamps, **including** stale ones. This is the
-    /// queue's memory footprint, not the live entry count — the caller's
-    /// authoritative map owns that.
+    /// Number of queued stamps, stale ones included (memory footprint, not live count).
     #[must_use = "use the returned count; it includes stale stamps, not just live entries"]
     pub fn len(&self) -> usize {
         self.heap.len()
@@ -95,14 +59,7 @@ impl<K: Ord> LruVictimQueue<K> {
         self.heap.is_empty()
     }
 
-    /// Drop every stamp the caller no longer considers current, leaving one
-    /// entry per live key.
-    ///
-    /// `is_fresh` carries the same contract as in [`Self::pop_lru`]: it
-    /// returns `true` when the `(key, tick)` pair still matches the caller's
-    /// authoritative record. Runs in `O(n)` over the queue (a `retain` plus
-    /// one `O(n)` heapify), so trigger it on a growth threshold rather than
-    /// on every push.
+    /// Drop every stamp `is_fresh` rejects; `O(n)`, so run it on a growth threshold.
     pub fn retain_fresh<F>(&mut self, mut is_fresh: F)
     where
         F: FnMut(&K, u64) -> bool,
@@ -112,10 +69,8 @@ impl<K: Ord> LruVictimQueue<K> {
         self.heap = BinaryHeap::from(stamps);
     }
 
-    /// Pop the least-recently-used key. `is_fresh(&key, tick)` returns
-    /// `true` when the popped stamp still matches the caller's authoritative
-    /// record (i.e. the entry has not been re-stamped on a later access).
-    /// Stale heads are skipped silently.
+    /// Pop the least-recently-used key, skipping stamps `is_fresh(&key, tick)`
+    /// rejects (entries re-stamped on a later access).
     pub fn pop_lru<F>(&mut self, mut is_fresh: F) -> Option<K>
     where
         F: FnMut(&K, u64) -> bool,
@@ -129,37 +84,20 @@ impl<K: Ord> LruVictimQueue<K> {
     }
 }
 
-/// Slack added to the victim-queue compaction threshold of every
-/// [`BoundedLruCache`].
-///
-/// Without it a cache holding a single key would
-/// compact on every other access. Sixteen stale stamps is a few hundred
-/// bytes and buys amortisation for the small-key-count shape the CLI
-/// actually runs.
+/// Slack added to every [`BoundedLruCache`]'s queue-compaction threshold, so a
+/// single-key cache does not compact on every other access.
 pub const VICTIM_QUEUE_SLACK: usize = 16;
 
-/// One live cache entry: the caller's value plus the bookkeeping the LRU
-/// policy needs.
+/// One live cache entry plus its LRU bookkeeping.
 struct BoundedEntry<V, Q> {
     value: V,
     last_accessed: u64,
-    /// The queue-key form of the map key, so a hit-path restamp is a cheap
-    /// `Q::clone` (an `Arc` bump when `Q = Arc<K>`) rather than a fresh key
-    /// allocation.
+    /// Shared key form, so a hit-path restamp is an `Arc` bump, not an allocation.
     queue_key: Q,
 }
 
-/// A bounded LRU cache: an entry map plus the victim queue that bounds it.
-///
-/// - `K` is the map key (`PathBuf`, `u64`, …); lookups accept any `QL`
-///   where `K: Borrow<QL>`, so a `PathBuf`-keyed cache is probed with a
-///   `&Path`.
-/// - `Q` is the victim-queue key. It defaults to `K`, and for allocation
-///   -heavy keys it should be the shared form (`Arc<PathBuf>`), making the
-///   hit-path restamp an atomic bump instead of a `PathBuf` clone.
-///
-/// The type owns the whole policy: the record/compact loop, LRU eviction at
-/// the cap, the tick-on-hit refresh and the cap-check-then-evict insert.
+/// A bounded LRU cache; for allocation-heavy `K` make the queue key `Q` the shared
+/// form (`Arc<PathBuf>`) so a hit-path restamp is an atomic bump, not a clone.
 pub struct BoundedLruCache<K, V, Q = K>
 where
     K: Eq + Hash,
@@ -175,8 +113,7 @@ where
     K: Eq + Hash + Clone,
     Q: Ord + Clone + Borrow<K> + From<K>,
 {
-    /// An empty cache that holds at most `cap` live entries, evicting the
-    /// least-recently-used one when a *new* key would exceed the cap.
+    /// An empty cache holding at most `cap` live entries, evicting the LRU on overflow.
     #[must_use = "store the returned cache; each call allocates a fresh, empty one"]
     pub fn new(cap: usize) -> Self {
         Self { map: HashMap::new(), victim_queue: LruVictimQueue::new(), cap }
@@ -200,14 +137,12 @@ where
         self.map.is_empty()
     }
 
-    /// Live keys, in map order (diagnostics; eviction order is the victim
-    /// queue's business).
+    /// Live keys, in map order (diagnostics).
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.map.keys()
     }
 
-    /// Live values, in map order (diagnostics and debug assertions; eviction
-    /// order is the victim queue's business).
+    /// Live values, in map order (diagnostics).
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.map.values().map(|entry| &entry.value)
     }
@@ -232,9 +167,7 @@ where
         self.map.get(key).map(|entry| &entry.value)
     }
 
-    /// Mutable access to the value for `key`, without stamping an access —
-    /// for callers that adjust bookkeeping fields of the value in place
-    /// (e.g. a test splicing a freshness key).
+    /// Mutable access to the value for `key`, without stamping an access.
     pub fn get_mut<QL>(&mut self, key: &QL) -> Option<&mut V>
     where
         K: Borrow<QL>,
@@ -243,21 +176,13 @@ where
         self.map.get_mut(key).map(|entry| &mut entry.value)
     }
 
-    /// Whether the queue holds a stamp for `key` whose tick still matches
-    /// the entry's — the freshness closure shared by compaction and
-    /// eviction.
+    /// Whether a queued stamp's tick still matches its entry's.
     fn stamp_is_fresh(map: &HashMap<K, BoundedEntry<V, Q>>, key: &Q, tick: u64) -> bool {
         map.get(key.borrow()).is_some_and(|entry| entry.last_accessed == tick)
     }
 
-    /// Push a fresh `(tick, queue_key)` stamp and compact the queue once it
-    /// outgrows `2 * live + VICTIM_QUEUE_SLACK`: stamping on every hit
-    /// must not grow the queue without bound while the map sits below its
-    /// cap — the shape every CLI run has.
-    ///
-    /// Must run *after* the map reflects the access: compaction validates
-    /// each stamp against `map[key].last_accessed`, so a pre-update call
-    /// would compact away the stamp it just pushed.
+    /// Push a stamp, compacting past `2 * live + VICTIM_QUEUE_SLACK`. Must run *after*
+    /// the map reflects the access, or compaction drops the stamp just pushed.
     fn push_stamp(&mut self, queue_key: Q, tick: u64) {
         self.victim_queue.push(tick, queue_key);
         let threshold = self.map.len().saturating_mul(2).saturating_add(VICTIM_QUEUE_SLACK);
@@ -267,20 +192,14 @@ where
         }
     }
 
-    /// Look `key` up; when present and `accept` approves the value, stamp
-    /// the entry most-recently-used (a hit refreshes the tick so hot
-    /// entries survive eviction) and return the value.
-    ///
-    /// A value `accept` rejects is returned as `None` and left *unstamped*
-    /// — the caller's staleness check runs before the restamp, so a stale
-    /// entry keeps its old tick for the insert path to overwrite.
+    /// Look `key` up and, when `accept` approves the value, stamp it most-recently-used;
+    /// a rejected value returns `None` unstamped, for the insert path to overwrite.
     pub fn touch_if<QL>(&mut self, key: &QL, accept: impl FnOnce(&V) -> bool) -> Option<&V>
     where
         K: Borrow<QL>,
         QL: Hash + Eq + ?Sized,
     {
-        // Decide and restamp inside a block so the mutable map borrow ends
-        // before `push_stamp` runs the stamp-and-compact step.
+        // Scope the mutable borrow so it ends before `push_stamp`.
         let (queue_key, tick) = {
             let entry = self.map.get_mut(key)?;
             if !accept(&entry.value) {
@@ -290,14 +209,11 @@ where
             entry.last_accessed = tick;
             (Q::clone(&entry.queue_key), tick)
         };
-        // The stamp must land after the map reflects the access;
-        // `push_stamp`'s compaction validates stamps against it.
         self.push_stamp(queue_key, tick);
         self.map.get(key).map(|entry| &entry.value)
     }
 
-    /// Look `key` up and stamp it most-recently-used; [`Self::touch_if`]
-    /// with an always-accepting check.
+    /// [`Self::touch_if`] with an always-accepting check.
     pub fn touch<QL>(&mut self, key: &QL) -> Option<&V>
     where
         K: Borrow<QL>,
@@ -306,17 +222,8 @@ where
         self.touch_if(key, |_| true)
     }
 
-    /// Drop the least-recently-used *evictable* entry (smallest live tick)
-    /// and return its queue key, if any.
-    ///
-    /// `can_evict` decides eviction candidacy. An entry it rejects is
-    /// **pinned**:
-    /// skipped as a victim and pushed back onto the queue with its original
-    /// tick, so it stays evictable the moment the pin lifts. Returning
-    /// `None` (every candidate pinned) deliberately leaves the cache above
-    /// its cap — the transient overshoot is bounded by the number of pinned
-    /// entries, and the caller's policy (e.g. never duplicating an in-flight
-    /// read) is worth more than the cap.
+    /// Drop the LRU entry `can_evict` accepts and return its queue key; pinned entries
+    /// keep their tick, and `None` leaves the cache over cap by at most the pinned count.
     pub fn evict_lru_where(&mut self, can_evict: impl Fn(&V) -> bool) -> Option<Q> {
         let Self { map, victim_queue, .. } = self;
         let mut pinned: Vec<(u64, Q)> = Vec::new();
@@ -346,26 +253,20 @@ where
         victim
     }
 
-    /// Insert or replace `key`'s entry, first evicting the LRU entry when a
-    /// *new* key would exceed the cap (a soft cap: the hot working set
-    /// survives).
-    ///
-    /// Replacing an existing key never evicts and resets the entry's tick.
+    /// Insert or replace `key`'s entry, evicting the LRU first when a *new* key
+    /// would exceed the cap; replacing never evicts.
     pub fn insert(&mut self, key: K, value: V) {
         self.insert_filtered(key, value, |_| true);
     }
 
-    /// [`Self::insert`] with an eviction-candidate filter: when a *new* key
-    /// would exceed the cap, only entries whose value `can_evict` accepts
-    /// are eviction candidates. Returns the evicted
-    /// victim's queue key, if any, so the caller can log the eviction.
+    /// [`Self::insert`] where only values `can_evict` accepts are eviction
+    /// candidates; returns the evicted queue key, if any.
     pub fn insert_filtered(
         &mut self,
         key: K,
         value: V,
         can_evict: impl Fn(&V) -> bool,
     ) -> Option<Q> {
-        // O(log n) eviction via the lazy-invalidation min-heap.
         let victim = if !self.map.contains_key(&key) && self.map.len() >= self.cap {
             self.evict_lru_where(can_evict)
         } else {
@@ -377,14 +278,11 @@ where
             key,
             BoundedEntry { value, last_accessed: tick, queue_key: Q::clone(&queue_key) },
         );
-        // Stamp after the map update — `push_stamp`'s compaction validates
-        // stamps against the live entry.
         self.push_stamp(queue_key, tick);
         victim
     }
 
-    /// Drop `key`'s entry (ctx.refresh semantics). The victim queue keeps
-    /// its now-stale stamps; compaction and eviction skip them.
+    /// Drop `key`'s entry; compaction and eviction skip its stale stamps.
     pub fn remove<QL>(&mut self, key: &QL) -> Option<V>
     where
         K: Borrow<QL>,
@@ -399,8 +297,7 @@ where
         self.victim_queue.clear();
     }
 
-    /// Number of queued stamps including stale ones — the queue's memory
-    /// footprint, bounded by the compaction threshold.
+    /// Number of queued stamps, stale ones included.
     #[must_use = "use the returned count; it includes stale stamps, not just live entries"]
     pub fn victim_queue_len(&self) -> usize {
         self.victim_queue.len()
@@ -425,7 +322,6 @@ mod tests {
         q.push(10, "a");
         q.push(5, "b");
         q.push(7, "c");
-        // All entries fresh — smallest tick wins.
         let first = q.pop_lru(|_, _| true);
         assert_eq!(first, Some("b"));
         let second = q.pop_lru(|_, _| true);
@@ -447,8 +343,6 @@ mod tests {
         assert_eq!(popped, Some("b"), "smallest fresh tick wins, stale skipped");
     }
 
-    /// Compaction must drop every stale stamp, keep the
-    /// queue at one entry per live key, and leave pop order intact.
     #[test]
     fn retain_fresh_drops_stale_stamps_and_preserves_order() {
         let mut q = LruVictimQueue::<&'static str>::new();
@@ -490,8 +384,6 @@ mod tests {
         assert!(popped.is_none());
     }
 
-    /// LRU behaviour of [`BoundedLruCache`] itself, shared by every cache
-    /// built on it.
     mod bounded_cache {
         use super::super::{BoundedLruCache, VICTIM_QUEUE_SLACK};
 
@@ -513,8 +405,7 @@ mod tests {
             assert!(!cache.contains_key(&"b"), "the coldest key must be the victim");
         }
 
-        /// Stamping on every hit must not leak stamps
-        /// while the map sits below its cap — the shape every CLI run has.
+        /// Hit-stamping must not leak stamps while the map sits below its cap.
         #[test]
         fn victim_queue_stays_bounded_below_the_cap() {
             let mut cache = BoundedLruCache::<u32, u8>::new(64);
@@ -530,9 +421,6 @@ mod tests {
             );
         }
 
-        /// The stale-probe rule: `touch_if` rejects
-        /// without restamping, and a rejected entry is later overwritten by
-        /// `insert`, not evicted as a phantom.
         #[test]
         fn touch_if_rejects_without_restamping() {
             let mut cache = BoundedLruCache::<&'static str, bool>::new(2);
@@ -550,17 +438,13 @@ mod tests {
             );
         }
 
-        /// `remove` drops the entry but leaves the queue self-healing: the
-        /// stale stamp must never evict a live key later.
         #[test]
         fn remove_leaves_no_phantom_victim() {
             let mut cache = BoundedLruCache::<&'static str, u8>::new(2);
             cache.insert("gone", 1);
             cache.insert("kept", 2);
             assert_eq!(cache.remove(&"gone"), Some(1));
-            // Fill the freed slot, then make `kept` the hot key, then force
-            // an eviction: the stale `gone` stamp must be skipped and the
-            // live `kept` entry must survive.
+            // The stale `gone` stamp must be skipped, not evict the live `kept`.
             cache.insert("x", 3);
             assert!(cache.touch(&"kept").is_some());
             cache.insert("y", 4);

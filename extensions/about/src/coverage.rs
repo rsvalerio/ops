@@ -1,6 +1,4 @@
 //! Stack-agnostic `about coverage` subpage: per-unit coverage table + totals.
-//!
-//! Calls the `project_coverage` data provider registered by the active stack.
 
 use std::io::{IsTerminal, Write};
 
@@ -14,9 +12,7 @@ use ops_extension::DataRegistry;
 use crate::providers::{load_or_default, warm_providers};
 use crate::text_util::tty_style;
 
-/// Registry key of the `project_coverage` provider that supplies the
-/// per-unit coverage table rendered on this subpage; when no stack registers
-/// it, the page falls back to "No coverage data available."
+/// Registry key of the provider supplying this subpage's per-unit coverage table.
 pub const PROJECT_COVERAGE_PROVIDER: &str = "project_coverage";
 
 enum CoverageTier {
@@ -66,9 +62,6 @@ pub fn run_about_coverage(data_registry: &DataRegistry) -> anyhow::Result<()> {
 
 /// Render the coverage page to `writer`.
 ///
-/// `is_tty` reflects the `writer` the caller hands in.
-/// See [`crate::units::run_about_units_with`] for the rationale.
-///
 /// # Errors
 ///
 /// If the current directory cannot be determined, a required data provider
@@ -80,7 +73,6 @@ pub fn run_about_coverage_with(
 ) -> anyhow::Result<()> {
     let mut ctx = crate::providers::subpage_context("coverage")?;
 
-    // Warm the providers stacks may rely on for coverage + unit metadata.
     warm_providers(&mut ctx, data_registry, &[SQLITE, COVERAGE, CARGO_TOML], "coverage");
 
     let coverage: ProjectCoverage =
@@ -93,11 +85,8 @@ pub fn run_about_coverage_with(
     Ok(())
 }
 
-/// Format coverage data as a displayable section.
-///
-/// Returns `None` when `lines_count == 0` (no coverage data collected),
-/// signalling the caller to emit a user-friendly message. All other cases
-/// return `Some(lines)`.
+/// Format coverage data as a displayable section; `None` when nothing was collected
+/// (`lines_count == 0`).
 pub fn format_coverage_section(coverage: &ProjectCoverage, is_tty: bool) -> Option<Vec<String>> {
     if coverage.total.lines_count == 0 {
         return None;
@@ -152,11 +141,6 @@ mod tests {
     use super::*;
     use ops_core::project_identity::{CoverageStats, UnitCoverage};
 
-    /// The runner's `writer` / `is_tty` seam existed with
-    /// no test behind it, leaving this user-facing empty-state string
-    /// unasserted. An empty registry makes `load_or_default` yield
-    /// `ProjectCoverage::default()`, whose zero `lines_count` drives
-    /// `format_coverage_section` to `None`.
     #[test]
     fn run_about_coverage_with_reports_no_data_for_an_empty_registry() {
         let registry = DataRegistry::new();
@@ -210,16 +194,13 @@ mod tests {
         // Structural contract, not substring: one blank, N table lines, one blank, total.
         assert!(lines.len() >= 4, "got lines: {lines:?}");
         assert!(lines.first().unwrap().is_empty(), "leading blank");
-        // The last line is the project total in a fixed format.
         let total = lines.last().unwrap();
         assert_eq!(
             total,
             &format!("    {} total: 85.0% lines (850 / 1,000)", coverage_icon(85.0)),
             "total line format changed: {total}"
         );
-        // The blank separator sits immediately before the total.
         assert!(lines[lines.len() - 2].is_empty(), "blank before total: {lines:?}");
-        // Exactly one table block between the leading blank and the pre-total blank.
         let table_block: Vec<&String> = lines[1..lines.len() - 2].iter().collect();
         assert!(
             table_block.iter().all(|l| l.starts_with("    ")),
@@ -241,9 +222,6 @@ mod tests {
             ],
         );
         let lines = format_coverage_section(&cov, false).expect("non-zero coverage returns Some");
-        // Same structural contract as the units test: active unit appears
-        // exactly once in the table block, empty unit is filtered out, and
-        // the total line matches the pinned format.
         let total = lines.last().expect("has total line");
         assert_eq!(total, &format!("    {} total: 80.0% lines (80 / 100)", coverage_icon(80.0)));
         let table_block = &lines[1..lines.len() - 2];

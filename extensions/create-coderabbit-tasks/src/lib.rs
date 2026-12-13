@@ -1,24 +1,10 @@
 //! Engine for `ops backlog create-coderabbit-tasks`: a CodeRabbit review of
 //! the *whole* content of each review target, not just a diff.
 //!
-//! CodeRabbit's CLI only reviews changes, so a review target is made to look
-//! new: in a throwaway worktree switched to an orphan branch whose only
-//! commit is empty (`worktree`), every file is untracked and
-//! `coderabbit review --uncommitted --include-untracked --dir <crate>` covers
-//! all of it.
-//!
-//! Two modes share the `review_targets` provider of `create-review-tasks`:
-//!
-//! - without `--run`, [`CODERABBIT_REQUEST`] files a
-//!   `coderabbit-review-request-<date>-<n>` main task plus one subtask per
-//!   target whose body spells out the steps, for an agent or a person to run;
-//! - with `--run`, [`run_coderabbit_reviews`] does those steps per target and
-//!   files one Triage task per finding (`finding`) in the main checkout's
-//!   backlog, then commits them.
+//! Without `--run`, [`CODERABBIT_REQUEST`] files request tasks spelling out
+//! the steps; with it, [`run_coderabbit_reviews`] runs them.
 
-// This crate holds no `unsafe` and must stay that way. `forbid` rather than
-// the workspace's inherited `deny` so a later scoped `#[allow(unsafe_code)]`
-// cannot lift it.
+// `forbid`, not `deny`, so a scoped `#[allow(unsafe_code)]` cannot lift it.
 #![forbid(unsafe_code)]
 
 mod finding;
@@ -43,12 +29,11 @@ use ops_extension::DataRegistry;
 
 use crate::worktree::{ReviewWorktree, branch_name, slug};
 
-/// The default program name, resolved on `PATH`.
+/// The default program name.
 pub const CODERABBIT: &str = "coderabbit";
 
-/// The request scheme of `create-coderabbit-tasks` without `--run`: one
-/// `REVIEW: Run CodeRabbit full review against <target>` subtask per target,
-/// its body the steps `--run` automates.
+/// The request scheme without `--run`: one subtask per target, its body the
+/// steps `--run` automates.
 pub const CODERABBIT_REQUEST: RequestScheme = RequestScheme {
     stem: "coderabbit-review-request",
     main_labels: &["code-review-request", "code-review", "coderabbit"],
@@ -60,7 +45,6 @@ pub const CODERABBIT_REQUEST: RequestScheme = RequestScheme {
     subtask_description: |subtask| request_steps(subtask.target),
 };
 
-/// The subtask body: the worktree / orphan-branch steps for one target.
 fn request_steps(target: &ReviewTarget) -> String {
     let name = &target.name;
     let path = &target.path;
@@ -96,8 +80,7 @@ pub struct RunOptions<'a> {
     pub fresh: bool,
     /// Pass `--use-credits` to `coderabbit review`.
     pub use_credits: bool,
-    /// [`RunMode::DryRun`] previews the targets without creating a worktree
-    /// or calling coderabbit.
+    /// [`RunMode::DryRun`] only previews the targets.
     pub mode: RunMode,
     /// The coderabbit program; [`CODERABBIT`] resolves it on `PATH`.
     pub program: &'a OsStr,
@@ -108,24 +91,19 @@ pub struct RunOptions<'a> {
 pub struct Backlog<'a> {
     /// The opened `.backlog` store.
     pub store: &'a Store,
-    /// Its effective configuration.
+    /// Its configuration.
     pub cfg: &'a BacklogConfig,
 }
 
 /// Review each selected target with CodeRabbit and file its findings.
 ///
-/// Per target: add the review worktree, run `coderabbit review --agent`, file
-/// one keyed Triage task per finding in `backlog`, commit the new task files
-/// on the current branch, and remove the worktree and branch again — also
-/// when a step fails or the run is interrupted (Ctrl-C reaches the
-/// coderabbit child, and this process unwinds instead of dying).
+/// The worktree and branch are removed even on failure or Ctrl-C.
 ///
 /// # Errors
 ///
-/// The provider fails or a `--crate` name is unknown; the index already holds
-/// staged changes; coderabbit is missing, unauthenticated or over quota (all
-/// checked before any worktree exists); a git step, the review, its output,
-/// a task write or the commit fails; or the run was interrupted.
+/// An unknown `--crate`, staged changes in the index, coderabbit missing,
+/// unauthenticated or over quota, a failed git step, review, task write or
+/// commit, or an interrupt.
 pub fn run_coderabbit_reviews(
     registry: &DataRegistry,
     backlog: Backlog<'_>,
@@ -158,14 +136,10 @@ pub fn run_coderabbit_reviews(
     }
     preflight(opts.program, workspace_root)?;
 
-    // The workspace root's place inside the repository, so the same
-    // directory can be found inside each worktree.
     let root = workspace_root
         .canonicalize()
         .with_context(|| format!("resolving {}", workspace_root.display()))?;
     let within = root.strip_prefix(&top).unwrap_or_else(|_| Path::new("")).to_path_buf();
-    // Held exactly across the review loop: dropping it at the end of this
-    // function restores the default SIGINT/SIGTERM disposition.
     let interrupt = InterruptGuard::install()?;
     let run = TargetRun {
         backlog,
@@ -181,8 +155,7 @@ pub fn run_coderabbit_reviews(
     Ok(())
 }
 
-/// Fail before any worktree exists when coderabbit cannot run a review:
-/// missing from `PATH`, not logged in, or out of quota.
+/// Fail before any worktree exists when coderabbit cannot run a review.
 fn preflight(program: &OsStr, cwd: &Path) -> anyhow::Result<()> {
     let check = |args: &[&str], what: &str, hint: &str| -> anyhow::Result<()> {
         let output =
@@ -212,9 +185,8 @@ fn preflight(program: &OsStr, cwd: &Path) -> anyhow::Result<()> {
     )
 }
 
-/// A child's stderr (or, when empty, stdout) as one escaped, bounded line
-/// for an error message: it is another program's output, so its control
-/// characters are escaped rather than echoed to the terminal.
+/// A child's stderr (or stdout) as one bounded line, escaped so its control
+/// characters never reach the terminal.
 fn display_output(output: &std::process::Output) -> String {
     const MAX_CHARS: usize = 400;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -229,12 +201,9 @@ fn display_output(output: &std::process::Output) -> String {
 
 /// The SIGINT/SIGTERM handlers of one run and the flag they set.
 ///
-/// While it lives, the first signal no longer kills this process: the
-/// coderabbit child (same process group) still gets it and exits, and the run
-/// unwinds through the worktree guard. A second signal takes the default
-/// action, so a wedged cleanup can still be killed. Dropping it unregisters
-/// every handler it installed, so the process's signal disposition is
-/// restored once the review loop ends.
+/// The first signal lets the run unwind through the worktree guard (the
+/// child still gets it); a second takes the default action, so a wedged
+/// cleanup can still be killed.
 struct InterruptGuard {
     flag: Arc<AtomicBool>,
     ids: Vec<signal_hook::SigId>,
@@ -243,12 +212,10 @@ struct InterruptGuard {
 impl InterruptGuard {
     fn install() -> anyhow::Result<Self> {
         use signal_hook::consts::{SIGINT, SIGTERM};
-        // Built first, so a registration that fails half-way still releases
-        // the handlers already installed.
+        // Built first so a half-failed registration still releases handlers.
         let mut guard = Self { flag: Arc::new(AtomicBool::new(false)), ids: Vec::new() };
         for signal in [SIGINT, SIGTERM] {
-            // Registered first, so it sees the flag as it was before this
-            // signal: set means this is the second one.
+            // Registered first: a set flag means this is the second signal.
             guard.ids.push(
                 signal_hook::flag::register_conditional_default(signal, Arc::clone(&guard.flag))
                     .context("installing the interrupt handler")?,
@@ -261,7 +228,6 @@ impl InterruptGuard {
         Ok(guard)
     }
 
-    /// Set once SIGINT or SIGTERM arrived while the guard was installed.
     fn flag(&self) -> &AtomicBool {
         &self.flag
     }
@@ -275,21 +241,14 @@ impl Drop for InterruptGuard {
     }
 }
 
-/// The tally of one review's findings, kept in the caller so the ids filed
-/// before a failure are still known to it.
+/// Kept in the caller so ids filed before a failure are still known.
 #[derive(Debug, Default)]
 struct Filing {
-    /// Ids of the task files written by this review.
     filed: Vec<String>,
-    /// Findings whose task already existed.
     existing: usize,
-    /// Findings skipped because their file is outside the repository.
     skipped: usize,
 }
 
-/// Where one review's findings are filed: the backlog, the target they are
-/// keyed under, the worktree root their paths are relative to, and the
-/// creation stamp they share.
 struct Filer<'a> {
     backlog: Backlog<'a>,
     target_name: &'a str,
@@ -297,16 +256,12 @@ struct Filer<'a> {
     stamp: &'a UtcStamp,
 }
 
-/// File one Triage task per finding, recording each outcome in `filing`.
-///
-/// A finding whose file is refused by [`finding::repo_relative_file`] is
-/// skipped with a warning on `out`, so one malformed finding does not cost the
-/// findings after it.
+/// File one Triage task per finding; a refused file path skips only its own
+/// finding.
 ///
 /// # Errors
 ///
-/// A task write or a write to `out` fails; `filing` still holds every task
-/// filed before it.
+/// A task write or a write to `out` fails; `filing` keeps what was filed.
 fn file_findings(
     filer: &Filer<'_>,
     findings: &[finding::Finding],
@@ -325,9 +280,8 @@ fn file_findings(
         let opts = finding::task_options(filer.target_name, &file, item);
         match create_task(filer.backlog.store, filer.backlog.cfg, &opts, filer.stamp)? {
             Created::New(id) => {
-                // Record the id before propagating a failed report: a closed
-                // `out` must not hide a task already on disk from the
-                // recovery commit.
+                // Record before propagating, so a closed `out` cannot hide a
+                // task on disk from the recovery commit.
                 let reported = writeln!(out, "created {id} {}", opts.title);
                 filing.filed.push(id);
                 reported?;
@@ -341,12 +295,8 @@ fn file_findings(
     Ok(())
 }
 
-/// Commit the task files `filed` created; a commit failure names them and the
-/// command that commits them by hand.
-///
-/// The commit summary is buffered so a failure to print it (a closed stdout)
-/// is not mistaken for a failed commit: only a commit failure carries the
-/// commit-by-hand instruction, which would fail on files already committed.
+/// The summary is buffered so a closed stdout is not reported as a failed
+/// commit with commit-by-hand advice for files already committed.
 fn commit_filed(
     store: &Store,
     workspace_root: &Path,
@@ -373,11 +323,9 @@ fn commit_filed(
     out.write_all(&summary).context("reporting the committed task files")
 }
 
-/// What every target's review shares.
 struct TargetRun<'a> {
     backlog: Backlog<'a>,
     workspace_root: &'a Path,
-    /// Top level of the main checkout.
     top: &'a Path,
     /// The workspace root relative to `top`.
     within: &'a Path,
@@ -386,7 +334,6 @@ struct TargetRun<'a> {
 }
 
 impl TargetRun<'_> {
-    /// Fail if a signal arrived since the last check.
     fn check_interrupted(&self) -> anyhow::Result<()> {
         if self.interrupted.load(Ordering::SeqCst) {
             anyhow::bail!("interrupted — the review worktree and branch were removed");
@@ -394,8 +341,6 @@ impl TargetRun<'_> {
         Ok(())
     }
 
-    /// Review one target, file and commit its findings. The worktree guard
-    /// lives exactly as long as this call.
     fn review(&self, target: &ReviewTarget, out: &mut dyn Write) -> anyhow::Result<()> {
         self.check_interrupted()?;
         writeln!(out, "reviewing {} ({}) with coderabbit", target.name, target.path)?;
@@ -406,7 +351,6 @@ impl TargetRun<'_> {
         let findings = finding::parse_agent_output(&stdout)
             .with_context(|| format!("reading the coderabbit review of {}", target.name))?;
 
-        // One clock read per review: every finding it files shares the stamp.
         let stamp = UtcStamp::now()?;
         let mut filing = Filing::default();
         let filer = Filer {
@@ -416,9 +360,8 @@ impl TargetRun<'_> {
             stamp: &stamp,
         };
         let filed = file_findings(&filer, &findings, &mut filing, out);
-        // Commit whatever was filed even when filing stopped early: a task
-        // file left uncommitted is never picked up again, since a re-run
-        // reports it as already filed.
+        // Commit even when filing stopped early: a re-run would report an
+        // uncommitted task as already filed and never pick it up.
         let committed = self.commit_filed(&target.name, &filing.filed, out);
         match (filed, committed) {
             (Ok(()), committed) => committed?,
@@ -431,8 +374,6 @@ impl TargetRun<'_> {
                 )));
             }
             (Err(err), Ok(())) => return Err(err),
-            // Both failed: the filing error is the cause, the commit error
-            // names the uncommitted ids and the command that commits them.
             (Err(err), Err(commit)) => return Err(err.context(format!("{commit:#}"))),
         }
         writeln!(
@@ -447,7 +388,6 @@ impl TargetRun<'_> {
         Ok(())
     }
 
-    /// Commit the task files `filed` created; see [`commit_filed`].
     fn commit_filed(
         &self,
         name: &str,
@@ -457,8 +397,6 @@ impl TargetRun<'_> {
         commit_filed(self.backlog.store, self.workspace_root, name, filed, out)
     }
 
-    /// Run `coderabbit review --agent` over the target's directory in the
-    /// worktree and return its stdout; its stderr (progress) passes through.
     fn run_coderabbit(
         &self,
         worktree: &ReviewWorktree,
@@ -482,8 +420,7 @@ impl TargetRun<'_> {
             command.arg("--use-credits");
         }
         command
-            // The worktree, not an inherited hook environment, decides the
-            // repository coderabbit reads.
+            // An inherited hook environment must not pick the repository.
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -549,8 +486,6 @@ mod tests {
         assert!(out.contains("/tmp/wt2/b.rs"), "{out}");
     }
 
-    /// A writer whose every write fails, as stdout does once its reader has
-    /// gone away.
     struct ClosedPipe;
 
     impl Write for ClosedPipe {
@@ -588,9 +523,6 @@ mod tests {
         assert_eq!(filing.filed.len(), 1, "the task on disk must be recorded");
     }
 
-    /// A commit that lands while stdout is closed reports the output failure,
-    /// never the commit-by-hand instruction: those files are already
-    /// committed, so the suggested command would fail.
     #[test]
     fn a_closed_stdout_after_a_landed_commit_is_not_reported_as_a_failed_commit() {
         let dir = tempfile::tempdir().expect("tempdir");

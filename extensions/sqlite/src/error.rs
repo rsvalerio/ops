@@ -6,12 +6,8 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DbError {
-    /// `PoisonError`'s Display embeds the panic payload from
-    /// arbitrary user-supplied callbacks, which can contain newlines, ANSI
-    /// escapes, or other operator-controlled bytes. Rendering via `{0:?}`
-    /// (Debug) escapes control characters (`\n`, `\u{1b}`, …) so the captured
-    /// string can flow safely to logs, JSON error responses, and anyhow
-    /// `.context()` chains without log-injection / payload-tampering risk.
+    /// The connection mutex was poisoned. Rendered with `{0:?}` so control bytes
+    /// in the panic payload cannot inject into logs.
     #[error("database mutex poisoned: {0:?}")]
     MutexPoisoned(String),
 
@@ -20,9 +16,6 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
 
     /// A filesystem error while opening or reading database artifacts.
-    ///
-    /// The wrapped error's own message names the operation and the path it
-    /// acted on; the underlying OS error is its source.
     #[error("filesystem operation failed")]
     Io(#[from] std::io::Error),
 
@@ -57,12 +50,7 @@ pub enum DbError {
     #[error("path is not valid UTF-8 (cannot persist to data_sources): {0:?}")]
     NonUtf8Path(std::ffi::OsString),
 
-    /// The ingest pipeline stages JSON next to the
-    /// database file, so it needs a real filesystem path. `:memory:` is a
-    /// SQLite connection string, not a path — appending `.ingest` to it
-    /// would produce the *relative* `:memory:.ingest`, which the pipeline
-    /// would then create inside whatever the process working directory
-    /// happens to be.
+    /// `:memory:` has no path to stage next to; `:memory:.ingest` would land in the cwd.
     #[error("database {0:?} is not file-backed; the ingest pipeline needs a real database path")]
     NotFileBacked(std::path::PathBuf),
 
@@ -72,10 +60,7 @@ pub enum DbError {
 
     /// Subprocess exceeded its bounded-wait deadline.
     ///
-    /// Produced by `MetadataIngestor::collect` when `run_cargo_metadata`
-    /// exceeds its bounded wait. Distinct from [`DbError::Io`] so retry
-    /// policies and operator messages can branch on a real timeout vs.
-    /// a generic IO failure.
+    /// Distinct from [`DbError::Io`] so callers can branch on a real timeout.
     #[error("{label} timed out after {timeout_secs}s")]
     Timeout {
         /// Name of the subprocess or operation that was being awaited.
@@ -86,21 +71,13 @@ pub enum DbError {
 
     /// External collection/validation error that is not IO or serialization.
     ///
-    /// Used by `collect_tokei`, `collect_coverage`, `check_metadata_output`,
-    /// and similar callers that return `anyhow::Error` — wrapping these as
-    /// `DbError::Io` misleads operators into investigating filesystem problems
-    /// when the real cause may be a parse failure, missing tool, or timeout.
-    ///
-    /// The wrapped `anyhow::Error` is the `#[source]`, so the cause graph is
-    /// reached by walking `Error::source()` (or anyhow's `{:#}`); the message
-    /// itself names only this layer.
+    /// The wrapped error is the `#[source]`; the message names only this layer.
     #[error("external data collection failed")]
     External(#[source] anyhow::Error),
 }
 
 impl DbError {
-    /// Builds a [`DbError::QueryFailed`] from a context string and the
-    /// underlying `rusqlite` error.
+    /// Builds a [`DbError::QueryFailed`].
     #[must_use = "return the constructed error; building it reports nothing"]
     pub fn query_failed(context: impl Into<String>, source: rusqlite::Error) -> Self {
         Self::QueryFailed { context: context.into(), source }
@@ -109,9 +86,7 @@ impl DbError {
 
 /// An [`std::io::Error`] paired with the operation and path it acted on.
 ///
-/// Displays as the context alone; the original error is the `source`, so a
-/// chain-walking printer shows the path first and the OS cause after it,
-/// each exactly once.
+/// Displays as the context alone; the original error is the `source`.
 #[derive(Debug)]
 struct IoContext {
     context: String,
@@ -132,9 +107,7 @@ impl std::error::Error for IoContext {
 
 /// Attach `context` (the operation and the path it acted on) to `source`.
 ///
-/// The returned error keeps `source`'s [`std::io::ErrorKind`], so callers
-/// that branch on `NotFound` and friends still can, and exposes `source`
-/// itself through [`std::error::Error::source`].
+/// Keeps `source`'s [`std::io::ErrorKind`] so `NotFound` checks still work.
 pub fn io_context(context: impl Into<String>, source: std::io::Error) -> std::io::Error {
     std::io::Error::new(source.kind(), IoContext { context: context.into(), source })
 }
@@ -153,11 +126,7 @@ mod tests {
         assert!(err.to_string().contains("test panic"));
     }
 
-    /// a poisoned-mutex payload containing newlines and
-    /// ANSI escapes (i.e. arbitrary user-supplied panic content) must not
-    /// be forwarded verbatim into the Display body. Debug-formatting the
-    /// captured string escapes the control bytes so the rendered error is
-    /// safe to log without log-injection / payload-tampering risk.
+    /// Control bytes in a poisoned-mutex payload are escaped in Display.
     #[test]
     fn db_error_mutex_poisoned_escapes_control_bytes() {
         let payload = "panic at line 42\n\u{1b}[31mFAKE ERROR\u{1b}[0m";
@@ -171,14 +140,11 @@ mod tests {
             !rendered.contains('\u{1b}'),
             "rendered Display must not contain raw ESC byte; got: {rendered:?}"
         );
-        // Escaped form should still carry the original substrings so the
-        // operator can recover the panic payload by reading the log.
         assert!(rendered.contains("\\n"), "expected escaped newline; got: {rendered:?}");
         assert!(rendered.contains("FAKE ERROR"), "payload text preserved; got: {rendered:?}");
     }
 
-    /// Render `err` the way anyhow's `{:#}` does: every link of the source
-    /// chain, joined by `: `.
+    /// Render `err` the way anyhow's `{:#}` does.
     fn chain(err: DbError) -> String {
         format!("{:#}", anyhow::Error::new(err))
     }
@@ -193,8 +159,7 @@ mod tests {
         assert_eq!(chain(db_err), format!("JSON serialization failed: {cause}"));
     }
 
-    /// a variant's message names its own layer and leaves the cause to
-    /// the source chain, so a chain-walking printer says each thing once.
+    /// Each layer names itself and leaves the cause to the source chain.
     #[test]
     fn db_error_chain_names_each_cause_exactly_once() {
         let sqlite = || rusqlite::Error::InvalidParameterName("needle".into());
@@ -210,8 +175,6 @@ mod tests {
         }
     }
 
-    /// `io_context` names the path, keeps the kind, and keeps the
-    /// original error reachable as the source.
     #[test]
     fn io_context_names_the_path_and_keeps_the_original_error_as_source() {
         use std::error::Error as _;

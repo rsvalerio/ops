@@ -1,6 +1,5 @@
-//! OS and toolchain probes (`ps`, load average, mounts, `df`, `rustc`,
-//! `cargo locate-project`, `sccache`), each with a pure parser so the
-//! parsing is tested on every host.
+//! OS and toolchain probes, each with a pure parser so the parsing is tested on
+//! every host.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,8 +11,7 @@ use super::cfg_expr::parse_rustc_cfg;
 use super::settings::HostTarget;
 use super::{BuildProcess, FsReport};
 
-/// Deadline for each small probe subprocess (`ps`, `rustc -vV`, `df`,
-/// `mount`, `sysctl`, `sccache --show-stats`).
+/// Deadline for each small probe subprocess.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Process names counted as competing build work.
@@ -29,8 +27,7 @@ pub fn parse_rustc_host(stdout: &str) -> Option<String> {
         .filter(|h| !h.is_empty())
 }
 
-/// Parse `cargo locate-project --workspace --message-format plain` output
-/// (the workspace root's `Cargo.toml` path) into the workspace root dir.
+/// Parse `cargo locate-project` plain output into the workspace root dir.
 #[must_use]
 pub fn parse_locate_project(stdout: &str) -> Option<PathBuf> {
     let manifest = stdout.lines().next()?.trim();
@@ -57,9 +54,8 @@ fn parse_three_floats<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Option<[
     Some([next()?, next()?, next()?])
 }
 
-/// Parse `ps -axo pid=,comm=` into the build processes it lists, skipping
-/// the pids in `exclude`. `comm` may be a full path (macOS); only its
-/// final component is matched.
+/// Parse `ps -axo pid=,comm=` into build processes, skipping `exclude`; `comm` may
+/// be a full path (macOS), so only its final component is matched.
 #[must_use]
 pub fn parse_ps(stdout: &str, exclude: &[u32]) -> Vec<BuildProcess> {
     stdout
@@ -109,8 +105,7 @@ fn unescape_octal(s: &str) -> String {
     out
 }
 
-/// Parse BSD/macOS `mount` output
-/// (`/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)`).
+/// Parse BSD/macOS `mount` output into `(mount point, fs type)` pairs.
 #[must_use]
 pub fn parse_bsd_mount(text: &str) -> Vec<(PathBuf, String)> {
     text.lines()
@@ -143,8 +138,7 @@ pub fn parse_df(stdout: &str) -> Option<(u64, u64)> {
     Some((total_kib.checked_mul(1024)?, avail_kib.checked_mul(1024)?))
 }
 
-/// Run a probe command, returning stdout on success; failures log and
-/// yield `None`.
+/// Run a probe command: stdout on success, `None` (logged) on failure.
 pub(super) fn probe(cmd: &mut Command, label: &str) -> Option<String> {
     match run_with_timeout(cmd, PROBE_TIMEOUT, label) {
         Ok(out) if out.status.success() => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
@@ -176,7 +170,6 @@ pub(super) fn mount_table() -> Vec<(PathBuf, String)> {
     }
 }
 
-/// The nearest existing ancestor of `path`, canonicalized.
 fn existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors().find_map(|a| std::fs::canonicalize(a).ok())
 }
@@ -212,18 +205,10 @@ pub(super) fn sccache_stats() -> Option<serde_json::Value> {
         .ok()
 }
 
-/// Probe `rustc` for the host triple (`-vV`) and its cfg atoms
-/// (`--print cfg`); both probes degrade to empty on failure.
+/// Probe `rustc` for the host triple and cfg atoms, degrading to empty on failure.
 ///
-/// Runs in the checkout on purpose. When `rustc` is a rustup proxy, a
-/// checked-in `rust-toolchain.toml` picks the toolchain — possibly a custom
-/// `path` toolchain the checkout supplies. That is accepted, not neutralized:
-/// the report describes the toolchain a build here would use, so pinning
-/// `RUSTUP_TOOLCHAIN` would report the wrong host and cfg; and `ops` already
-/// trusts the checkout's toolchain selection wherever it runs cargo there
-/// (the Rust stack's `metadata` data provider runs `cargo metadata` there). What
-/// the page refuses is narrower: running a program path named by the
-/// checkout's cargo config (see the sccache probe in `collect_machine_report`).
+/// Runs in the checkout on purpose: a checked-in `rust-toolchain.toml` picks the
+/// toolchain a build here would use, which is what the report must describe.
 pub(super) fn probe_host_target(rustc: &std::ffi::OsStr) -> HostTarget {
     HostTarget {
         triple: probe(Command::new(rustc).arg("-vV"), "rustc -vV")
@@ -233,8 +218,7 @@ pub(super) fn probe_host_target(rustc: &std::ffi::OsStr) -> HostTarget {
     }
 }
 
-/// The workspace root of the build at `cwd`, from
-/// `cargo locate-project --workspace`.
+/// The workspace root of the build at `cwd`, from `cargo locate-project --workspace`.
 pub(super) fn locate_workspace_root(cargo_bin: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
     probe(
         Command::new(cargo_bin)

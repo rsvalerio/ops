@@ -1,29 +1,18 @@
 //! Evaluation of cargo's `cfg(..)` target-table keys against the host's
 //! `rustc --print cfg` atoms.
 
-/// Parse `rustc --print cfg` output into its atoms (`unix`,
-/// `target_os="linux"`, ...), one per line, whitespace-trimmed.
+/// Parse `rustc --print cfg` output into its atoms, one per line.
 #[must_use]
 pub fn parse_rustc_cfg(stdout: &str) -> Vec<String> {
     stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// Deepest `all(..)` / `any(..)` / `not(..)` nesting the evaluator follows.
-///
-/// The parser recurses once per level and the key comes from a
-/// repo-controlled `.cargo/config.toml`, so an unbounded
-/// `cfg(not(not(not(...))))` would overflow the stack. Real cargo cfg
-/// expressions nest a handful of levels; 32 leaves ample headroom while
-/// keeping the recursion far below any thread's stack. Deeper keys are
-/// treated as unparseable, so they do not match.
+/// Deepest `all`/`any`/`not` nesting followed: keys are repo-controlled and the
+/// parser recurses per level, so deeper keys are treated as unparseable.
 const MAX_CFG_DEPTH: usize = 32;
 
-/// Whether a `target` table key like `cfg(all(unix, target_arch = "x86_64"))`
-/// holds for a host whose `rustc --print cfg` atoms are `host_cfg`.
-///
-/// Supports cargo's grammar: bare names, `name = "value"`, `all(..)`,
-/// `any(..)` and `not(..)`. A key that is not a `cfg(..)` expression, that
-/// does not parse, or that nests deeper than `MAX_CFG_DEPTH`, does not match.
+/// Whether a `target` table key like `cfg(all(unix, target_arch = "x86_64"))` holds
+/// for `host_cfg`; keys that do not parse never match.
 #[must_use]
 pub fn cfg_matches(key: &str, host_cfg: &[String]) -> bool {
     let Some(inner) = key.trim().strip_prefix("cfg(").and_then(|rest| rest.strip_suffix(')'))
@@ -41,7 +30,6 @@ pub fn cfg_matches(key: &str, host_cfg: &[String]) -> bool {
 /// Recursive-descent evaluator over a `cfg(..)` body.
 struct CfgParser<'a> {
     rest: &'a str,
-    /// Current `(..)` list nesting, bounded by `MAX_CFG_DEPTH`.
     depth: usize,
 }
 
@@ -146,9 +134,6 @@ pub(super) mod tests {
         assert!(!cfg_matches("cfg(not(unix, windows))", &cfg));
     }
 
-    /// A key nested far past `MAX_CFG_DEPTH` is unparseable and does not
-    /// match, instead of overflowing the stack; nesting at the limit still
-    /// evaluates.
     #[test]
     fn deeply_nested_cfg_key_does_not_match_or_overflow() {
         let cfg = linux_cfg();

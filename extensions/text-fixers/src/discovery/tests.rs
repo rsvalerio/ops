@@ -8,8 +8,7 @@ fn names(paths: &[std::path::PathBuf]) -> Vec<String> {
     paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
 }
 
-/// Paths relative to `root`, as a set, so the two discovery modes can be
-/// compared regardless of order.
+/// Paths relative to `root`, as an order-independent set.
 fn relative_set(paths: &[std::path::PathBuf], root: &Path) -> BTreeSet<std::path::PathBuf> {
     paths.iter().map(|p| p.strip_prefix(root).unwrap_or(p).to_path_buf()).collect()
 }
@@ -43,7 +42,6 @@ fn walk_skips_gitignored_files() {
 
     let names = names(&walk(root).0);
     assert!(names.contains(&"keep.ts".to_string()));
-    // dotfiles stay in scope; only ignore rules and the deny-list filter.
     assert!(names.contains(&".gitignore".to_string()));
     assert!(!names.iter().any(|n| n == "tsconfig.app.tsbuildinfo"));
     assert!(!names.iter().any(|n| n == "out.txt"));
@@ -153,9 +151,7 @@ fn tracked_mode_returns_tracked_files_and_excludes_untracked() {
 
 #[test]
 fn tracked_mode_joins_paths_relative_to_a_subdirectory_root() {
-    // `git ls-files -z` prints paths relative to the directory it runs in, not
-    // to the repository root. Joining them onto a subdirectory root is only
-    // correct because of that; pin it.
+    // `git ls-files` prints paths relative to its cwd, not the repo root.
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     if !git_init(repo) {
@@ -203,9 +199,7 @@ fn tracked_mode_falls_back_and_reports_when_root_is_not_a_repository() {
 
 #[test]
 fn a_genuine_git_failure_is_an_error_not_a_silent_fallback() {
-    // The case that motivated the change: git exits non-zero on a directory
-    // that *is* a repository (corrupt index here; `dubious ownership` in the
-    // field). Falling back would quietly rewrite untracked files.
+    // Corrupt index here; `dubious ownership` in the field.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     if !git_init(root) {
@@ -245,10 +239,8 @@ fn tracked_mode_drops_symlinks_and_agrees_with_the_walk() {
     );
 }
 
-/// The exclusion disagreement between the modes, pinned deliberately. A
-/// tracked file inside a deny-listed directory is in scope under `--tracked`
-/// — the index is the user's reviewed choice — while the walk never even
-/// descends into the directory. See the module header for the full rationale.
+/// The index is the user's reviewed choice, so `--tracked` keeps a file the
+/// walk's deny-list would drop.
 #[test]
 fn tracked_mode_keeps_a_tracked_file_inside_a_skip_dirs_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -280,11 +272,7 @@ fn tracked_mode_keeps_a_tracked_file_inside_a_skip_dirs_directory() {
     );
 }
 
-/// The tracked-but-gitignored half of the same
-/// disagreement. The file is staged *before* the ignore rule exists — the
-/// only way this state arises in a real repository — and both modes are then
-/// pinned: `--tracked` keeps it (it is in the index), the walk drops it (the
-/// rule says generated).
+/// Staged before the ignore rule exists, the only way this state arises.
 #[test]
 fn tracked_mode_keeps_a_tracked_but_gitignored_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -295,8 +283,6 @@ fn tracked_mode_keeps_a_tracked_but_gitignored_file() {
     std::fs::write(root.join("generated.md"), b"a").unwrap();
     std::fs::write(root.join("keep.txt"), b"a").unwrap();
     git_add(root, &[Path::new("generated.md"), Path::new("keep.txt")]);
-    // The ignore rule arrives after the file is tracked; adding it now would
-    // take `git add -f`, which is exactly the case this test does not build.
     std::fs::write(root.join(".gitignore"), b"generated.md\n").unwrap();
     git_add(root, &[Path::new(".gitignore")]);
 
@@ -324,9 +310,7 @@ fn tracked_mode_keeps_a_tracked_but_gitignored_file() {
 
 #[cfg(unix)]
 #[test]
-// macOS-impossible: APFS refuses to create filenames that are not valid
-// UTF-8 (`fs::write` fails with `Illegal byte sequence`), so the Latin-1
-// fixture cannot exist there. Linux CI covers it.
+// APFS refuses non-UTF-8 filenames; Linux CI covers it.
 #[cfg(not(target_os = "macos"))]
 fn tracked_mode_keeps_a_non_utf8_filename_and_agrees_with_the_walk() {
     use std::ffi::OsStr;
@@ -340,8 +324,6 @@ fn tracked_mode_keeps_a_non_utf8_filename_and_agrees_with_the_walk() {
     // Latin-1 "café.txt": no valid UTF-8 decoding, a perfectly good path.
     let raw = OsStr::from_bytes(&[b'c', b'a', b'f', 0xE9, b'.', b't', b'x', b't']);
     std::fs::write(root.join(raw), b"a").unwrap();
-    // A refusing git panics inside the helper; an absent binary would have
-    // bailed at git_init above.
     git_add(root, &[Path::new(raw)]);
 
     let tracked = discover(root, Scope::Tracked).unwrap();
@@ -359,9 +341,6 @@ fn tracked_mode_keeps_a_non_utf8_filename_and_agrees_with_the_walk() {
     );
 }
 
-/// A stage file left behind by a killed run (Drop does
-/// not run on SIGKILL) must never become a candidate — the walk skips it
-/// rather than reading a copy of already-fixed content.
 #[test]
 fn walk_never_returns_a_stale_stage_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -377,10 +356,7 @@ fn walk_never_returns_a_stale_stage_file() {
     );
 }
 
-/// The tracked half: the only way a stage file reaches the index is a
-/// `git add -A` after an interrupted run. Even then it is this crate's own
-/// residue, not the user's reviewed repository content, so `--tracked` drops
-/// it too — the one deliberate carve-out from the "the index decides" rule.
+/// Stage files are the one carve-out from "the index decides".
 #[test]
 fn tracked_mode_never_returns_a_staged_stage_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -390,7 +366,6 @@ fn tracked_mode_never_returns_a_staged_stage_file() {
     }
     std::fs::write(root.join("keep.txt"), b"a").unwrap();
     std::fs::write(root.join(".ops-text-fixers.abc123"), b"stale stage").unwrap();
-    // The post-interrupt `git add -A`: both files land in the index.
     git_add(root, &[Path::new("keep.txt"), Path::new(".ops-text-fixers.abc123")]);
 
     let tracked = discover(root, Scope::Tracked).unwrap();

@@ -1,29 +1,7 @@
 //! SQL security validation functions for path and identifier safety.
 //!
-//! This module is `pub(crate)`. Only the items
-//! re-exported from [`crate::sql`] (`SqlError`, `TableName`, `quoted_ident`)
-//! cross the crate boundary; the granular validators are reachable inside
-//! the crate only, so a downstream caller cannot reach for a single helper
-//! and opt out of the defence-in-depth stack below.
-//!
-//! # Helper composition
-//!
-//! Each helper guards a different threat surface; many sites need more than one.
-//!
-//! - [`validate_identifier`] / [`quoted_ident`] — for any identifier interpolated
-//!   into SQL (table, column, view names). `quoted_ident` is preferred at call
-//!   sites because it cannot be invoked without validation.
-//! - [`validate_path_chars`] — for path-like strings used as bound
-//!   parameters. Rejects the empty string and control characters; every
-//!   other character is legitimate in a path and is accepted.
-//! - [`validate_no_traversal`] — for path-like strings whose semantics depend
-//!   on staying inside a specific root. Reject `..` segments before relying
-//!   on prefix joins or filesystem reads.
-//!
-//! Bound-parameter values are not at risk of injection, so
-//! `validate_path_chars` and `validate_no_traversal` exist for **semantic**
-//! correctness only (e.g. preventing traversal-based mismatches). No path is
-//! interpolated into SQL, so this module has no string-escaping helpers.
+//! Identifiers are interpolated, so [`quoted_ident`] validates them; paths are
+//! only ever bound, so the path checks are semantic, not injection defence.
 
 use std::path::Path;
 use thiserror::Error;
@@ -51,10 +29,6 @@ pub enum SqlError {
 
 /// Validate that a string is a safe SQL identifier (`[a-zA-Z_][a-zA-Z0-9_]*`).
 ///
-/// Used for table names and other identifiers that must be interpolated into SQL.
-/// All current call sites pass `&'static str` literals, but this provides
-/// defense-in-depth against future misuse.
-///
 /// # Errors
 ///
 /// [`SqlError::InvalidIdentifier`] if `name` is empty, starts with anything
@@ -68,26 +42,17 @@ pub fn validate_identifier(name: &str) -> Result<(), SqlError> {
     }
 }
 
-/// Const-validated wrapper for SQL identifiers.
-///
-/// Construct with [`TableName::from_static`] (compile-time validation via
-/// `const fn` + `assert!`) so an invalid literal is a build error, not a
-/// runtime `quoted_ident` failure. Carries the validated `&'static str`
-/// for diagnostics; the quoted form is built on demand and is safe to
-/// interpolate into SQL without re-validation.
+/// Const-validated wrapper for SQL identifiers: an invalid literal is a build
+/// error, and the quoted form is safe to interpolate.
 #[derive(Debug, Clone, Copy)]
 pub struct TableName(&'static str);
 
 impl TableName {
-    /// Const-validating constructor: panics at compile time if `s` is not
-    /// a valid SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`). Designed to be
-    /// called from `const fn` constructors so the static-table-name
-    /// invariant is enforced at build time.
+    /// Const-validating constructor.
     ///
     /// # Panics
     ///
-    /// If `s` is not a valid SQL identifier. In a `const` context this is a
-    /// compile-time error; at runtime it aborts the process.
+    /// If `s` is not a valid SQL identifier (a compile error in `const`).
     #[must_use]
     pub const fn from_static(s: &'static str) -> Self {
         assert!(
@@ -103,21 +68,16 @@ impl TableName {
         self.0
     }
 
-    /// Render the double-quoted SQL form. Safe to interpolate directly
-    /// because the identifier was validated at construction.
+    /// Render the double-quoted SQL form.
     #[must_use]
     pub fn quoted(&self) -> String {
         format!("\"{}\"", self.0)
     }
 }
 
-/// The identifier rule, `[A-Za-z_][A-Za-z0-9_]*`. Every identifier check in
-/// the crate — [`validate_identifier`], [`TableName::from_static`], the
-/// query-side alias and column newtypes, and `JsonColumn`'s name — goes
-/// through this one function, so the checks cannot drift apart.
+/// The identifier rule, `[A-Za-z_][A-Za-z0-9_]*`; every identifier check in
+/// the crate goes through it so they cannot drift apart.
 pub(super) const fn is_valid_identifier_const(s: &str) -> bool {
-    // Slice patterns walk the bytes without any indexing, so the empty and
-    // out-of-bounds cases are handled by construction.
     match s.as_bytes() {
         [first, rest @ ..] => {
             (first.is_ascii_alphabetic() || *first == b'_') && is_identifier_tail(rest)
@@ -126,9 +86,7 @@ pub(super) const fn is_valid_identifier_const(s: &str) -> bool {
     }
 }
 
-/// `true` when every byte of `bytes` is `[A-Za-z0-9_]` (vacuously for an
-/// empty slice): the part of the identifier rule after the first character,
-/// shared with `JsonColumn`'s single-level `$.<key>` path check.
+/// `true` when every byte is `[A-Za-z0-9_]` (vacuously for an empty slice).
 pub(super) const fn is_identifier_tail(mut bytes: &[u8]) -> bool {
     while let [b, tail @ ..] = bytes {
         if !(b.is_ascii_alphanumeric() || *b == b'_') {
@@ -141,10 +99,6 @@ pub(super) const fn is_identifier_tail(mut bytes: &[u8]) -> bool {
 
 /// Validate `name` and return a double-quoted SQL identifier in one step.
 ///
-/// Use this helper at every site that interpolates a table or column name into
-/// a SQL string — it guarantees the identifier is validated before quoting,
-/// closing off forgotten-validation regressions.
-///
 /// # Errors
 ///
 /// [`SqlError::InvalidIdentifier`] if `name` fails `validate_identifier`.
@@ -155,20 +109,14 @@ pub fn quoted_ident(name: &str) -> Result<String, SqlError> {
 
 /// Validate a path-like string that is passed to SQL as a bound parameter.
 ///
-/// A bound value cannot inject SQL, so this is a semantic check, not an
-/// allowlist: any character a filesystem path may legitimately contain
-/// (spaces, parentheses, `+`, `@`, non-ASCII text, …) is accepted. Only the
-/// empty string and control characters are rejected — neither can name a
-/// real workspace member, and a control character would corrupt the log
-/// lines and prefix matches the value later flows into.
+/// Semantic check, not an allowlist: only the empty string and control
+/// characters (which corrupt logs and prefix matches) are rejected.
 ///
 /// # Errors
 ///
 /// [`SqlError::EmptyPath`] if `path` is empty, or
 /// [`SqlError::InvalidPathChar`] if it contains a control character.
 pub fn validate_path_chars(path: &str) -> Result<(), SqlError> {
-    // An empty path would pass the loop below trivially and surface later as
-    // an opaque engine error far from the caller that forgot to populate it.
     if path.is_empty() {
         return Err(SqlError::EmptyPath);
     }
@@ -205,8 +153,6 @@ mod tests {
         assert!(validate_path_chars("/home/my user/project dir/file.json").is_ok());
     }
 
-    /// The value is a bound parameter, so shell and SQL metacharacters carry
-    /// no meaning and must not turn a real directory name into an error.
     #[test]
     fn validate_path_chars_accepts_punctuation_legal_in_paths() {
         for path in [
@@ -326,9 +272,6 @@ mod tests {
         ));
     }
 
-    /// An empty path has no control character to find, so it needs its own
-    /// rejection; otherwise an unpopulated path surfaces as a confusing engine
-    /// failure far from its caller.
     #[test]
     fn validate_path_chars_empty_is_rejected() {
         assert!(matches!(validate_path_chars(""), Err(SqlError::EmptyPath)));

@@ -1,37 +1,15 @@
-//! Shared `[workspace].members` glob expansion for stack `project_units`
-//! providers (Node, Python, ...).
+//! Shared `[workspace].members` glob expansion for stack `project_units` providers.
 //!
-//! Returns `(member_path, manifest_contents)` tuples so callers do not need
-//! to re-open the manifest: the manifest is opened exactly once, so there is
-//! no window between an `exists()` probe and a later open in which a symlink
-//! swap could redirect the read.
-//!
-//! Pattern shape supported is the simple `prefix/*` case Cargo / yarn / npm /
-//! uv all use in practice. Multi-segment globs (`**`, `prefix/*/suffix`) are
-//! **not supported** and are skipped with a `tracing::warn` per pattern.
-//! Exclusion patterns follow the same single-`*`-per-segment shape and
-//! filter the resolved list.
-//!
-//! # Containment
-//!
-//! A member never resolves outside the workspace root. The member *string*
-//! is rejected when it is absolute or contains `..` (see `member_escape`),
-//! and the member's manifest is read only when its fully resolved path is
-//! still inside the resolved root, so a member directory (or manifest) that
-//! is a symlink pointing out of the workspace is skipped.
+//! Each manifest is opened exactly once, so no symlink swap can redirect a read
+//! between an `exists()` probe and the open. Only whole-segment `prefix/*` globs
+//! are supported, and a member never resolves outside the workspace root,
+//! lexically or through a symlink.
 
 use std::path::{Component, Path};
 
-/// Resolve workspace member globs against `root`, looking for `marker` (e.g.
-/// `"package.json"`, `"pyproject.toml"`) inside each candidate directory.
+/// Resolve workspace member globs against `root`, looking for `marker` in each candidate.
 ///
-/// Excludes are matched with the same single-`*`-per-pattern glob shape and
-/// applied after expansion. An exclude pattern with more than one `*` is
-/// unsupported and fails **closed**: the candidate is dropped (treated as
-/// matching) and a `tracing::warn` is emitted.
-///
-/// A member whose manifest resolves outside `root` through a symlink is
-/// skipped with a `tracing::warn`.
+/// An exclude pattern with more than one `*` fails closed: the candidate is dropped.
 pub fn resolve_member_globs(
     members: &[String],
     excludes: &[String],
@@ -73,20 +51,15 @@ pub fn resolve_member_globs(
 }
 
 /// How a `[workspace].members` value escapes the workspace root.
-///
-/// See [`member_escape`] for the containment invariant these represent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemberEscape {
     /// A `..` component walks out of the root.
     ParentTraversal,
-    /// An absolute (or drive-prefixed) path. `Path::join` *discards* the base
-    /// when the joined path is absolute, so the root is not merely escaped —
-    /// it is ignored entirely.
+    /// An absolute or drive-prefixed path; `Path::join` discards the root entirely.
     Absolute,
 }
 
 impl MemberEscape {
-    /// Stable log token naming the escape, for the warn at the call site.
     const fn reason(self) -> &'static str {
         match self {
             Self::ParentTraversal => "parent-traversal",
@@ -95,26 +68,10 @@ impl MemberEscape {
     }
 }
 
-/// Whether `member` lexically breaks the containment invariant, and how.
+/// Whether `member` lexically escapes the root: it must be relative and `..`-free.
 ///
-/// **Containment invariant**: `root.join(member)` names a path under `root`
-/// only when `member` is *relative* **and** free of `..` components. Both
-/// halves are enforced here, before any I/O:
-///
-/// - **`..`**: `root.join("../sibling")` walks out of the workspace root.
-/// - **absolute**: an absolute member has no `ParentDir` component —
-///   `/etc/foo` decomposes to `RootDir, Normal, Normal` — and
-///   `root.join("/etc/foo")` is `/etc/foo`, discarding `root`. Left
-///   unchecked, a checked-in manifest could direct reads anywhere on the
-///   filesystem and echo the contents into rendered `about` output. Windows
-///   drive prefixes (`C:\…`, and the drive-relative `C:foo`) are rejected
-///   for the same reason.
-///
-/// This check is lexical. A relative, `..`-free member can still leave the
-/// root through a symlink; `Resolver::read_member_manifest` closes that half
-/// by checking the resolved manifest path.
-///
-/// Pure and filesystem-free: it inspects the string's path components only.
+/// `root.join("/etc/foo")` discards `root`, so an absolute member would let a checked-in
+/// manifest direct reads anywhere. Symlink escapes are caught in `read_member_manifest`.
 fn member_escape(member: &str) -> Option<MemberEscape> {
     Path::new(member).components().find_map(|c| match c {
         Component::ParentDir => Some(MemberEscape::ParentTraversal),
@@ -126,26 +83,16 @@ fn member_escape(member: &str) -> Option<MemberEscape> {
 /// The glob shape of a member value, once [`member_escape`] has cleared it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemberPattern<'a> {
-    /// No `*` at all: a literal member directory under the root.
     Literal(&'a str),
-    /// A supported whole-segment trailing `*`. The payload is the directory
-    /// prefix to enumerate — `""` for a bare `*`, `"packages/"` for
-    /// `packages/*`.
+    /// Directory prefix to enumerate: `""` for `*`, `"packages/"` for `packages/*`.
     SegmentGlob(&'a str),
-    /// Carries a `*` in a position this module does not support.
     Unsupported,
 }
 
 /// Classify the glob shape of `member`.
 ///
-/// The `*` must be the last character and span a *whole* path segment (`*`,
-/// `packages/*`). Every other shape is [`MemberPattern::Unsupported`]:
-/// recursive `**`, a suffix after the `*` (`prefix/*/suffix`), and a
-/// partial-segment wildcard (`packages/*-internal`, `packages/foo*`).
-/// Expanding those as a plain directory listing would drop the text around
-/// the `*` and match every sibling directory.
-///
-/// Pure and filesystem-free, so the shape rules are unit-testable on their own.
+/// Only a whole trailing-segment `*` is supported: partial-segment or recursive shapes
+/// expanded as a directory listing would match every sibling.
 fn classify_member_pattern(member: &str) -> MemberPattern<'_> {
     let Some((prefix, suffix)) = member.split_once('*') else {
         return MemberPattern::Literal(member);
@@ -158,31 +105,18 @@ fn classify_member_pattern(member: &str) -> MemberPattern<'_> {
     MemberPattern::SegmentGlob(prefix)
 }
 
-/// Per-resolution filesystem state, so the expansion helpers can share the
-/// root, the marker filename, and the memoised canonical root without
-/// threading five parameters through each other.
 struct Resolver<'a> {
     root: &'a Path,
     marker: &'a str,
-    /// `root` canonicalized lazily, once across the whole resolution, so a
-    /// monorepo with hundreds of members pays one syscall rather than one
-    /// per member.
+    /// Canonicalized lazily once, so a large monorepo pays one syscall, not one per member.
     root_canonical: RootCanonical,
 }
 
 /// Memo state for the canonicalised workspace root.
-///
-/// A named enum rather than `Option<Option<PathBuf>>`: all three states are
-/// meaningful, and a nested option leaves which `None` means what to
-/// counting layers.
 enum RootCanonical {
-    /// Not attempted — nothing has needed the canonical root yet, so the
-    /// syscall has not been paid for.
     Unattempted,
-    /// `canonicalize(root)` succeeded.
     Resolved(std::path::PathBuf),
-    /// `canonicalize(root)` failed. Cached so the failing syscall is not
-    /// repeated per entry.
+    /// Cached so the failing syscall is not repeated per entry.
     Failed,
 }
 
@@ -191,9 +125,6 @@ impl<'a> Resolver<'a> {
         Self { root, marker, root_canonical: RootCanonical::Unattempted }
     }
 
-    /// Enumerate `<root>/<prefix>` and collect a
-    /// `(relative_path, manifest_contents)` pair for every child directory
-    /// holding `marker`.
     fn expand_segment_glob(&mut self, member: &str, prefix: &str) -> Vec<(String, String)> {
         let parent = self.root.join(prefix);
         let Some(entries) = open_glob_parent(member, &parent) else {
@@ -212,9 +143,6 @@ impl<'a> Resolver<'a> {
         resolved
     }
 
-    /// The canonicalised workspace root, resolved on first use and memoised.
-    ///
-    /// `None` when `canonicalize(root)` failed.
     fn canonical_root(&mut self) -> Option<&Path> {
         if matches!(self.root_canonical, RootCanonical::Unattempted) {
             self.root_canonical = std::fs::canonicalize(self.root)
@@ -226,31 +154,16 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Read `<dir>/<marker>` if the member directory holds one and the
-    /// manifest lies inside the workspace root.
-    ///
-    /// Containment and the capped read go through
-    /// [`crate::manifest_io::read_contained`] against the memoised canonical
-    /// root, so a member directory or manifest that is a symlink out of the
-    /// workspace (`packages/x -> /some/other/dir`) is skipped with a
-    /// `tracing::warn`, symlinks that stay inside the root are followed, and
-    /// a FIFO named like the manifest cannot block the read.
-    ///
-    /// A missing manifest is silent — the directory is simply not a member.
-    /// Every other failure logs at `tracing::warn!` and yields `None`.
+    /// Read `<dir>/<marker>` via [`crate::manifest_io::read_contained`], so a member symlinked
+    /// out of the root is skipped and a FIFO cannot block the read. A missing manifest is
+    /// silent; other failures warn and yield `None`.
     fn read_member_manifest(&mut self, dir: &Path) -> Option<String> {
         let marker = self.marker;
         let manifest = dir.join(marker);
         crate::manifest_io::read_contained(&manifest, self.canonical_root(), marker)
     }
 
-    /// Render `path` relative to the workspace root.
-    ///
-    /// `strip_prefix` misses when `root` and `path` disagree on symlink
-    /// resolution (common on macOS via `/var` vs `/private/var`). In that
-    /// case both sides are compared in canonical form, and failing that the
-    /// absolute path is used, so a successfully-read manifest is never
-    /// silently dropped.
+    /// Render `path` relative to the root, tolerating `/var` vs `/private/var` mismatches.
     fn relative_path(&mut self, path: &Path) -> String {
         let root = self.root;
         if let Ok(rel) = path.strip_prefix(root) {
@@ -261,18 +174,13 @@ impl<'a> Resolver<'a> {
     }
 }
 
-/// Open the directory a segment glob expands over.
-///
-/// A `read_dir` error logs at warn so a permissions problem is visible
-/// rather than surfacing only as "No project units found"; resolution stays
-/// best-effort and the remaining globs still resolve. A missing prefix is
-/// routine (an optional `packages/` directory) and stays at debug.
+/// Open the directory a segment glob expands over. A `read_dir` error warns so a
+/// permissions problem is visible; a missing prefix is routine and stays at debug.
 fn open_glob_parent(member: &str, parent: &Path) -> Option<std::fs::ReadDir> {
     match std::fs::read_dir(parent) {
         Ok(entries) => Some(entries),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Debug-format the path so embedded newlines /
-            // ANSI escapes cannot forge log lines.
+            // Debug-format so embedded newlines / ANSI escapes cannot forge log lines.
             tracing::debug!(
                 member,
                 parent = ?parent.display(),
@@ -294,15 +202,8 @@ fn open_glob_parent(member: &str, parent: &Path) -> Option<std::fs::ReadDir> {
 
 /// Accept one `read_dir` item as a candidate member directory.
 ///
-/// The per-entry `Result` is matched explicitly rather than `flatten()`ed,
-/// so an IO error on one entry (EACCES on a sibling member, EIO, ...) is
-/// visible at warn level instead of disappearing into "no project units
-/// found". Non-directories are skipped silently — they are ordinary files
-/// sitting beside the members, not an error.
-///
-/// A symlink to a directory is accepted as a candidate here; whether it
-/// stays inside the workspace root is decided by
-/// [`Resolver::read_member_manifest`] on the resolved manifest path.
+/// Per-entry IO errors warn rather than vanish via `flatten()`. A symlinked directory is
+/// accepted here; containment is checked later on the resolved manifest path.
 fn glob_child_dir(
     member: &str,
     parent: &Path,
@@ -324,14 +225,8 @@ fn glob_child_dir(
     path.is_dir().then_some(path)
 }
 
-/// Recover a workspace-relative path when `path.strip_prefix(root)` misses,
-/// which happens when `root` and the entry path disagree on symlink
-/// resolution (commonly macOS `/var` vs `/private/var`). Falls back to the
-/// absolute path so a successfully-read manifest is never silently dropped.
-///
-/// `root_canon` is the caller's memoised canonicalised root, or `None` when
-/// canonicalising the root itself failed — the strip cannot succeed without
-/// it, so recovery goes straight to the fallback.
+/// Recover a workspace-relative path when `strip_prefix` misses on symlink resolution,
+/// falling back to the absolute path so a read manifest is never dropped.
 fn recover_relative_path(path: &Path, root: &Path, root_canon: Option<&Path>) -> String {
     let canonical_rel = root_canon.and_then(|root_canon| {
         std::fs::canonicalize(path).ok().and_then(|p_canon| {
@@ -358,19 +253,10 @@ fn recover_relative_path(path: &Path, root: &Path, root_canon: Option<&Path>) ->
     )
 }
 
-/// Whether the exclude `pattern` matches the resolved member `candidate`.
+/// Whether the exclude `pattern` (a single `*` within the last segment) matches `candidate`.
 ///
-/// A pattern supports a single `*` anywhere in the final path segment —
-/// `prefix*`, `*suffix`, `prefix*suffix`, and bare `*`. The `*` matches any
-/// non-empty run of characters that does not cross a `/`, mirroring Cargo /
-/// yarn / npm single-segment glob semantics.
-///
-/// Multi-`*` patterns are unsupported and fail **closed** — the candidate
-/// is treated as matching (i.e. excluded) so a typo like
-/// `packages/*-internal-*` does not silently leak the unit into published
-/// output. A `tracing::warn` is emitted so operators can see and fix the
-/// pattern; over-restrictive is the safer wrong answer than shipping a
-/// private module.
+/// Multi-`*` patterns fail closed (treated as matching) so a typo cannot leak a private
+/// unit into published output.
 fn matches_exclude(pattern: &str, candidate: &str) -> bool {
     let star_count = pattern.bytes().filter(|b| *b == b'*').count();
     if star_count == 0 {
@@ -384,8 +270,7 @@ fn matches_exclude(pattern: &str, candidate: &str) -> bool {
         return true;
     }
     let Some((prefix, suffix)) = pattern.split_once('*') else {
-        // Unreachable: `star_count == 0` returned above. Falling back to the
-        // exact-match rule keeps the helper total instead of panicking.
+        // Unreachable (`star_count == 0` returned above); stays total instead of panicking.
         return pattern == candidate;
     };
     let Some(rest) = candidate.strip_prefix(prefix) else {
@@ -398,10 +283,6 @@ fn matches_exclude(pattern: &str, candidate: &str) -> bool {
 }
 
 /// Manifest-level identity fields surfaced by the units providers.
-///
-/// A named struct rather than a positional `(Option<String>, Option<String>,
-/// Option<String>)`, so argument-order errors at call sites are compile
-/// errors.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackageMetadata {
     /// Package name declared by the manifest.
@@ -412,13 +293,9 @@ pub struct PackageMetadata {
     pub description: Option<String>,
 }
 
-/// `(name, version, description)` projection shared by the Node
-/// `package.json` and Python `pyproject.toml` units providers.
+/// `(name, version, description)` projection shared by the Node and Python units providers.
 ///
-/// Calls `parse` to produce the raw fields from the manifest contents. On
-/// parser error, logs at warn with the manifest path and returns
-/// `PackageMetadata::default()`. Description is trimmed and empty values are
-/// filtered out.
+/// A parser error warns with the manifest path and yields the default.
 pub fn parse_package_metadata<E, F>(path: &Path, content: &str, parse: F) -> PackageMetadata
 where
     E: std::fmt::Display + std::fmt::Debug,
@@ -465,11 +342,7 @@ mod tests {
         assert_eq!(names, vec!["packages/a", "packages/b"]);
     }
 
-    /// A partial-segment wildcard is not a supported shape. Expanding
-    /// `packages/*-internal` as a bare `read_dir("packages")` would match
-    /// every sibling — including `packages/other`, which does not end in
-    /// `-internal`. Rejecting the pattern outright is what keeps the sibling
-    /// out.
+    /// `packages/*-internal` must not expand to every sibling under `packages/`.
     #[test]
     fn rejects_partial_segment_glob_instead_of_matching_every_sibling() {
         let dir = tempfile::tempdir().unwrap();
@@ -490,9 +363,7 @@ mod tests {
         assert!(names.is_empty(), "unsupported glob shape must resolve to nothing: {names:?}");
     }
 
-    /// The trailing-`*`-inside-a-segment shape (`packages/foo*`) is rejected
-    /// for the same reason: it must not be read as `read_dir("packages/foo")`,
-    /// enumerating the children of the literal prefix.
+    /// `packages/foo*` must not be read as the children of `packages/foo`.
     #[test]
     fn rejects_prefix_glob_inside_a_segment() {
         let dir = tempfile::tempdir().unwrap();
@@ -538,11 +409,7 @@ mod tests {
         assert_eq!(names, vec!["packages/keep"]);
     }
 
-    /// An unreadable glob-prefix directory must not
-    /// crash; resolution returns empty for that member while other globs
-    /// still resolve normally. The accompanying `tracing::warn` is exercised
-    /// by the `read_dir` failure path; pinning the value-level contract here
-    /// keeps the test free of a tracing-subscriber dev-dep.
+    /// An unreadable glob prefix yields nothing for that member; other globs still resolve.
     #[cfg(unix)]
     #[test]
     fn unreadable_glob_prefix_yields_no_panic_and_empty() {
@@ -575,8 +442,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("services/api/pyproject.toml");
         write(&manifest, "[project]\nname=\"api\"\n");
-        // Drop read permissions on the manifest itself so read_to_string
-        // fails with PermissionDenied (not NotFound).
+        // Drop read permissions so the read fails with PermissionDenied, not NotFound.
         let mut perms = std::fs::metadata(&manifest).unwrap().permissions();
         perms.set_mode(0o000);
         std::fs::set_permissions(&manifest, perms).unwrap();
@@ -592,13 +458,7 @@ mod tests {
         assert!(resolved.is_empty(), "unreadable manifest must be skipped (not falsely included)");
     }
 
-    /// When the workspace root is reached through a symlink, the root
-    /// canonicalisation is memoised, so a many-entry tree pays one root
-    /// canonicalize, not N.
-    ///
-    /// We can't observe syscall counts portably; instead we exercise a
-    /// 200-entry symlinked-root tree and assert every member resolves
-    /// without any unit being dropped.
+    /// A 200-entry symlinked root resolves every member through the memoised canonical root.
     #[cfg(unix)]
     #[test]
     fn symlinked_root_with_many_entries_resolves_via_cached_canonicalize() {
@@ -614,19 +474,14 @@ mod tests {
         let resolved = resolve_member_globs(
             &["packages/*".to_string()],
             &[],
-            // Pass the symlinked root so strip_prefix misses on each entry
-            // (entry.path() resolves through canonicalised parent on some
-            // platforms) and the recovery path is exercised.
+            // The symlinked root makes strip_prefix miss, exercising the recovery path.
             &link_root,
             "package.json",
         );
-        // 200 members must all resolve; the recovery path's cached
-        // canonicalize must not lose entries.
         assert_eq!(resolved.len(), 200, "all 200 symlinked-root entries should resolve");
     }
 
-    /// `prefix*suffix` excludes match a single
-    /// non-`/`-spanning segment middle.
+    /// `prefix*suffix` excludes match within a single segment.
     #[test]
     fn prefix_star_suffix_exclude_matches_single_segment() {
         let dir = tempfile::tempdir().unwrap();
@@ -644,8 +499,7 @@ mod tests {
         assert_eq!(names, vec!["packages/keep"]);
     }
 
-    /// Bare `*` only matches a single path segment, so
-    /// nested multi-segment members are left in place.
+    /// Bare `*` matches only a single path segment.
     #[test]
     fn bare_star_exclude_only_matches_single_segment() {
         assert!(matches_exclude("*", "foo"));
@@ -653,20 +507,14 @@ mod tests {
         assert!(!matches_exclude("*", ""));
     }
 
-    /// Multi-`*` patterns are explicitly unsupported
-    /// and fail **closed** — `matches_exclude` returns true so the
-    /// candidate is dropped rather than silently leaked. The accompanying
-    /// `tracing::warn` is exercised but not asserted here to avoid pulling
-    /// in a tracing-subscriber dev-dep just for this case.
+    /// Multi-`*` patterns fail closed: `matches_exclude` returns true.
     #[test]
     fn multi_star_exclude_fails_closed() {
         assert!(matches_exclude("a/*/b/*", "a/x/b/y"));
         assert!(matches_exclude("packages/*-internal-*", "packages/foo"));
     }
 
-    /// End-to-end — a multi-`*` exclude pattern must
-    /// drop the matching candidate from `resolve_member_globs` rather than
-    /// fail open and ship it, as for the typo `packages/*-internal-*`.
+    /// A multi-`*` exclude drops the candidate end to end rather than failing open.
     #[test]
     fn multi_star_exclude_drops_candidate_in_resolve() {
         let dir = tempfile::tempdir().unwrap();
@@ -681,29 +529,21 @@ mod tests {
             "package.json",
         );
         let names: Vec<&str> = resolved.iter().map(|(p, _)| p.as_str()).collect();
-        // Fail-closed: the multi-`*` pattern matches everything, so even
-        // `keep` is dropped — the typo is loud rather than silent.
+        // Fail-closed: the multi-`*` pattern matches everything, so even `keep` is dropped.
         assert!(
             names.is_empty(),
             "multi-`*` exclude must fail closed (drop candidates), got {names:?}"
         );
     }
 
-    /// A non-glob member value containing `..` must be
-    /// rejected before any I/O — `root.join("../sibling")` would otherwise
-    /// escape the workspace root. The valid sibling member `packages/foo`
-    /// continues to resolve, confirming the check only fires on `ParentDir`
-    /// components. The accompanying `tracing::warn` is exercised but not
-    /// asserted here to avoid pulling in a tracing-subscriber dev-dep.
+    /// A `..` member is rejected before any I/O; a valid sibling still resolves.
     #[test]
     fn parent_dir_member_is_rejected_sibling_still_loads() {
         let dir = tempfile::tempdir().unwrap();
-        // Create a "sibling" manifest one level above `root` that a `..`
-        // traversal would otherwise reach.
+        // A sibling manifest above `root` that `..` traversal would reach.
         let root = dir.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
         write(&dir.path().join("sibling/package.json"), r#"{"name":"escape"}"#);
-        // Valid in-root member must still load.
         write(&root.join("packages/foo/package.json"), r#"{"name":"foo"}"#);
 
         let resolved = resolve_member_globs(
@@ -720,24 +560,17 @@ mod tests {
         );
     }
 
-    /// An **absolute** member decomposes to `RootDir, Normal, …` with no
-    /// `ParentDir` component, so the `..` guard alone does not catch it —
-    /// and `root.join("/abs/path")` discards `root` entirely.
-    /// Pin that an absolute member resolves to nothing while a valid relative
-    /// sibling in the same call still loads.
+    /// An absolute member resolves to nothing; a valid relative sibling still loads.
     #[test]
     fn absolute_member_is_rejected_sibling_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
 
-        // A tempdir sibling of `root`, holding a valid marker file, that an
-        // absolute member would otherwise read straight out of.
         let outside = dir.path().join("outside");
         write(&outside.join("package.json"), r#"{"name":"escape"}"#);
         assert!(outside.is_absolute(), "the escape target must be absolute");
 
-        // Valid in-root member must still load.
         write(&root.join("packages/foo/package.json"), r#"{"name":"foo"}"#);
 
         let resolved = resolve_member_globs(
@@ -754,9 +587,7 @@ mod tests {
         );
     }
 
-    /// The glob branch joins `root.join(prefix)`, so it
-    /// has the same absolute-path hole. An absolute glob must not enumerate
-    /// the directory it names.
+    /// An absolute glob must not enumerate the directory it names.
     #[test]
     fn absolute_glob_member_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -774,11 +605,8 @@ mod tests {
         );
     }
 
-    /// Member-value validation is a pure predicate, so the lexical half of
-    /// the containment invariant is testable without touching the filesystem.
     #[test]
     fn member_escape_classifies_both_escapes() {
-        // Relative, no `..`: contained.
         assert_eq!(member_escape("packages/foo"), None);
         assert_eq!(member_escape("packages/*"), None);
         assert_eq!(member_escape("./packages/foo"), None);
@@ -795,8 +623,6 @@ mod tests {
         assert_eq!(member_escape("/"), Some(MemberEscape::Absolute));
     }
 
-    /// Glob-shape validation is likewise pure, so every
-    /// supported and unsupported shape is pinned without a tempdir.
     #[test]
     fn classify_member_pattern_covers_every_shape() {
         assert_eq!(classify_member_pattern("packages/foo"), MemberPattern::Literal("packages/foo"));
@@ -807,15 +633,12 @@ mod tests {
         // Partial-segment globs would silently drop the text around the `*`.
         assert_eq!(classify_member_pattern("packages/foo*"), MemberPattern::Unsupported);
         assert_eq!(classify_member_pattern("packages/*-internal"), MemberPattern::Unsupported);
-        // Multi-segment and recursive shapes.
         assert_eq!(classify_member_pattern("packages/*/sub"), MemberPattern::Unsupported);
         assert_eq!(classify_member_pattern("**/foo"), MemberPattern::Unsupported);
         assert_eq!(classify_member_pattern("**"), MemberPattern::Unsupported);
     }
 
-    /// Non-trivial suffix-after-`*` (e.g.
-    /// `prefix/*/suffix`) is skipped rather than flattened onto the prefix. The valid sibling member must still load
-    /// to confirm the skip is per-pattern, not whole-call.
+    /// A `prefix/*/suffix` member is skipped per pattern; the valid sibling still loads.
     #[test]
     fn suffix_after_star_is_skipped_with_warning() {
         let dir = tempfile::tempdir().unwrap();
@@ -836,13 +659,10 @@ mod tests {
         );
     }
 
-    /// A recursive `**` member must be skipped, not
-    /// brute-force-scanned over the entire workspace root.
+    /// A recursive `**` member is skipped, not scanned over the whole root.
     #[test]
     fn double_star_member_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        // Populate top-level dirs that a prefix collapsed to `""` would
-        // brute-force enumerate.
         write(&dir.path().join("a/package.json"), r"{}");
         write(&dir.path().join("b/package.json"), r"{}");
 
@@ -854,42 +674,27 @@ mod tests {
         );
     }
 
-    /// A `strip_prefix` mismatch caused by symlinked
-    /// roots must not silently drop the manifest. macOS `/var` ->
-    /// `/private/var` is the canonical example: callers pass the
-    /// non-canonical root and `read_dir` yields canonical entry paths.
-    /// The fallback canonicalises both sides (or, failing that, uses the
-    /// absolute path) so the unit survives.
+    /// A symlinked root (macOS `/var` -> `/private/var`) must not drop the manifest.
     #[cfg(unix)]
     #[test]
     fn symlinked_root_does_not_drop_manifest() {
         let dir = tempfile::tempdir().unwrap();
-        // Create the real workspace under `real/` and a symlink `link` to
-        // it. We pass the symlinked path as `root`, but `read_dir` follows
-        // the symlink and yields entries rooted at the canonical target,
-        // so `entry.path().strip_prefix(symlink_root)` would otherwise fail.
+        // `read_dir` follows the symlink, so `strip_prefix(link)` would miss on its entries.
         let real_root = dir.path().join("real");
         let symlink_root = dir.path().join("link");
         std::fs::create_dir_all(&real_root).unwrap();
         write(&real_root.join("packages/a/package.json"), r#"{"name":"a"}"#);
         std::os::unix::fs::symlink(&real_root, &symlink_root).unwrap();
 
-        // Pass the symlinked root directly, emulating the macOS `/var` ->
-        // `/private/var` mismatch.
         let resolved =
             resolve_member_globs(&["packages/*".to_string()], &[], &symlink_root, "package.json");
 
-        // Either path: a successful strip_prefix (no mismatch) or a
-        // recovered relative path via the fallback. What must NOT happen
-        // is the manifest being silently dropped.
+        // Whether strip_prefix succeeded or the fallback ran, the manifest must survive.
         assert_eq!(
             resolved.len(),
             1,
             "symlinked root must not silently drop the resolved manifest, got {resolved:?}"
         );
-        // The recovered name should still end with `packages/a` regardless
-        // of whether strip_prefix succeeded or the absolute-path fallback
-        // was used.
         assert!(
             resolved[0].0.ends_with("packages/a"),
             "expected resolved name to end with `packages/a`, got {:?}",
@@ -897,9 +702,7 @@ mod tests {
         );
     }
 
-    /// A workspace with one real member (`packages/real`) and an `outside`
-    /// directory, beside the root, holding a manifest of its own. Returns
-    /// the tempdir guard, the root and the outside directory.
+    /// One real member (`packages/real`) plus an `outside` dir holding its own manifest.
     #[cfg(unix)]
     fn root_with_outside_manifest() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -910,9 +713,7 @@ mod tests {
         (dir, root, outside)
     }
 
-    /// A member directory matched by a glob that is a symlink pointing out
-    /// of the workspace root must not have its manifest read; the real
-    /// sibling still resolves.
+    /// A globbed member dir symlinked out of the root is not read; the real sibling resolves.
     #[cfg(unix)]
     #[test]
     fn symlinked_glob_member_outside_root_is_skipped() {
@@ -933,8 +734,7 @@ mod tests {
         );
     }
 
-    /// The literal member arm gets the same containment check as the glob
-    /// arm.
+    /// The literal member arm gets the same containment check as the glob arm.
     #[cfg(unix)]
     #[test]
     fn symlinked_literal_member_outside_root_is_skipped() {
@@ -971,8 +771,7 @@ mod tests {
         );
     }
 
-    /// A real member directory whose manifest file is itself a symlink out
-    /// of the root is skipped too.
+    /// A real member whose manifest file symlinks out of the root is skipped too.
     #[cfg(unix)]
     #[test]
     fn symlinked_manifest_outside_root_is_skipped() {

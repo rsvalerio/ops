@@ -1,25 +1,10 @@
-//! Parse-only JSON validation.
+//! Parse-only JSON validation: `serde_json` strict, `json5` lenient.
 //!
-//! Strict mode uses `serde_json`; lenient mode (`allow_json5 = true`) uses
-//! the `json5` crate, which is a strict superset of JSONC and additionally
-//! accepts unquoted keys, single-quoted strings, hex/`Infinity`/`NaN`
-//! numbers, and other JSON5 extensions.
-//!
-//! Both modes are bounded the same way. Neither materialises the document —
-//! validation deserializes [`serde::de::IgnoredAny`], which drives the same
-//! grammar without allocating a `serde_json::Value` tree — and both reject
-//! input nested deeper than [`MAX_NESTING_DEPTH`] before the parser sees it.
-//! The depth pre-scan is not redundant with the parsers' own behaviour:
-//! `json5` 0.4 is a `pest` recursive-descent grammar with no depth bound at
-//! all (40 KB of `[[[…]]]` overflows the native stack and aborts the
-//! process), and `serde_json`'s `RECURSION_LIMIT` applies to `Value` but not
-//! to the iterative skip behind `IgnoredAny`.
-//!
-//! Both modes also require the input to be UTF-8, which RFC 8259 mandates.
-//! That check has to be explicit: `serde_json` validates string contents
-//! while building a `Value`, but `IgnoredAny` skips over strings without
-//! decoding them, so dropping the tree would otherwise have quietly started
-//! accepting files a `Value` parse rejected.
+//! Both deserialize [`serde::de::IgnoredAny`] (no tree allocated) and reject
+//! input nested deeper than [`MAX_NESTING_DEPTH`] up front: `json5` has no
+//! depth bound (deep `[[[…]]]` overflows the stack), and `serde_json`'s
+//! recursion limit does not cover `IgnoredAny`. UTF-8 is checked explicitly
+//! because `IgnoredAny` skips string bodies without decoding them.
 
 use serde::de::IgnoredAny;
 
@@ -58,14 +43,8 @@ enum Scan {
 
 /// Length of the JSON5 line terminator at `i`, if one starts there.
 ///
-/// JSON5 ends a `//` comment at LF, CR, U+2028 or U+2029 — not LF alone.
-/// Recognising only LF strands the scanner inside the comment for the rest
-/// of the input, so it measures depth 0 for a document the real parser still
-/// nests, and the guard this scan exists to arm waves it through.
-///
-/// U+2028 and U+2029 encode as `E2 80 A8` / `E2 80 A9`; every byte is
-/// non-ASCII, so matching them cannot collide with the ASCII structure bytes
-/// the rest of the scan keys on.
+/// JSON5 ends a `//` comment at LF, CR, U+2028 or U+2029; knowing only LF
+/// would leave the scan inside the comment and wave deep nesting through.
 fn line_terminator_len(bytes: &[u8], i: usize) -> Option<usize> {
     match bytes.get(i) {
         Some(b'\n' | b'\r') => Some(1),
@@ -81,24 +60,14 @@ fn line_terminator_len(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// Whether `bytes` nests brackets or braces deeper than `limit`.
 ///
-/// Byte-oriented and iterative on purpose: it must not itself recurse, and
-/// it must be able to run before the input is known to be UTF-8. Multi-byte
-/// UTF-8 sequences never contain ASCII bytes, so scanning bytes cannot
-/// mistake a continuation byte for punctuation.
-///
-/// String and comment regions are skipped so a `[` inside a quoted value or
-/// a JSON5 comment does not count. Single quotes and comments are only
-/// meaningful in JSON5, but honouring them in both modes is safe: strict
-/// JSON containing either is rejected by `serde_json` regardless, and
-/// skipping a region can only ever *lower* the measured depth, never invent
-/// one.
+/// Iterative so it cannot itself recurse. Strings and comments are skipped in
+/// both modes: skipping can only lower the measured depth, and strict JSON
+/// containing JSON5 syntax is rejected by `serde_json` anyway.
 fn exceeds_depth_limit(bytes: &[u8], limit: u64) -> bool {
     let mut state = Scan::Structure;
     let mut depth: u64 = 0;
     let mut i: usize = 0;
     while let Some(&b) = bytes.get(i) {
-        // Width of the token just recognised; multi-byte tokens (`//`, `\"`,
-        // `*/`, U+2028) set their own.
         let mut step: usize = 1;
         match state {
             Scan::Structure => match b {
@@ -170,8 +139,7 @@ mod tests {
         assert!(check_json(bytes, false).is_err());
         assert!(check_json(bytes, true).is_ok());
 
-        // JSON5-only construct (unquoted key) — accepted under allow_json5 to
-        // document that the flag is JSON5, not strict JSONC.
+        // Unquoted key: the flag is JSON5, not just JSONC.
         let json5_only = br"{ a: 1 }";
         assert!(check_json(json5_only, false).is_err());
         assert!(check_json(json5_only, true).is_ok());
@@ -193,8 +161,6 @@ mod tests {
 
         let err = check_json(&bomb, true).unwrap_err();
         assert_eq!(err.to_string(), "input exceeds the nesting depth limit of 128");
-        // The strict branch is bounded by the same pre-scan, not by
-        // `serde_json`'s `Value`-only recursion limit.
         let err = check_json(&bomb, false).unwrap_err();
         assert_eq!(err.to_string(), "input exceeds the nesting depth limit of 128");
     }
@@ -218,10 +184,6 @@ mod tests {
         assert!(check_json(commented.as_bytes(), true).is_ok());
     }
 
-    /// JSON5 ends a line comment at CR, U+2028 and U+2029
-    /// as well as LF. A scanner that knows only LF stays inside the comment
-    /// for the rest of the input, measures depth 0, and hands the nested
-    /// document straight to the parser this guard exists to protect.
     #[test]
     fn every_json5_line_terminator_closes_a_line_comment() {
         let deep = "[".repeat(usize::try_from(MAX_NESTING_DEPTH).unwrap() + 1);
@@ -240,10 +202,7 @@ mod tests {
 
     #[test]
     fn non_utf8_input_reports_invalid_utf8_in_both_modes() {
-        // Both branches must reject it, and say the same thing about it. The
-        // check is explicit because `IgnoredAny` skips over string bodies
-        // without decoding them — `from_str::<IgnoredAny>` alone accepts
-        // `["\xff"]`, which a `Value` parse rejected.
+        // `from_str::<IgnoredAny>` alone would accept this.
         let bytes = b"[\"\xff\"]";
         for allow_json5 in [false, true] {
             let err = check_json(bytes, allow_json5).unwrap_err();

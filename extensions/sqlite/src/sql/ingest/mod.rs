@@ -1,5 +1,4 @@
-//! Table creation, sidecar I/O, and data pipeline helpers, split into
-//! per-concern submodules and re-exported through `super::sql`.
+//! Table creation, sidecar I/O, and data pipeline helpers.
 
 pub(super) mod dir;
 pub(super) mod orchestrator;

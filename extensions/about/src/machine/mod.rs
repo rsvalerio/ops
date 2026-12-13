@@ -1,23 +1,7 @@
 //! `about machine` subpage: the build-relevant state of this machine.
 //!
-//! Reports what a build timing depends on besides the code: core count and
-//! load, other cargo/rustc/nextest processes competing for the CPU, the
-//! effective cargo settings (`build.jobs`, rustc wrapper, target dir,
-//! linker, rustflags, incremental) with the layer each came from, the filesystem behind
-//! `TMPDIR` and the target dir (a tmpfs `/tmp` fails cold builds with exit
-//! 101 and no compile error), and sccache counters when sccache wraps rustc.
-//!
-//! Every probe degrades to "unknown" rather than failing the page: a
-//! missing `ps`, an unreadable mount table or a malformed cargo config
-//! leaves its field `null` and logs a warning. Linux and macOS are both
-//! supported; each OS-specific probe has a pure parser behind it so the
-//! parsing is tested on every host.
-//!
-//! Split by concern: `layers` finds and parses the cargo config files,
-//! `settings` resolves the effective settings from them, `cfg_expr`
-//! evaluates `target.'cfg(..)'` keys, `probe` runs and parses the OS
-//! probes, and `render` draws the text report. This module holds the
-//! report types and the command entry point.
+//! Every probe degrades to "unknown" (`null` plus a warning) rather than failing
+//! the page; OS-specific probes have pure parsers so parsing is tested on every host.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -62,18 +46,15 @@ pub struct MachineReport {
     pub cores: Option<usize>,
     /// 1, 5 and 15 minute load averages.
     pub load_average: Option<[f64; 3]>,
-    /// Other `cargo` / `rustc` / `cargo-nextest` processes (this process
-    /// and its parent excluded).
+    /// Other `cargo` / `rustc` / `cargo-nextest` processes, excluding this one and its parent.
     pub build_processes: Vec<BuildProcess>,
     /// Effective cargo settings and where each one came from.
     pub cargo: CargoSettings,
     /// Filesystem behind `TMPDIR` (or the platform temp dir).
     pub tmpdir: Option<FsReport>,
-    /// Filesystem behind the effective target dir (its nearest existing
-    /// ancestor when the dir does not exist yet).
+    /// Filesystem behind the target dir (or its nearest existing ancestor).
     pub target_dir: Option<FsReport>,
-    /// `sccache --show-stats --stats-format=json`, verbatim, when the
-    /// effective rustc wrapper is sccache.
+    /// `sccache --show-stats` JSON, verbatim, when sccache is the rustc wrapper.
     pub sccache: Option<serde_json::Value>,
 }
 
@@ -90,8 +71,7 @@ pub struct BuildProcess {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsReport {
-    /// The path reported on, as given (its nearest existing ancestor is
-    /// probed when it does not exist yet).
+    /// The path reported on, as given.
     pub path: String,
     /// Filesystem type of the longest matching mount.
     pub fs_type: Option<String>,
@@ -134,13 +114,8 @@ pub fn collect_machine_report(cwd: &Path) -> MachineReport {
         .rustc_wrapper
         .as_ref()
         .filter(|w| is_sccache(&w.value))
-        // Probe the `sccache` on PATH, never the configured path. The
-        // invariant this page upholds: it never runs a program *path* read
-        // from the checkout's config (`build.rustc-wrapper` here). It does
-        // run the toolchain inside the checkout — `rustc` / `cargo` from
-        // `RUSTC` / `CARGO` / PATH, so a rustup proxy honours a checked-in
-        // `rust-toolchain.toml` — exactly as any cargo command run there
-        // would; see `probe::probe_host_target`.
+        // Probe the `sccache` on PATH, never a program path read from the
+        // checkout's config (`build.rustc-wrapper`).
         .and_then(|_| sccache_stats());
 
     MachineReport {
