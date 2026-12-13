@@ -1,11 +1,7 @@
 #!/bin/sh
-# TEST-26 / TASK-2252: print the `skip: …` lines that passing tests wrote into the
-# JUnit report of the last `ops next` run (.config/nextest.toml stores their
-# captured output there). Run by `ops skip-report`, part of `ops qa`.
-#
-# Skips warn, never fail: the guards that emit them exist so environments lacking a
-# capability can still run the suite. A missing report fails, or the gate would show
-# an unexplained green.
+# Print the `skip: …` lines that passing tests wrote into the last `ops next`
+# JUnit report. Skips warn, never fail; a missing report fails, or the gate would
+# show an unexplained green.
 set -eu
 
 # nextest's store dir is `target/nextest` under the workspace root whatever

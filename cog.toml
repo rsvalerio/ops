@@ -1,6 +1,3 @@
-# Cocogitto configuration for ops
-# Handles version bumping, changelog generation, and git tagging
-
 from_latest_tag = true
 ignore_merge_commits = true
 skip_untracked = true
@@ -8,25 +5,16 @@ skip_untracked = true
 tag_prefix = "v"
 branch_whitelist = ["main"]
 
-# To avoid infinite loops
+# Bump commits carry this marker, so the bump does not re-trigger CI and Bump.
 skip_ci = "[skip ci]"
 
 pre_bump_hooks = [
-  # cargo-edit's set-version; CI installs cargo-edit via taiki-e/install-action
   "cargo set-version {{version}}",
 ]
 
-# No post_bump_hooks on purpose: cog only commits and tags locally.
-#
-# Publishing is done by the Bump workflow (a wrapper around forge's shared one),
-# which replays cog's local commit through the GraphQL createCommitOnBranch
-# mutation so the commit and tag land Verified and attributed to the my-cloud-ci
-# App bot. A `git push` here would put an unsigned copy on main first — and worse,
-# leave the branch ahead of the mutation's expectedHeadOid, so the signed push
-# would fail with a confusing conflict. forge's workflow rejects a cog.toml with
-# push hooks for exactly this reason. See docs/releasing.md.
-#
-# Bumping by hand? Push cog's local commit and tag yourself afterwards.
+# Empty on purpose: cog only commits and tags locally. forge's Bump workflow replays
+# that commit through the GitHub API so it lands Verified; a push here would put an
+# unsigned copy on main first, and forge rejects a cog.toml with push hooks.
 post_bump_hooks = []
 
 [changelog]
