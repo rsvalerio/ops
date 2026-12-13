@@ -1,10 +1,10 @@
 ---
 id: TASK-2958
 title: 'code-review-plan-wave57'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:28'
 labels:
   - code-review-wave
 dependencies:
@@ -102,4 +102,8 @@ Comment cleanup: about, checkers, coderabbit, sqlite, text-fixers and tokei exte
 
 <!-- SECTION:NOTES:BEGIN -->
 Overlaps: none
+
+Branch: code-review/TASK-2958
+Worktree: /Users/rsvaleri/projects/.wave-TASK-2958
+
 <!-- SECTION:NOTES:END -->
