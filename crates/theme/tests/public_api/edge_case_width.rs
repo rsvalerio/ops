@@ -2,19 +2,13 @@
 //! produce empty output. Also covers display-width invariants in
 //! `render_separator`.
 //!
-//! Every test here that renders at a given `columns`
-//! value asserts the produced line's *visible width* against that budget,
-//! not only that the line is non-empty — a non-empty check alone cannot see
-//! a line that overruns its budget. A budget of `0` means "unknown" (see
-//! the truncation policy in `configurable.rs`) and is the one case that is
-//! not clamped.
+//! Each test asserts visible width against `columns`; a budget of `0` means "unknown" and is not clamped.
 
 use super::*;
 use ops_core::output::StepLine;
 use ops_theme::style::{visible_width, ELLIPSIS};
 
-/// Render `step` at `columns` and assert the crate's central layout
-/// invariant: a rendered line never exceeds the budget it was given.
+/// Renders `step` at `columns` and asserts the line never exceeds that budget.
 fn render_within_budget(theme: &ConfigurableTheme, step: &StepLine, columns: u16) -> String {
     let line = theme.render(step, columns);
     assert!(
@@ -29,8 +23,6 @@ fn render_within_budget(theme: &ConfigurableTheme, step: &StepLine, columns: u16
 fn render_with_zero_columns_does_not_panic() {
     let theme = ConfigurableTheme::new(ThemeConfig::compact());
     let step = StepLine::new(StepStatus::Succeeded, "test".to_string(), Some(1.0));
-    // Budget 0 means "unknown": the line is rendered unclamped rather than
-    // reduced to nothing.
     let line = theme.render(&step, 0);
     assert!(!line.is_empty(), "should still produce output");
 }
@@ -79,9 +71,6 @@ fn render_failed_with_minimal_columns() {
     assert!(!line.is_empty(), "expected non-empty: {line:?}");
 }
 
-/// A label longer than the column width is
-/// truncated to the budget and marked with the ellipsis, rather than echoed
-/// back at three times the requested width.
 #[test]
 fn render_label_longer_than_columns() {
     let theme = ConfigurableTheme::new(ThemeConfig::classic());
@@ -96,33 +85,25 @@ fn render_label_longer_than_columns() {
     assert!(line.contains(ELLIPSIS), "truncation must be marked with the ellipsis: {line:?}");
 }
 
-/// The contract is that the separator never pushes the line past
-/// `columns` — a byte-length bound on the separator string has no
-/// relationship to that contract.
 #[test]
 fn render_separator_label_longer_than_columns() {
     let theme = ConfigurableTheme::new(ThemeConfig::classic());
     let columns = 10usize;
     let long_label = "this_label_is_way_too_long_for_the_given_column_width";
     let sep = theme.render_separator(long_label, "1.23s", columns, RowState::Finished);
-    // Nothing is left over for the separator, so it collapses to its floor of
-    // three columns — measured in display columns and tied to `columns`.
+    // Nothing is left for the separator, so it collapses to its three-column floor.
     assert!(
         visible_width(&sep) <= columns.max(3),
         "separator of {} columns for a {columns}-column budget: {sep:?}",
         visible_width(&sep)
     );
 
-    // And when the label does fit, the whole line lands exactly on the budget.
     let step = StepLine::new(StepStatus::Succeeded, "cargo build".to_string(), Some(1.23));
     let line = theme.render(&step, 80);
     assert_eq!(visible_width(&line), 80, "{line:?}");
 }
 
-/// A custom theme returning a multi-byte duration string
-/// (e.g. comma-decimal, leading wide glyph) must not cause the separator
-/// math to over-reserve width. The fixed-inside cost is computed in
-/// display columns, not UTF-8 bytes.
+/// The separator's fixed-inside cost is in display columns, not UTF-8 bytes.
 #[test]
 fn render_separator_uses_display_width_for_multi_byte_duration() {
     let theme = ConfigurableTheme::new(ThemeConfig::classic());
@@ -141,9 +122,7 @@ fn render_separator_uses_display_width_for_multi_byte_duration() {
     );
 }
 
-/// The separator is budgeted in *columns*, so a
-/// full-width separator glyph yields half as many repetitions and the same
-/// total width — not a line twice as wide as the budget it came from.
+/// A full-width separator glyph yields half as many repetitions and the same total width.
 #[test]
 fn render_separator_budgets_wide_glyphs_in_columns() {
     let narrow =
@@ -167,9 +146,6 @@ fn render_separator_budgets_wide_glyphs_in_columns() {
     );
 }
 
-/// A theme with a full-width separator *and* a
-/// two-column spinner glyph still produces a boxed step line exactly as wide
-/// as its border.
 #[test]
 fn wide_glyph_theme_boxed_line_matches_border_width() {
     use ops_core::config::theme_types::LayoutKind;
@@ -201,9 +177,7 @@ fn icon_column_width_handles_all_statuses() {
     assert!(width > 0, "icon column width should be positive");
 }
 
-/// The accessor returns a value computed once in
-/// the constructor — it must report the widest `ALL_STATUSES` glyph,
-/// including for a theme whose custom icon is multi-column.
+/// Must report the widest `ALL_STATUSES` glyph, including a multi-column custom icon.
 #[test]
 fn icon_column_width_tracks_widest_custom_icon() {
     let theme = ConfigurableTheme::new(ThemeConfig {

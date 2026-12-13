@@ -8,16 +8,8 @@ use super::style::{apply_style_gated, color_enabled};
 /// Neutralise a string that came from a child process before it is
 /// interpolated into a rendered line.
 ///
-/// `detail.message` and every `detail.stderr_tail` entry are verbatim
-/// subprocess stderr, and report row details are whatever the report
-/// producer captured. Without this they can carry ESC sequences that clear
-/// the operator's screen, move the cursor or open an OSC-8 hyperlink — and a
-/// bare `\r` additionally corrupts the boxed frame, because the width
-/// helpers score it as zero columns while the terminal acts on it.
-///
-/// Routes through the project's own sanitisation defence,
-/// [`ops_core::ui::sanitise_line`], so the theme escapes exactly what the
-/// `ui::error` / dry-run audit channels escape.
+/// Strips ESC sequences and bare `\r` (which width helpers score as zero
+/// columns, corrupting the boxed frame), via [`ops_core::ui::sanitise_line`].
 pub fn sanitise(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     ops_core::ui::sanitise_line(s, &mut out);
@@ -35,11 +27,7 @@ pub fn render_error_block(
     render_error_block_gated(detail, icon_column_width, chars, left_pad, color_enabled())
 }
 
-/// [`render_error_block`] with an explicit colour gate.
-///
-/// `apply_style` consults live stderr TTY state, which a test harness never
-/// has. Injecting the gate here lets tests exercise the shipped renderer's
-/// colour behaviour — including the `stderr_tail` branch — directly.
+/// [`render_error_block`] with an explicit colour gate, so tests need no TTY.
 #[must_use]
 pub fn render_error_block_gated(
     detail: &ErrorDetail,

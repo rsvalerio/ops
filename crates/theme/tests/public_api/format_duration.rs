@@ -74,38 +74,24 @@ fn enormous_finite_input_does_not_panic() {
     assert!(out.contains('h'), "got: {out}");
 }
 
-/// An enormous f64 (above the f64-representable u64
-/// range) must clamp to the `u64::MAX-derived` hours/minutes/seconds form
-/// without panicking under the new explicit clamp.
+/// An f64 above the u64 range clamps to the `u64::MAX`-derived hours form.
 #[test]
 fn enormous_finite_input_saturates_to_u64_max_form() {
-    // f64 can't exactly represent u64::MAX, but `u64::MAX as f64` rounds
-    // to 1.8446744073709552e19; passing that exact value must reach the
-    // hours branch.
-    // The `as` is the assertion: this test pins the exact clamp bound
-    // `format_duration` computes with `u64::MAX as f64`, so it must spell the
-    // conversion the same rounding-up way. `f64::from`/`try_from` do not exist
-    // for u64, and hard-coding 1.8446744073709552e19 would silently drift from
-    // the production bound.
+    // `u64::MAX as f64` (not a literal) so the test tracks the production clamp bound;
+    // there is no `From`/`TryFrom` for u64 -> f64.
     #[allow(clippy::as_conversions, clippy::cast_precision_loss)]
     let out = format_duration(u64::MAX as f64);
     assert!(out.contains('h'), "expected hours form, got: {out}");
 }
 
-/// An exact-fit large value (one second past the
-/// 1-hour boundary, well within u64) round-trips through the same path.
 #[test]
 fn one_second_past_one_hour_is_one_hour() {
     assert_eq!(format_duration(3601.0), "1h0m1s");
 }
 
-/// An f64 between `u64::MAX` and infinity must still
-/// clamp (no UB from out-of-range `as u64` cast).
 #[test]
 fn above_u64_max_finite_does_not_overflow() {
-    // Same reason as above: the test's premise is "twice the exact f64 clamp
-    // bound `format_duration` uses", which is only expressible as
-    // `u64::MAX as f64` — there is no `From`/`TryFrom` impl for u64 -> f64.
+    // `as` for the same reason as above.
     #[allow(clippy::as_conversions, clippy::cast_precision_loss)]
     let above = (u64::MAX as f64) * 2.0;
     assert!(above.is_finite(), "test premise");
@@ -113,7 +99,6 @@ fn above_u64_max_finite_does_not_overflow() {
     assert!(out.contains('h'), "expected hours form, got: {out}");
 }
 
-/// `format_running_elapsed` is `format_duration` under an hour.
 #[test]
 fn running_elapsed_matches_format_duration_under_an_hour() {
     for secs in [0.0, 0.74, 59.99, 60.0, 134.0, 3599.0] {
@@ -121,9 +106,7 @@ fn running_elapsed_matches_format_duration_under_an_hour() {
     }
 }
 
-/// Past an hour a running time drops its seconds instead of growing past
-/// the six-column `{elapsed:>6}` field: `format_duration` prints `1h0m10s`
-/// (7 columns) and `1h10m10s` (8), which wrapped hour-long running rows.
+/// Past an hour a running time drops its seconds to fit the six-column `{elapsed:>6}` field.
 #[test]
 fn running_elapsed_past_an_hour_is_hours_then_days() {
     assert_eq!(format_running_elapsed(3600.0), "1h00m");

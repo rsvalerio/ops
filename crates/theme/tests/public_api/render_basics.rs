@@ -3,10 +3,7 @@
 
 use super::*;
 
-/// /// triple. With a multi-character icon (like "OK"), the displayed width of
-/// the rendered prefix must equal the sum of indent + icon + pad widths
-/// (plus the trailing label and space). Catches drift between the two
-/// callers of `step_prefix_parts`.
+/// A multi-character icon's prefix width must equal indent + icon + pad widths.
 #[test]
 fn render_prefix_width_matches_helper_components_for_multi_char_icon() {
     use ops_core::output::display_width;
@@ -159,31 +156,13 @@ fn plain_header_with_prefix_emits_prefix() {
     assert_eq!(lines[1], " 🚀 Running: build, test");
 }
 
-/// With stderr redirected and stdout a TTY —
-/// `ops verify 2> build.log` from an interactive shell — the theme must emit
-/// no SGR, because everything it renders goes to the redirected stream.
-///
-/// A test harness cannot make stdout a real terminal, so the scenario is
-/// pinned in two halves that together cover it: the gate itself is asked
-/// about exactly that stream combination (the private-gate half lives in the
-/// inline `style::sgr` tests), and a step line is rendered with the
-/// stderr-bound gate forced off and asserted to be plain.
-///
-/// The rendered half must not depend on *this process's* stderr being
-/// redirected. `ops_core::style::stderr_is_terminal()` caches its
-/// `is_terminal()` answer in a `OnceLock`, so no amount of `#[serial]` can
-/// make that true — run the suite from an interactive shell (`cargo nextest
-/// run` without a pipe) and the theme legitimately emits SGR, failing a test
-/// that is not about the harness's stdio at all. Force `NO_COLOR` for the
-/// render, which drives the same gate to `false` deterministically, and keep
-/// the un-forced assertion only when the cached probe agrees stderr really
-/// is redirected.
+/// With stderr redirected and stdout a TTY the theme must emit no SGR. The stderr probe is
+/// cached in a `OnceLock`, so the render forces `NO_COLOR`, and the unforced assertion runs
+/// only when stderr really is redirected.
 #[test]
 #[serial]
 fn step_line_is_plain_when_stderr_is_redirected() {
-    // stdout a TTY, stderr redirected: the shared stdout-bound resolver says
-    // "colour"; the theme's stderr-bound gate must not (that gate is private
-    // and pinned by the inline `style::sgr` tests).
+    // The stdout-bound resolver says colour; the stderr-bound gate must not.
     assert!(ops_core::style::color_enabled_from(true, false, false));
 
     let mut cfg = ThemeConfig::compact();
@@ -200,8 +179,6 @@ fn step_line_is_plain_when_stderr_is_redirected() {
         );
     }
 
-    // When the harness's own stderr really is redirected, the same must hold
-    // with nothing forced — the production path.
     if !ops_core::style::stderr_is_terminal() {
         let line = render_line(&theme, StepStatus::Succeeded, "cargo build", Some(0.5));
         assert!(
@@ -214,8 +191,7 @@ fn step_line_is_plain_when_stderr_is_redirected() {
 #[test]
 #[serial]
 fn label_color_does_not_affect_non_tty_output() {
-    // Force color disabled via NO_COLOR so the test is robust regardless of
-    // whether cargo test's stdio is a TTY (it is under `ops --raw test`).
+    // NO_COLOR: cargo test's stdio may be a TTY.
     let _g = EnvGuard::set("NO_COLOR", "1");
     let mut cfg = ThemeConfig::compact();
     cfg.label_color = "cyan".into();
@@ -290,9 +266,6 @@ fn compact_summary_separator_is_empty() {
     assert!(sep.is_empty(), "expected empty: {sep:?}");
 }
 
-/// The column budget the signature promises is real —
-/// a configured separator longer than the terminal is clamped instead of
-/// wrapping past the last column.
 #[test]
 fn over_long_summary_separator_is_clamped_to_columns() {
     let mut cfg = ThemeConfig::classic();
@@ -311,10 +284,7 @@ fn error_detail_empty_returns_nothing() {
     assert!(lines.is_empty(), "expected empty: {lines:?}");
 }
 
-/// At these widths the label does not fit — the chrome, the
-/// duration and the minimum separator run already consume the whole budget —
-/// so the truncation policy cuts the label. What is
-/// worth pinning is that the line still renders and still fits its budget.
+/// The label cannot fit at these widths; the line must still render within budget.
 #[test]
 fn classic_theme_very_small_columns() {
     use ops_theme::style::visible_width;
@@ -323,7 +293,6 @@ fn classic_theme_very_small_columns() {
     let line = theme.render(&step, 10);
     assert!(!line.is_empty(), "expected non-empty: {line:?}");
     assert!(visible_width(&line) <= 10, "{line:?}");
-    // Widen the terminal and the label comes back in full.
     let wide = theme.render(&step, 40);
     assert!(wide.contains("cmd"), "{wide:?}");
     assert_eq!(visible_width(&wide), 40, "{wide:?}");

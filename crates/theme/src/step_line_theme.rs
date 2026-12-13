@@ -3,9 +3,6 @@
 use ops_core::output::StepStatus;
 
 /// Whether a rendered row is a live, still-running step or a finished one.
-///
-/// A running row is drawn through the theme's `running_template` (spinner,
-/// live elapsed time), so it lays out differently from a finished row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowState {
     /// The step is still running.
@@ -47,14 +44,9 @@ impl RunOutcome {
     }
 }
 
-/// Format a duration in seconds into a human-friendly string.
+/// Format a duration in seconds: `5.37s`, `2m14s`, `1h2m3s`.
 ///
-/// - `< 60s` → `"0.74s"`, `"5.37s"` (two decimal places)
-/// - `≥ 60s` → `"2m14s"`, `"4m38s"` (minutes + whole seconds)
-/// - `≥ 3600s` → `"1h2m3s"` (hours + minutes + seconds)
-///
-/// NaN, negative, and infinite inputs render as `"--"` rather than
-/// silently saturating through `as u64` casts.
+/// NaN, negative and infinite input renders as `"--"`.
 #[must_use]
 pub fn format_duration(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
@@ -77,24 +69,13 @@ pub fn format_duration(secs: f64) -> String {
     }
 }
 
-/// Columns [`format_running_elapsed`] never exceeds: the fixed
-/// `{elapsed:>6}` field every built-in `running_template` reserves.
+/// Columns [`format_running_elapsed`] never exceeds: the `{elapsed:>6}` template field.
 pub const RUNNING_ELAPSED_WIDTH: usize = 6;
 
-/// Format the live elapsed time of a running step in at most
-/// [`RUNNING_ELAPSED_WIDTH`] columns.
+/// Format a running step's elapsed time in at most [`RUNNING_ELAPSED_WIDTH`] columns.
 ///
-/// Under an hour this is [`format_duration`] (`"0.74s"` .. `"59m59s"`, all
-/// six columns or fewer). Past an hour `format_duration` grows to eight
-/// columns (`"9h59m59s"`), which would push a running row past its column
-/// budget, and a live counter needs no seconds at that scale, so:
-///
-/// - `< 100h` → `"1h00m"` .. `"99h59m"` (hours + minutes)
-/// - `< 100d` → `"4d04h"` .. `"99d23h"` (days + hours)
-/// - beyond → whole days, `"100d"` (six columns up to 99999 days)
-///
-/// Finished durations keep [`format_duration`]'s full precision; NaN,
-/// negative and infinite inputs render as `"--"` as there.
+/// Past an hour [`format_duration`] needs eight columns, so this drops seconds:
+/// `1h00m` .. `99h59m`, then `4d04h` .. `99d23h`, then whole days.
 #[must_use]
 pub fn format_running_elapsed(secs: f64) -> String {
     if !secs.is_finite() || secs < 3600.0 {
@@ -113,11 +94,7 @@ pub fn format_running_elapsed(secs: f64) -> String {
     }
 }
 
-/// Whole seconds in `secs`, for a finite, non-negative `secs`.
-///
-/// Explicit clamp into the f64-representable u64 range before the lossy
-/// `as u64` cast, so huge values saturate to `u64::MAX` visibly rather
-/// than by accident. Callers reject NaN, negative and infinite input first.
+/// Whole seconds in a finite, non-negative `secs`, saturating at `u64::MAX`.
 const fn whole_secs(secs: f64) -> u64 {
     #[expect(
         clippy::as_conversions,
@@ -136,21 +113,13 @@ const fn whole_secs(secs: f64) -> u64 {
 }
 
 /// Snapshot of run-plan progress passed to the boxed layout border methods.
-///
-/// Grouping these fields into a struct keeps method signatures narrow
-/// (clippy `too_many_arguments`) and lets the caller compute each value once.
 #[derive(Debug, Clone, Copy)]
 pub struct BoxSnapshot<'a> {
-    /// Number of steps in a terminal state so far: failed and skipped
-    /// included, not only successful. The `completed` field name is
-    /// retained for backwards compatibility.
+    /// Steps in a terminal state so far, failed and skipped included.
     pub completed: usize,
-    /// Steps that ended in `StepStatus::Failed`. Used by the bottom border
-    /// to surface "F failed of T" rather than the legacy "Done N/M" line.
+    /// Steps that ended in `StepStatus::Failed`.
     pub failed: usize,
-    /// Steps that ended in `StepStatus::Skipped` (cancelled, `fail_fast`
-    /// orphans, …). Distinguished from failed so summary lines can read
-    /// "S succeeded, K skipped, F failed of T".
+    /// Steps that ended in `StepStatus::Skipped` (cancelled, `fail_fast` orphans, …).
     pub skipped: usize,
     /// Total steps in the plan.
     pub total: usize,
@@ -164,21 +133,8 @@ pub struct BoxSnapshot<'a> {
     pub command_ids: &'a [String],
 }
 
-// `BoxSnapshot` is a plain value-type bag with one field per piece of plan
-// state, intentionally constructed via struct-literal syntax at call sites
-// so each field is named at the use site and clippy's too_many_arguments
-// rule (threshold 5) is respected without an `#[allow]`.
-
-/// Inputs to `ConfigurableTheme::render_slot` — the generalized
-/// "left chrome + label + dotted separator + right-aligned trailing slot"
-/// line shared by the runner's step line and report rows.
-///
-/// The runner builds one from a [`StepLine`](ops_core::output::StepLine) (icon
-/// from the step status, trailing = formatted duration); a report builds one
-/// per [`ReportRow`](ops_core::report::ReportRow) (icon/color from the theme's
-/// `[report]` block, trailing = the result string). Keeping the right-hand slot
-/// a plain string + precomputed SGR is what lets a single render path serve
-/// both — see `ConfigurableTheme::render_slot`.
+/// Inputs to `ConfigurableTheme::render_slot`: left chrome, label, dotted separator
+/// and a right-aligned trailing slot, shared by step lines and report rows.
 #[derive(Debug, Clone, Copy)]
 pub struct SlotLine<'a> {
     /// Glyph for the icon column (theme step icon OR report status icon).
@@ -187,18 +143,14 @@ pub struct SlotLine<'a> {
     pub label: &'a str,
     /// Right-aligned trailing string: `"1.20s"` | `"None"` | `"28 warnings"` | `""`.
     pub trailing: &'a str,
-    /// Precomputed SGR prefix for the trailing slot (`duration_color` for the
-    /// runner; the per-row report color for reports). `None` renders plain.
+    /// Precomputed SGR prefix for the trailing slot; `None` renders plain.
     pub trailing_prefix: Option<&'a str>,
     /// Running rows drop the left pad and reserve spinner width.
     pub state: RowState,
 }
 
-/// Plain layout pieces that make up the left portion of a step line:
-/// `{indent}{icon}{pad} `.
-///
-/// Returned by `ConfigurableTheme::step_prefix_parts` so `render` and
-/// `render_prefix` cannot drift in width or composition.
+/// The left portion of a step line, `{indent}{icon}{pad} `, shared by `render` and
+/// `render_prefix` so they cannot drift.
 #[derive(Debug, Clone)]
 pub struct StepPrefixParts<'a> {
     /// Leading indent (empty for running rows; spinner template emits its own indent).
