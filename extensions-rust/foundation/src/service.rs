@@ -36,6 +36,8 @@ const SPEC: &str = "packaging/deb/package.yml";
 
 const DOCKERFILE_RUST_LOCATION: &str = "Dockerfile:rust";
 const DOCKERFILE_DIGEST_LOCATION: &str = "Dockerfile:digest";
+const DOCKERFILE_BINARY_LOCATION: &str = "Dockerfile:binary";
+const GHCR_BINARY_LOCATION: &str = ".github/workflows/publish-ghcr.yml:binary";
 const PUBLISH_JOB_LOCATION: &str = "dist-workspace.toml:dist.publish-jobs.publish-ghcr";
 const SPEC_LOCATION: &str = ".github/workflows/publish-deb-dist.yml:spec";
 const DEB_JOB_LOCATION: &str = ".github/workflows/ci.yml:jobs.deb";
@@ -43,6 +45,14 @@ const DEB_JOB_LOCATION: &str = ".github/workflows/ci.yml:jobs.deb";
 /// The `publish-jobs` entry dist turns into release.yml's
 /// `custom-publish-ghcr` job, which calls [`GHCR_WORKFLOW`].
 const GHCR_PUBLISH_JOB: &str = "./publish-ghcr";
+
+/// The Dockerfile stages that pick where the binary comes from: forge's
+/// publish-ghcr, given `binary: dist`, fills `dist-bin/` and passes
+/// `BINARY=dist`.
+const BINARY_ARG: &str = "BINARY";
+const BINARY_STAGES: [&str; 2] = ["binary-source", "binary-dist"];
+const BINARY_SELECTION: [&str; 2] = ["binary-${BINARY}", "binary-$BINARY"];
+const DIST_BIN: &str = "dist-bin/";
 
 /// What the service's publish-deb wrapper passes in place of the package's
 /// fields.
@@ -358,13 +368,25 @@ pub fn collect(root: &Path) -> anyhow::Result<Vec<Drift>> {
         }
     }
     release::check_workflow(root, &GHCR_WORKFLOW, FLAGS, &mut out)?;
+    if let Some(text) = read_optional(root, GHCR_WORKFLOW.path)? {
+        if release::calls_workflow(&text, GHCR_WORKFLOW.calls) && !passes(&text, "binary", "dist") {
+            out.push(Drift::new(
+                GHCR_BINARY_LOCATION,
+                format!(
+                    "does not pass `binary: dist`, so the release compiles the service again \
+                     in the image instead of shipping the binary dist built; add it \
+                     (`ops init {FLAGS} --force` rewrites the wrapper)"
+                ),
+            ));
+        }
+    }
     check_publish_job(root, &mut out)?;
     match read_optional(root, SPEC)? {
         Some(text) => check_spec(&text, &mut out),
         None => out.push(Drift::new(SPEC, format!("missing; {SCAFFOLD_HINT}"))),
     }
     if let Some(text) = read_optional(root, PUBLISH_DEB)? {
-        if !names_spec(&text) {
+        if !passes(&text, "spec", SPEC) {
             out.push(Drift::new(
                 SPEC_LOCATION,
                 format!(
@@ -423,7 +445,8 @@ fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
     let mut stages: Vec<&str> = Vec::new();
     let mut rust_tags: Vec<&str> = Vec::new();
     for (image, stage) in from_lines(text) {
-        let is_stage = stages.iter().any(|s| s.eq_ignore_ascii_case(image));
+        let is_stage = stages.iter().any(|s| s.eq_ignore_ascii_case(image))
+            || BINARY_SELECTION.contains(&image);
         if !is_stage && image != "scratch" && !image.contains("@sha256:") {
             out.push(Drift::new(
                 DOCKERFILE_DIGEST_LOCATION,
@@ -438,6 +461,7 @@ fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
         }
         stages.extend(stage);
     }
+    check_binary_switch(text, out);
     let Some(pin) = mise_rust_pin(root) else {
         return;
     };
@@ -461,6 +485,70 @@ fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
             ));
         }
     }
+}
+
+/// The `BINARY` switch: a global `ARG BINARY`, a `binary-source` and a
+/// `binary-dist` stage, the latter copying from `dist-bin/`, and a stage
+/// built `FROM binary-${BINARY}`.
+fn check_binary_switch(text: &str, out: &mut Vec<Drift>) {
+    let mut lacking: Vec<String> = Vec::new();
+    let global = text.lines().map(str::trim).take_while(|l| !is_instruction(l, "FROM"));
+    if !global.filter_map(|l| instruction_args(l, "ARG")).any(|a| arg_name(a) == BINARY_ARG) {
+        lacking.push(format!("`ARG {BINARY_ARG}=source` before the first FROM"));
+    }
+    let stages: Vec<(&str, Option<&str>)> = from_lines(text).collect();
+    let [source, dist] = BINARY_STAGES;
+    if !stages.iter().any(|(_, s)| s.is_some_and(|s| s.eq_ignore_ascii_case(source))) {
+        lacking.push(format!("a `{source}` stage"));
+    }
+    if !copies_dist_bin(text) {
+        lacking.push(format!("a `{dist}` stage that copies the binary from {DIST_BIN}"));
+    }
+    if !stages.iter().any(|(image, _)| BINARY_SELECTION.contains(image)) {
+        lacking.push(format!("a stage built `FROM {}`", BINARY_SELECTION[0]));
+    }
+    if !lacking.is_empty() {
+        out.push(Drift::new(
+            DOCKERFILE_BINARY_LOCATION,
+            format!(
+                "cannot take the binary dist built, so the release compiles the service again: \
+                 it needs {}; `ops init {FLAGS} --force` rewrites the Dockerfile",
+                lacking.join(", ")
+            ),
+        ));
+    }
+}
+
+fn is_instruction(line: &str, name: &str) -> bool {
+    instruction_args(line, name).is_some()
+}
+
+/// What follows a Dockerfile instruction, when `line` is that instruction.
+fn instruction_args<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (word, rest) = line.split_once(char::is_whitespace)?;
+    word.eq_ignore_ascii_case(name).then_some(rest.trim())
+}
+
+fn arg_name(args: &str) -> &str {
+    args.split(['=', ' ']).next().unwrap_or(args)
+}
+
+/// Whether the `binary-dist` stage copies a file from `dist-bin/` in the
+/// build context.
+fn copies_dist_bin(text: &str) -> bool {
+    let mut in_stage = false;
+    text.lines().map(str::trim).any(|line| {
+        if is_instruction(line, "FROM") {
+            in_stage = from_lines(line)
+                .any(|(_, s)| s.is_some_and(|s| s.eq_ignore_ascii_case(BINARY_STAGES[1])));
+            return false;
+        }
+        let Some(args) = instruction_args(line, "COPY").filter(|_| in_stage) else {
+            return false;
+        };
+        let mut tokens = args.split_whitespace();
+        !args.contains("--from") && tokens.any(|t| t.trim_start_matches("./").starts_with(DIST_BIN))
+    })
 }
 
 /// mise.toml's rust version; a missing or broken file is the gate check's.
@@ -514,14 +602,15 @@ fn check_spec(text: &str, out: &mut Vec<Drift>) {
     }
 }
 
-/// Whether a workflow passes `spec: packaging/deb/package.yml` on a line
-/// that is not commented out.
-fn names_spec(text: &str) -> bool {
+/// Whether a workflow passes `key: value` on a line that is not commented
+/// out.
+fn passes(text: &str, key: &str, value: &str) -> bool {
     text.lines().any(|line| {
         let line = line.split(" #").next().unwrap_or(line).trim();
-        line.strip_prefix("spec:")
+        line.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(':'))
             .map(|v| v.trim().trim_matches(['"', '\'']))
-            .is_some_and(|v| v == SPEC)
+            .is_some_and(|v| v == value)
     })
 }
 
@@ -540,7 +629,7 @@ fn check_deb_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
         .filter(|(uses, _)| !release::calls_workflow(&text, uses))
         .map(|(uses, what)| format!("{uses} to {what}"))
         .collect();
-    if !names_spec(&text) {
+    if !passes(&text, "spec", SPEC) {
         lacking.push(format!("`spec: {SPEC}`, the spec the release builds from"));
     }
     if !lacking.is_empty() {

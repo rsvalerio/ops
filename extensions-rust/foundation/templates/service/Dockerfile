@@ -5,7 +5,14 @@
 #
 # Base images are pinned by digest; bump the tag and digest together.
 # `ops init --rust --service --check` holds the Rust tag to mise.toml's rust
-# pin and every FROM to a digest. The rest of this file is yours.
+# pin, every FROM to a digest and the BINARY switch below. The rest of this
+# file is yours.
+
+# Where the binary comes from: `source` compiles it in the builder stage;
+# `dist` copies a prebuilt one from dist-bin/ in the build context, which the
+# release (forge's publish-ghcr, `binary: dist`) and docker.yml fill. BuildKit
+# skips the stage not selected, so `dist` compiles nothing.
+ARG BINARY=source
 
 FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS builder
 WORKDIR /src
@@ -15,8 +22,15 @@ COPY . .
 # so the binary is copied out in the same step.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin __APP__ \
-    && cp target/release/__APP__ /usr/local/bin/__APP__
+    cargo build --profile dist --locked --bin __APP__ \
+    && cp target/dist/__APP__ /usr/local/bin/__APP__
+
+FROM builder AS binary-source
+
+FROM scratch AS binary-dist
+COPY dist-bin/__APP__ /usr/local/bin/__APP__
+
+FROM binary-${BINARY} AS binary
 
 # Debian slim rather than distroless: the HEALTHCHECK needs a shell (bash's
 # /dev/tcp stands in for curl), and outbound TLS verifies against the system
@@ -30,7 +44,7 @@ RUN apt-get update \
     && useradd --system --uid 10001 --user-group --home-dir /data --no-create-home __APP__ \
     && mkdir /data \
     && chown __APP__:__APP__ /data
-COPY --from=builder /usr/local/bin/__APP__ /usr/local/bin/__APP__
+COPY --from=binary /usr/local/bin/__APP__ /usr/local/bin/__APP__
 ENV __ENV___DATA_DIR=/data \
     __ENV___LISTEN=0.0.0.0:__PORT__
 VOLUME ["/data"]

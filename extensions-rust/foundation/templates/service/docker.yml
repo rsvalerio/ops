@@ -1,8 +1,9 @@
 name: Docker
 
 # Written by `ops init --rust --service`. Builds the container image from the
-# Dockerfile and checks that it starts and serves /healthz. Nothing is pushed:
-# the release publishes the image through publish-ghcr.yml.
+# Dockerfile the way the release does, from a binary built outside it
+# (BINARY=dist), and checks that it starts and serves /healthz. Nothing is
+# pushed: the release publishes the image through publish-ghcr.yml.
 # A change that touches only the backlog builds and ships nothing, so it runs
 # no job.
 on:
@@ -25,19 +26,39 @@ jobs:
     name: docker image
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          version: 2026.11.10
+          # Only cargo runs here, so only the toolchain is installed, and
+          # mise.toml's [env] (a rustc wrapper, say) stays out of the build.
+          env: false
+          add_shims_to_path: false
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: docker
+      # The profile release.yml (dist) builds with, put where the Dockerfile's
+      # binary-dist stage reads it, as forge's publish-ghcr does at release.
+      - name: Build the release binary
+        run: |
+          cargo build --profile dist --locked --bin __APP__
+          mkdir -p dist-bin
+          cp target/dist/__APP__ dist-bin/__APP__
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # The GitHub Actions cache keeps the image layers between runs; the
-      # Dockerfile's cache mounts last only for this run.
+      # The GitHub Actions cache keeps the image layers between runs.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
           push: false
           tags: __APP__:ci
+          build-args: BINARY=dist
           cache-from: type=gha
           cache-to: type=gha,mode=max
       # Waits for Docker's own HEALTHCHECK to pass, then asks /healthz from

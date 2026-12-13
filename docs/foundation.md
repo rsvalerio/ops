@@ -319,10 +319,10 @@ its listen address and data directory from those two variables and answers
 
 | File | What it carries |
 |------|-----------------|
-| `Dockerfile` | A `rust:<mise pin>-slim-trixie` builder with BuildKit cache mounts, a `debian:trixie-slim` runtime, both pinned by digest, a non-root system user (uid 10001), a `/data` volume and a HEALTHCHECK on `/healthz` |
+| `Dockerfile` | A `rust:<mise pin>-slim-trixie` builder with BuildKit cache mounts, building with the dist profile, a `debian:trixie-slim` runtime, both pinned by digest, a non-root system user (uid 10001), a `/data` volume and a HEALTHCHECK on `/healthz`. `ARG BINARY` picks where the binary comes from: `source` (the default) compiles it in the builder, `dist` copies a prebuilt one from `dist-bin/<app>` in the build context, and BuildKit skips the builder |
 | `.dockerignore` | The build context is the workspace sources |
-| `.github/workflows/docker.yml` | Builds the image on every PR, waits for the HEALTHCHECK, then asks `/healthz` from outside the container; pushes nothing |
-| `.github/workflows/publish-ghcr.yml` | A wrapper around forge's `publish-ghcr.yml`, with `image` from a GitHub `repository` URL and a license label from `license`; `"./publish-ghcr"` is added to dist's `publish-jobs` |
+| `.github/workflows/docker.yml` | On every PR, builds the binary on the runner with the dist profile (as the `deb` job does), copies it to `dist-bin/<app>` and builds the image with `BINARY=dist`, the path the release takes; waits for the HEALTHCHECK, then asks `/healthz` from outside the container; pushes nothing |
+| `.github/workflows/publish-ghcr.yml` | A wrapper around forge's `publish-ghcr.yml`, passing `binary: dist` so forge puts the release's own linux binary in `dist-bin/` and builds with `BINARY=dist` instead of compiling again, with `image` from a GitHub `repository` URL and a license label from `license`; `"./publish-ghcr"` is added to dist's `publish-jobs` |
 | `packaging/deb/package.yml` | The package spec forge's deb-from-dist reads, shared by the release and CI: `app`, `description`, `maintainer` and `homepage` from `Cargo.toml`, `system-user`, `state-dir`, `systemd-units` and `conffiles` |
 | `packaging/deb/<app>.service` | `Type=exec`, the static user, `EnvironmentFile=`, `StateDirectory=`, a sandboxing block and no capabilities |
 | `packaging/deb/<app>.env` | The listen address (localhost) and the data directory, a dpkg conffile in `/etc/<app>/` |
@@ -353,7 +353,9 @@ release does not ship:
 | `Dockerfile`, `.dockerignore`, `.github/workflows/docker.yml`, `packaging/deb/package.yml` | Missing |
 | `Dockerfile:rust` | No stage builds `FROM rust:<tag>` whose version is mise.toml's rust pin, so the image would build with another toolchain than the gates ran |
 | `Dockerfile:digest` | A `FROM` image (not a build stage or `scratch`) has no `@sha256:` digest |
+| `Dockerfile:binary` | The Dockerfile lacks the `BINARY` switch: `ARG BINARY` before the first `FROM`, a `binary-source` stage, a `binary-dist` stage that copies from `dist-bin/`, or a stage built `FROM binary-${BINARY}`; the release would compile the service again |
 | `.github/workflows/publish-ghcr.yml` | Missing, or does not call forge's `publish-ghcr.yml` |
+| `.github/workflows/publish-ghcr.yml:binary` | The wrapper calls forge but does not pass `binary: dist` |
 | `dist-workspace.toml:dist.publish-jobs.publish-ghcr` | `publish-jobs` lacks `"./publish-ghcr"`, so the release never publishes the image |
 | `packaging/deb/package.yml:description`, `:maintainer` | The spec lacks the key; deb-from-dist fails without it. A `Cargo.toml` with no `authors` scaffolds the maintainer commented out |
 | `.github/workflows/publish-deb-dist.yml:spec` | The wrapper does not pass `spec: packaging/deb/package.yml` |
