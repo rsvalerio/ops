@@ -1,9 +1,5 @@
-//! Tests for `interpret_machete_output`: which `(exit code, stdout, stderr)`
-//! triples may be parsed as authoritative, and which must fail closed.
-//!
-//! The fixtures are cargo-machete 0.9.2 and 0.10.1 output captured verbatim:
-//! 0.10 moved the `Analyzing…`/`Done!` progress lines from stderr to stdout,
-//! otherwise the shapes agree.
+//! Tests for `interpret_machete_output`. Fixtures are cargo-machete 0.9.2 and 0.10.1
+//! output captured verbatim.
 
 use super::*;
 
@@ -47,7 +43,6 @@ fn clean_exit_zero_yields_no_entries() {
     assert!(entries.is_empty(), "expected empty: {entries:?}");
 }
 
-/// cargo-machete 0.10 prints its progress and completion lines on stdout.
 #[test]
 fn clean_010_stdout_progress_lines_yield_no_entries() {
     let stdout = format!("{ANALYZING_STDOUT}{CLEAN_STDOUT}{DONE_STDOUT}");
@@ -55,8 +50,7 @@ fn clean_010_stdout_progress_lines_yield_no_entries() {
     assert!(entries.is_empty(), "expected empty: {entries:?}");
 }
 
-/// Exit 1 in the 0.10 stdout shape: the `Done!` line rides at the end of the
-/// advice trailer, after the listing itself.
+/// In 0.10 `Done!` rides at the end of the advice trailer.
 #[test]
 fn exit_one_010_stdout_shape_lists_entries() {
     let stdout = format!("{ANALYZING_STDOUT}{FOUND_STDOUT}{DONE_STDOUT}");
@@ -64,7 +58,6 @@ fn exit_one_010_stdout_shape_lists_entries() {
     assert_eq!(entries.len(), 3, "{entries:?}");
 }
 
-/// A reworded progress line must still fail closed rather than be skipped.
 #[test]
 fn reworded_010_progress_line_fails_closed() {
     let stdout = format!("Analyzing dependencies in this directory...\n{CLEAN_STDOUT}");
@@ -80,7 +73,6 @@ fn text_after_done_fails_closed() {
     assert!(err.to_string().contains("does not recognise"), "{err}");
 }
 
-/// Exit 1 is cargo-machete's "found something" answer, not a tool failure.
 #[test]
 fn exit_one_lists_each_dependency_with_package_and_manifest() {
     let entries = interpret(Some(1), FOUND_STDOUT, PROGRESS_STDERR).expect("exit 1 parses");
@@ -154,8 +146,6 @@ fn exit_zero_with_listing_fails_closed() {
     assert!(err.to_string().contains("status 0"), "{err}");
 }
 
-/// Empty stdout at exit 0 (a wrapper that swallowed it, a changed summary
-/// wording) is not a clean run.
 #[test]
 fn exit_zero_with_empty_stdout_fails_closed() {
     let err = interpret(Some(0), "", PROGRESS_STDERR).expect_err("empty stdout must surface");
@@ -211,8 +201,7 @@ fn listing_header_with_no_entries_fails_closed() {
     assert!(err.to_string().contains("listed none"), "{err}");
 }
 
-/// A listing cut off before its trailer (no blank line) still parses: the
-/// trailer is advice, not data.
+/// The trailer is advice, not data.
 #[test]
 fn listing_without_trailer_parses() {
     let stdout = "\

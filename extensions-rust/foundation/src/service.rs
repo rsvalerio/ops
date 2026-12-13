@@ -1,15 +1,6 @@
-//! The service config a Rust repo that ships a long-running binary carries
-//! on top of the release config: the container image (`Dockerfile`,
-//! `.dockerignore`, the `docker.yml` PR check and the `publish-ghcr.yml`
-//! wrapper around forge's publish job) and the service `.deb` (the
-//! `packaging/deb` spec, unit and settings, the publish-deb wrapper reading
-//! that spec, and the CI `deb` job that installs it on a systemd runner).
-//!
-//! [`scaffold_service`] writes them (`ops init --rust --service`), and
-//! [`collect`] checks them by rule rather than by value: the files are the
-//! repo's own once written, so only what a release or a PR would otherwise
-//! fail on, or what would let CI test a package the release does not ship,
-//! is drift.
+//! The service config built on the release config: the container image and
+//! the service `.deb`. [`collect`] checks them by rule, not by value: once
+//! written, the files are the repo's own.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -31,7 +22,6 @@ const CI_WORKFLOW: &str = ".github/workflows/ci.yml";
 const PUBLISH_DEB: &str = ".github/workflows/publish-deb-dist.yml";
 const DIST: &str = "dist-workspace.toml";
 const DEB_DIR: &str = "packaging/deb/";
-/// The one package spec the release and the CI deb job both build from.
 const SPEC: &str = "packaging/deb/package.yml";
 
 const DOCKERFILE_RUST_LOCATION: &str = "Dockerfile:rust";
@@ -42,20 +32,16 @@ const PUBLISH_JOB_LOCATION: &str = "dist-workspace.toml:dist.publish-jobs.publis
 const SPEC_LOCATION: &str = ".github/workflows/publish-deb-dist.yml:spec";
 const DEB_JOB_LOCATION: &str = ".github/workflows/ci.yml:jobs.deb";
 
-/// The `publish-jobs` entry dist turns into release.yml's
-/// `custom-publish-ghcr` job, which calls [`GHCR_WORKFLOW`].
 const GHCR_PUBLISH_JOB: &str = "./publish-ghcr";
 
-/// The Dockerfile stages that pick where the binary comes from: forge's
-/// publish-ghcr, given `binary: dist`, fills `dist-bin/` and passes
-/// `BINARY=dist`.
+/// Selects the Dockerfile's binary stage: forge's publish-ghcr, given
+/// `binary: dist`, fills `dist-bin/` and passes `BINARY=dist`.
 const BINARY_ARG: &str = "BINARY";
 const BINARY_STAGES: [&str; 2] = ["binary-source", "binary-dist"];
 const BINARY_SELECTION: [&str; 2] = ["binary-${BINARY}", "binary-$BINARY"];
 const DIST_BIN: &str = "dist-bin/";
 
-/// What the service's publish-deb wrapper passes in place of the package's
-/// fields.
+/// What the service's publish-deb wrapper passes in place of the package's fields.
 pub const SPEC_INPUT: &str = "      # The package's fields, shared with the CI deb job (ci.yml).\n      spec: packaging/deb/package.yml\n";
 
 /// The port the service listens on when `--port` is not given.
@@ -80,7 +66,6 @@ const DEB_JOB_TEMPLATE: &str = include_str!("../templates/service/ci-deb-job.yml
 const IMAGE_MARKER: &str = "      # ops:image-metadata\n";
 const PACKAGE_MARKER: &str = "# ops:package-metadata\n";
 
-/// The forge pieces the CI deb job must use, with what each is for.
 const DEB_JOB_PARTS: [(&str, &str); 2] = [
     ("rsvalerio/forge/actions/deb-from-dist", "build the package"),
     ("rsvalerio/forge/actions/deb-service-smoke", "install and start it"),
@@ -99,8 +84,7 @@ impl Default for ServiceOptions {
     }
 }
 
-/// Whether a waiver key names a service location, so the gate and release
-/// checks do not report a service waiver as unused.
+/// Whether a waiver key names a service location.
 pub fn is_service_location(key: &str) -> bool {
     let (file, _) = split_location(key);
     [DOCKERFILE, DOCKERIGNORE, DOCKER_WORKFLOW, GHCR_WORKFLOW.path].contains(&file)
@@ -110,7 +94,6 @@ pub fn is_service_location(key: &str) -> bool {
             .any(|location| waiver_covers(location, key))
 }
 
-/// Who the service is, read from the root manifest.
 struct Identity {
     /// The binary, the `.deb` package, the system user and the unit.
     app: String,
@@ -187,9 +170,7 @@ impl Identity {
     }
 }
 
-/// The root package's binary: its one `[[bin]]` when it declares one, its
-/// package name otherwise. It names the `.deb`, the system user and the
-/// unit, so it must be a valid name for all three.
+/// The root's one `[[bin]]` or package name; it names the `.deb`, user and unit.
 fn binary_name(manifest: &Value) -> anyhow::Result<String> {
     let package = manifest
         .get("package")
@@ -216,7 +197,6 @@ fn binary_name(manifest: &Value) -> anyhow::Result<String> {
     Ok(name.to_owned())
 }
 
-/// `ghcr.io/<owner>/<repo>`, lower-cased, for a GitHub repository URL.
 fn ghcr_image(repository: &str) -> Option<String> {
     let rest = repository
         .strip_prefix("https://github.com/")?
@@ -238,19 +218,11 @@ fn is_spdx_expression(license: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+' | ' ' | '(' | ')'))
 }
 
-/// Write the service config, and the release config it builds on, into
-/// the Rust project at `root`.
-///
-/// Existing files are kept unless `force` is set. The CI `deb` job is
-/// appended to an existing `.github/workflows/ci.yml` that has none, and
-/// `"./publish-ghcr"` to `publish-jobs`; neither is ever rewritten.
+/// Write the service and release config into `root`, keeping files unless `force`.
 ///
 /// # Errors
 ///
-/// As [`crate::scaffold_release`], and if the root package's binary name
-/// cannot name a `.deb`, or `ci.yml` has no deb job and does not end with
-/// its `jobs:` table, so the job cannot be appended (both checked before
-/// anything is written).
+/// As [`crate::scaffold_release`], or if the binary cannot name a `.deb` or ci.yml takes no deb job.
 pub fn scaffold_service(
     root: &Path,
     force: bool,
@@ -283,8 +255,7 @@ pub fn scaffold_service(
     Ok(written)
 }
 
-/// `ci.yml` with the deb job appended, or kept when it already builds the
-/// package; `None` when there is no `ci.yml` to add it to.
+/// `ci.yml` with the deb job appended unless present; `None` without a `ci.yml`.
 fn plan_deb_job(root: &Path, id: &Identity) -> anyhow::Result<Option<(String, Outcome)>> {
     let mut text = match std::fs::read_to_string(root.join(CI_WORKFLOW)) {
         Ok(t) => t,
@@ -319,13 +290,11 @@ fn has_job(text: &str, name: &str) -> bool {
     text.lines().any(|l| l.trim_end() == line || l.starts_with(&format!("{line} ")))
 }
 
-/// Ensure `"./publish-ghcr"` is in `dist-workspace.toml`'s `publish-jobs`,
-/// adding to the list and keeping the rest of the file.
+/// Ensure `"./publish-ghcr"` is in `dist-workspace.toml`'s `publish-jobs`.
 ///
 /// # Errors
 ///
-/// If `dist-workspace.toml` cannot be read or parsed, or its
-/// `dist.publish-jobs` is not an array.
+/// If the file cannot be read or parsed, or `publish-jobs` is not an array.
 pub fn scaffold_publish_job(root: &Path) -> anyhow::Result<Written> {
     let path = root.join(DIST);
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {DIST}"))?;
@@ -426,7 +395,6 @@ fn from_lines(text: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
     })
 }
 
-/// The tag of an image reference, without its digest.
 fn image_tag(image: &str) -> Option<&str> {
     let name = image.split('@').next()?;
     // The last path segment, so a registry's `host:port/` is not a tag.
@@ -487,9 +455,7 @@ fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
     }
 }
 
-/// The `BINARY` switch: a global `ARG BINARY`, a `binary-source` and a
-/// `binary-dist` stage, the latter copying from `dist-bin/`, and a stage
-/// built `FROM binary-${BINARY}`.
+/// The `BINARY` switch: `ARG BINARY`, `binary-*` stages and `FROM binary-${BINARY}`.
 fn check_binary_switch(text: &str, out: &mut Vec<Drift>) {
     let mut lacking: Vec<String> = Vec::new();
     let global = text.lines().map(str::trim).take_while(|l| !is_instruction(l, "FROM"));
@@ -523,7 +489,6 @@ fn is_instruction(line: &str, name: &str) -> bool {
     instruction_args(line, name).is_some()
 }
 
-/// What follows a Dockerfile instruction, when `line` is that instruction.
 fn instruction_args<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let (word, rest) = line.split_once(char::is_whitespace)?;
     word.eq_ignore_ascii_case(name).then_some(rest.trim())
@@ -533,8 +498,6 @@ fn arg_name(args: &str) -> &str {
     args.split(['=', ' ']).next().unwrap_or(args)
 }
 
-/// Whether the `binary-dist` stage copies a file from `dist-bin/` in the
-/// build context.
 fn copies_dist_bin(text: &str) -> bool {
     let mut in_stage = false;
     text.lines().map(str::trim).any(|line| {
@@ -581,8 +544,7 @@ fn check_publish_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Top-level keys of the spec, read by line: deb-from-dist takes only
-/// scalars and `|` blocks, so a key is an unindented `key:`.
+/// Top-level spec keys: deb-from-dist takes only scalars and `|` blocks.
 fn spec_keys(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .filter(|l| !l.starts_with([' ', '\t', '#']))
@@ -602,8 +564,6 @@ fn check_spec(text: &str, out: &mut Vec<Drift>) {
     }
 }
 
-/// Whether a workflow passes `key: value` on a line that is not commented
-/// out.
 fn passes(text: &str, key: &str, value: &str) -> bool {
     text.lines().any(|line| {
         let line = line.split(" #").next().unwrap_or(line).trim();
@@ -614,8 +574,7 @@ fn passes(text: &str, key: &str, value: &str) -> bool {
     })
 }
 
-/// The CI deb job: built from the spec by deb-from-dist, then installed,
-/// started, upgraded and purged by deb-service-smoke.
+/// The CI deb job: deb-from-dist builds from the spec, deb-service-smoke tests it.
 fn check_deb_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let Some(text) = read_optional(root, CI_WORKFLOW)? else {
         out.push(Drift::new(

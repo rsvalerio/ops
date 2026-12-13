@@ -1,10 +1,5 @@
-//! `.github/workflows/release.yml` is plain `dist generate --mode=ci` output.
-//!
-//! ops writes no copy of it: the scaffold writes the dist config it is
-//! generated from (`dist-workspace.toml` and `.github/dist-build-setup.yml`)
-//! and then runs `dist generate`, and the check runs `dist plan`, which fails
-//! when the file is not what dist would generate. Without `allow-dirty =
-//! ["ci"]` that comparison is dist's own, so it follows each dist version.
+//! `.github/workflows/release.yml` is plain `dist generate --mode=ci` output; the
+//! check runs `dist plan`, which fails when the file is not what dist would generate.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -63,11 +58,9 @@ pub fn plan_drift(root: &Path, program: &str) -> Option<Drift> {
     Some(Drift::new(RELEASE_YML, message))
 }
 
-/// The most characters of dist's output a message carries.
 const MAX_SUMMARY: usize = 400;
 
-/// dist's diagnostics on one line: its box-drawing gutter dropped, blank
-/// lines skipped, cut at [`MAX_SUMMARY`] characters.
+/// dist's diagnostics on one line, box-drawing gutter and blank lines dropped.
 fn summary(stdout: &[u8], stderr: &[u8]) -> String {
     let text = format!("{}\n{}", String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout));
     let gutter = |c: char| c.is_whitespace() || "│╭╰─▶×·┬┴├┤╮╯".contains(c);

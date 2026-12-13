@@ -21,12 +21,10 @@ fn read(dir: &tempfile::TempDir, rel: &str) -> String {
     std::fs::read_to_string(dir.path().join(rel)).expect("read")
 }
 
-/// What `dist generate --mode=ci` would leave behind, for the check to find.
 fn generated(dir: &tempfile::TempDir) {
     put(dir, dist_cli::RELEASE_YML, "name: Release\n");
 }
 
-/// The static rules alone, as `ops release-check` runs them.
 fn rules(dir: &tempfile::TempDir) -> Vec<Drift> {
     collect(dir.path(), false).expect("rules")
 }
@@ -35,7 +33,6 @@ fn at<'a>(drift: &'a [Drift], location: &str) -> Vec<&'a str> {
     drift.iter().filter(|d| d.location == location).map(|d| d.message.as_str()).collect()
 }
 
-/// A project whose release config passes every rule, for a test to break one.
 fn released() -> tempfile::TempDir {
     let dir = project(&format!("{PACKAGE}\n[profile.dist]\ninherits = \"release\"\n"));
     put(&dir, COG, "pre_bump_hooks = [\"cargo set-version {{version}}\"]\npost_bump_hooks = []\n");
@@ -63,8 +60,6 @@ fn every_release_template_parses_and_each_workflow_calls_forge() {
     }
 }
 
-/// A repo that adds a custom publish job the template names gets the
-/// permissions its wrapper needs without editing the table.
 #[test]
 fn the_dist_template_grants_every_known_publish_wrapper_its_permissions() {
     let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
@@ -227,9 +222,7 @@ fn check_reports_baseline_drift_and_missing_files() {
     assert!(drift[3].message.contains("publish-deb-dist.yml"), "{drift:?}");
 }
 
-/// forge's canonical release.yml has a `custom-publish-deb-dist` job that
-/// calls `./.github/workflows/publish-deb-dist.yml`, and dist derives both
-/// from the `publish-jobs` entry.
+/// dist derives the `custom-publish-deb-dist` job and its workflow from `publish-jobs`.
 #[test]
 fn the_deb_wrapper_and_its_publish_job_carry_forges_name() {
     let dir = project(PACKAGE);
@@ -266,8 +259,7 @@ fn a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it() {
     assert!(messages[0].contains(old) && messages[0].contains("rename it"), "{messages:?}");
     assert_eq!(drift.len(), 2, "{drift:?}");
 
-    // A publish-deb.yml that does not call forge is the repo's own package
-    // build, which is why forge asks for the other name.
+    // A publish-deb.yml that does not call forge is the repo's own package build.
     put(&dir, old, "jobs:\n  deb:\n    runs-on: ubuntu-24.04\n");
     let drift = collect(dir.path(), true).expect("check");
     assert_eq!(at(&drift, new), vec![format!("missing; {SCAFFOLD_HINT}")]);
@@ -579,8 +571,7 @@ fn a_symlinked_workflows_dir_is_refused() {
     assert!(format!("{err:#}").contains("symlink"), "{err:#}");
 }
 
-/// ops's own release.yml still predates the dist-config scaffold, so its
-/// .ops.toml waives what moving it to plain dist output will fix.
+/// ops's own release.yml predates the dist-config scaffold; its .ops.toml waives that.
 #[test]
 fn ops_own_release_config_passes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

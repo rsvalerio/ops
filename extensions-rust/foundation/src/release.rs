@@ -1,13 +1,5 @@
-//! The release config a forge-released Rust repo carries: `cog.toml`,
-//! `dist-workspace.toml`, the dist profile and metadata in `Cargo.toml`, and the
-//! wrapper workflows that call forge's bump and `.deb` publish jobs, plus the
-//! `.ops.toml` `[lint_actions] allow` entry those wrappers need.
-//!
-//! [`scaffold_release`] writes them (`ops init --rust --release`). One rule set
-//! checks them two ways. The static rules catch what a release would
-//! otherwise fail on only after the bump has tagged; they run alone as
-//! `ops release-check`, in the Rust stack's `qa`. `ops init --rust --release --check`
-//! runs the same rules plus the comparison with the templates.
+//! The release config of a forge-released Rust repo, checked by static rules
+//! that catch what a release would otherwise fail on only after tagging.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -30,14 +22,12 @@ const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_LOCATION: &str = "Cargo.toml:package.metadata.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
 const SCAFFOLD_FLAGS: &str = "--rust --release";
-/// The mise tool key the scaffold pins cargo-dist under.
 const DIST_MISE_KEY: &str = "github:axodotdev/cargo-dist";
 const OPS_TOML: &str = ".ops.toml";
 pub const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
 
-/// The `[lint_actions] allow` entry the scaffold adds: forge's reusable
-/// workflows are version-pinned by decision, not SHA-pinned, so
-/// `ops lint-actions` rejects the wrapper workflows without it.
+/// forge's workflows are version-pinned, not SHA-pinned, so `ops lint-actions`
+/// rejects the wrappers without this entry.
 const FORGE_LINT_ALLOW: &str = "rsvalerio/forge/";
 
 /// The TOML release templates, written whole and compared as baselines.
@@ -46,20 +36,15 @@ pub const RELEASE_FILES: [ConfigFile; 2] = [
     ConfigFile { path: DIST, template: include_str!("../templates/dist-workspace.toml") },
 ];
 
-/// Keys the baseline comparison skips, because a rule checks them instead:
-/// the cog hooks by what they run, and the dist pin against mise's.
 const RULE_KEYS: [(&str, &[&str]); 4] = [
     (COG, &["pre_bump_hooks"]),
     (COG, &["post_bump_hooks"]),
     (DIST, &["dist", "cargo-dist-version"]),
-    // The pins move with each action release; `ops lint-actions` checks them
-    // in the generated release.yml.
+    // The action pins move with each release; `ops lint-actions` checks them.
     (DIST, &["dist", "github-action-commits"]),
 ];
 
-/// The steps dist's release.yml runs before `dist build`, which
-/// `github-build-setup` in the dist template points at. The repo may extend
-/// them, so only their presence is checked.
+/// The steps dist runs before `dist build`; only their presence is checked.
 pub const BUILD_SETUP: ConfigFile = ConfigFile {
     path: ".github/dist-build-setup.yml",
     template: include_str!("../templates/dist-build-setup.yml"),
@@ -77,8 +62,7 @@ pub struct Workflow {
     pub template: &'static str,
     /// The reusable workflow it must call, without its `@ref`.
     pub calls: &'static str,
-    /// The path an earlier ops wrote it to, so the check can tell a repo
-    /// that still has it there to rename it.
+    /// An earlier ops's path for it, so the check can hint a rename.
     pub formerly: Option<&'static str>,
 }
 
@@ -90,9 +74,6 @@ pub const WORKFLOWS: [Workflow; 2] = [
         calls: "rsvalerio/forge/.github/workflows/bump.yml",
         formerly: None,
     },
-    // Named as forge's canonical release.yml calls it, from its
-    // `custom-publish-deb-dist` job. `publish-deb.yml` is left to a repo's
-    // own package build.
     Workflow {
         path: ".github/workflows/publish-deb-dist.yml",
         template: include_str!("../templates/publish-deb-dist.yml"),
@@ -101,7 +82,6 @@ pub const WORKFLOWS: [Workflow; 2] = [
     },
 ];
 
-/// The line in the publish-deb template that the package's metadata replaces.
 const DEB_METADATA_MARKER: &str = "      # ops:package-metadata\n";
 
 /// Whether the repo has release config for `ops release-check` to check.
@@ -110,8 +90,7 @@ pub fn has_release_config(root: &Path) -> bool {
     [COG, DIST].iter().any(|f| root.join(f).symlink_metadata().is_ok())
 }
 
-/// Whether a waiver key names a release location, so the gate check and the
-/// release check each report only their own waivers as unused.
+/// Whether a waiver key names a release location.
 pub fn is_release_location(key: &str) -> bool {
     if crate::service::is_service_location(key) {
         return false;
@@ -180,13 +159,11 @@ pub fn read_manifest(root: &Path) -> anyhow::Result<(String, Value)> {
     Ok((text, Value::Table(value)))
 }
 
-/// Collect the release drift at `root`: the static rules, plus the template
-/// comparison when `templates` is set.
+/// Collect the release drift at `root`, with the template comparison if `templates`.
 ///
 /// # Errors
 ///
-/// If `root` has no parseable `Cargo.toml`, or a release file exists but
-/// cannot be read. A release file that does not parse is drift.
+/// If `Cargo.toml` does not parse, or a release file cannot be read.
 pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
     let mut out = Vec::new();
     let (_, manifest) = read_manifest(root)?;
@@ -283,16 +260,14 @@ fn check_set_version_hook(cog: &Value, out: &mut Vec<Drift>) {
     }
 }
 
-/// `RUSTC_WRAPPER=` with an empty value overrides `build.rustc-wrapper`; unsetting
-/// the variable does not, because the config file still applies.
+/// An empty `RUSTC_WRAPPER=` overrides `build.rustc-wrapper`; unsetting it does not.
 fn clears_wrapper(hook: &str) -> bool {
     hook.split_whitespace()
         .any(|t| matches!(t, "RUSTC_WRAPPER=" | "RUSTC_WRAPPER=\"\"" | "RUSTC_WRAPPER=''"))
 }
 
-/// A pre-bump hook that runs cargo inherits `.cargo/config.toml`'s rustc wrapper,
-/// and the bump runner installs only what the bump needs: the hook fails
-/// there with the wrapper missing, after CI has passed.
+/// The bump runner installs only what the bump needs, so a pre-bump cargo
+/// hook inheriting a rustc wrapper fails there after CI has passed.
 fn check_hook_wrapper(root: &Path, cog: &Value, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let offending: Vec<&str> =
         hooks(cog, "pre_bump_hooks").filter(|h| runs(h, "cargo") && !clears_wrapper(h)).collect();
@@ -320,10 +295,8 @@ fn check_hook_wrapper(root: &Path, cog: &Value, out: &mut Vec<Drift>) -> anyhow:
     Ok(())
 }
 
-/// dist's release runners install no rustc wrapper and its release.yml
-/// cannot override one, so a wrapper in `.cargo/config.toml` fails
-/// `dist plan` and `dist build` there. mise.toml's `[env]` does not reach
-/// them: runners do not load mise.
+/// dist's release runners install no rustc wrapper and do not load mise, so
+/// a wrapper in `.cargo/config.toml` fails `dist plan` and `dist build`.
 fn check_cargo_wrapper(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let config = load(root, CARGO_CONFIG, out)?;
     let wrapper = config
@@ -343,8 +316,7 @@ fn check_cargo_wrapper(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// `allow-dirty = ["ci"]` stops `dist plan` comparing release.yml with what
-/// dist would generate, the comparison the release check relies on.
+/// `allow-dirty = ["ci"]` disables the release.yml comparison the check relies on.
 fn check_allow_dirty(dist: &Value, out: &mut Vec<Drift>) {
     let dirty = get_value(dist, &["dist", "allow-dirty"])
         .and_then(Value::as_array)
@@ -359,8 +331,7 @@ fn check_allow_dirty(dist: &Value, out: &mut Vec<Drift>) {
     }
 }
 
-/// forge's bump publishes cog's local commit and tag itself, through the
-/// GitHub API so they land Verified, and rejects a cog.toml that pushes.
+/// forge's bump pushes cog's commit and tag itself, so they land Verified.
 fn check_push_hooks(cog: &Value, out: &mut Vec<Drift>) {
     for hook in hooks(cog, "post_bump_hooks").filter(|h| runs(h, "push")) {
         out.push(Drift::new(
@@ -385,8 +356,7 @@ fn check_dist_profile(manifest: &Value, out: &mut Vec<Drift>) -> anyhow::Result<
         ));
         return Ok(());
     }
-    // Only `inherits` is baseline: the template's `lto` is what `dist init`
-    // writes, and a repo may trade it for build time or size.
+    // Only `inherits` is baseline: a repo may trade the template's `lto` away.
     let template = template_value(PROFILE_TEMPLATE)?;
     let expected = get_value(&template, &["profile", "dist", "inherits"])
         .context("dist profile template has no profile.dist.inherits")?;
@@ -400,8 +370,7 @@ fn check_dist_profile(manifest: &Value, out: &mut Vec<Drift>) -> anyhow::Result<
     Ok(())
 }
 
-/// A field of the root `[package]`, following `field.workspace = true` to
-/// `[workspace.package]`.
+/// A root `[package]` field, following `field.workspace = true`.
 pub fn package_field<'a>(manifest: &'a Value, key: &str) -> Option<&'a Value> {
     let value = manifest.get("package")?.get(key)?;
     if value.get("workspace").and_then(Value::as_bool) == Some(true) {
@@ -410,7 +379,6 @@ pub fn package_field<'a>(manifest: &'a Value, key: &str) -> Option<&'a Value> {
     Some(value)
 }
 
-/// `publish = false` (or an empty registry list) on the root package.
 fn root_unpublished(manifest: &Value) -> bool {
     match package_field(manifest, "publish") {
         Some(Value::Boolean(false)) => true,
@@ -440,8 +408,6 @@ fn check_dist_metadata(manifest: &Value, out: &mut Vec<Drift>) {
     }
 }
 
-/// The name a mise tool key installs: the last path segment of a backend
-/// key such as `aqua:axodotdev/cargo-dist`, through `[tool_alias]`.
 fn mise_cargo_dist_pin(mise: &Value) -> Option<(&str, &str)> {
     let aliases = mise.get("tool_alias");
     mise.get("tools")?.as_table()?.iter().find_map(|(key, spec)| {
@@ -455,11 +421,8 @@ fn mise_cargo_dist_pin(mise: &Value) -> Option<(&str, &str)> {
     })
 }
 
-/// release.yml installs `cargo-dist-version` while `dist plan` on a laptop runs
-/// mise's pin, so a mismatch passes locally and fails in the release. With
-/// no pin at all, CI (which installs only what mise.toml pins) has no `dist`
-/// and the `foundation-release` gate fails there. A `mise.toml` that is
-/// missing or broken is the gate check's to report.
+/// release.yml installs `cargo-dist-version` while a local `dist plan` runs
+/// mise's pin, so a mismatch passes locally and fails in the release.
 fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
     let Some(want) = get_value(dist, &["dist", "cargo-dist-version"]).and_then(Value::as_str)
     else {
@@ -496,8 +459,7 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
     }
 }
 
-/// Whether a workflow's text has a `uses:` line, not commented out, that
-/// calls `calls` at some ref.
+/// Whether an uncommented `uses:` line calls `calls` at some ref.
 pub fn calls_workflow(text: &str, calls: &str) -> bool {
     let call = format!("{calls}@");
     text.lines().any(|line| {
@@ -506,9 +468,7 @@ pub fn calls_workflow(text: &str, calls: &str) -> bool {
     })
 }
 
-/// The message for a wrapper that is not at its path: a rename when the
-/// wrapper an earlier ops wrote is still at its old path, the scaffold
-/// otherwise. An old path that holds something else is the repo's own file.
+/// The hint for a missing wrapper: a rename if an earlier ops's copy is at its old path.
 fn missing_workflow(root: &Path, workflow: &Workflow, flags: &str) -> String {
     let old = workflow.formerly.filter(|old| {
         std::fs::read_to_string(root.join(old))
@@ -552,33 +512,23 @@ pub fn check_workflow(
     Ok(())
 }
 
-/// Write the release config into the Rust project at `root`.
-///
-/// Existing files and an existing `[profile.dist]` are kept unless `force` is
-/// set. `.ops.toml` is only ever added to: `"rsvalerio/forge/"` is appended
-/// to `[lint_actions] allow` unless an entry already exempts forge. `[package.metadata.dist] dist = true` is added only when the root
-/// package sets `publish = false`, the one case dist needs it.
+/// Write the release config into `root`, keeping existing files unless `force`.
 ///
 /// # Errors
 ///
-/// If `root` has no parseable `Cargo.toml`, `.ops.toml` does not parse or its
-/// `[lint_actions] allow` is not an array (both checked before anything is
-/// written), a directory on the way to a file is a symlink, or any write fails.
+/// If a manifest does not parse, a directory on the way is a symlink, or a write fails.
 pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     scaffold_release_for(root, force, false)
 }
 
-/// [`scaffold_release`], shaped for a service when `service` is set: the
-/// publish-deb wrapper reads `packaging/deb/package.yml` instead of
-/// carrying the package's fields, and `publish-jobs` gets the ghcr job.
+/// [`scaffold_release`], shaped for a service when `service` is set.
 pub fn scaffold_release_for(
     root: &Path,
     force: bool,
     service: bool,
 ) -> anyhow::Result<Vec<Written>> {
     let (text, manifest) = read_manifest(root)?;
-    // Planned before any write, so a `.ops.toml` the merge cannot handle
-    // fails the scaffold with nothing written.
+    // Planned first, so a `.ops.toml` the merge cannot handle writes nothing.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
     let gates = if service { crate::gates::Scope::Service } else { crate::gates::Scope::Release };
     crate::gates::plan(root, gates)?;
@@ -607,18 +557,7 @@ pub fn scaffold_release_for(
     Ok(written)
 }
 
-/// Pin cargo-dist in `mise.toml` at `dist-workspace.toml`'s
-/// `cargo-dist-version`, so `mise install` (and CI's mise-action) puts the
-/// `dist` that `foundation-release` runs on PATH. A pin already there is
-/// kept, even one at another version: the check reports that mismatch.
-/// `None` when there is nothing to pin from or into: no version in
-/// `dist-workspace.toml`, or a `mise.toml` that is missing or does not parse,
-/// which the gate check reports.
-///
-/// # Errors
-///
-/// If `mise.toml` exists but cannot be read or written, or its `[tools]` is
-/// not a table.
+/// Pin cargo-dist in `mise.toml` at `cargo-dist-version`, keeping an existing pin.
 fn scaffold_dist_pin(root: &Path) -> anyhow::Result<Option<Written>> {
     let Ok(dist) = std::fs::read_to_string(root.join(DIST)) else {
         return Ok(None);
@@ -656,9 +595,7 @@ fn scaffold_dist_pin(root: &Path) -> anyhow::Result<Option<Written>> {
 }
 
 /// `.ops.toml` with [`FORGE_LINT_ALLOW`] appended to `[lint_actions] allow`,
-/// or `None` when an existing entry already exempts every workflow in
-/// `calls`. The rest of the file is kept as it is, even under `--force`: the
-/// allow-list is the repo's own, and the scaffold only adds to it.
+/// or `None` when an entry already exempts every workflow in `calls`.
 pub fn plan_lint_allow(
     root: &Path,
     calls: &[&str],
@@ -713,9 +650,8 @@ fn scaffold_manifest(
     written.push(Written { target: PROFILE_LOCATION.to_owned(), outcome });
 
     if root_unpublished(manifest) && !dist_opted_in(manifest) {
-        // `TableLike::get_mut`, not `Item::get_mut`: the latter inserts an
-        // empty inline table for a missing key, which the appended
-        // `[package.metadata.dist]` header would then collide with.
+        // `TableLike::get_mut`: `Item::get_mut` inserts an empty inline table that
+        // the appended `[package.metadata.dist]` header would collide with.
         let table = doc
             .get_mut("package")
             .and_then(toml_edit::Item::as_table_like_mut)
@@ -762,9 +698,7 @@ fn scaffold_manifest(
     Ok(written)
 }
 
-/// The workflow's bytes: the publish-deb wrapper gets the package's
-/// description, maintainer and homepage from `Cargo.toml`, each only when
-/// it is declared there, or for a service the spec that holds them.
+/// The workflow's bytes, publish-deb filled with the package's metadata.
 fn render_workflow(workflow: &Workflow, manifest: &Value, service: bool) -> String {
     if !workflow.template.contains(DEB_METADATA_MARKER) {
         return workflow.template.to_owned();
@@ -793,8 +727,8 @@ fn render_workflow(workflow: &Workflow, manifest: &Value, service: bool) -> Stri
     workflow.template.replacen(DEB_METADATA_MARKER, &lines, 1)
 }
 
-/// A YAML double-quoted scalar. Control characters are dropped so a value
-/// read from Cargo.toml cannot start a new line in the workflow.
+/// A YAML double-quoted scalar, control characters dropped so a Cargo.toml
+/// value cannot start a new workflow line.
 pub fn yaml_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len().saturating_add(2));
     out.push('"');

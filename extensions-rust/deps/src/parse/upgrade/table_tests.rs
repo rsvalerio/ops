@@ -1,10 +1,6 @@
-//! Tests for the column-offset table parser and the compatible/breaking
-//! split. Kept apart from `exit_code_tests` so neither file grows past the
-//! workspace's per-file size threshold.
+//! Tests for the column-offset table parser and the compatible/breaking split.
 
 use super::*;
-
-// -- Upgrade table parser tests --
 
 #[test]
 fn parse_upgrade_table_basic() {
@@ -23,22 +19,16 @@ tokio  1.35.0  1.38.0     1.38.0  1.38.0
     assert_eq!(entries[1].name, "tokio");
 }
 
-/// A data row containing multi-byte UTF-8 (localised note text, non-ASCII
-/// metadata) can put a separator-row byte offset mid-codepoint. Slicing
-/// clamps to the nearest char boundary, so such a row either parses cleanly
-/// or is dropped — never panics.
+/// Multi-byte UTF-8 can put a separator offset mid-codepoint; slicing clamps, never panics.
 #[test]
 fn parse_upgrade_table_non_ascii_row_does_not_panic() {
-    // The note column contains a 4-byte char ("📦") that crosses the
-    // separator's note-column boundary.
+    // A 4-byte char crosses the separator's note-column boundary.
     let stdout = "\
 name   old req compatible latest  new req note
 ====   ======= ========== ======  ======= ====
 serde  1.0.100 1.0.228    1.0.228 1.0.228 📦📦📦📦📦
 ";
     let entries = parse_upgrade_table(stdout);
-    // Must not panic; the basic 5 fields stay aligned (ASCII columns) and
-    // the note clamps to the nearest char boundary.
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "serde");
 }
@@ -75,12 +65,7 @@ name   old req compatible latest  new req
     assert!(entries.is_empty(), "expected empty: {entries:?}");
 }
 
-/// cargo-edit's table format is not a stable API; if a
-/// future release re-renders the header with different capitalisation
-/// (`Name`, `Old Req`, `New Req`), the parser must still recognise it
-/// rather than silently returning an empty Vec. The `====` separator row
-/// is what actually drives column alignment, so as long as we recognise
-/// the header AND find a separator we should produce entries.
+/// cargo-edit's table format is not a stable API; header capitalisation may change.
 #[test]
 fn parse_upgrade_table_header_case_insensitive() {
     let stdout = "\
@@ -93,11 +78,7 @@ serde  1.0.100 1.0.228    1.0.228 1.0.228
     assert_eq!(entries[0].name, "serde");
 }
 
-/// When stdout carries body content but no `====` separator row is detected
-/// (the header drifted hard enough that columns cannot be lined up), the
-/// parser emits a `tracing::warn` breadcrumb. This pins only the breadcrumb;
-/// the *fail-closed* contract lives one level up, in
-/// `exit_code_tests::interpret_upgrade_output_bails_on_missing_separator`.
+/// Pins only the breadcrumb; the fail-closed contract is tested in `exit_code_tests`.
 #[test]
 fn parse_upgrade_table_warns_on_missing_separator() {
     // Hypothetical drifted format: no `====` row and an unrecognised header.
@@ -143,10 +124,7 @@ fn categorize_upgrades_splits_correctly() {
     assert_eq!(result.incompatible[0].name, "clap");
 }
 
-/// Any note text containing "incompatible" (case-insensitive)
-/// classifies as incompatible. Guards against future cargo-edit wording
-/// drift like "incompatible (semver bump)" silently flipping breaking
-/// upgrades into the compatible bucket.
+/// Guards against wording drift like "incompatible (semver bump)" flipping to compatible.
 #[test]
 fn categorize_upgrades_matches_incompatible_substring() {
     let mk = |name: &str, note: Option<&str>| UpgradeEntry {
@@ -171,11 +149,6 @@ fn categorize_upgrades_matches_incompatible_substring() {
     assert_eq!(cmp_names, vec!["d", "e"]);
 }
 
-/// The canonical cases for the allocation-free `contains_ascii_ci` scan
-/// behind the classification: a fully upper-case match, an embedded match
-/// after additional words, and a non-match that shares a prefix
-/// ("compatible" vs. "incompatible"). A rewrite of the helper cannot
-/// silently flip classification without failing here.
 #[test]
 fn categorize_upgrades_perf3_parity_after_alloc_free_scan() {
     let mk = |name: &str, note: Option<&str>| UpgradeEntry {
@@ -197,8 +170,6 @@ fn categorize_upgrades_perf3_parity_after_alloc_free_scan() {
     assert_eq!(inc_names, vec!["upper", "embedded"]);
     assert_eq!(cmp_names, vec!["compat_only"]);
 }
-
-// -- Upgrade table parser edge cases --
 
 #[test]
 fn parse_upgrade_table_lines_before_header_ignored() {
@@ -229,12 +200,8 @@ tokio  1.35.0  1.38.0     1.38.0  1.38.0
     assert_eq!(entries[1].name, "tokio");
 }
 
-/// cargo-edit sizes the `=` run to the *header token's* length, so `new req`
-/// gets a 7-wide separator while values like `1.10.100` are 8 chars. The
-/// last fixed column reads to the end of the data row rather than being
-/// clamped to the separator's length, which would decode `1.10.100` as
-/// `1.10.10` — a version that does not exist, printed as an ordinary answer
-/// and persisted into the cached `DepsReport`.
+/// cargo-edit sizes the `=` run to the header token; reading `1.10.100` against a 7-wide
+/// separator must not truncate it to `1.10.10`.
 #[test]
 fn parse_upgrade_table_last_column_wider_than_its_header_token() {
     let stdout = "\
@@ -251,9 +218,7 @@ serde  1.0.100 1.0.228    1.0.228 1.10.100
     assert!(entries[0].note.is_none());
 }
 
-/// With a `note` column present, `new req` is an *interior* column and still
-/// stops at the note's start: the end-of-row rule for the last fixed column
-/// must not let it swallow the note text.
+/// The end-of-row rule for the last fixed column must not swallow the note.
 #[test]
 fn parse_upgrade_table_note_column_bounds_the_new_req_column() {
     let stdout = "\

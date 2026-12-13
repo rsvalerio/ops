@@ -26,8 +26,7 @@ fn no_waivers() -> IndexMap<String, String> {
     IndexMap::new()
 }
 
-/// The drift outside the `.ops.toml` house gates, for tests that replace
-/// the scaffolded `.ops.toml` to look at something else.
+/// The drift outside the `.ops.toml` house gates.
 fn without_gates(drift: Vec<Drift>) -> Vec<Drift> {
     drift.into_iter().filter(|d| !gates::is_gate_location(&d.location)).collect()
 }
@@ -474,8 +473,7 @@ fn the_ops_pin_is_a_floor_so_the_running_ops_passes_unwaived() {
         "\"0.102.0\"".to_owned(),
         "\"0.102.1\"".to_owned(),
         "\"1.0.0\"".to_owned(),
-        // The config check reads a pin through `OpsVersion`, which takes a
-        // leading `v`; the floor check parses it the same way.
+        // The config check and the floor check both accept a leading `v`.
         "\"v1.0.0\"".to_owned(),
         "{ version = \"0.103.0\" }".to_owned(),
     ] {
@@ -509,9 +507,8 @@ fn a_config_field_newer_than_the_ops_pin_is_drift_and_waivable() {
     assert!(drift.is_empty(), "{drift:?}");
 }
 
-/// A mise location only the pin lookup reads is not a foundation file, so
-/// its parse failure must surface here: a silent pass would hide the very
-/// fields this check exists to flag.
+/// A silent pass on a mise location only the pin lookup reads would hide
+/// the very fields this check exists to flag.
 #[test]
 fn a_broken_mise_location_is_drift_not_a_silent_pass() {
     let dir = workspace();
@@ -751,8 +748,6 @@ fn workspace_location(dir: &str) -> String {
     format!("{WORKSPACES_LOCATION}.{}", compare::key_segment(dir))
 }
 
-/// A directory whose name holds a quote stays one segment, so a waiver
-/// for a sibling whose name is its prefix does not cover it.
 #[test]
 fn a_quote_in_a_directory_name_does_not_widen_a_waiver() {
     let waiver = workspace_location("tools.x");

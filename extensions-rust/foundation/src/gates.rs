@@ -1,13 +1,6 @@
-//! The house gates a Rust repo declares in `.ops.toml`: `[cargo] locked`, the
-//! `release-lint`, `default-features` and `msrv-install` commands and, with
-//! the release config, `foundation-release`, each run by `qa` through an
-//! `[extend.qa]` entry.
-//!
-//! They are not stack defaults: `--locked` refuses a repo without a
-//! `Cargo.lock`, `msrv-install` needs a `rust-version`, and the rest cost a
-//! clippy pass a repo outside the foundation may not want. `ops init --rust`
-//! writes them, and the foundation check reports each one missing at its own
-//! location, so a repo leaves one out with a waiver naming just that one.
+//! The house gates a Rust repo declares in `.ops.toml`, each run by `qa`.
+//! They are not stack defaults, so the check reports each missing one at its
+//! own location, where a waiver can leave it out.
 
 use std::path::Path;
 
@@ -22,16 +15,12 @@ const OPS_TOML: &str = ".ops.toml";
 /// The `.ops.toml` blocks the scaffold writes and the check compares.
 pub const GATES_TEMPLATE: &str = include_str!("../templates/ops-gates.toml");
 
-/// The template's commands, in the order they are written and checked.
 const GATE_COMMANDS: &[&str] =
     &["release-lint", "default-features", "msrv-install", "foundation-release"];
 
-/// Commands that check the release config, so only `--release` (or
-/// `--service`, which implies it) writes or requires them.
+/// Release-config checks, written and required only with `--release` or `--service`.
 const RELEASE_COMMANDS: &[&str] = &["foundation-release"];
 
-/// The `ops init` flag the template's release commands check with, and the
-/// one a service repo's check with in its place.
 const RELEASE_FLAG: &str = "--release";
 const SERVICE_FLAG: &str = "--service";
 
@@ -40,12 +29,9 @@ const SERVICE_FLAG: &str = "--service";
 pub enum Scope {
     /// `[cargo] locked` and every gate but the release ones.
     Foundation,
-    /// The release gates, checking the release config
-    /// (`ops init --rust --release --check`).
+    /// The release gates (`ops init --rust --release --check`).
     Release,
-    /// The release gates of a repo scaffolded with `--service`, which check
-    /// the service config on top (`ops init --rust --service --check`), so a
-    /// lost service file fails `ops qa`.
+    /// The release gates of a `--service` repo, so a lost service file fails `ops qa`.
     Service,
 }
 
@@ -54,7 +40,6 @@ impl Scope {
         !matches!(self, Self::Foundation)
     }
 
-    /// The flags after `--rust` that write this scope, for hints.
     const fn flags(self) -> &'static str {
         match self {
             Self::Foundation => "",
@@ -64,15 +49,13 @@ impl Scope {
     }
 }
 
-/// The keys of a command the check holds to the template. Its `help` and
-/// `category` are the repo's to reword.
+/// The keys the check compares; `help` and `category` are the repo's to reword.
 const COMPARED_KEYS: &[&str] = &["program", "args"];
 
 const LOCKED_LOCATION: &str = ".ops.toml:cargo.locked";
 const EXTEND_LOCATION: &str = ".ops.toml:extend.qa.commands";
 
-/// Whether `location` is one this module reports, for tests that look at
-/// the rest of the check.
+/// Whether `location` is one this module reports.
 #[cfg(test)]
 pub fn is_gate_location(location: &str) -> bool {
     location == LOCKED_LOCATION
@@ -96,9 +79,7 @@ fn template() -> anyhow::Result<Value> {
     crate::template_value(GATES_TEMPLATE)
 }
 
-/// The template's commands in the half `scope` selects: the release-only
-/// ones for a release or service scope, the rest otherwise. A release
-/// command's `--release` reads `--service` in the service scope.
+/// The template's commands in the half `scope` selects, adjusted for the service scope.
 fn commands(template: &Value, scope: Scope) -> Vec<(&'static str, Value)> {
     GATE_COMMANDS
         .iter()
@@ -110,8 +91,6 @@ fn commands(template: &Value, scope: Scope) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-/// `spec` with its `--release` argument, and the check its help names, as
-/// `--service`.
 fn for_service(spec: &Value) -> Value {
     let mut spec = spec.clone();
     if let Some(args) = spec.get_mut("args").and_then(Value::as_array_mut) {
@@ -126,8 +105,6 @@ fn for_service(spec: &Value) -> Value {
     spec
 }
 
-/// The template block for command `name`, its `--release` check reading
-/// `--service` in the service scope.
 fn command_block(name: &str, scope: Scope) -> Option<String> {
     let text = block(&format!("commands.{name}"))?;
     Some(if scope == Scope::Service && RELEASE_COMMANDS.contains(&name) {
@@ -138,24 +115,17 @@ fn command_block(name: &str, scope: Scope) -> Option<String> {
     })
 }
 
-/// The template's text block whose table header is `header`, comments
-/// included. Blocks are separated by a blank line.
 fn block(header: &str) -> Option<&'static str> {
     GATES_TEMPLATE
         .split("\n\n")
         .find(|block| block.lines().any(|line| line == format!("[{header}]")))
 }
 
-/// Merge the gates in the half `scope` selects into the `.ops.toml` text,
-/// returning the new text and what was done. Keys the repo already set are
-/// kept unless `force`, except that the service scope widens a release
-/// command still running the template's `--release` check to `--service`;
-/// `[extend.qa] commands` is only ever added to.
+/// Merge the gates `scope` selects into `.ops.toml` text, keeping set keys unless `force`.
 ///
 /// # Errors
 ///
-/// If `text` does not parse, a table the merge needs holds something else,
-/// or the merged text would not parse.
+/// If `text` or the merged text does not parse, or a needed table holds something else.
 pub fn merge(text: &str, force: bool, scope: Scope) -> anyhow::Result<(String, Vec<Written>)> {
     let template = template()?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing .ops.toml")?;
@@ -219,16 +189,11 @@ fn merge_locked(
     Ok(if present { Outcome::Replaced } else { Outcome::Added })
 }
 
-/// One gate command as the scaffold merges it.
 struct Gate<'a> {
     name: &'a str,
-    /// The command as the scope wants it.
     spec: &'a Value,
-    /// The template text appended when the command is missing.
     block: String,
-    /// The release spec a service scaffold upgrades from: a command whose
-    /// `args` still equal it gets `spec`'s, `force` or not, because the repo
-    /// now has service config for the check to cover.
+    /// A release spec whose matching `args` a service scaffold widens, even without `force`.
     widen: Option<&'a Value>,
 }
 
@@ -287,9 +252,7 @@ fn merge_command(
     Ok(Outcome::Replaced)
 }
 
-/// Add the missing `names` to `[extend.qa] commands`, or append the
-/// template's block when there is no `[extend.qa]`. `None` when nothing
-/// was missing.
+/// Add the missing `names` to `[extend.qa]`; `None` when nothing was missing.
 fn merge_extend(
     doc: &mut toml_edit::DocumentMut,
     names: &[&str],
@@ -302,7 +265,6 @@ fn merge_extend(
         .and_then(|e| e.get_mut("qa"));
     let Some(qa) = existing else {
         if release {
-            // Only the release half is wanted: write just its names.
             let mut table = toml_edit::Table::new();
             table.insert(
                 "commands",
@@ -319,8 +281,6 @@ fn merge_extend(
                 .context("[extend] is not a table in .ops.toml")?;
             extend.insert("qa", toml_edit::Item::Table(table));
         } else {
-            // The template lists every gate; the release-only ones are
-            // added by `--release`.
             let text = block("extend.qa").context("gates template has no [extend.qa] block")?;
             blocks.push(release_free_extend(text));
         }
@@ -343,7 +303,6 @@ fn merge_extend(
     Ok(Some(Outcome::Added))
 }
 
-/// The template's `[extend.qa]` block without the release-only commands.
 fn release_free_extend(block: &str) -> String {
     let mut text = block.to_owned();
     for name in RELEASE_COMMANDS {
@@ -352,8 +311,7 @@ fn release_free_extend(block: &str) -> String {
     text
 }
 
-/// Read `.ops.toml` (missing is empty), merge the gates in, and write it
-/// back when anything changed.
+/// Merge the gates into `.ops.toml` and write it back if anything changed.
 ///
 /// # Errors
 ///
@@ -385,11 +343,7 @@ fn read(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-/// Report each gate in the half `scope` selects that `.ops.toml` lacks or
-/// declares differently. The release scope also takes a release command
-/// that checks `--service`, a superset of its own check; the service scope
-/// requires it. A `.ops.toml` that does not parse is reported by the config
-/// check, so it is skipped here.
+/// Report each gate `scope` selects that `.ops.toml` lacks or declares differently.
 ///
 /// # Errors
 ///

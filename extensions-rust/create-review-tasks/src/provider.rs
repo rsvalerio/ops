@@ -1,25 +1,8 @@
 //! Rust-specific `review_targets` data provider.
 //!
-//! Supported project shapes:
-//!
-//! - **Cargo workspace**: one target per resolved `[workspace].members` entry
-//!   (the same member view the about providers use), named by cargo package
-//!   name with a display-name fallback for members whose manifest cannot be
-//!   read or parsed.
-//! - **Single-package project** (a `Cargo.toml` with `[package]` and no
-//!   `[workspace]` table): the root package itself is the single review
-//!   target, at path `.`.
-//! - **Hybrid manifest**: a root `Cargo.toml` carrying both `[package]` and
-//!   `[workspace].members`. Cargo never
-//!   requires the root package to be listed in `members` — a root
-//!   `[package]` is an implicit member of its own workspace — so the root
-//!   package is emitted as a target at path `.` in addition to every
-//!   resolved member (unless the member list already names the root path).
-//!
-//! A manifest that declares neither reviewable shape — no resolvable
-//! `[workspace]` members and no `[package].name` — is a typed error naming
-//! that condition, never an empty target list (the engine would misread an
-//! empty list as "nothing to review").
+//! A Cargo workspace yields one target per resolved member and a single-package project its
+//! root package at `.`; a hybrid manifest yields both, since a root `[package]` is an implicit
+//! member. A manifest with neither shape is a typed error, never an empty list.
 
 use ops_about::cards::format_unit_name;
 use ops_about_rust::{
@@ -32,12 +15,8 @@ use ops_extension::{Context, DataProvider, DataProviderError};
 /// Review skill the subtask titles reference.
 pub const SKILL_NAME: &str = "code-review-rust";
 
-/// Member path reported for the root package of a single-package project.
-/// `ReviewTarget::path` is summary context only, so the
-/// workspace-root-relative `.` is the accurate answer here. It is the same
-/// string `resolved_workspace_members` emits for a member naming the root in
-/// any spelling, which is what lets the hybrid-manifest dedup compare by
-/// equality.
+/// Member path of the root package; equals what `resolved_workspace_members` emits for any
+/// spelling of a root member, so the hybrid dedup compares by equality.
 const ROOT_PACKAGE_PATH: &str = ROOT_MEMBER;
 
 pub struct RustReviewTargetsProvider;
@@ -53,12 +32,8 @@ impl DataProvider for RustReviewTargetsProvider {
         let manifest = CargoTomlProvider::with_root(root.clone()).provide_typed(ctx)?;
         let members = resolved_workspace_members(&manifest, &root);
 
-        // Cargo treats a root `[package]` as an implicit member of its own
-        // workspace — it never has to appear in `[workspace].members` — so
-        // the root package is a review target in its own right whenever it
-        // exists and the member list does not already name the root path.
-        // `resolved_workspace_members` spells a root member (`.`, `./`,
-        // `.//`) as `ROOT_MEMBER` only, so equality is the whole check.
+        // A root `[package]` is an implicit workspace member; `resolved_workspace_members` spells
+        // a root member only as `ROOT_MEMBER`, so equality is the whole dedup check.
         let mut targets: Vec<(String, String)> = Vec::new();
         if !members.iter().any(|m| m == ROOT_PACKAGE_PATH) {
             if let Some(name) = manifest.package_name() {
@@ -66,8 +41,6 @@ impl DataProvider for RustReviewTargetsProvider {
             }
         }
         if members.is_empty() && targets.is_empty() {
-            // Neither reviewable shape is a typed error naming that
-            // condition — never an empty target list.
             return Err(neither_reviewable_shape(&manifest, &root));
         }
         targets.extend(
@@ -88,13 +61,6 @@ impl DataProvider for RustReviewTargetsProvider {
 }
 
 /// The typed error for a manifest with neither reviewable shape.
-///
-/// `find_workspace_root_strict` accepts the first `Cargo.toml` it finds
-/// even when that manifest declares no `[workspace]`, and
-/// `resolved_workspace_members` returns an empty `Vec` for such a manifest.
-/// Only a manifest with neither shape is an error, and it says so in its
-/// own words rather than through an empty-list sentinel the engine would
-/// misread as "nothing to review".
 fn neither_reviewable_shape(manifest: &CargoToml, root: &std::path::Path) -> DataProviderError {
     debug_assert!(
         manifest.package_name().is_none(),
@@ -111,19 +77,10 @@ fn neither_reviewable_shape(manifest: &CargoToml, root: &std::path::Path) -> Dat
 /// the capitalized display name when the manifest is absent, unreadable, or
 /// unparseable.
 ///
-/// The manifest read/parse/log policy is delegated to
-/// `ops_about_rust::read_crate_metadata`, and the member-path guard is
-/// applied before the join — `Path::join` discards `root` when `member` is
-/// absolute and walks parents on `..`, which would otherwise drive the read
-/// and its tracing breadcrumbs at an arbitrary filesystem location.
-/// `resolved_workspace_members` already drops such members today; the guard
-/// is the defence-in-depth layer that keeps that true if this provider is
-/// ever fed a member list from elsewhere.
+/// The member-path guard runs before the join: `Path::join` discards `root` for an absolute
+/// member and walks parents on `..`.
 fn member_target_name(member: &str, root: &std::path::Path) -> String {
-    // The reject-and-warn routes through the shared
-    // `member_path_is_workspace_safe_or_warn` helper, which Debug-formats the
-    // untrusted `member` — embedded newlines and ANSI escapes cannot forge
-    // log records — and tags this surface via the `site` field.
+    // The shared helper Debug-formats the untrusted `member` so it cannot forge log records.
     if !member_path_is_workspace_safe_or_warn(member, "create-review-tasks provider") {
         return format_unit_name(member);
     }
@@ -140,15 +97,8 @@ fn member_target_name(member: &str, root: &std::path::Path) -> String {
 /// Make every target name unique by appending the member path to names that
 /// repeat.
 ///
-/// `ops_create_review_tasks::ReviewTarget::name` is documented as "a display
-/// name (unique per workspace)", and it is the *only* identity the created
-/// backlog subtask carries — the title is
-/// `REVIEW: Run skill {skill} against {name}` and the member path never
-/// reaches the written file. The display-name fallback keeps only the last
-/// path segment (`crates/parser` and `tools/parser` both become `Parser`), so
-/// two members can otherwise produce byte-identical subtasks with no way to
-/// tell which crate either one means. Disambiguating on collision leaves the
-/// happy path — unique cargo package names — untouched.
+/// The name is the subtask's only identity, and the display-name fallback keeps only the
+/// last path segment (`crates/parser` and `tools/parser` both become `Parser`).
 fn disambiguate_target_names(targets: &mut [(String, String)]) {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut duplicates: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -168,16 +118,10 @@ fn disambiguate_target_names(targets: &mut [(String, String)]) {
 mod tests {
     use super::*;
 
-    // `tracing` caches a callsite's `Interest` globally. A test that reaches
-    // the fallback `warn!` with no subscriber installed can cache "never" for
-    // that callsite while `member_breadcrumb_debug_escapes_control_characters`
-    // is capturing on another thread, silently emptying its buffer. Every test
-    // that reaches the callsite therefore shares the
-    // `serial_test::serial(fallback_breadcrumb)` group.
+    // `tracing` caches callsite `Interest` globally, so every test reaching the fallback
+    // `warn!` shares the `fallback_breadcrumb` serial group, or the capture test can go empty.
 
-    /// Build a scratch Cargo workspace: root manifest with `members` plus
-    /// one member crate per (dir, package-name) pair. Members whose name is
-    /// `None` get no manifest at all.
+    /// Scratch workspace with one member crate per (dir, package name); `None` writes no manifest.
     fn scratch_workspace(
         members: &str,
         crates: &[(&str, Option<&str>)],
@@ -229,10 +173,7 @@ mod tests {
         );
     }
 
-    /// The payload's real contract is the consumer's type, not a
-    /// hand-written JSON literal. Decoding it here turns a field rename or
-    /// shape change on `ReviewTargets` into a test failure instead of a
-    /// runtime failure in the middle of writing backlog files.
+    /// Decoding into the consumer's `ReviewTargets` catches payload shape drift at test time.
     #[test]
     fn payload_decodes_into_the_consumers_review_targets_type() {
         let (_dir, root) = scratch_workspace(
@@ -248,8 +189,6 @@ mod tests {
         assert_eq!(pairs, vec![("ops-cli", "crates/cli"), ("ops-core", "crates/core")]);
     }
 
-    /// A member without a usable manifest must not disappear — it falls back
-    /// to the capitalized display name so it still gets a review subtask.
     #[serial_test::serial(fallback_breadcrumb)]
     #[test]
     fn member_without_manifest_falls_back_to_display_name() {
@@ -278,9 +217,6 @@ mod tests {
         );
     }
 
-    /// Two members whose last path segment is equal and whose manifests are
-    /// unparseable both take the display-name fallback; the emitted names
-    /// must still address distinct crates.
     #[serial_test::serial(fallback_breadcrumb)]
     #[test]
     fn same_leaf_named_members_get_distinct_target_names() {
@@ -313,8 +249,6 @@ mod tests {
         }
     }
 
-    /// A `Cargo.toml` with `[package]` and no `[workspace]` is an ordinary
-    /// single-package project, not an empty review run.
     #[test]
     fn single_package_project_yields_the_root_package_as_the_only_target() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -333,13 +267,7 @@ mod tests {
         assert_eq!(decoded.targets[0].path, ROOT_PACKAGE_PATH);
     }
 
-    /// A hybrid manifest — a root `[package]` plus `[workspace].members` —
-    /// must yield the root package as a target in addition to every resolved
-    /// member. Cargo never requires the root package to be listed in
-    /// `members` (a root package is an implicit member of its own
-    /// workspace), and `resolved_workspace_members` reads only the listed
-    /// entries. Both the root package and every member must appear exactly
-    /// once.
+    /// `resolved_workspace_members` reads only listed entries, so the root is added separately.
     #[serial_test::serial(fallback_breadcrumb)]
     #[test]
     fn hybrid_manifest_yields_the_root_package_and_every_member() {
@@ -375,8 +303,6 @@ mod tests {
         );
     }
 
-    /// When the member list already names the root path (`.`), the root
-    /// package must not be emitted twice.
     #[serial_test::serial(fallback_breadcrumb)]
     #[test]
     fn hybrid_manifest_does_not_duplicate_a_root_listed_as_member() {
@@ -399,8 +325,7 @@ mod tests {
         assert_eq!(decoded.targets.len(), 2, "root plus xtask, no duplicates");
     }
 
-    /// Every spelling Cargo accepts for the root member (`./`, `.//`) names
-    /// the same package as `.`, so the root package is still emitted once.
+    /// Cargo's other root spellings (`./`, `.//`) dedup the same as `.`.
     #[serial_test::serial(fallback_breadcrumb)]
     #[test]
     fn hybrid_manifest_does_not_duplicate_a_root_listed_with_a_trailing_separator() {
@@ -427,8 +352,6 @@ mod tests {
         }
     }
 
-    /// Neither shape is a typed error naming the actual condition — never
-    /// an empty target list.
     #[test]
     fn manifest_with_neither_workspace_nor_package_is_a_typed_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -443,9 +366,7 @@ mod tests {
         );
     }
 
-    /// No Cargo.toml anywhere at or above the start: the provider must
-    /// surface the typed workspace-root error, not an empty target list
-    /// (which the engine would misread as "nothing to review").
+    /// An empty list would read as "nothing to review"; a missing manifest must be an error.
     #[test]
     fn missing_workspace_manifest_is_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -457,10 +378,7 @@ mod tests {
         );
     }
 
-    /// An unsafe member entry that reaches the name resolver is rejected
-    /// before any join, so no manifest outside the workspace root is read —
-    /// proven by planting a readable manifest at the escape target and
-    /// asserting its package name never surfaces.
+    /// A readable manifest is planted at the escape target to prove it is never read.
     #[test]
     fn unsafe_member_entries_are_never_read_outside_the_workspace_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -481,10 +399,7 @@ mod tests {
         }
     }
 
-    /// The fallback breadcrumb carries the raw `[workspace].members` entry,
-    /// which this process does not control. Captured from the real call
-    /// site — a `%member` here would put the raw newline and ESC into the
-    /// log stream and let a member entry forge a log record.
+    /// The breadcrumb carries an untrusted member entry; `%member` would let it forge a record.
     #[serial_test::serial(fallback_breadcrumb)]
     #[test]
     fn member_breadcrumb_debug_escapes_control_characters() {

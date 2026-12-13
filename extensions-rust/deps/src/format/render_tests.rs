@@ -1,5 +1,4 @@
-//! Tests for the report as an operator sees it: `build_report` rendered
-//! through the shared theme machinery, exactly as `run_deps` renders it.
+//! Tests for `build_report` rendered through the shared theme, as `run_deps` does.
 
 use super::*;
 use crate::{
@@ -7,10 +6,7 @@ use crate::{
     UnusedDepsResult, UpgradeResult,
 };
 
-/// Render a report through the shared theme machinery, mirroring `run_deps`.
-/// Color is gated off in tests (no TTY), so the output is plain text and these
-/// substring assertions are stable. Section "(N)" headers are gone — counts now
-/// live in each row's result slot — so the assertions check label + result.
+/// Render as `run_deps` does; no TTY in tests, so output is plain text.
 fn render(report: &DepsReport) -> String {
     use ops_core::config::theme_types::ThemeConfig;
     use ops_theme::ConfigurableTheme;
@@ -30,7 +26,6 @@ fn format_report_all_clean() {
     assert!(output.contains("Duplicate Crates"));
     assert!(output.contains("Source Issues"));
     assert!(output.contains("Unused Dependencies"));
-    // Footer reuses the runner's summary chrome, counting checks not time.
     assert!(output.contains("Done 7 checks"));
 }
 
@@ -81,8 +76,7 @@ fn format_report_with_breaking_upgrades_shows_advice() {
     assert!(output.contains("Breaking Upgrades"));
     assert!(output.contains("1 upgrade"));
     assert!(output.contains("cargo upgrade --incompatible"));
-    // A breaking-upgrade row must surface the absolute
-    // `latest` so operators see how far behind the compatible cap is.
+    // Breaking upgrades must show the absolute `latest`.
     assert!(
         output.contains("4.6.0") && output.contains("(latest"),
         "breaking row must include 'latest' column: {output}"
@@ -135,16 +129,12 @@ fn format_report_duplicate_crates_shows_totals_only() {
     };
     let output = render(&report);
     assert!(output.contains("Duplicate Crates"));
-    // Should NOT list individual crate names
     assert!(!output.contains("hashbrown"));
     assert!(!output.contains("syn"));
-    // Should show severity totals in the result slot
     assert!(output.contains("1 error"));
     assert!(output.contains("1 warning"));
     assert!(output.contains("transitive, usually harmless"));
 }
-
-// -- Format: license issues with entries --
 
 #[test]
 fn format_report_with_license_issues() {
@@ -176,8 +166,7 @@ fn format_report_with_license_issues() {
     assert!(output.contains("deny.toml"));
 }
 
-/// Unused `[licenses]` allowances render in the License Issues row, beside
-/// any crate findings, with the unused license in the package column.
+/// Unused `[licenses]` allowances render in the License Issues row.
 #[test]
 fn format_report_shows_unused_license_allowances_in_the_license_row() {
     let report = DepsReport {
@@ -218,8 +207,6 @@ fn format_report_with_source_issues() {
     assert!(output.contains("sketchy-src"));
     assert!(output.contains("trusted sources"));
 }
-
-// -- Format: bans summary variants --
 
 #[test]
 fn format_report_bans_info_only() {
@@ -283,8 +270,6 @@ fn format_report_bans_plural_errors_and_warnings() {
     assert!(output.contains("3 warnings"));
 }
 
-// -- Format: advisories with mixed severities --
-
 #[test]
 fn format_report_advisories_mixed_severities() {
     let report = DepsReport {
@@ -322,8 +307,6 @@ fn format_report_advisories_mixed_severities() {
     assert!(output.contains("RUSTSEC-2024-0002"));
     assert!(output.contains("RUSTSEC-2024-0003"));
 }
-
-// -- Format: multiple compatible and breaking upgrades --
 
 #[test]
 fn format_report_multiple_upgrades_aligned() {
@@ -367,8 +350,6 @@ fn format_report_multiple_upgrades_aligned() {
     assert!(output.contains("tokio-stream"));
     assert!(output.contains("clap"));
 }
-
-// -- Format: unused dependencies --
 
 #[test]
 fn format_report_unused_dependencies_lists_package_dep_and_manifest() {

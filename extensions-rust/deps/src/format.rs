@@ -1,16 +1,5 @@
-//! Report construction for the deps extension.
-//!
-//! `build_report` turns a [`DepsReport`] into a theme-agnostic
-//! [`ops_core::report::Report`]: one [`ReportRow`] per section (Compatible /
-//! Breaking Upgrades, Advisories, License Issues, Duplicate Crates, Source
-//! Issues, Unused Dependencies). The theme (`ConfigurableTheme::render_report`) owns all icons,
-//! colors, separators, and the footer, so `ops deps` shares the exact
-//! rendering system the runner commands (`ops verify`, `ops qa`) use.
-//!
-//! Each row carries a status (→ icon + color via the theme's `[report]` block),
-//! a label, a right-aligned result slot (`"None"`, `"28 warnings"`), and
-//! pre-formatted `details` (the per-entry tables and `💡` advice) that the
-//! renderer emits verbatim beneath the row.
+//! Report construction for the deps extension: one theme-agnostic [`ReportRow`]
+//! per section, with icons, colors and footer left to the theme.
 
 use crate::{BanEntry, DepsReport, LicenseEntry, UnusedDepEntry, UnusedDepsResult, UpgradeEntry};
 use ops_core::report::{Report, ReportRow, ReportStatus};
@@ -18,26 +7,13 @@ use ops_core::style::{dim, green};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-/// Indent for detail/advice lines, sitting them under the row label. Detail
-/// lines are emitted verbatim (no dotted separator), so they carry their own
-/// indentation and coloring.
+/// Indent for detail lines, which render verbatim with no separator.
 const DETAIL_INDENT: &str = "      ";
 
-/// Single source of truth for the severity → (icon, style) mapping used by
-/// the per-entry detail rows, and → [`ReportStatus`] for the row-level
-/// status/result rollup.
+/// Severity → (icon, style) for detail rows and → [`ReportStatus`] for the row.
 ///
-/// Any cargo-deny severity outside the known set classifies into
-/// [`SeverityClass::Unknown`], rendering with a red `?` icon plus a
-/// one-per-section `tracing::warn!` so schema drift is observable instead of
-/// hiding.
-///
-/// This is also the crate's *only* definition of which cargo-deny severity
-/// strings exist and which of them are benign. The `has_issues` gate
-/// (`lib.rs`) classifies through [`SeverityClass::classify`] rather than
-/// re-deriving the same partition from `&str`, so the exit code and the
-/// rendered status cannot disagree: a new severity is one arm here, not two
-/// arms in two modules.
+/// The crate's only partition of cargo-deny severities; the `has_issues` gate
+/// classifies through it too. Unknown severities render red and warn once per section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeverityClass {
     Error,
@@ -65,9 +41,7 @@ impl SeverityClass {
         }
     }
 
-    /// Color applied to the per-entry detail icon. The row-level result slot is
-    /// colored by the theme from the row's [`ReportStatus`]; this only styles
-    /// the inline detail glyph.
+    /// Color for the inline detail glyph; the theme colors the result slot.
     fn style(self, text: &str) -> Cow<'_, str> {
         use ops_core::style::{dim, red, yellow};
         match self {
@@ -86,9 +60,7 @@ impl SeverityClass {
         }
     }
 
-    /// Map to the report status that drives the row icon + color.
-    /// Unknown severities are treated as errors (fail-loud), mirroring the
-    /// `has_issues` gate's fail-closed posture.
+    /// Row status; unknown severities map to errors, matching the fail-closed gate.
     pub const fn report_status(self) -> ReportStatus {
         match self {
             Self::Error | Self::Unknown => ReportStatus::Error,
@@ -115,19 +87,12 @@ const fn status_rank(status: ReportStatus) -> u8 {
     }
 }
 
-/// Roll a set of severity classes up into a single row status and a plain
-/// (uncolored) count summary like `"1 error, 2 warnings"`. The theme colors
-/// the whole result slot from the returned status, so the string stays plain.
+/// Roll classes up into a row status and a plain count like `"1 error, 2 warnings"`.
 fn rollup(classes: &[SeverityClass]) -> (ReportStatus, String) {
     let mut counts = [0usize; SUMMARY_CLASSES.len()];
     for c in classes {
-        // A class outside SUMMARY_CLASSES contributes no count rather than
-        // panicking the report over a presentation detail.
-        // `counts` is sized from SUMMARY_CLASSES, so `get_mut` can only miss
-        // if that pairing is ever broken; that degrades to "no count", the
-        // same as an unknown class. One increment per element of the in-memory
-        // `classes` slice, whose length is bounded by `isize::MAX`, so
-        // `saturating_add` equals `+= 1` exactly.
+        // A class outside SUMMARY_CLASSES contributes no count rather than panicking.
+        // Bounded by the slice length, so `saturating_add` never saturates.
         if let Some(slot) =
             SUMMARY_CLASSES.iter().position(|x| x == c).and_then(|idx| counts.get_mut(idx))
         {
@@ -144,8 +109,7 @@ fn rollup(classes: &[SeverityClass]) -> (ReportStatus, String) {
         })
         .collect();
 
-    // Row status is the most severe class present (error/unknown → Error;
-    // warning → Warning; info → Info). The empty case is handled by callers.
+    // The empty case is handled by callers.
     let status = classes
         .iter()
         .map(|c| c.report_status())
@@ -173,19 +137,15 @@ pub fn build_report(report: &DepsReport) -> Report {
     out
 }
 
-/// The `ops deps --check` report: every gate row, and no upgrade rows —
-/// check mode never runs the upgrade scan, so rendering "no upgrades" there
-/// would claim a result nobody collected.
+/// The `ops deps --check` report: gate rows only, since check mode never scans upgrades.
 pub fn build_check_report(report: &DepsReport) -> Report {
     let mut out = Report::new("Dependency Check");
     push_check_rows(&mut out, report);
     out
 }
 
-/// The rows both reports share: cargo-deny's four sections and the unused
-/// dependencies row.
+/// Rows both reports share: cargo-deny's four sections and unused dependencies.
 fn push_check_rows(out: &mut Report, report: &DepsReport) {
-    // Advisories — id column in front of the package column.
     out.push(severity_row(
         "Advisories",
         &report.deny.advisories,
@@ -198,8 +158,7 @@ fn push_check_rows(out: &mut Report, report: &DepsReport) {
         "Run `cargo deny check advisories` for details. Update affected crates or add exceptions to deny.toml.",
     ));
 
-    // Unused `[licenses]` allowances share the license row: they are
-    // license-config findings, and only the gate (`has_issues`) treats them
+    // Unused `[licenses]` allowances share the license row; only the gate treats them
     // differently.
     let licenses: Vec<&LicenseEntry> =
         report.deny.licenses.iter().chain(&report.deny.unused_license_allowances).collect();
@@ -253,8 +212,6 @@ fn upgrade_row(title: &str, entries: &[UpgradeEntry], kind: UpgradeKind) -> Repo
         UpgradeKind::Compatible => 0,
     };
 
-    // A live slice length is at most `isize::MAX`, so `saturating_add` here
-    // equals `+ 1` exactly.
     let mut details = Vec::with_capacity(entries.len().saturating_add(1));
     for e in entries {
         let suffix = match kind {
@@ -286,9 +243,7 @@ fn upgrade_row(title: &str, entries: &[UpgradeEntry], kind: UpgradeKind) -> Repo
     ReportRow::new(ReportStatus::Info, title, result).with_details(details)
 }
 
-/// One entry in a severity-bearing section, unifying the advisories shape
-/// (with an `id` column) and the licenses/sources shape (without). `id` is
-/// `Some` only for advisories.
+/// One severity-bearing entry; `id` is `Some` only for advisories.
 struct AdvisoryRow<'a> {
     id: Option<&'a str>,
     package: &'a str,
@@ -296,15 +251,8 @@ struct AdvisoryRow<'a> {
     severity: &'a str,
 }
 
-/// The scaffold every severity-bearing deny section shares — the
-/// empty-section `Ok`/`None` row, the classify pass with its one-per-section
-/// unknown-severity drift warn, the rollup, and the row assembly. Only the
-/// details differ per section: `details` receives the entries paired with
-/// their classes, so detail loops reuse the classify pass instead of
-/// re-running it.
-///
-/// Every section routes through here, so none of them can drift out of step
-/// with the others on the drift warn, the empty-section row, or the rollup.
+/// Shared scaffold for severity-bearing deny sections: empty row, classify pass with
+/// drift warn, rollup and row assembly. `details` gets entries paired with classes.
 fn severity_section_row<'a, T, F, D>(
     title: &str,
     entries: &'a [T],
@@ -324,9 +272,7 @@ where
         .iter()
         .map(|e| {
             let class = SeverityClass::classify(extract(e).severity);
-            // One drift warn per section, not per entry: the entry still
-            // renders (red / failed by the gate via `Unknown`), so the log
-            // line is a breadcrumb, not an error report.
+            // One drift warn per section: the entry still renders red, so this is a breadcrumb.
             if class == SeverityClass::Unknown && !warned_unknown {
                 warned_unknown = true;
                 tracing::warn!(
@@ -352,8 +298,6 @@ where
         let pkg_w = entries.iter().map(|e| extract(e).package.len()).max().unwrap_or(0);
         let id_w = entries.iter().filter_map(|e| extract(e).id.map(str::len)).max().unwrap_or(0);
 
-        // A live slice length is at most `isize::MAX`, so `saturating_add`
-        // here equals `+ 2` exactly.
         let mut details = Vec::with_capacity(entries.len().saturating_add(2));
         for (entry, class) in entries.iter().zip(classes) {
             let row = extract(entry);
@@ -372,10 +316,7 @@ where
     })
 }
 
-/// Bans ride the shared section scaffold — same empty-section row, classify
-/// pass (including the unknown-severity drift warn), and rollup; only the
-/// details body is bans-specific, a single fixed note rather than a per-entry
-/// table.
+/// Bans use the shared scaffold; only the details are a single fixed note.
 fn bans_row(bans: &[BanEntry]) -> ReportRow {
     severity_section_row(
         "Duplicate Crates",
@@ -390,9 +331,8 @@ fn bans_row(bans: &[BanEntry]) -> ReportRow {
     )
 }
 
-/// Unused dependencies render at warning level at most (see the crate docs:
-/// cargo-machete is heuristic), and a skipped check renders as `Skipped` with
-/// the install hint rather than as `None`.
+/// Unused deps cap at warning (machete is heuristic); a skipped check renders as
+/// `Skipped` with the install hint.
 fn unused_row(unused: &UnusedDepsResult) -> ReportRow {
     const TITLE: &str = "Unused Dependencies";
     let entries: &[UnusedDepEntry] = match unused {
@@ -420,8 +360,6 @@ fn unused_row(unused: &UnusedDepsResult) -> ReportRow {
     let dep_w = entries.iter().map(|e| e.dependency.len()).max().unwrap_or(0);
     let icon = SeverityClass::Warning.style(SeverityClass::Warning.icon());
 
-    // A live slice length is at most `isize::MAX`, so `saturating_add` here
-    // equals `+ 2` exactly.
     let mut details = Vec::with_capacity(entries.len().saturating_add(2));
     for e in entries {
         details.push(format!(

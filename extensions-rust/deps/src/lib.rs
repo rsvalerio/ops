@@ -1,27 +1,11 @@
-//! Deps extension: comprehensive dependency health report.
+//! Deps extension: a dependency health report combining `cargo upgrade --dry-run`,
+//! `cargo deny check` and `cargo machete`.
 //!
-//! Combines `cargo upgrade --dry-run` (available upgrades), `cargo deny check`
-//! (advisories, licenses, bans, sources) and `cargo machete` (unused
-//! dependencies) into a single `ops deps` command.
+//! `--check` is the CI gate: cargo-deny and (if installed) cargo-machete only, always
+//! collected fresh, never writing the data cache.
 //!
-//! `cargo-edit` and `cargo-deny` must be installed; `ops deps` fails without
-//! them.
-//!
-//! `ops deps --check` is the CI-safe gate: it runs only
-//! `cargo deny check` and, when installed, `cargo machete` — no upgrade scan,
-//! so cargo-edit is not required — always collects fresh, and never writes
-//! the data cache. It fails on the same actionable findings as `ops deps`.
-//!
-//! `cargo-machete` is optional. Every downstream `ops qa` runs `deps` first
-//! under `fail_fast`, so requiring it would break every consumer's gate until
-//! they install it. When it is missing, the Unused Dependencies row renders
-//! as skipped with the install hint and the rest of the report runs as usual.
-//!
-//! Unused dependencies are a warning, never a gate failure: cargo-machete
-//! greps sources rather than compiling them, so macro-only, build-script and
-//! feature-gated uses produce false positives. Suppress one with
-//! `[package.metadata.cargo-machete] ignored = ["name"]` in the declaring
-//! manifest; cargo-machete applies that list itself.
+//! cargo-machete is optional because every `ops qa` runs `deps` first. Unused
+//! dependencies only warn: machete greps rather than compiles, so it has false positives.
 
 #![cfg_attr(
     test,
@@ -48,15 +32,8 @@ use ops_extension::{
 };
 use std::time::Duration;
 
-// The published surface is what the CLI calls (`run_deps`, `DepsOptions`,
-// `external_tools` and the `ExternalTool` it returns) plus the extension
-// identity every extension crate exports (`NAME`, `DESCRIPTION`, `SHORTNAME`,
-// `DATA_PROVIDER_NAME`, `DepsExtension`). The parsers, report builder and
-// report types stay crate-private: each tool's parse is reached through a
-// `run_cargo_*` entry point that spawns and an `interpret_*_output` one that
-// applies every format-drift guard to the collected `(exit code, stdout,
-// stderr)` triple, and the unguarded slicers are test-only, so a caller
-// cannot opt out of the crate's fail-closed posture.
+// Parsers and report types stay crate-private so callers cannot bypass the
+// format-drift guards in the `interpret_*_output` functions.
 use format::build_report;
 use parse::{categorize_upgrades, run_cargo_deny, run_cargo_machete, run_cargo_upgrade_dry_run};
 use types::{
@@ -64,41 +41,30 @@ use types::{
     UnusedDepEntry, UnusedDepsResult, UpgradeEntry, UpgradeResult,
 };
 
-/// Extension identifier used to register this crate in the engine's
-/// extension registry.
+/// Extension identifier in the engine's extension registry.
 pub const NAME: &str = "deps";
 /// One-line description shown by `ops about` for this extension.
 pub const DESCRIPTION: &str =
     "Dependency health: upgrades, advisories, licenses, bans, sources, unused deps";
 /// CLI-facing short name (`deps`) used in commands and user-facing output.
 pub const SHORTNAME: &str = "deps";
-/// Registry key of the `deps` data provider this crate registers — the key
-/// the about dependencies subpage looks the health report up by.
+/// Registry key of the `deps` data provider.
 pub const DATA_PROVIDER_NAME: &str = "deps";
 
-// ── Tool detection ──────────────────────────────────────────────────────────
-
-/// A cargo subcommand we depend on, paired with the install package name and
-/// the args used to probe for its presence.
+/// A cargo subcommand we depend on.
 pub(crate) struct CargoTool {
-    /// Cargo subcommand (e.g. `"upgrade"`, `"deny"`).
     pub(crate) subcommand: &'static str,
-    /// Crate to suggest in the install hint (e.g. `"cargo-edit"`).
     pub(crate) install_crate: &'static str,
-    /// Args to spawn for the probe. First element is typically `subcommand`.
     pub(crate) probe_args: &'static [&'static str],
-    /// Environment variables removed from the tool's environment, for both
-    /// the probe and the real run.
+    /// Env vars removed from both the probe and the real run.
     pub(crate) strip_env: &'static [&'static str],
 }
 
 impl CargoTool {
-    /// The command that installs this tool, e.g. `cargo install cargo-edit`.
     pub(crate) fn install_command(&self) -> String {
         format!("cargo install {}", self.install_crate)
     }
 
-    /// The operator-facing "not installed" message with its install hint.
     pub(crate) fn not_installed_hint(&self) -> String {
         format!(
             "cargo {} is not installed. Install with: {}",
@@ -108,9 +74,7 @@ impl CargoTool {
     }
 }
 
-/// Run `cargo <args...>` like [`ops_core::subprocess::run_cargo`], minus
-/// `strip_env` in the child's environment. With an empty `strip_env` this is
-/// exactly `run_cargo`.
+/// [`ops_core::subprocess::run_cargo`] with `strip_env` removed from the child's environment.
 pub(crate) fn run_cargo_tool(
     args: &[&str],
     strip_env: &[&str],
@@ -147,35 +111,23 @@ const REQUIRED_CARGO_TOOLS: &[CargoTool] = &[
     CARGO_DENY,
 ];
 
-/// Optional tool behind the Unused Dependencies check. Not in
-/// [`REQUIRED_CARGO_TOOLS`]: a missing cargo-machete skips that one check
-/// instead of failing `ops deps` (see the crate docs).
+/// Optional: a missing cargo-machete skips the Unused Dependencies check.
 pub(crate) const CARGO_MACHETE: CargoTool = CargoTool {
     subcommand: "machete",
     install_crate: "cargo-machete",
     probe_args: &["machete", "--version"],
-    // cargo-machete decides whether it was invoked as `cargo machete` from
-    // `CARGO` being set *and `CARGO_PKG_NAME` being unset*. `CARGO_PKG_NAME`
-    // leaks into `ops` whenever cargo launched it (`cargo run`, a test, a
-    // build script), and machete then parses `machete` and `--version` as
-    // paths to scan and exits 2 — which the probe would read as "not
-    // installed" and the run as an error.
+    // machete detects a `cargo machete` invocation by `CARGO` set and `CARGO_PKG_NAME`
+    // unset; a cargo-launched `ops` leaks the latter, so machete would read its args as
+    // paths and exit 2.
     strip_env: &["CARGO_PKG_NAME"],
 };
 
-/// Default timeout for the `cargo <sub> --version` probe spawned by
-/// `check_tool_in`. Bounded because a wedged registry probe, a broken sccache
-/// shim, or a sibling cargo holding the `target/` lock would otherwise stall
-/// the probe indefinitely. Routed through `run_cargo` so it inherits
-/// `OPS_SUBPROCESS_TIMEOUT_SECS` overrides plus the `$CARGO` resolution that
-/// keeps nested invocations on the parent toolchain.
+/// Bounded so a wedged registry, broken sccache shim or held `target/` lock cannot
+/// stall the probe.
 const CARGO_TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Probe for one tool by running its `--version` in `working_dir`.
-///
-/// The directory is always the caller's, never `Path::new(".")`: a probe
-/// resolved against the process CWD agrees with the directory the command
-/// actually operates on only by coincidence — see [`ensure_tools`].
+/// Probe for one tool by running its `--version` in `working_dir`, never the process
+/// CWD; see [`ensure_tools`].
 pub(crate) fn check_tool_in(tool: &CargoTool, working_dir: &std::path::Path) -> anyhow::Result<()> {
     if !probe_tool_in(tool, working_dir)? {
         anyhow::bail!(tool.not_installed_hint());
@@ -183,12 +135,8 @@ pub(crate) fn check_tool_in(tool: &CargoTool, working_dir: &std::path::Path) -> 
     Ok(())
 }
 
-/// Probe for one tool, answering `Ok(false)` when `cargo <sub> --version`
-/// exits non-zero (cargo's "no such command").
-///
-/// A probe that times out or cannot spawn is an error, not "not installed":
-/// for an optional tool, reading a wedged probe as absent would silently skip
-/// its check.
+/// Probe for one tool; `Ok(false)` when `cargo <sub> --version` exits non-zero.
+/// A timeout or spawn failure is an error, so a wedged optional tool is not skipped.
 pub(crate) fn probe_tool_in(
     tool: &CargoTool,
     working_dir: &std::path::Path,
@@ -216,20 +164,12 @@ pub(crate) fn probe_tool_in(
 
 /// Probe every tool in `REQUIRED_CARGO_TOOLS` from `working_dir`.
 ///
-/// `working_dir` is the directory the command operates on, passed in rather
-/// than taken from the process CWD. Cargo resolves its workspace, its
-/// `.cargo/config.toml` and its toolchain override from the directory it is
-/// spawned in, so a probe run somewhere else answers a question about a
-/// different workspace. `DepsProvider::provide` routes
-/// `run_cargo_upgrade_dry_run` and `run_cargo_deny` through
-/// `ctx.working_directory()`, so passing the same directory here makes the
-/// probe agree with them by construction rather than by the coincidence that
-/// `ops deps` is normally invoked from the directory it reports on.
+/// Cargo resolves workspace, config and toolchain from its spawn directory, so this
+/// must be the directory the collection calls run in.
 ///
 /// # Errors
 ///
-/// If any tool in `REQUIRED_CARGO_TOOLS` is not installed, naming the tool
-/// and the command that installs it.
+/// If a required tool is not installed, naming its install command.
 pub(crate) fn ensure_tools(working_dir: &std::path::Path) -> anyhow::Result<()> {
     for tool in REQUIRED_CARGO_TOOLS {
         check_tool_in(tool, working_dir)?;
@@ -241,8 +181,7 @@ pub(crate) fn ensure_tools(working_dir: &std::path::Path) -> anyhow::Result<()> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExternalTool {
-    /// The executable looked up on `PATH`. Cargo resolves `cargo <sub>` to a
-    /// `cargo-<sub>` binary, so that is the name reported for a subcommand.
+    /// The `PATH` executable; `cargo <sub>` resolves to `cargo-<sub>`.
     pub binary: String,
     /// How to install it.
     pub install: String,
@@ -250,8 +189,7 @@ pub struct ExternalTool {
     pub optional: bool,
 }
 
-/// Every external binary `ops deps` spawns, derived from the same tool table
-/// `ensure_tools` probes, so the report cannot drift from the check.
+/// Every external binary `ops deps` spawns, derived from the table `ensure_tools` probes.
 #[must_use]
 pub fn external_tools() -> Vec<ExternalTool> {
     let cargo_tool = |tool: &CargoTool, optional| ExternalTool {
@@ -269,14 +207,8 @@ pub fn external_tools() -> Vec<ExternalTool> {
     .collect()
 }
 
-// ── Public entry point ──────────────────────────────────────────────────────
-
-/// Build a [`Context`] from the user's loaded `.ops.toml`.
-///
-/// Loads through `ops_core::config::load_config_or_default_at`, so a malformed
-/// config file degrades to defaults with a logged warning instead of failing
-/// the command outright — the same "tolerate broken config" posture as
-/// `cli/main.rs::early_config`.
+/// Build a [`Context`] from the user's `.ops.toml`; a malformed config degrades to
+/// defaults with a warning.
 ///
 /// # Errors
 ///
@@ -290,23 +222,14 @@ pub(crate) fn build_user_context() -> anyhow::Result<Context> {
 
 /// Options for the deps command.
 ///
-/// `#[non_exhaustive]`, like every other public type this crate exports
-/// (`ExternalTool`, `DepsExtension`), so the
-/// next `ops deps` flag stays an additive change. Construct via
-/// [`DepsOptions::new`] or [`DepsOptions::default`]: the attribute also rules
-/// out struct-update syntax (`DepsOptions { refresh: true,
-/// ..Default::default() }`) from outside this crate — functional record update
-/// still needs a struct literal — so `new` is the only way an external caller
-/// sets a field.
+/// `#[non_exhaustive]` so new flags stay additive; construct via
+/// [`DepsOptions::new`] or [`DepsOptions::default`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DepsOptions {
-    /// Re-collect dependency data instead of serving the payload persisted
-    /// in the data cache. Wired to `ops deps --refresh`.
+    /// Re-collect instead of serving the cached payload (`--refresh`).
     pub refresh: bool,
-    /// CI-safe check mode: cargo-deny and cargo-machete only, collected
-    /// fresh, the data cache left untouched, and cargo-edit not required.
-    /// Wired to `ops deps --check`.
+    /// CI-safe check mode (`--check`); see the crate docs.
     pub check: bool,
 }
 
@@ -325,33 +248,24 @@ impl DepsOptions {
     }
 }
 
-/// Run the deps command: check tool availability, collect data, print report.
+/// Run the deps command: check tools, collect data, print report.
 ///
-/// With `[cargo] workspaces` listing more than the root, the same report runs
-/// once per workspace — the tools resolve the workspace in the directory they
-/// run in, and cargo-deny finds the root `deny.toml` from a nested one by
-/// walking up — each report titled with its workspace. Every workspace is
-/// reported before the command fails naming the ones with issues.
+/// With several `[cargo] workspaces`, reports each one and fails only after all have
+/// run, naming those with issues.
 ///
 /// # Errors
 ///
-/// If a required cargo tool is missing, if `cargo deny` / `cargo upgrade`
-/// cannot be run or returns output that fails to parse, if writing the
-/// report fails, or if any workspace's report carries actionable issues.
+/// If a required tool is missing, a tool fails or its output does not parse, writing
+/// fails, or any workspace's report has actionable issues.
 pub fn run_deps(
     data_registry: &ops_extension::DataRegistry,
     opts: &DepsOptions,
 ) -> anyhow::Result<()> {
-    // The context comes from the same config-loading path as the sibling
-    // subcommands (`run_about`, `run_extension_show`), so `[deps]` and global
-    // settings apply identically to `ops deps` and `ops about deps`.
     let root = build_user_context()?;
     let workspaces = workspace_dirs(root.config());
     let mut failed = Vec::new();
     for workspace in &workspaces {
-        // `refresh` goes through the consuming builder rather than field
-        // assignment: it changes cache semantics for every provider that
-        // runs on this context afterwards.
+        // Via the builder: `refresh` changes cache semantics for every later provider.
         let mut ctx = Context::new(
             std::sync::Arc::clone(root.config_arc()),
             root.working_directory().join(workspace),
@@ -405,27 +319,15 @@ fn run_deps_report(
     workspace: Option<&str>,
     data_registry: &ops_extension::DataRegistry,
 ) -> anyhow::Result<bool> {
-    // Probe the tools in the *context's* directory, so the probe and the
-    // collection calls in `DepsProvider::provide` are answered by the same
-    // cargo workspace. The context is built first for that reason; it only
-    // reads `.ops.toml` and never runs cargo, so it does not need the tools
-    // present.
     ensure_tools(ctx.working_directory())?;
 
-    // Resolve the theme + column width from the same config the runner commands
-    // use, BEFORE `get_or_provide` borrows `ctx` mutably. `ops deps` renders
-    // through the shared theme machinery (`render_report`), so a custom theme
-    // restyles it exactly as it restyles `ops verify`.
+    // Resolved before `get_or_provide` borrows `ctx` mutably.
     let columns = ctx.config().output.resolve_columns();
     let theme = ops_theme::resolve_theme(&ctx.config().output.theme, &ctx.config().themes)
         .map_err(|e| anyhow::anyhow!("deps: {e}"))?;
 
-    // Both calls carry `ops deps` context so a failure never surfaces as a
-    // bare serde or registry message. The deserialize one matters most:
-    // `get_or_provide` serves a persisted payload when one exists, and
-    // `DepsReport` is `#[non_exhaustive]` and still gaining fields — so a
-    // cache written by an older `ops` is a live failure mode whose remedy
-    // (`--refresh`) the operator cannot guess from `missing field `upgrades``.
+    // A cache written by an older `ops` may lack newer `DepsReport` fields; the error
+    // must name the `--refresh` remedy.
     let value = ctx.get_or_provide(DATA_PROVIDER_NAME, data_registry).with_context(|| {
         format!("deps: the `{DATA_PROVIDER_NAME}` data provider failed to produce a report")
     })?;
@@ -442,13 +344,10 @@ fn run_deps_report(
     Ok(has_issues(&report))
 }
 
-/// `ops deps --check` for one workspace: the non-mutating CI gate (see the
-/// crate docs); `Ok(true)` when the report carries actionable issues.
+/// `ops deps --check` for one workspace; `Ok(true)` when it has actionable issues.
 ///
-/// Collects straight from the tools rather than through the data provider,
-/// so a cached payload can neither stand in for a fresh check nor be
-/// written by one, and skips the upgrade scan — the only step that needs
-/// cargo-edit, and not a gate: available upgrades never fail `ops deps`.
+/// Collects straight from the tools so no cached payload is read or written, and
+/// skips the upgrade scan, which needs cargo-edit and never gates.
 fn run_deps_check(ctx: &Context, workspace: Option<&str>) -> anyhow::Result<bool> {
     let working_dir = ctx.working_directory();
     check_tool_in(&CARGO_DENY, working_dir)?;
@@ -472,31 +371,14 @@ fn run_deps_check(ctx: &Context, workspace: Option<&str>) -> anyhow::Result<bool
 
 /// Decide whether one cargo-deny severity string fails the gate.
 ///
-/// The *partition* — which cargo-deny severity strings exist and which of
-/// them are benign — lives exactly once, in
-/// [`format::SeverityClass::classify`], the same definition the renderer uses
-/// for icons, colours and [`ops_core::report::ReportStatus`]. Classifying
-/// through it is what keeps the process exit code and the rendered row status
-/// from disagreeing: a new severity is one arm there, not two arms in two
-/// modules.
-///
-/// `relax_warning = true` is the bans-only relaxation (cargo-deny emits
-/// duplicate-crate diagnostics at `warning` and project policy treats those
-/// as informational — "transitive, usually harmless"). It lives here, at
-/// the gate, rather than inside the shared classifier: it is a policy of
-/// *this gate*, not a fact about the severity string.
-///
-/// Unknown severities fail closed, mirroring `SeverityClass::Unknown`
-/// rendering as `ReportStatus::Error`, and set `warned_unknown` after
-/// emitting a single `tracing::warn!`. The caller threads one flag through
-/// the whole gate evaluation, so schema drift leaves one breadcrumb per gate
-/// run rather than one per finding.
+/// Classifies through [`format::SeverityClass::classify`] so exit code and rendered
+/// status cannot disagree. `relax_warning` is the bans-only policy treating duplicate
+/// crates as informational. Unknown severities fail closed and warn once per gate
+/// run via `warned_unknown`.
 fn severity_is_actionable(severity: &str, relax_warning: bool, warned_unknown: &mut bool) -> bool {
     match format::SeverityClass::classify(severity) {
         format::SeverityClass::Error => true,
         format::SeverityClass::Warning => !relax_warning,
-        // Known-benign in cargo-deny output: informational diagnostics
-        // that should not fail CI.
         format::SeverityClass::Info => false,
         format::SeverityClass::Unknown => {
             if !*warned_unknown {
@@ -513,19 +395,9 @@ fn severity_is_actionable(severity: &str, relax_warning: bool, warned_unknown: &
 
 /// Returns true if the report contains any actionable issues.
 ///
-/// Duplicate crate bans (warnings) are excluded — they are informational —
-/// and so are unused `[licenses]` allowances at `warning`: config hygiene, not
-/// a finding about a dependency. Either still fails the gate at `error`.
-/// Unused dependencies never fail the gate either: cargo-machete is heuristic,
-/// so they render as a warning row only.
-///
-/// Any severity outside the explicitly-known-benign set fails the gate, so a
-/// cargo-deny release that adds a severity (`critical`, a renamed `note`, the
-/// `<missing-severity>` sentinel `parse_deny_output` substitutes) errs
-/// towards failing CI rather than towards a silent pass. The first such
-/// severity encountered fires a `tracing::warn!`; the `warned_unknown` flag
-/// threaded through the five sections holds it to at most one line per call,
-/// matching the per-section guard the report formatter applies per section.
+/// Duplicate-crate bans and unused `[licenses]` allowances at `warning` are
+/// informational, unused dependencies never gate (machete is heuristic), and unknown
+/// severities fail closed.
 fn has_issues(report: &DepsReport) -> bool {
     let warned_unknown = &mut false;
     report
@@ -555,14 +427,7 @@ fn has_issues(report: &DepsReport) -> bool {
             .any(|e| severity_is_actionable(&e.severity, false, warned_unknown))
 }
 
-// ── Extension + DataProvider ────────────────────────────────────────────────
-
-/// The `deps` extension, constructed via the registered extension factory
-/// only.
-///
-/// `#[non_exhaustive]` keeps a future state field additive at the type
-/// level; downstream code that needs a value goes through the
-/// `ExtensionFactory` registration path.
+/// The `deps` extension; built only through the registered extension factory.
 #[non_exhaustive]
 pub struct DepsExtension;
 
@@ -576,13 +441,8 @@ ops_extension::impl_extension! {
     command_names: &["deps"],
     data_provider_name: Some(DATA_PROVIDER_NAME),
     register_commands: |_self, registry| {
-        // SEC-13: a bare "ops" resolves through the invoking
-        // environment's PATH, so a shim or stale `ops` earlier on PATH would
-        // run in place of this binary. `ops_subcommand` spawns the absolute
-        // current_exe()-resolved binary and renders as `ops deps`. The
-        // command only reads (cargo upgrade --dry-run, cargo deny, cargo
-        // machete), so it deliberately opts out of the exclusivity
-        // `ops_subcommand` defaults to.
+        // The absolute current_exe() binary, so a PATH shim cannot stand in for `ops`.
+        // Read-only, so it opts out of the default exclusivity.
         let mut spec = ops_core::config::ExecCommandSpec::ops_subcommand("deps");
         spec.exclusive = false;
         registry.insert("deps".into(), ops_core::config::CommandSpec::Exec(spec));
@@ -604,11 +464,7 @@ fn collect_unused(working_dir: &std::path::Path) -> anyhow::Result<UnusedDepsRes
     Ok(UnusedDepsResult::Checked { entries: run_cargo_machete(working_dir)? })
 }
 
-/// Data provider for the dependency health report, served under the
-/// [`DATA_PROVIDER_NAME`] key.
-///
-/// Shells out to `cargo upgrade --dry-run`, `cargo deny check` and, when
-/// installed, `cargo machete`.
+/// Data provider for the dependency health report, served under [`DATA_PROVIDER_NAME`].
 pub(crate) struct DepsProvider;
 
 impl DataProvider for DepsProvider {

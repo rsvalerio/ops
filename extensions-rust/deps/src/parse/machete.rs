@@ -1,25 +1,9 @@
 //! Parser for `cargo machete` text output.
 //!
-//! cargo-machete (0.9, 0.10) has no machine-readable output mode this parser
-//! can rely on, so it parses the human-readable stdout. The contract, from its
-//! source:
-//!
-//! * stdout carries either one `didn't find any unused dependencies` summary
-//!   line, or a `found the following unused dependencies` header followed by
-//!   `<package> -- <manifest>:` lines, each with one tab-indented dependency
-//!   per line, ended by a blank line and an advice trailer. 0.10 also prints
-//!   an `Analyzing dependencies of crates in this directory...` progress line
-//!   before the summary and a `Done!` completion line after the output; 0.9
-//!   printed both on stderr, where they are ignored.
-//! * stderr carries `error when handling <manifest>: …` for a manifest it
-//!   could not analyse, and `⚠️ … marked as ignored, but is actually used!`
-//!   notes.
-//! * exit `0` means nothing unused, `1` means at least one unused dependency,
-//!   `2` means an error.
-//!
-//! Suppressions come from `[package.metadata.cargo-machete] ignored = [...]`,
-//! which cargo-machete applies itself; this parser never sees ignored
-//! dependencies and does not re-implement the list.
+//! cargo-machete has no machine-readable mode, so this parses its stdout: a clean
+//! summary line, or a listing header followed by `<package> -- <manifest>:` lines with
+//! tab-indented dependencies. Exit `0` means nothing unused, `1` found some, `2` error.
+//! `[package.metadata.cargo-machete] ignored` is applied by cargo-machete itself.
 
 use crate::UnusedDepEntry;
 use std::path::Path;
@@ -27,28 +11,22 @@ use std::time::Duration;
 
 use super::truncate_for_log;
 
-/// Default timeout for `cargo machete`; overridable via
-/// `OPS_SUBPROCESS_TIMEOUT_SECS`. cargo-machete greps sources without
-/// compiling, so it takes well under a second on this workspace; the bound is
-/// for a wedged filesystem, not for normal runtime.
+/// Bounds a wedged filesystem; cargo-machete greps without compiling. Overridable via
+/// `OPS_SUBPROCESS_TIMEOUT_SECS`.
 const CARGO_MACHETE_TIMEOUT: Duration = Duration::from_mins(2);
 
 const CLEAN_MARKER: &str = "cargo-machete didn't find any unused dependencies in ";
 const FOUND_MARKER: &str = "cargo-machete found the following unused dependencies in ";
-/// cargo-machete 0.10 prints this progress line on stdout before any summary
-/// or listing; matched exactly, so a reworded line still fails closed.
+/// 0.10 progress line; matched exactly so a reworded line still fails closed.
 const ANALYZING_MARKER: &str = "Analyzing dependencies of crates in this directory...";
-/// cargo-machete 0.10's completion line, printed on stdout after the summary
-/// (clean runs) at the end of the advice trailer (found runs, where the
-/// free-form trailer state already absorbs it).
+/// 0.10 completion line after a clean summary.
 const DONE_MARKER: &str = "Done!";
 const MANIFEST_ERROR_MARKER: &str = "error when handling ";
 
 /// Run `cargo machete` and parse its output.
 ///
-/// Runs without `--with-metadata`: that flag asks cargo metadata for renamed
-/// crates, but on this workspace it took ~10× as long, reported *more* false
-/// positives, and cargo-machete warns it may rewrite `Cargo.lock`.
+/// No `--with-metadata`: it is ~10× slower here, reports more false positives, and may
+/// rewrite `Cargo.lock`.
 ///
 /// # Errors
 ///
@@ -69,16 +47,10 @@ pub fn run_cargo_machete(working_dir: &Path) -> anyhow::Result<Vec<UnusedDepEntr
 
 /// Interpret an already-collected `cargo machete` result.
 ///
-/// Exit `1` is the "found something" answer, not a tool failure: it is parsed
-/// like exit `0`, and each exit code must agree with what stdout says.
-///
 /// # Errors
 ///
-/// Fails closed, rather than scoring the run as "no unused dependencies", if
-/// cargo-machete was killed by a signal, exited with any status other than
-/// `0` or `1`, reported a manifest it could not analyse (it does so on stderr
-/// and still exits `0`), or printed stdout this parser does not recognise or
-/// that contradicts its exit code.
+/// If cargo-machete was killed, exited other than `0`/`1`, reported an unreadable manifest
+/// (still exiting `0`), or printed stdout that is unrecognised or contradicts its exit code.
 pub fn interpret_machete_output(
     exit_code: Option<i32>,
     stdout: &[u8],
@@ -122,9 +94,8 @@ pub fn interpret_machete_output(
     Ok(entries)
 }
 
-/// cargo-machete logs a manifest it cannot read (a TOML error, an unreadable
-/// file) to stderr, skips it, and still exits `0`. Scoring that run as clean
-/// would pass every dependency of the broken manifest unchecked.
+/// cargo-machete skips an unreadable manifest and still exits `0`; scoring that clean
+/// would pass its dependencies unchecked.
 fn check_manifest_errors(stderr: &str) -> anyhow::Result<()> {
     if let Some(line) = stderr.lines().find(|l| l.trim_start().starts_with(MANIFEST_ERROR_MARKER)) {
         anyhow::bail!(
@@ -142,26 +113,20 @@ enum MacheteStdout {
     Found(Vec<UnusedDepEntry>),
 }
 
-/// Where the line walk is in cargo-machete's stdout.
 enum State {
-    /// Before the summary or listing header.
     Preamble,
-    /// After the clean summary line.
     Clean,
-    /// Inside the `<package> -- <manifest>:` listing.
     Listing,
     /// After the blank line that ends the listing: free-form advice text.
     Trailer,
 }
 
-/// Parse cargo-machete's stdout, failing on any line outside the known shape
-/// rather than skipping it: a skipped line in the listing is a dropped
-/// unused dependency.
+/// Fails on any unknown line rather than skipping it: a skipped listing line is a
+/// dropped dependency.
 fn parse_machete_stdout(stdout: &str) -> anyhow::Result<MacheteStdout> {
     let mut state = State::Preamble;
     let mut entries: Vec<UnusedDepEntry> = Vec::new();
-    // The package header the next dependency line belongs to, plus how many
-    // dependencies it has collected so far.
+    // (package, manifest, dependencies collected so far)
     let mut current: Option<(String, String, usize)> = None;
 
     for line in stdout.lines() {
@@ -205,8 +170,6 @@ fn parse_machete_stdout(stdout: &str) -> anyhow::Result<MacheteStdout> {
                         manifest_path: manifest.clone(),
                         dependency: dep.to_string(),
                     });
-                    // One increment per line of an in-memory string, so
-                    // `saturating_add` equals `+= 1` exactly.
                     *count = count.saturating_add(1);
                 } else if let Some((package, manifest)) = parse_package_header(line) {
                     check_package_has_deps(current.as_ref())?;

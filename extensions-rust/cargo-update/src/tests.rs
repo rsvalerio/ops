@@ -2,13 +2,8 @@
 
 use super::*;
 
-// The tracing-capture harness (`BufWriter` + `MakeWriter` + the
-// global-dispatcher pin) and the control-character assertion come from the
-// shared `ops-about` test-support module.
 use ops_about::test_support::assert_rendered_escapes_control_chars;
 use ops_core::test_utils::capture_warn;
-
-// -- Extension trait tests --
 
 mod extension_tests {
     use super::*;
@@ -20,19 +15,11 @@ mod extension_tests {
     );
 }
 
-/// Tracing breadcrumbs for cargo-update lines flow through the `?`
-/// formatter, so an attacker-shaped crate name with an embedded ANSI
-/// escape cannot forge a log record or repaint the operator's terminal.
-///
-/// Driven through a real `parse_update_output` call and asserted on the
-/// *captured record*: switching any `?field` to `%field` in `lib.rs` puts a
-/// raw ESC into the capture and fails this test — a locally rebuilt
-/// `format!("{line:?}")` would only test `std::fmt::Debug for &str`.
+/// Log fields use `?` so an attacker-shaped crate name cannot forge a record; asserted on
+/// the captured record, so switching a field to `%` fails.
 #[test]
 fn warn_breadcrumb_debug_escapes_control_characters() {
-    // A bare ESC followed by a space survives `strip_ansi` (it introduces no
-    // recognised sequence), so it reaches the crate-name position and the
-    // line is rejected — with the offending line logged.
+    // A bare ESC + space survives stripping and reaches the crate-name position.
     let stderr = "    Updating evil\u{1b} v1.0.0 -> v2.0.0\n".as_bytes();
     let logged = capture_warn(|| {
         let result = parse_update_output(stderr);
@@ -49,8 +36,6 @@ fn warn_breadcrumb_debug_escapes_control_characters() {
         "the ESC must appear in its Debug-escaped form; got {record:?}"
     );
 }
-
-// -- Parser tests --
 
 #[test]
 fn parse_single_update() {
@@ -96,11 +81,7 @@ fn parse_single_remove() {
     assert_eq!(entry.to(), None);
 }
 
-/// `Downgrading` is one of the verbs cargo's `print_lockfile_updates`
-/// printer emits (a tightened requirement, a lifted `[patch]`, a yanked
-/// release). It must produce an entry and a count — dropping it with no
-/// entry, no count and no log record would be silent data loss on the
-/// crate's single purpose.
+/// `Downgrading` must produce an entry and a count, never be silently dropped.
 #[test]
 fn parse_single_downgrade() {
     let stderr = b" Downgrading serde v1.0.220 -> v1.0.219\n";
@@ -116,8 +97,7 @@ fn parse_single_downgrade() {
     assert_eq!(entry.to(), Some("1.0.219"));
 }
 
-/// A `Downgrading` line must never reach the format-drift warn — it is a
-/// recognised verb, not drift.
+/// A `Downgrading` line is a recognised verb, never format drift.
 #[test]
 fn downgrade_line_does_not_warn() {
     let logged = capture_warn(|| {
@@ -130,8 +110,7 @@ fn downgrade_line_does_not_warn() {
     );
 }
 
-/// The verbose-only `Unchanged` verb is skipped as noise *deliberately* —
-/// no entry, and no drift warn either.
+/// The verbose-only `Unchanged` verb is noise: no entry and no drift warn.
 #[test]
 fn parse_skips_unchanged_line_without_warning() {
     let logged = capture_warn(|| {
@@ -148,8 +127,7 @@ fn parse_skips_unchanged_line_without_warning() {
     );
 }
 
-/// An unhandled *shape* of a known verb still reaches the drift warn —
-/// including for `Downgrading`.
+/// An unhandled shape of a known verb, `Downgrading` included, still warns as drift.
 #[test]
 fn downgrade_line_with_drifted_shape_warns() {
     let logged = capture_warn(|| {
@@ -243,14 +221,9 @@ fn parse_skips_index_update_line() {
     assert!(result.entries.is_empty(), "expected empty: {:?}", result.entries);
 }
 
-/// Pins BOTH invariants of the arrow-drift / extra-trailing path in
-/// `parse_action_line` — the warn fires AND `entries` stays empty (or, for
-/// the Adding/Removing extra-tokens case, the entry is still produced
-/// alongside the warn). A refactor that swallows the warn silently (e.g. by
-/// short-circuiting the verb match) would otherwise go undetected.
+/// Drift-shaped lines warn; an arrow line yields no entry, extra trailing tokens keep it.
 #[test]
 fn arrow_drift_and_extra_tokens_warn_fires_with_expected_entries() {
-    // -- Updating arrow-drift: warn fires AND entries.is_empty() --
     let logged = capture_warn(|| {
         // Drift shape: `to` instead of `->`.
         let stderr = b"    Updating serde v1.0.0 to v1.0.1\n";
@@ -263,11 +236,8 @@ fn arrow_drift_and_extra_tokens_warn_fires_with_expected_entries() {
         "arrow-drift must emit the format-drift warn at default level; got {logged:?}"
     );
 
-    // -- Adding with extra trailing tokens: warn fires AND entry is still produced --
     let logged = capture_warn(|| {
-        // `Adding new-crate v0.1.0 (locked)` — the (locked) annotation must
-        // not be glued onto the version. parse_action_line warns and keeps
-        // the entry; observability contract is the warn line.
+        // `(locked)` must not be glued onto the version.
         let stderr = b"      Adding new-crate v0.1.0 (locked)\n";
         let result = parse_update_output(stderr);
         assert_eq!(result.entries.len(), 1);
@@ -278,7 +248,6 @@ fn arrow_drift_and_extra_tokens_warn_fires_with_expected_entries() {
         "Adding extra-tokens must emit the trailing-tokens warn at default level; got {logged:?}"
     );
 
-    // -- Removing with extra trailing tokens: warn fires AND entry is still produced --
     let logged = capture_warn(|| {
         let stderr = b"    Removing old-crate v0.2.0 (yanked)\n";
         let result = parse_update_output(stderr);
@@ -291,12 +260,7 @@ fn arrow_drift_and_extra_tokens_warn_fires_with_expected_entries() {
     );
 }
 
-/// A verb-prefixed line that does not match the expected shape
-/// must not silently disappear from the count headline. The dropped line
-/// is still not produced as an `UpdateEntry`, but operators must observe
-/// the drop via tracing — verified here by ensuring the entry list stays
-/// empty (so the warn branch is exercised). The warn-level promotion is
-/// what makes this observable at the default log filter.
+/// A verb-prefixed line of unexpected shape yields no entry but warns at the default level.
 #[test]
 fn parse_drops_verb_prefixed_line_with_unexpected_shape() {
     // Hypothetical future cargo format: "Updating serde from v1 to v2"
@@ -306,13 +270,9 @@ fn parse_drops_verb_prefixed_line_with_unexpected_shape() {
     assert_eq!(result.update_count, 0);
 }
 
-/// A verb-prefix without a whitespace boundary must not classify as a
-/// known verb (no false-positive drift warning) and must not be consumed
-/// by `parse_action_line`'s `strip_prefix`. The legitimate
-/// `Updating serde v1 -> v2` form must still parse.
+/// `Updatingxyz` is not a known verb: no entry and no drift warn.
 #[test]
 fn verb_prefix_requires_whitespace_boundary() {
-    // `Updatingxyz` is not a known verb: produces no entry AND no warn.
     assert!(
         !starts_with_known_verb("Updatingxyz serde v1 -> v2"),
         "verb prefix without word boundary must not classify as known verb"
@@ -321,7 +281,6 @@ fn verb_prefix_requires_whitespace_boundary() {
     let result = parse_update_output(stderr);
     assert!(result.entries.is_empty(), "Updatingxyz must not produce a parsed entry");
 
-    // Legitimate `Updating ` still works.
     assert!(starts_with_known_verb("Updating serde v1 -> v2"));
     let stderr_ok = b"    Updating serde v1.0.0 -> v1.0.1\n";
     let result_ok = parse_update_output(stderr_ok);
@@ -331,9 +290,7 @@ fn verb_prefix_requires_whitespace_boundary() {
     assert_eq!(result_ok.entries[0].to(), Some("1.0.1"));
 }
 
-/// `starts_with_known_verb` and `parse_action_line` consume one shared
-/// verb + whitespace-boundary match, so they cannot drift apart — the
-/// boundary rule never needs patching into both sites separately.
+/// Both verb checks share one boundary match, so they cannot drift apart.
 #[test]
 fn match_verb_is_the_single_boundary_definition() {
     for verb in ["Updating", "Downgrading", "Adding", "Removing"] {
@@ -395,9 +352,7 @@ fn strip_v_prefix_without_v() {
     assert_eq!(strip_v_prefix("1.0.0"), "1.0.0");
 }
 
-/// The no-escape fast path must avoid the heap allocation entirely.
-/// Verified by asserting the Cow is Borrowed — every cargo-update stderr
-/// line in CI (no terminal colors) flows through this branch.
+/// The no-escape fast path returns `Cow::Borrowed` (no allocation).
 #[test]
 fn strip_ansi_borrows_when_no_escape() {
     use std::borrow::Cow;
@@ -423,9 +378,7 @@ fn strip_ansi_removes_escape_codes() {
     assert_eq!(clean, "Updating serde v1.0.0 -> v1.0.1");
 }
 
-/// `strip_ansi` must handle more than CSI: cargo emits OSC-8 hyperlinks
-/// whenever `term.hyperlinks` is auto-detected, so `ESC ] … BEL` reaches
-/// the parser in ordinary interactive use.
+/// Cargo emits OSC-8 hyperlinks (`ESC ] … BEL`) when `term.hyperlinks` is auto-detected.
 #[test]
 fn strip_ansi_removes_osc8_hyperlink() {
     let bel = "\x1b]8;;https://crates.io/crates/serde\x07serde\x1b]8;;\x07";
@@ -435,9 +388,7 @@ fn strip_ansi_removes_osc8_hyperlink() {
     assert_eq!(strip_ansi_preserving_raw(st), "serde");
 }
 
-/// Two-character escapes (`ESC c` RIS — a full terminal reset) and charset
-/// selects (`ESC ( B`) must be stripped, not passed through with the raw
-/// `ESC` intact.
+/// Two-character escapes (`ESC c`) and charset selects (`ESC ( B`) are stripped.
 #[test]
 fn strip_ansi_removes_two_character_escapes() {
     assert_eq!(strip_ansi_preserving_raw("a\x1bcb"), "ab");
@@ -452,8 +403,7 @@ fn parse_output_with_ansi_codes() {
     assert_eq!(result.entries[0].name(), "serde");
 }
 
-/// An OSC-8 hyperlink wrapping a real update line still
-/// parses, and nothing escape-shaped reaches the serialized provider JSON.
+/// An OSC-8-wrapped update line parses, and no escape reaches the provider JSON.
 #[test]
 fn osc8_wrapped_update_line_parses_with_no_escape_in_json() {
     let stderr =
@@ -466,10 +416,7 @@ fn osc8_wrapped_update_line_parses_with_no_escape_in_json() {
     assert!(!json.contains('\u{1b}'), "no ESC may reach the provider JSON: {json}");
 }
 
-/// An `ESC` that survives `strip_ansi` — a bare one that introduces no
-/// recognised sequence, or deliberately preserved truncated-CSI bytes —
-/// must never be published as part of a crate name or version. The line
-/// is rejected and logged instead.
+/// An `ESC` that survives stripping, or a NUL, is never published in a name or version.
 #[test]
 fn control_characters_never_reach_the_serialized_json() {
     for stderr in [
@@ -522,9 +469,7 @@ fn parse_malformed_removing_line_missing_version() {
 
 #[test]
 fn parse_adding_line_with_trailing_annotation_does_not_glue_into_version() {
-    // A trailing cargo annotation must not be silently absorbed into
-    // version_raw. The line is parsed (warn-and-keep) but the resulting `to`
-    // version is just the version token, not "0.1.0 (locked)".
+    // A trailing annotation must not be absorbed into the version.
     let stderr = b"      Adding new-crate v0.1.0 (locked)\n";
     let result = parse_update_output(stderr);
     assert_eq!(result.entries.len(), 1);
@@ -545,11 +490,8 @@ fn parse_removing_line_with_trailing_annotation_does_not_glue_into_version() {
     assert!(entry.to().is_none());
 }
 
-/// The version position is validated: no arbitrary token may be accepted
-/// and published as a version — not `(locked)` when the annotation
-/// precedes the version, not `latest`, not `???`, and especially not
-/// `Some("")` from a bare `v`, which reads as a known version to every
-/// consumer that checks `is_some()`.
+/// The version position is validated: `(locked)`, `latest`, `???` and a bare `v` (which
+/// would publish `Some("")`) are all rejected.
 #[test]
 fn non_version_shaped_token_is_never_published_as_a_version() {
     for (stderr, why) in [
@@ -566,10 +508,7 @@ fn non_version_shaped_token_is_never_published_as_a_version() {
     }
 }
 
-/// A rejected version must still be observable — the whole point of the
-/// crate's loud-on-drift design. `Adding foo v` carries no `v<digit>`
-/// token, so the `starts_with_known_verb` gate alone would not warn about
-/// it.
+/// A rejected version still warns, though `Adding foo v` has no `v<digit>` token.
 #[test]
 fn non_version_shaped_token_reaches_a_warn() {
     for stderr in [
@@ -588,9 +527,7 @@ fn non_version_shaped_token_reaches_a_warn() {
     }
 }
 
-/// Companion to the version-validation tests above: real non-action
-/// `Updating` lines (git repositories, index progress) must stay silent
-/// rather than becoming a per-run warn.
+/// Real non-action `Updating` lines (git repositories, index progress) stay silent.
 #[test]
 fn non_action_updating_lines_stay_silent() {
     let logged = capture_warn(|| {
@@ -671,10 +608,7 @@ fn parse_updating_line_with_various_index_names() {
     assert!(result.entries.is_empty(), "expected empty: {:?}", result.entries);
 }
 
-/// A crate whose name contains the substring `index` (e.g. `indexer`,
-/// `index-map`, `reindex`) must be parsed as a real update — a broad
-/// `starts_with("Updating") && contains("index")` noise filter would
-/// silently drop these entries.
+/// A crate whose name contains `index` (`indexer`, `reindex`) is a real update, not noise.
 #[test]
 fn parse_update_for_crate_name_containing_index_is_not_dropped() {
     let stderr = b"\
@@ -696,9 +630,7 @@ fn parse_update_for_crate_name_containing_index_is_not_dropped() {
     assert!(!result.entries.iter().any(|e| e.name() == "crates.io"));
 }
 
-/// Alternate-registry index-progress noise lines (cargo emits a
-/// parenthesised suffix for non-default registries) must continue to be
-/// filtered.
+/// Alternate-registry index-progress lines (parenthesised suffix) are noise.
 #[test]
 fn parse_skips_alternate_registry_index_progress_line() {
     let stderr = b"    Updating crates.io index (sparse+https://index.crates.io/)\n";
@@ -709,10 +641,7 @@ fn parse_skips_alternate_registry_index_progress_line() {
     );
 }
 
-/// A 2-token `Updating crates.io` progress form (some cargo releases /
-/// locales emit the index-progress line without the third `index` token)
-/// must be filtered as noise — and must NOT trigger the
-/// `starts_with_known_verb` format-drift warn.
+/// The 2-token `Updating crates.io` progress form is noise and does not warn as drift.
 #[test]
 fn parse_skips_two_token_updating_registry_form_no_warn() {
     let logged = capture_warn(|| {
@@ -753,9 +682,7 @@ fn update_action_deserialization() {
     assert_eq!(remove, UpdateAction::Remove);
 }
 
-/// `downgrade_count` is `#[serde(default)]`, so a payload that lacks the
-/// field (the about page reads this JSON from a cache) still
-/// deserializes.
+/// A cached payload lacking `downgrade_count` still deserializes.
 #[test]
 fn cargo_update_result_deserialization() {
     let json = serde_json::json!({
@@ -773,9 +700,7 @@ fn cargo_update_result_deserialization() {
     assert_eq!(result.downgrade_count, 0);
 }
 
-/// Each variant serializes with the same `action` tag, field names and
-/// lowercase verbs — the JSON shape the about page consumes from a cache —
-/// and each variant round-trips through its own serialized form.
+/// Every variant serializes to the JSON shape the about page caches, and round-trips.
 #[test]
 fn update_entry_serde_per_action() {
     let cases = [
@@ -807,10 +732,7 @@ fn update_entry_serde_per_action() {
     }
 }
 
-/// Deserializing a payload whose action and version presence disagree must
-/// either fail or normalize — never produce an entry the parser itself
-/// cannot build. The about page reads this JSON from a cache, so the
-/// direction is reachable, not theoretical.
+/// A cached payload whose action and versions disagree fails or normalizes, never invalid.
 #[test]
 fn update_entry_rejects_or_normalizes_mismatched_presence() {
     // A version the action requires is missing or null: fails.
@@ -831,8 +753,7 @@ fn update_entry_rejects_or_normalizes_mismatched_presence() {
     }))
     .is_err());
 
-    // A version foreign to the action is present alongside valid ones:
-    // normalized — ignored — rather than re-emitted as an invalid entry.
+    // A version foreign to the action is ignored.
     let normalized: UpdateEntry = serde_json::from_value(serde_json::json!({
         "action": "add", "name": "new-crate", "from": "1.0.0", "to": "0.1.0"
     }))
@@ -841,10 +762,7 @@ fn update_entry_rejects_or_normalizes_mismatched_presence() {
     assert_eq!(normalized.from(), None);
 }
 
-// -- Provider tests --
-
-/// Build a `std::process::Output` with the given raw wait status, so the
-/// provider's output-interpretation half can be driven without spawning cargo.
+/// Build an `Output` with a raw wait status, so the provider runs without spawning cargo.
 #[cfg(unix)]
 fn output_with(raw_status: i32, stdout: &[u8], stderr: &[u8]) -> Output {
     use std::os::unix::process::ExitStatusExt;
@@ -855,13 +773,8 @@ fn output_with(raw_status: i32, stdout: &[u8], stderr: &[u8]) -> Output {
     }
 }
 
-/// The non-zero-exit branch of the provider formats the stderr tail via
-/// the Debug formatter (`{:?}`) so embedded ANSI escapes / NULs / newlines
-/// from a poisoned crate cannot forge log records or repaint the
-/// operator's terminal.
-///
-/// Driven through the production `interpret_output`, not a locally rebuilt
-/// copy of its `format!`: reverting `{:?}` to `{}` fails this test.
+/// The non-zero-exit error Debug-formats the stderr tail so C0 bytes from a poisoned crate
+/// cannot forge log records; driven through the production `interpret_output`.
 #[cfg(unix)]
 #[test]
 fn non_zero_exit_stderr_tail_debug_escapes_control_bytes() {
@@ -892,9 +805,7 @@ fn non_zero_exit_never_reports_an_empty_result() {
     );
 }
 
-/// Cargo prints the dry-run lockfile report on **stderr**. A stdout/stderr
-/// wiring mistake would otherwise go unnoticed — the stdout content here
-/// would parse to a different, wrong answer.
+/// The dry-run report is on stderr; the stdout here would parse to a different answer.
 #[cfg(unix)]
 #[test]
 fn success_branch_parses_stderr_not_stdout() {
@@ -919,11 +830,7 @@ fn success_branch_parses_stderr_not_stdout() {
     assert_eq!(entries[1]["action"], "add");
 }
 
-/// When `run_cargo_update_dry_run` returns a `RunError`, the provider
-/// wraps it via `.context(...)` rather than flattening it to Display.
-/// Asserted on the `DataProviderError` production actually builds, so
-/// flattening the wrap back into `anyhow!("{}: {}", ..)` fails this test —
-/// the source chain would be gone.
+/// A `RunError` is wrapped with `.context`, keeping its source chain.
 #[test]
 fn provide_wraps_run_error_with_context_preserving_source_chain() {
     use ops_core::subprocess::RunError;
@@ -953,8 +860,7 @@ fn provide_wraps_run_error_with_context_preserving_source_chain() {
     );
 }
 
-/// Pins the subprocess invocation — argv, working directory, timeout and
-/// label — without spawning cargo.
+/// Pins argv, working directory, timeout and label without spawning cargo.
 #[test]
 fn cargo_update_invocation_is_pinned() {
     let dir = Path::new("/tmp/some-workspace");
@@ -1018,28 +924,21 @@ fn parse_ignores_unknown_lines() {
     assert_eq!(result.entries[0].name(), "serde");
 }
 
-/// `strip_ansi` must round-trip non-ASCII UTF-8 input identically —
-/// byte-wise `as char` casts corrupt every continuation byte into a
-/// Latin-1 code point.
+/// `strip_ansi` round-trips non-ASCII UTF-8; byte-wise `as char` casts would corrupt it.
 #[test]
 fn strip_ansi_round_trips_non_ascii() {
     let input = "café — naïve résumé 日本語";
     assert_eq!(strip_ansi_preserving_raw(input), input);
 }
 
-/// ANSI sequences are still removed even when surrounded by non-ASCII
-/// text.
+/// ANSI sequences are removed even next to non-ASCII text.
 #[test]
 fn strip_ansi_removes_csi_around_unicode() {
     let input = "\x1b[31mcafé\x1b[0m";
     assert_eq!(strip_ansi_preserving_raw(input), "café");
 }
 
-/// A non-ASCII char that happens to land where a CSI
-/// final byte would be (0x40..=0x7E) does not break the parser — we only
-/// match the final-byte range against single ASCII codepoints, and
-/// `chars()` decoding ensures we don't see a stray continuation byte
-/// in that range.
+/// A non-ASCII char after a CSI is never taken for its final byte.
 #[test]
 fn strip_ansi_csi_termination_is_byte_safe() {
     // ESC [ 1 ; 31 m  followed by a non-ASCII char.
@@ -1047,12 +946,8 @@ fn strip_ansi_csi_termination_is_byte_safe() {
     assert_eq!(strip_ansi_preserving_raw(input), "日本語");
 }
 
-/// An input ending mid-CSI (no final byte before EOF) must not silently
-/// swallow text. Pinned behaviour: `foo` is preserved (it precedes the
-/// orphan `\x1b[3`), and the truncated CSI bytes are themselves preserved
-/// in the output rather than consuming everything to EOF — an unbounded
-/// scan would silently consume arbitrary trailing characters in inputs
-/// like `"\x1b[3foo"`.
+/// A CSI truncated at EOF keeps its bytes and the text before it rather than swallowing
+/// everything to EOF.
 #[test]
 fn strip_ansi_truncated_csi_preserves_leading_text() {
     let input = "foo\x1b[3";
@@ -1061,28 +956,23 @@ fn strip_ansi_truncated_csi_preserves_leading_text() {
         out.contains("foo"),
         "strip_ansi must not silently swallow `foo` on truncated CSI; got {out:?}"
     );
-    // Pin the chosen behaviour: preserve consumed-but-unterminated bytes.
     assert_eq!(out, "foo\x1b[3");
 }
 
-/// Trailing visible text after an orphan `\x1b[` must not be silently
-/// swallowed. The cap of 64 bytes bounds the scan so anything past it is
-/// emitted normally.
+/// Text after an orphan `\x1b[` survives: the scan is capped at 64 bytes.
 #[test]
 fn strip_ansi_truncated_csi_does_not_swallow_trailing_text() {
     // `\x1b[` with parameter bytes only (no final 0x40..=0x7E), then EOF.
     let input = "\x1b[123";
     let out = strip_ansi_preserving_raw(input);
-    // `123` are all in the 0x30..=0x39 range — valid CSI parameter bytes,
-    // so without the cap they would be consumed silently to EOF.
+    // `123` are valid CSI parameter bytes; only the cap stops them being consumed.
     assert!(
         out.contains('1') && out.contains('2') && out.contains('3'),
         "strip_ansi must not silently drop CSI-parameter-shaped trailing bytes on EOF; got {out:?}"
     );
 }
 
-/// A truncated OSC must be bounded the same way — the visible text after
-/// it survives.
+/// A truncated OSC is bounded the same way.
 #[test]
 fn strip_ansi_truncated_osc_preserves_trailing_text() {
     let input = "foo\x1b]8;;https://example.com";
@@ -1093,20 +983,11 @@ fn strip_ansi_truncated_osc_preserves_trailing_text() {
     );
 }
 
-// -- Property tests --
-//
-// The parser is a byte-oriented scanner over untrusted subprocess output
-// whose demonstrated failure mode is "an input shape nobody thought to
-// write down" — historically eight bugs, six of them input-shape bugs,
-// each patched with one more hand-written literal.
 mod properties {
     use super::*;
     use proptest::prelude::*;
 
-    /// Text that provably contains no escape introducer, so the strip must
-    /// be the identity on it. The shared grammar also treats the 8-bit C1
-    /// introducers as escapes, so the filter excludes those too — a random
-    /// C1 CSI would legitimately be stripped.
+    /// Text with no escape introducer (7-bit or C1), so the strip must be the identity.
     fn escape_free_text() -> impl Strategy<Value = String> {
         any::<String>().prop_filter("must contain no escape introducer", |s| {
             !s.chars().any(|c| {
@@ -1132,15 +1013,11 @@ mod properties {
     }
 
     proptest! {
-        /// Arbitrary bytes must never panic the parser and must always
-        /// terminate — the class an unbounded CSI scan draining to EOF
-        /// belongs to.
+        /// Arbitrary bytes never panic the parser and always terminate.
         #[test]
         fn parse_update_output_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
             let result = parse_update_output(&bytes);
-            // Also the headline invariant: the counts describe `entries`.
-            // `saturating_add` only to satisfy the workspace's
-            // `arithmetic_side_effects` deny; the counts are line counts.
+            // Counts must describe `entries`; `saturating_add` is for the arithmetic lint.
             let total = result
                 .update_count
                 .saturating_add(result.downgrade_count)
@@ -1149,8 +1026,7 @@ mod properties {
             prop_assert_eq!(result.entries.len(), total);
         }
 
-        /// The counts must agree with `entries` for text-shaped input too —
-        /// arbitrary bytes rarely produce entries, so drive real line shapes.
+        /// The counts agree with `entries` for real line shapes too.
         #[test]
         fn counts_match_entries_for_line_shaped_input(
             lines in proptest::collection::vec(
@@ -1170,8 +1046,7 @@ mod properties {
         ) {
             let stderr = lines.join("\n");
             let result = parse_update_output(stderr.as_bytes());
-            // `saturating_add` only to satisfy the workspace's
-            // `arithmetic_side_effects` deny; the counts are line counts.
+            // `saturating_add` is for the arithmetic lint; the counts are line counts.
             let total = result
                 .update_count
                 .saturating_add(result.downgrade_count)
@@ -1180,18 +1055,14 @@ mod properties {
             prop_assert_eq!(result.entries.len(), total);
         }
 
-        /// `strip_ansi` is the identity on escape-free input — including
-        /// non-ASCII (where byte-wise casts corrupt continuation bytes)
-        /// and the no-allocation fast path.
+        /// `strip_ansi` is the identity on escape-free input, non-ASCII included.
         #[test]
         fn strip_ansi_is_identity_without_escapes(s in escape_free_text()) {
             let out = strip_ansi_preserving_raw(&s);
             prop_assert_eq!(out.as_ref(), s.as_str());
         }
 
-        /// Interleaving visible text with complete CSI sequences leaves
-        /// exactly the visible text: no escape survives, and nothing
-        /// visible is swallowed by a truncated CSI.
+        /// Visible text interleaved with complete CSI sequences comes back exactly.
         #[test]
         fn strip_ansi_removes_every_complete_csi(
             chunks in proptest::collection::vec(
@@ -1211,9 +1082,7 @@ mod properties {
             prop_assert!(!out.contains('\x1b'));
         }
 
-        /// Round-trip: rendering a cargo-shaped line and re-parsing it
-        /// yields the entry it described. Covers the verb / version /
-        /// boundary family instead of one literal at a time.
+        /// Rendering a cargo-shaped line and re-parsing it yields the entry it described.
         #[test]
         fn rendered_action_lines_round_trip(
             name in crate_name(),
@@ -1246,9 +1115,7 @@ mod properties {
     }
 }
 
-/// Modern cargo appends `(available: vX)` to an `Updating` line when a newer
-/// semver-incompatible release exists. That is healthy output, not format
-/// drift: the entry parses and no trailing-tokens warn fires.
+/// Cargo's `(available: vX)` note on an `Updating` line is healthy output, not drift.
 #[test]
 fn available_annotation_parses_without_warn() {
     let logged = capture_warn(|| {
@@ -1276,9 +1143,7 @@ fn available_annotation_parses_without_warn() {
     );
 }
 
-/// Every note shape cargo's lockfile-change printer appends (latest version,
-/// MSRV, publish age) parses without the trailing-tokens warn, on `Adding`
-/// lines as well as `Updating` lines, and leaves the version fields intact.
+/// Every note shape cargo appends parses without the drift warn, on `Adding` and `Updating`.
 #[test]
 fn cargo_annotation_shapes_parse_without_warn() {
     let updating = [

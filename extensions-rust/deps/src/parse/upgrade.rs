@@ -7,16 +7,10 @@ use std::time::Duration;
 
 use super::truncate_for_log;
 
-/// Default timeout for `cargo upgrade --dry-run`; overridable via
-/// `OPS_SUBPROCESS_TIMEOUT_SECS`.
+/// Default timeout; overridable via `OPS_SUBPROCESS_TIMEOUT_SECS`.
 const CARGO_UPGRADE_TIMEOUT: Duration = Duration::from_mins(3);
 
 /// Run `cargo upgrade --dry-run` and parse the table output.
-///
-/// `cargo upgrade` exits non-zero on lockfile contention, network failures,
-/// or a malformed `Cargo.toml`. Those exits surface as an error carrying the
-/// stderr tail rather than as an empty `Vec<UpgradeEntry>`, so an upstream
-/// failure cannot be mistaken for "no upgrades available".
 ///
 /// # Errors
 ///
@@ -36,23 +30,10 @@ pub fn run_cargo_upgrade_dry_run(working_dir: &Path) -> anyhow::Result<Vec<Upgra
 
 /// Interpret an already-collected `cargo upgrade --dry-run` result.
 ///
-/// Maps an `(exit_code, stdout, stderr)` triple to either a parsed
-/// `Vec<UpgradeEntry>` or an error carrying the stderr tail. Split out from
-/// [`run_cargo_upgrade_dry_run`] so callers (and tests) can pin the
-/// exit-code and format-drift semantics without spawning the binary.
-///
-/// This is the *guarded* upgrade entry point, published on the same terms as
-/// [`super::deny::interpret_deny_output`]. It is the only path that applies
-/// `check_missing_separator_drift`, `check_header_drift` and
-/// `check_row_shape_drift`, so it is what callers who want the crate's
-/// fail-closed posture reach for.
-///
 /// # Errors
 ///
-/// If `cargo upgrade` was killed by a signal, exited non-zero, or produced
-/// a table whose separator row, header line, or row shape indicates
-/// cargo-edit format drift — in every case rather than scoring the run as
-/// "no upgrades available".
+/// If `cargo upgrade` was killed by a signal, exited non-zero, or its separator, header or
+/// row shape indicates cargo-edit format drift.
 pub fn interpret_upgrade_output(
     exit_code: Option<i32>,
     stdout: &[u8],
@@ -83,13 +64,8 @@ pub fn interpret_upgrade_output(
     }
 }
 
-/// Fail closed when stdout carries content lines but no `====` separator row.
-///
-/// [`check_header_drift`] and [`check_row_shape_drift`] are both gated on
-/// `saw_separator`, so without this guard such output would pass both and
-/// score as "no upgrades available". The separator is pure decoration
-/// upstream, which makes dropping it one of the likelier rendering changes
-/// cargo-edit could make.
+/// Fail closed on content lines with no `====` separator: the other drift checks are
+/// gated on it, so such output would otherwise score as "no upgrades".
 fn check_missing_separator_drift(diag: &UpgradeParseDiagnostics) -> anyhow::Result<()> {
     if !diag.saw_separator && diag.content_lines > 0 {
         anyhow::bail!(
@@ -117,19 +93,9 @@ fn check_header_drift(diag: &UpgradeParseDiagnostics) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The share of body rows that may fail `parse_upgrade_row` before the table
-/// stops being trustworthy, as `NUM / DEN`. Mirrors `MAX_DROPPED_SHARE_NUM` /
-/// `MAX_DROPPED_SHARE_DEN` in `parse/deny.rs`, which answers the same
-/// question for the cargo-deny diagnostic stream.
-///
-/// The share matters because drift usually takes out *most* of a table while
-/// some rows keep decoding; an all-or-nothing check passes that shape, and
-/// `ops deps` would then report one available upgrade where there are ten,
-/// with a green report and no warn-level breadcrumb.
-///
-/// One dropped row among four or more is ordinary forward drift (a note or
-/// footer line that never filled five columns) and stays tolerated. A
-/// quarter of the table disappearing is rows going missing.
+/// Max share of body rows that may fail `parse_upgrade_row`, as `NUM / DEN`. Drift
+/// usually takes out most of a table while some rows keep decoding; one stray row is
+/// tolerated.
 const MAX_DROPPED_ROW_SHARE_NUM: usize = 1;
 const MAX_DROPPED_ROW_SHARE_DEN: usize = 4;
 
@@ -137,8 +103,6 @@ fn check_row_shape_drift(diag: &UpgradeParseDiagnostics) -> anyhow::Result<()> {
     if !diag.saw_recognised_header || !diag.saw_separator || diag.body_lines == 0 {
         return Ok(());
     }
-    // Bounded by `body_lines`, itself bounded by the line count of an
-    // in-memory string, so `saturating_sub` equals plain subtraction here.
     let dropped = diag.body_lines.saturating_sub(diag.entries_emitted);
     if dropped == 0 {
         return Ok(());
@@ -157,10 +121,7 @@ fn check_row_shape_drift(diag: &UpgradeParseDiagnostics) -> anyhow::Result<()> {
             body_lines = diag.body_lines
         );
     }
-    // The partial-loss arm. Same reasoning as `check_partial_decode_loss` in
-    // `parse/deny.rs`: a surviving minority of rows is not an answer, it is
-    // the residue of a table the parser mostly could not read. Comparing via
-    // cross-multiplication keeps the check total (no division, no rounding).
+    // A surviving minority of rows is the residue of an unreadable table, not an answer.
     if dropped.saturating_mul(MAX_DROPPED_ROW_SHARE_DEN)
         > diag.body_lines.saturating_mul(MAX_DROPPED_ROW_SHARE_NUM)
     {
@@ -184,49 +145,22 @@ fn check_row_shape_drift(diag: &UpgradeParseDiagnostics) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse the table output from `cargo upgrade --dry-run`.
-///
-/// Column offsets are calibrated from the `====` separator row rather than by
-/// splitting on whitespace, so multi-word notes (e.g. "pinned by parent") and
-/// any future column additions do not silently shift values across
-/// `UpgradeEntry` fields.
-///
-/// **Not a drift-safe entry point.** This discards
-/// [`UpgradeParseDiagnostics`], so it bypasses
-/// [`check_missing_separator_drift`], [`check_header_drift`] and
-/// [`check_row_shape_drift`] — an unrecognised table silently yields an empty
-/// `Vec` that reads as "no upgrades available". Production code goes through
-/// [`interpret_upgrade_output`]; this is `#[cfg(test)]`-only and exists so the
-/// column-slicing tests can drive the geometry directly.
+/// Parse the table without the drift guards; test-only, since production goes through
+/// [`interpret_upgrade_output`]. Columns come from the `====` row, not whitespace splits,
+/// so multi-word notes do not shift fields.
 #[cfg(test)]
 #[must_use]
 pub fn parse_upgrade_table(stdout: &str) -> Vec<UpgradeEntry> {
     parse_upgrade_table_inner(stdout).0
 }
 
-/// Diagnostics surfaced by [`parse_upgrade_table_inner`] so callers higher up
-/// the stack (e.g. [`interpret_upgrade_output`]) can decide whether to bail
-/// on suspected cargo-edit format drift instead of silently scoring the run
-/// as "no upgrades available".
+/// What [`parse_upgrade_table_inner`] saw, so drift can fail closed.
 struct UpgradeParseDiagnostics {
-    /// `true` once a `====` row aligned the column offsets.
     saw_separator: bool,
-    /// `true` once a header line matched the recognised token shape
-    /// (`name` + `old req` / `new req`, case-insensitive).
     saw_recognised_header: bool,
-    /// Number of non-empty lines observed after the `====` separator.
     body_lines: usize,
-    /// Number of non-empty, non-header, non-separator lines observed
-    /// anywhere in the output. [`check_missing_separator_drift`] uses it to
-    /// tell "cargo printed nothing at all" (legitimately zero upgrades) apart
-    /// from "cargo printed a table we could not align because the separator
-    /// row is gone".
+    /// Non-empty non-header lines anywhere: tells an empty run from a lost separator.
     content_lines: usize,
-    /// Number of rows successfully parsed into an `UpgradeEntry`. Combined
-    /// with `body_lines`, this lets [`interpret_upgrade_output`] fail closed
-    /// when body rows were dropped wholesale by `parse_upgrade_row` —
-    /// row-shape drift would otherwise return an empty `Vec` and look like
-    /// "no upgrades available".
     entries_emitted: usize,
 }
 
@@ -271,9 +205,6 @@ fn parse_upgrade_table_inner(stdout: &str) -> (Vec<UpgradeEntry>, UpgradeParseDi
                 saw_separator = true;
             }
             UpgradeLine::Body => {
-                // Both counters take at most one increment per line of the
-                // in-memory `stdout` string, whose length is bounded by
-                // `isize::MAX`, so `saturating_add` equals `+= 1` exactly.
                 total_content_lines = total_content_lines.saturating_add(1);
                 if saw_separator {
                     body_lines = body_lines.saturating_add(1);
@@ -305,8 +236,6 @@ fn parse_upgrade_table_inner(stdout: &str) -> (Vec<UpgradeEntry>, UpgradeParseDi
 fn slice_column<'a>(line: &'a str, cols: &[(usize, usize)], idx: usize) -> Option<&'a str> {
     let &(start, end) = cols.get(idx)?;
     let (start, end) = clamp_to_char_boundaries(line, start, end)?;
-    // `clamp_to_char_boundaries` already guarantees the range; `get` keeps
-    // that a skipped column rather than a panic if it ever stops holding.
     let trimmed = line.get(start..end)?.trim();
     if trimmed.is_empty() {
         None
@@ -328,8 +257,6 @@ fn slice_fixed_columns<'a>(line: &'a str, cols: &[(usize, usize)]) -> Option<[&'
 fn slice_note(line: &str, cols: &[(usize, usize)]) -> Option<String> {
     let &(start, _) = cols.get(5)?;
     let (start, end) = clamp_to_char_boundaries(line, start, line.len())?;
-    // As in `slice_column`: the range is already clamped, so `get` only
-    // degrades to "no note" if that invariant is ever broken.
     let trimmed = line.get(start..end)?.trim();
     if trimmed.is_empty() {
         None
@@ -382,34 +309,18 @@ fn clamp_to_char_boundaries(line: &str, start: usize, end: usize) -> Option<(usi
     Some((s, e))
 }
 
-/// Sentinel `end` for the final column: "read to the end of the *data* row".
-/// [`clamp_to_char_boundaries`] applies `end.min(line.len())` against the row
-/// being sliced, so this resolves per row rather than against the separator.
+/// Final-column `end`: clamped per data row, not to the separator's length.
 const COLUMN_END_OF_ROW: usize = usize::MAX;
 
 /// Derive `(start, end)` byte ranges from a `====` separator row.
 ///
-/// The geometry deliberately does **not** assume that a `=` run is as wide as
-/// the widest value in its column: cargo-edit sizes each run to its *header
-/// token's* length, and the crate's own fixtures show values overflowing it
-/// (`latest` is a 6-wide `======` above 7-char `1.0.228`; `note` is a 4-wide
-/// `====` above `incompatible`). Every interior column absorbs that, because
-/// its `end` chains forward to the next column's `start`, which sits past the
-/// over-wide value.
-///
-/// The **final** fixed column has nothing to chain to, so it is given
-/// [`COLUMN_END_OF_ROW`] and reads to the end of the *data* row — the same
-/// treatment [`slice_note`] gives the note column. Clamping it to the
-/// separator row's length instead would truncate any wider value (`new req`
-/// `1.10.100` read as `1.10.10`) while still filling all five columns, so
-/// `parse_upgrade_row` would return `Some`, no drift guard would fire, and
-/// `ops deps` would print a version that does not exist.
+/// cargo-edit sizes each run to its header token, so values can overflow it. Interior
+/// columns chain to the next column's start; the last reads to the end of the data row,
+/// since clamping to the separator would truncate `1.10.100` to `1.10.10` undetected.
 fn separator_columns(line: &str) -> Vec<(usize, usize)> {
     let bytes = line.as_bytes();
     let mut cols = Vec::new();
     let mut i = 0;
-    // Every increment is guarded by `i < bytes.len()`, so `i` never exceeds
-    // `bytes.len() <= isize::MAX` and `saturating_add` equals `+= 1` exactly.
     while i < bytes.len() {
         if matches!(bytes.get(i), Some(b'=')) {
             let start = i;
@@ -442,10 +353,7 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 
 /// Split upgrade entries into compatible and incompatible.
 ///
-/// Classification rule: an entry whose [`UpgradeEntry::note`] contains
-/// `incompatible` (ASCII case-insensitive) is breaking; every other entry —
-/// including notes that use different wording or no note at all — counts as
-/// compatible.
+/// Only a note containing `incompatible` (ASCII case-insensitive) counts as breaking.
 pub fn categorize_upgrades(entries: Vec<UpgradeEntry>) -> UpgradeResult {
     let mut compatible = Vec::new();
     let mut incompatible = Vec::new();
