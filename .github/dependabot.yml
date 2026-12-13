@@ -6,9 +6,8 @@ updates:
       interval: weekly
   - package-ecosystem: github-actions
     directory: /
-    # release.yml is dist generate output: its action pins live in
-    # dist-workspace.toml [dist.github-action-commits], and an edit to the file
-    # alone fails `dist plan`.
+    # release.yml is dist generate output: its pins live in dist-workspace.toml
+    # [dist.github-action-commits], and editing the file alone fails `dist plan`.
     exclude-paths:
       - .github/workflows/release.yml
     schedule:
