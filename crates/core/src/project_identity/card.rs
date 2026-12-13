@@ -101,7 +101,7 @@ fn push_special_fields(
 }
 
 impl AboutCard {
-    /// Start an [`AboutCardBuilder`].
+    /// Start an `AboutCardBuilder`.
     #[must_use]
     pub fn builder() -> AboutCardBuilder {
         AboutCardBuilder::default()
