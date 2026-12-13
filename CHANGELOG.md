@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.105.0](https://github.com/rsvalerio/ops/compare/ae942b76057a6e279a3bb91d3be879e23b381c6b..v0.105.0) - 2026-12-13
+#### 🚀 Features
+- (**foundation**) service docker.yml runs forge's image-smoke - ([771c490](https://github.com/rsvalerio/ops/commit/771c49068c860da77ea087c3fdfae0d1e05749c2)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**mise**) pin ops 0.104.1 and drop the foundation template-pin waivers - ([ae942b7](https://github.com/rsvalerio/ops/commit/ae942b76057a6e279a3bb91d3be879e23b381c6b)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.104.1](https://github.com/rsvalerio/ops/compare/62ba496e84b83de3aa9f826fa1035baef19e7c3b..v0.104.1) - 2026-12-13
 #### 🐛 Bug Fixes
 - (**foundation**) release the rust 1.100.1, cargo-deny 0.22.3, trivy 0.77.0 and cargo-llvm-cov 0.9.4 template pins - ([f85c408](https://github.com/rsvalerio/ops/commit/f85c4086058997df60a6271f8b74cee6797c98b6)) - [@rsvalerio](https://github.com/rsvalerio)
