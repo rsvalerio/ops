@@ -2,6 +2,54 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.104.1](https://github.com/rsvalerio/ops/compare/62ba496e84b83de3aa9f826fa1035baef19e7c3b..v0.104.1) - 2026-12-13
+#### 🐛 Bug Fixes
+- (**foundation**) release the rust 1.100.1, cargo-deny 0.22.3, trivy 0.77.0 and cargo-llvm-cov 0.9.4 template pins - ([f85c408](https://github.com/rsvalerio/ops/commit/f85c4086058997df60a6271f8b74cee6797c98b6)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**about,cargo-toml**) cut comments in rust about and cargo-toml extensions - ([dd8d3b7](https://github.com/rsvalerio/ops/commit/dd8d3b774ad6eb8e9d816c4b74cb514960f34831)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**contributing**) add a comment policy - ([af5fae3](https://github.com/rsvalerio/ops/commit/af5fae300f72bb7a05730837c3765a7bb444c60c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**core**) drop the private intra-doc link on AboutCard::builder - ([2cf7414](https://github.com/rsvalerio/ops/commit/2cf74147c90d6d0215f9d3e71618b69ccca6d35a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**core**) cut comments in expand, output, paths, stack and the rest - ([fc7b225](https://github.com/rsvalerio/ops/commit/fc7b225eba93d66e3e351ba0f9301dd26378f691)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**core**) cut comments in bounded_read and config - ([67f2c91](https://github.com/rsvalerio/ops/commit/67f2c91e1fd3ead805d31573330369c397bda577)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**runner**) cut comments to what the code cannot say - ([02df425](https://github.com/rsvalerio/ops/commit/02df4258b5940ec77f4db9b55259efad62b76cb1)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**rust-extensions**) cut comments in loc, metadata and test-coverage - ([3341b4a](https://github.com/rsvalerio/ops/commit/3341b4ade3d178e1fc36b1588c8c0e2b4c1ca9c4)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**rust-extensions**) cut comments in cargo-update, create-review-tasks, deps and foundation - ([1481969](https://github.com/rsvalerio/ops/commit/14819699d1f9a17c1ca578f3dbaf95c48ca727da)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🔧 Build System
+- (**cargo**) cut manifest comments to the non-obvious why - ([d618461](https://github.com/rsvalerio/ops/commit/d618461565ceadfce7e7133d797bd2dccdf404d9)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) batch dependabot updates - ([830c9e8](https://github.com/rsvalerio/ops/commit/830c9e8c03df42dcd08a4166dc0ff075a70b078d)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🔄 CI/CD
+- cut comments to the non-obvious why - ([6ee2b83](https://github.com/rsvalerio/ops/commit/6ee2b8359c52eef7e02fa76cf4e6f64c236959c9)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🚜 Refactoring
+- (**cli**) cut comments in cli commands (run…workspace) and tests - ([1284158](https://github.com/rsvalerio/ops/commit/12841581757c0d64fb63c542d58ce9a025f7f249)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) cut comments in cli commands (about…row) - ([3fa3bea](https://github.com/rsvalerio/ops/commit/3fa3bea98af59c946cac45e816e108277ae03ec1)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**extensions**) cut comments in go, java, node and python extensions - ([b9a6a4d](https://github.com/rsvalerio/ops/commit/b9a6a4d909e1aa3dd722df5f8523f438ea9cbb11)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**terraform**) cut comments in terraform extensions - ([839d238](https://github.com/rsvalerio/ops/commit/839d23892195c2c1ef4da9542cfb024c86dba546)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**theme**) cut comments to what the code cannot say - ([da9287f](https://github.com/rsvalerio/ops/commit/da9287f53bd8fb75d2ba8f387002b3f092620a6e)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) close code-review wave 55 - ([f03998b](https://github.com/rsvalerio/ops/commit/f03998b992d13649dbaed7a902b2d894fe1fe04f)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 57 - ([c4db59b](https://github.com/rsvalerio/ops/commit/c4db59bcfec4afb6325f09edcfec2741aca2d932)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 56 - ([4ac57b4](https://github.com/rsvalerio/ops/commit/4ac57b401b4360a30632f248ced6be95afe01e41)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 54 - ([8496154](https://github.com/rsvalerio/ops/commit/849615489d1c6d159388a430040a1429e72f0fc1)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 53 - ([5973b01](https://github.com/rsvalerio/ops/commit/5973b01e66b8814dbd1c6429f6adce2c7f4296f2)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 52 - ([c2e3bfb](https://github.com/rsvalerio/ops/commit/c2e3bfbf110c27814d419c9963ec08fcdea316ae)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 49 - ([95658ff](https://github.com/rsvalerio/ops/commit/95658ff003ddedec7f9e200a79fd7967f59ef973)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 48 - ([c3c5d44](https://github.com/rsvalerio/ops/commit/c3c5d448e3a7e4977cd9aa525ff3fb1f9c3eb1db)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 50 - ([197a79b](https://github.com/rsvalerio/ops/commit/197a79b488bf82f4adaf7f7397a5c9822d1bf12a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) close code-review wave 51 - ([543f648](https://github.com/rsvalerio/ops/commit/543f648b3fe5a4882a66a7ed4edf182b7d191e1f)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) cut comments in the backlog crate to what the code cannot say - ([1cd42b2](https://github.com/rsvalerio/ops/commit/1cd42b2c4492ab9a336067382a476b88b5c05f54)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) file and triage comment-cleanup tasks - ([d43ab55](https://github.com/rsvalerio/ops/commit/d43ab55f29ff82c6b7d37e12cb1163786a44704c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**config**) cut config and script comments to the non-obvious why - ([15c55a6](https://github.com/rsvalerio/ops/commit/15c55a69fd292f3eeac51b84447a687c71a4756f)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**core**) trim default .ops.toml comments - ([f8b6123](https://github.com/rsvalerio/ops/commit/f8b6123cba802a32b29dd0a2269c282f0a52ba0a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**extension**) cut comments in the extension crate to what the code cannot say - ([af4bb53](https://github.com/rsvalerio/ops/commit/af4bb53a390af608f7c455a81f86fd0e96926a3f)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**extensions**) cut comments in about, checkers, coderabbit, sqlite, text-fixers and tokei to what the code cannot say - ([437e21a](https://github.com/rsvalerio/ops/commit/437e21a68e05e1f7144bda15fd56ac3b2c73a2c8)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**extensions**) cut comments in create-review-tasks, git, hook-common and run-before hooks - ([1d28494](https://github.com/rsvalerio/ops/commit/1d28494400c867eb455c2de7739293c81be0e09a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) trim template comments to what users need - ([465d36b](https://github.com/rsvalerio/ops/commit/465d36bdbb3a3d1913c5fad6c321fd2d7b557f5c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) pin rust 1.100.1, cargo-deny 0.22.3, trivy 0.77.0 and cargo-llvm-cov 0.9.4 - ([62ba496](https://github.com/rsvalerio/ops/commit/62ba496e84b83de3aa9f826fa1035baef19e7c3b)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**mise**) move ops's own pins with the template, waived until the next release - ([c021d4b](https://github.com/rsvalerio/ops/commit/c021d4bf3a9b1c612c4a057fb277ce12aca84866)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**mise**) keep ops's own pins until a release carries the new template - ([5ac5d15](https://github.com/rsvalerio/ops/commit/5ac5d154ec4d98e471571dfa3d071c95cdafe392)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.104.0](https://github.com/rsvalerio/ops/compare/a3c2d36ca1f0196f914ae5a853c5c326e647d53c..v0.104.0) - 2026-12-13
 #### 🚀 Features
 - (**foundation**) let the service image take dist's prebuilt binary - ([b262cf3](https://github.com/rsvalerio/ops/commit/b262cf39a4a79291dc3d18182488dc7c41f97fbf)) - [@rsvalerio](https://github.com/rsvalerio)

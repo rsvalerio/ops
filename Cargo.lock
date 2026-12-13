@@ -1350,7 +1350,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "ops"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-core",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about-go"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-about",
  "ops-core",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about-java"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-about",
  "ops-core",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about-node"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-about",
  "ops-core",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about-python"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-about",
  "ops-core",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about-rust"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-about",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "ops-about-terraform"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-about",
  "ops-core",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "ops-backlog"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "jiff 1.1.1",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "ops-cargo-toml"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ignore",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "ops-cargo-update"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-about",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "ops-config-checkers"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "json5 1.3.8",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "ops-core"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "comfy-table",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "ops-create-coderabbit-tasks"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "ops-create-review-tasks"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-backlog",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "ops-create-review-tasks-rust"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-about",
  "ops-about-rust",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "ops-deps"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-core",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "ops-extension"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "ops-git"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "ops-core",
  "ops-extension",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "ops-hook-common"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-core",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "ops-metadata"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-about",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "ops-run-before-commit"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-core",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "ops-run-before-push"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-core",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "ops-runner"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "ops-rust-foundation"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "ops-rust-loc"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ignore",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "ops-sqlite"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "ops-test-coverage"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ops-core",
@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "ops-text-fixers"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "ignore",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "ops-tfplan"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "ops-theme"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "indexmap",
  "indicatif",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "ops-tokei"
-version = "0.104.0"
+version = "0.104.1"
 dependencies = [
  "anyhow",
  "encoding_rs_io",
