@@ -1,6 +1,4 @@
-//! Error detail rendering extracted from `ProgressDisplay`.
-//!
-//! Owns the stderr-tail extraction and theme-driven error block rendering.
+//! Error detail rendering for failed steps.
 
 use ops_core::output::{tail_lines, ErrorDetail};
 use ops_theme::ConfigurableTheme;
@@ -23,13 +21,7 @@ impl<'a> ErrorDetailRenderer<'a> {
         self.theme.render_error_detail(&detail, self.columns)
     }
 
-    /// Error rendering only ever needs the last `max_lines`, so the tail is
-    /// stringified once here (small, bounded by `stderr_tail_lines`,
-    /// default 5).
-    ///
-    /// The ring now holds owned `Box<str>` lines rather
-    /// than `OutputLine` views, so this no longer touches the step's shared
-    /// capture buffer at all — see `ProgressState`'s type-level docs.
+    /// Stringify the last `max_lines` of a step's stderr ring.
     #[must_use]
     pub fn extract_stderr_tail(stderr_lines: &[Box<str>], max_lines: usize) -> Vec<String> {
         tail_lines(stderr_lines, max_lines).iter().map(std::string::ToString::to_string).collect()

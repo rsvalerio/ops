@@ -6,31 +6,18 @@ use ops_theme::{ConfigurableTheme, ThemeConfig};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// Typed stderr tail policy.
-///
-/// The display layer decides unbounded vs capped; the config field stores
-/// the user's value verbatim and is never mutated post-load.
+/// Typed stderr tail policy; the config field keeps the user's value verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StderrTail {
-    /// Show all captured stderr lines (verbose mode).
-    ///
-    /// `--verbose` **intentionally removes the ring's eviction bound** —
-    /// `cap()` returns `usize::MAX`, so `record_stderr` never evicts and
-    /// the deque grows one entry per stderr line for every step until the
-    /// plan ends. That is the point of the mode (the whole stream is meant
-    /// to be renderable), and it is bounded in practice by what the runner
-    /// captured in the first place: `OPS_OUTPUT_BYTE_CAP` per stream per
-    /// step. Each retained line owns only its own bytes, so the growth is
-    /// the lines themselves rather than one pinned multi-megabyte capture
-    /// buffer per step.
+    /// Show all captured stderr lines (verbose mode). Removes the ring's eviction
+    /// bound; growth is still limited by `OPS_OUTPUT_BYTE_CAP` per stream per step.
     Unbounded,
     /// Show at most N tail lines.
     Limited(usize),
 }
 
 impl StderrTail {
-    /// Return the ring-buffer cap. `Unbounded` returns `usize::MAX` so the
-    /// existing `record_stderr` cap logic works unchanged.
+    /// Return the ring-buffer cap; `Unbounded` is `usize::MAX`.
     #[must_use]
     pub const fn cap(self) -> usize {
         match self {

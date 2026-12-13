@@ -74,29 +74,20 @@ async fn handle_parallel_events_no_abort_without_fail_fast() {
     assert!(!abort.is_set(), "abort should NOT be set without fail_fast");
 }
 
-/// a panicked sibling under `fail_fast` must trip abort
-/// at the same point a `StepFailed` event would. Pre-fix the abort signal
-/// only fired on `RunnerEvent::StepFailed`, so a task that panicked rather
-/// than emitting a failure event kept its siblings running until the
-/// channel drained naturally — defeating `fail_fast` for the panic path.
-///
-/// Spawn one task that panics immediately and one that holds an
-/// `AbortSignal::cancelled()` future the test checks; assert that the
-/// signal is set before the sleeping sibling's nominal duration elapses.
+/// A panicked sibling under `fail_fast` must trip abort just as a
+/// `StepFailed` event would.
 #[tokio::test(flavor = "multi_thread")]
 async fn fail_fast_aborts_siblings_when_a_task_panics() {
     let (tx, rx) = mpsc::channel(8);
     let abort = Arc::new(AbortSignal::new());
     let mut join_set: tokio::task::JoinSet<StepResult> = tokio::task::JoinSet::new();
 
-    // Task A panics immediately. No StepFailed event will be emitted; the
-    // panic surfaces only via JoinSet.
+    // Panics with no StepFailed event; only the JoinSet sees it.
     join_set.spawn(async {
         panic!("simulated task panic");
     });
 
-    // Task B observes the abort signal. Wait up to 5s; if abort fires
-    // earlier the task returns early — that is the contract under test.
+    // Returns early if abort fires, which is the contract under test.
     let abort_b = Arc::clone(&abort);
     join_set.spawn(async move {
         tokio::select! {
@@ -109,8 +100,7 @@ async fn fail_fast_aborts_siblings_when_a_task_panics() {
         }
     });
 
-    // Drop tx so the events loop's rx-side closes once both tasks are
-    // accounted for; the loop continues draining the JoinSet until empty.
+    // Drop tx so rx closes once both tasks are accounted for.
     drop(tx);
 
     let mut harvested: Vec<(tokio::task::Id, Result<StepResult, tokio::task::JoinError>)> =
@@ -130,39 +120,21 @@ async fn fail_fast_aborts_siblings_when_a_task_panics() {
         abort.is_set(),
         "abort signal must be tripped when a sibling task panics under fail_fast"
     );
-    // TEST-15 / TASK-1664: the `elapsed < 4s` assertion that used to sit here
-    // is deleted as redundant load-sensitive surface. If abort never fired,
-    // task B would fall through to its 5s sleep and return
-    // `StepResult::success("b", 5s)` — which the harvest assertion below
-    // already rejects, because it requires the sibling to be cancelled or an
-    // aborted `Err`. The timing assertion could therefore only ever fail
-    // alongside an assertion that states the contract directly.
-    // Two harvested entries: the panic (Err) and the cancelled sibling
-    // (Ok with success=false from `StepResult::cancelled`, OR Err with
-    // is_cancelled — abort_all aborts the JoinSet which yields Err).
+    // Two entries: the panic (Err) and the cancelled sibling (Ok with
+    // success=false, or a cancelled Err from `abort_all`).
     assert_eq!(harvested.len(), 2, "both tasks must have been harvested before the loop exited");
 }
 
-/// The panic trigger must fire while a sibling is still
-/// flooding `StepOutput`, not only once the flood stops.
-///
-/// The pre-fix loop polled its two `select!` arms `biased`, top-to-bottom,
-/// so the `JoinSet` arm was reached only on an iteration where `rx.recv()`
-/// was *pending*. This test removes that window on purpose: the flooding
-/// task never returns on its own, and the event callback sleeps a
-/// millisecond per event, so the producer always refills the channel before
-/// the loop polls it again and `rx.recv()` is ready every single time. The
-/// panicked sibling is then the only way out of the loop — under `biased`
-/// it is never observed and this test hangs to its timeout, which is
-/// precisely the `fail_fast` promise the contract makes.
+/// The panic must trip abort while a sibling is still flooding `StepOutput`:
+/// `rx.recv()` is ready on every poll, so a `biased` select that checks the
+/// `JoinSet` last would never see the panic and hang.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fail_fast_trips_on_panic_while_a_sibling_floods_output() {
     let (tx, rx) = mpsc::channel(64);
     let abort = Arc::new(AbortSignal::new());
     let mut join_set: tokio::task::JoinSet<StepResult> = tokio::task::JoinSet::new();
 
-    // Task A floods the event channel and never completes on its own; only
-    // `abort_all` (or a closed channel) can stop it.
+    // Floods forever; only `abort_all` or a closed channel stops it.
     let flood_tx = tx.clone();
     join_set.spawn(async move {
         let buf: std::sync::Arc<str> = std::sync::Arc::from("noisy output line");
@@ -179,15 +151,12 @@ async fn fail_fast_trips_on_panic_while_a_sibling_floods_output() {
         StepResult::success("flooder", Duration::ZERO)
     });
 
-    // Task B panics once the flood is underway. It emits no StepFailed
-    // event, so the JoinSet arm is the only thing that can notice it.
     join_set.spawn(async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         panic!("simulated task panic under flood");
     });
 
-    // Only the flooder holds a sender now, so the channel closes exactly
-    // when the flooder is aborted.
+    // Only the flooder holds a sender, so the channel closes when it is aborted.
     drop(tx);
 
     let mut seen = 0_usize;
@@ -238,8 +207,6 @@ async fn collect_join_results_redacts_panic_payload() {
     let results = CommandRunner::collect_join_results(join_set, &id_map).await;
 
     assert_eq!(results.len(), 2);
-    // READ-5 / TASK-0767: panicked task carries the originating CommandId,
-    // not the previous "<panicked>" sentinel.
     let panic_result = results.iter().find(|r| r.id == "real-panicker").unwrap();
     assert!(!panic_result.success);
     let msg = panic_result.message.as_ref().unwrap();

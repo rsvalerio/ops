@@ -1,16 +1,7 @@
 //! Cooperative abort signal for parallel exec.
 //!
-//! Replaces the prior `Arc<AtomicBool>` + `yield_now` busy-poll loops in
-//! `exec_standalone`. Under `MAX_PARALLEL = 32` there were up to 64 such
-//! loops live simultaneously, each waking the executor on every poll
-//! cycle, burning CPU and inflating wakeup latency for real I/O.
-//!
-//! `AbortSignal` pairs an `AtomicBool` (so synchronous `is_set` checks at
-//! task entry stay cheap and lock-free) with a `tokio::sync::Notify` so
-//! awaiters block until the flag flips instead of spin-yielding.
-//!
-//! Use `cancelled()` in `tokio::select!` arms to race against the abort
-//! signal:
+//! Pairs an `AtomicBool` (cheap synchronous `is_set`) with a `Notify` so
+//! awaiters park instead of busy-polling. Race it in `tokio::select!`:
 //!
 //! ```text
 //! tokio::select! {
@@ -24,9 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 /// Cooperative cancellation signal shared across parallel tasks.
-///
-/// Cheap to clone via `Arc<AbortSignal>`. `set()` is idempotent and
-/// awakens all current and future awaiters of `cancelled()`.
 #[derive(Debug, Default)]
 pub struct AbortSignal {
     flag: AtomicBool,
@@ -38,31 +26,23 @@ impl AbortSignal {
         Self::default()
     }
 
-    /// Synchronous, lock-free check. Cheap enough to use on hot paths
-    /// (e.g. the entry-of-task check in `exec_standalone`).
+    /// Synchronous, lock-free check.
     pub(crate) fn is_set(&self) -> bool {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// Trip the abort and wake every current and future `cancelled()`
-    /// awaiter. Idempotent — calling `set` more than once has no
-    /// additional effect.
+    /// Trip the abort and wake every `cancelled()` awaiter. Idempotent.
     pub(crate) fn set(&self) {
-        // `swap` so we only emit a notify once, even under concurrent set
-        // calls — saves a redundant wake-burst when fail_fast and a task
-        // shutdown race.
+        // `swap` so concurrent `set` calls notify only once.
         if !self.flag.swap(true, Ordering::AcqRel) {
             self.notify.notify_waiters();
         }
     }
 
-    /// Future that resolves once `set()` has been called. Returns
-    /// immediately if the signal was already tripped before the call.
+    /// Resolve once `set()` has been called.
     ///
-    /// The double-check around `Notified` closes the lost-wakeup race:
-    /// once we register interest via `notified()` we re-read the flag,
-    /// so a `set()` that lands between the first load and the
-    /// registration is still observed.
+    /// The flag is re-read after registering `notified()`, so a `set()` landing
+    /// between the first load and registration is not lost.
     pub(crate) async fn cancelled(&self) {
         if self.is_set() {
             return;
@@ -76,8 +56,7 @@ impl AbortSignal {
             if self.is_set() {
                 return;
             }
-            // Spurious wake (notify_waiters fired but flag not set yet).
-            // Re-arm and re-check.
+            // Spurious wake: re-arm and re-check.
         }
     }
 }
@@ -101,7 +80,6 @@ mod tests {
         tokio::task::yield_now().await;
 
         signal.set();
-        // bounded wait so a regression doesn't hang CI
         tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("waiter must wake within 1s after set()")
@@ -113,7 +91,6 @@ mod tests {
     async fn cancelled_returns_immediately_when_already_set() {
         let signal = AbortSignal::new();
         signal.set();
-        // Should resolve without parking on Notify.
         tokio::time::timeout(Duration::from_millis(10), signal.cancelled())
             .await
             .expect("already-set signal must resolve immediately");
@@ -127,8 +104,7 @@ mod tests {
         assert!(signal.is_set());
     }
 
-    /// Regression: many waiters under `MAX_PARALLEL` must all wake
-    /// from a single set, with no busy-polling.
+    /// Many waiters must all wake from a single set.
     #[tokio::test]
     async fn many_waiters_all_wake_on_set() {
         let signal = Arc::new(AbortSignal::new());

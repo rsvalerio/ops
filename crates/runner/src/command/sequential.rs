@@ -1,7 +1,5 @@
 //! Sequential plan execution: per-step exec dispatch and `run_plan` /
 //! `run_plan_raw` / `run_raw` orchestration.
-//!
-//! Split out of `command/mod.rs` alongside `parallel`.
 
 use super::events::PlanLifecycle;
 use super::exec::{exec_command_raw, resolution_failure};
@@ -20,8 +18,6 @@ impl CommandRunner {
     ) -> (StepResult, bool) {
         match self.resolve_exec_leaf(id) {
             Ok(e) => {
-                // PERF-3 / TASK-1125: wrap once at the boundary; downstream
-                // build_command_async dispatch is then Arc::clone, not deep clone.
                 let e = std::sync::Arc::new(e);
                 let r = self.run_exec(id, &e, on_event).await;
                 let should_stop = !r.success;
@@ -57,10 +53,8 @@ impl CommandRunner {
 
     /// Run a flat list of exec command IDs sequentially with inherited stdio (raw mode).
     ///
-    /// No `RunnerEvent`s are emitted and no `on_event` callback is accepted —
-    /// the child processes write directly to the terminal. Composites are
-    /// always run sequentially in raw mode; callers are expected to have
-    /// already expanded any composite `parallel` flag away.
+    /// No events are emitted; callers must have already expanded away any
+    /// composite `parallel` flag.
     #[instrument(skip(self))]
     pub async fn run_plan_raw(
         &self,
@@ -79,10 +73,7 @@ impl CommandRunner {
                     continue;
                 }
             };
-            // PERF-3 / TASK-1125: wrap once at the boundary; build_command_async
-            // dispatch is then Arc::clone, not deep clone of args/env.
             let result = match MatrixRun::prepare(id.as_str(), &spec) {
-                // TASK-2277: a matrix step runs its cells one after another.
                 Some(Ok(run)) => run_matrix_raw(run, &self.exec_env()).await,
                 Some(Err(msg)) => StepResult::failure(id.as_str(), Duration::ZERO, msg),
                 None => {
@@ -101,25 +92,17 @@ impl CommandRunner {
 
     /// Run a named command (single or composite) with inherited stdio (raw mode).
     ///
-    /// Mirrors [`CommandRunner::run`] but without events. The plan tree is
-    /// expanded once, per `run`; every stage runs sequentially in raw mode
-    /// (raw inherits child stdio and has no event stream to schedule by),
-    /// and a sequential group still stops after a failing entry under
-    /// fail-fast.
+    /// Like [`CommandRunner::run`] without events; every stage runs sequentially.
     ///
     /// # Errors
     ///
-    /// Only when plan expansion fails, as for [`CommandRunner::run`]. A step
-    /// that cannot be built or spawned does not return `Err`: it comes back
-    /// inside `Ok` as a [`StepResult`] with `success == false`.
-    // Same `!Send` reasoning as `run_plan_parallel`: the tree executor's
-    // `on_event` sink is backed by non-`Send` `indicatif` state
-    // (docs/clippy.md layer 3), even though raw mode passes a no-op sink.
+    /// Only when plan expansion fails; build or spawn failures come back as a
+    /// failed [`StepResult`].
+    // `!Send`: the tree executor's `on_event` sink is backed by `indicatif`
+    // state (docs/clippy.md layer 3), even for raw mode's no-op sink.
     #[allow(clippy::future_not_send)]
     pub async fn run_raw(&self, command_id: &str) -> anyhow::Result<Vec<StepResult>> {
-        // PERF-3 / TASK-2086: plan and scheduling flags from one walk, per
-        // `run`. An Exec root contributes `fail_fast = true`, so it keeps
-        // the fail-fast default the old `resolve` match gave it.
+        // An Exec root contributes `fail_fast = true`.
         let plan = self.expand_to_plan(command_id).map_err(anyhow::Error::from)?;
         debug!(command_id, steps = plan.leaf_ids().len(), "running command (raw)");
         Ok(self.run_plan_tree(&plan, true, &mut |_| {}).await)

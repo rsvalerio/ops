@@ -71,22 +71,15 @@ async fn run_raw_expands_composite_and_runs_leaves() {
     assert!(results.iter().all(|r| r.success));
 }
 
-/// The raw step's process-tree ownership: a timeout must tear down the tree
-/// the step launched, and the terminal choreography (foreground hand-off,
-/// Ctrl-C relay, Ctrl-Z stop/resume) must keep behaving like a plain
-/// foreground command. The timeout test runs without a terminal (the test
-/// harness pipes stdio), i.e. on the own-group / no-tty arm of the
-/// classification; the terminal arms need a real controlling terminal and
-/// drive one through a pty, with a re-exec'd copy of this test binary as
-/// the session leader.
+/// Raw-step process-tree ownership and terminal choreography; the terminal arms
+/// drive a pty with a re-exec'd copy of this test binary as session leader.
 #[cfg(unix)]
 mod raw_foreground {
     use super::*;
     use crate::command::exec::exec_command_raw;
     use std::os::fd::AsRawFd;
 
-    /// Poll `kill(pid, 0)` until the process is gone, or `budget` elapses.
-    /// Returns whether it is gone.
+    /// Poll `kill(pid, 0)` until the process is gone or `budget` elapses.
     fn wait_until_dead(pid: libc::pid_t, budget: Duration) -> bool {
         let started = std::time::Instant::now();
         loop {
@@ -101,11 +94,7 @@ mod raw_foreground {
         }
     }
 
-    /// A raw step that times out must leave no descendants running: the
-    /// step forks a grandchild (`sleep`) and blocks in `wait` past its 1s
-    /// timeout, so the grandchild outlives the direct child by design. The
-    /// raw child leads its own process group and the dropped future tears
-    /// the group down, so the recorded grandchild must not survive.
+    /// The grandchild outlives the direct child by design; the group teardown must reach it.
     #[tokio::test]
     async fn raw_timeout_tears_down_the_step_process_tree() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -143,18 +132,12 @@ mod raw_foreground {
         );
     }
 
-    /// Env var selecting the inner mode; set only on the re-exec'd copy.
+    /// Env vars (this and the next two) set only on the re-exec'd inner copy.
     const INNER_MODE: &str = "OPS_RAW_PTY_INNER_MODE";
-    /// Env var carrying the pty slave path to the inner process.
     const INNER_PTS: &str = "OPS_RAW_PTY_INNER_PTS";
-    /// Env var carrying the file the inner step records its sleep pid in.
     const INNER_PID_FILE: &str = "OPS_RAW_PTY_INNER_PID_FILE";
 
-    /// The inner side of the pty tests, selected by [`INNER_MODE`]: become a
-    /// session leader with the pty slave as the controlling terminal, take
-    /// the foreground, run one raw step, and mark progress on the terminal.
-    /// When the outer test passes `mode` through, the assertions about *our*
-    /// fate (dead of SIGINT, never stopped) live in the outer process.
+    /// The inner side of the pty tests, selected by [`INNER_MODE`]; a no-op otherwise.
     #[test]
     fn pty_inner_raw_step() {
         let Ok(mode) = std::env::var(INNER_MODE) else { return };
@@ -173,23 +156,15 @@ mod raw_foreground {
     fn inner_body(mode: &str) {
         let pts = std::env::var(INNER_PTS).expect("pts path");
         let pid_file = std::env::var(INNER_PID_FILE).expect("pid file path");
-        // SAFETY: setsid(2) takes no arguments and only mutates the caller's
-        // session/group membership. The raw syscall returns the previous
-        // process-group id on success and -1 on failure, so any non-negative
-        // value means the inner is now a session leader.
+        // SAFETY: setsid(2) takes no arguments; >= 0 means we now lead a session.
         assert!(unsafe { libc::setsid() } >= 0, "inner must become a session leader");
         // The first open of the slave after setsid makes it the controlling
         // terminal.
         let slave =
             std::fs::OpenOptions::new().read(true).write(true).open(&pts).expect("open pty slave");
         let slave_fd = slave.as_raw_fd();
-        // Block SIGTTOU for the initial tcsetpgrp: this fresh process has
-        // none of the runner's dispositions, and the call happens while no
-        // foreground group is established yet.
-        //
-        // SAFETY: the sigset_t values are owned by this frame and only
-        // written through the libc calls; dup2/tcsetpgrp/tcgetpgrp/getpgrp
-        // take plain integer descriptors and group ids.
+        // Block SIGTTOU for the initial tcsetpgrp: no foreground group exists yet.
+        // SAFETY: the sigsets are frame-owned; the other calls take plain integers.
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut set);
@@ -220,16 +195,8 @@ mod raw_foreground {
         // Each mode's sleep has its own duration so a leftover process is
         // attributable to its test in a post-mortem.
         match mode {
-            // One raw step: it echoes a start marker, backgrounds a long
-            // sleep (recording its pid for the outer cleanup), and then
-            // `exec`s a foreground sleep. The timeout is a backstop —
-            // nothing under test relies on it.
-            //
-            // `exec sleep`, not `wait`: the step must *die of* the SIGINT
-            // for the runner to relay it, and a shell interrupted in `wait`
-            // may instead exit normally — macOS `/bin/sh` (bash 3.2) exits
-            // 129, where dash dies of the signal. A plain `sleep` dies of
-            // it everywhere.
+            // `exec sleep`, not `wait`: the step must die of the SIGINT, and macOS
+            // `/bin/sh` (bash 3.2) interrupted in `wait` exits 129 instead.
             "ctrlc" | "stop" => {
                 let sleep_secs = if mode == "ctrlc" { 301 } else { 302 };
                 let script = format!(
@@ -244,10 +211,8 @@ mod raw_foreground {
                 let result = run("echo started; sleep 305", 120);
                 marker(&format!("STEP-DONE success={}\n", result.success));
             }
-            // `ops … &`: another group — standing in for the user's shell
-            // running its own foreground job — holds the terminal, so the
-            // raw step shares the inner's group. Its 1s timeout must still
-            // kill it.
+            // `ops … &`: another group holds the terminal, so the step shares the
+            // inner's group; its 1s timeout must still kill it.
             "background" => {
                 use std::os::unix::process::CommandExt as _;
                 let mut holder = std::process::Command::new("sleep");
@@ -260,9 +225,7 @@ mod raw_foreground {
                 let mut holder =
                     ops_core::subprocess::spawn_child_locked(&mut holder).expect("spawn holder");
                 let holder_pid = libc::pid_t::try_from(holder.id()).expect("pid fits pid_t");
-                // SAFETY: SIGTTOU is blocked on this thread (above), so the
-                // inner may give the foreground away; tcsetpgrp only writes
-                // the terminal's foreground-group attribute.
+                // SAFETY: SIGTTOU is blocked on this thread; tcsetpgrp only sets the fg group.
                 unsafe {
                     libc::tcsetpgrp(0, holder_pid);
                 }
@@ -271,10 +234,8 @@ mod raw_foreground {
                 let _ = holder.kill();
                 let _ = holder.wait();
             }
-            // A timed-out step whose group ignores SIGTERM (so it outlives
-            // its timeout by the whole teardown grace), then a step that
-            // reads the terminal straight away: the second step must hold
-            // the terminal, not stop on SIGTTIN behind the dying group.
+            // The first step ignores SIGTERM and outlives its timeout; the next must
+            // still get the terminal rather than stop on SIGTTIN.
             "timeout-next" => {
                 let first = format!("trap '' TERM; echo $$$$ > \"{pid_file}\"; exec sleep 304");
                 let result = run(&first, 1);
@@ -286,22 +247,16 @@ mod raw_foreground {
         }
     }
 
-    /// A pty pair: the master stays with the outer test, the slave path and
-    /// a pid file are handed to the inner process.
+    /// The master stays with the outer test; the slave path goes to the inner.
     struct Pty {
         master: std::fs::File,
         slave_path: std::path::PathBuf,
     }
 
     fn open_pty() -> Pty {
-        // ptsname returns a pointer into one static buffer, and the pty
-        // tests run on parallel threads under the default test harness: the
-        // call and the copy out of that buffer must not interleave with
-        // another test's.
+        // ptsname uses one static buffer and these tests run on parallel threads.
         static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        // SAFETY: the libc pty calls only use the pointers/values owned by
-        // this frame; ptsname's static buffer is read only while PTSNAME is
-        // held, and copied out before it is released.
+        // SAFETY: pointers are frame-owned; ptsname's buffer is read only under PTSNAME.
         unsafe {
             let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
             assert!(master >= 0, "posix_openpt failed");
@@ -330,27 +285,22 @@ mod raw_foreground {
         }
     }
 
-    /// Best-effort SIGKILL of the process whose pid the inner step recorded,
-    /// on every exit from the test, a failed assertion included. The
-    /// recorded processes outlive the inner by design (a backgrounded sleep
-    /// ignores the SIGINT that kills the inner; a SIGTERM-ignoring step
-    /// outlives its own teardown), so the test must not leave them behind.
+    /// SIGKILL the pid the inner step recorded, on every exit; those processes
+    /// outlive the inner by design.
     struct KillRecordedPid(std::path::PathBuf);
     impl Drop for KillRecordedPid {
         fn drop(&mut self) {
             let Ok(text) = std::fs::read_to_string(&self.0) else { return };
             let Ok(pid) = text.trim().parse::<libc::pid_t>() else { return };
-            // SAFETY: kill(2) to a process this test spawned; ESRCH means
-            // it is already gone.
+            // SAFETY: kill(2) to a process this test spawned; ESRCH is ignored.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }
         }
     }
 
-    /// Re-exec this test binary as the pty session leader in `mode`. The
-    /// returned tempdir keeps the inner's pid file alive for the whole test
-    /// (a dropped `TempDir` deletes it).
+    /// Re-exec this test binary as the pty session leader in `mode`; the returned
+    /// tempdir keeps the pid file alive.
     #[allow(clippy::type_complexity)]
     fn spawn_inner(
         mode: &str,
@@ -380,13 +330,8 @@ mod raw_foreground {
         (pty, KillOnDrop(pid), pid, pid_file, dir)
     }
 
-    /// Read the master into `transcript` until `needle` appears. Bound by a
-    /// 10s deadline; returns whether the needle was seen.
-    ///
-    /// A read can fail with `EIO` while no process holds the slave side
-    /// open yet (between this test closing its own slave fd and the inner
-    /// opening it) and after the inner dies; both are transients to poll
-    /// through, not failures — only the deadline fails the wait.
+    /// Read the master into `transcript` until `needle` appears (10s deadline).
+    /// `EIO` while no process holds the slave open is transient, not a failure.
     fn read_until(master: &std::fs::File, needle: &[u8], transcript: &mut Vec<u8>) -> bool {
         let started = std::time::Instant::now();
         while !subslice(transcript, needle) {
@@ -394,7 +339,6 @@ mod raw_foreground {
                 return false;
             }
             let mut pfd = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: poll only reads/writes the pollfd owned by this frame.
             // SAFETY: poll only reads/writes the pollfd owned by this frame.
             if unsafe { libc::poll(&raw mut pfd, 1, 500) } <= 0 {
                 continue;
@@ -458,24 +402,20 @@ mod raw_foreground {
         false
     }
 
-    /// Wait until the inner process reports a stop (the Ctrl-Z dance). The
-    /// stop event is consumed here: a WUNTRACED-reported stop is not
-    /// re-reported to the later `reap_exited`, so this is the only place it
-    /// can be observed.
+    /// Wait until the inner reports a stop; WUNTRACED does not re-report it, so
+    /// this is the only place it can be observed.
     fn wait_until_stopped(pid: libc::pid_t) -> bool {
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_secs(10) {
             let mut raw: libc::c_int = 0;
-            // SAFETY: waitpid writes a complete status through `raw`; the
-            // child is ours and nobody else waits on it.
+            // SAFETY: waitpid writes a full status through `raw`; the child is ours.
             let reaped =
                 unsafe { libc::waitpid(pid, &raw mut raw, libc::WNOHANG | libc::WUNTRACED) };
             if reaped == pid {
                 if libc::WIFSTOPPED(raw) {
                     return true;
                 }
-                // Exited before stopping at all: let the caller's reaper
-                // handle it.
+                // Exited before stopping: leave it to the caller's reaper.
                 return false;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -483,12 +423,8 @@ mod raw_foreground {
         false
     }
 
-    /// Reap the inner process once it exits; counts intervening stops.
-    ///
-    /// Drains the master into `transcript` while it waits: on macOS a
-    /// session leader's exit blocks until its tty's output queue (the `^C`
-    /// echo, say) has been read, so an unread master would park the inner
-    /// in exit and the reap would time out. Linux discards the queue.
+    /// Reap the inner once it exits, counting intervening stops. Drains the master
+    /// meanwhile: on macOS an unread tty queue blocks a session leader's exit.
     fn reap_exited(
         pid: libc::pid_t,
         master: &std::fs::File,
@@ -514,8 +450,7 @@ mod raw_foreground {
         None
     }
 
-    /// Send one byte to the pty master (VINTR / VSUSP with the default
-    /// termios).
+    /// Send one byte to the pty master (VINTR / VSUSP with default termios).
     fn send_key(master: &std::fs::File, byte: u8) {
         // SAFETY: write(2) only reads from the provided one-byte buffer.
         unsafe {
@@ -523,23 +458,13 @@ mod raw_foreground {
         }
     }
 
-    /// A Ctrl-C at the terminal during a raw step must still cancel the run
-    /// as it does without the hand-off. The inner process holds the pty's
-    /// foreground and runs one raw step, which the hand-off gives the
-    /// foreground to; the Ctrl-C therefore lands on the step's group only.
-    /// The step dies of SIGINT and the runner-side relay must re-raise it
-    /// on the inner process itself — which, with no handler installed,
-    /// kills it exactly the way the shared-group design did. Asserts the
-    /// relay death, the whole step group going with it, and that the step
-    /// never reported completion.
+    /// The step dies of SIGINT and the runner must re-raise it on itself, killing
+    /// the inner without the step reporting completion.
     #[test]
     fn ctrl_c_on_the_pty_still_cancels_the_run() {
         let (pty, _kill, inner, pid_file, _dir) = spawn_inner("ctrlc");
-        // POSIX makes an asynchronous (`&`) job ignore SIGINT, so the
-        // step's backgrounded sleep survives the Ctrl-C exactly as it would
-        // without the hand-off — the timeout teardown (whose SIGTERM /
-        // SIGKILL cannot be ignored) is what owns that case, and it has its
-        // own test above. Kill it here so it cannot leak into the run.
+        // POSIX makes an `&` job ignore SIGINT, so the backgrounded sleep survives;
+        // kill it here so it cannot leak.
         let _sleep = KillRecordedPid(pid_file);
         let mut transcript = Vec::new();
         assert!(
@@ -577,17 +502,12 @@ mod raw_foreground {
         );
     }
 
-    /// A Ctrl-Z at the terminal during a raw step must stop the step and
-    /// the runner together — the job-control dance — and an `fg`-style
-    /// resume (SIGCONT; the terminal is already the runner's again) must
-    /// hand the foreground back to the step and continue it. The test then
-    /// cancels with Ctrl-C and asserts the same relayed death as the
-    /// Ctrl-C test.
+    /// Ctrl-Z stops the step and runner together; SIGCONT hands the foreground
+    /// back to the step, and a final Ctrl-C ends the run.
     #[test]
     fn ctrl_z_stops_the_step_and_fg_resumes_it() {
         let (pty, _kill, inner, pid_file, _dir) = spawn_inner("stop");
-        // The backgrounded sleep ignores the final Ctrl-C; see the Ctrl-C
-        // test.
+        // The backgrounded sleep ignores the final Ctrl-C.
         let _sleep = KillRecordedPid(pid_file);
         let mut transcript = Vec::new();
         assert!(
@@ -609,12 +529,8 @@ mod raw_foreground {
         // reaper cannot see it again).
         let stopped = wait_until_stopped(inner);
         assert!(stopped, "the runner must stop itself with the Ctrl-Z'd step");
-        // Resume like the shell's `fg` would: SIGCONT. The runner took the
-        // terminal before stopping, so it still holds the foreground to
-        // hand back to the step.
-        //
-        // SAFETY: kill(2) to our own child; the disposition is a plain
-        // continue.
+        // Resume like `fg`: the runner took the terminal back before stopping.
+        // SAFETY: kill(2) to our own child.
         unsafe {
             libc::kill(inner, libc::SIGCONT);
         }
@@ -645,10 +561,8 @@ mod raw_foreground {
         );
     }
 
-    /// When the runner is a background job (`ops … &`), the raw step stays
-    /// in the runner's group, where `killpg` on the child's pid reaches
-    /// nothing. Its timeout must still kill it — the legacy direct-child
-    /// kill — rather than leave it running behind a returned step.
+    /// A background run's step stays in the runner's group, where `killpg` on its
+    /// pid reaches nothing; the timeout must still kill it directly.
     #[test]
     fn raw_timeout_in_a_background_run_kills_the_step() {
         let (pty, _kill, _inner, pid_file, _dir) = spawn_inner("background");
@@ -672,11 +586,8 @@ mod raw_foreground {
         );
     }
 
-    /// A timed-out step whose group ignores SIGTERM keeps running through
-    /// the whole teardown grace. The next raw step starts immediately and
-    /// reads the terminal: the timeout must already have taken the terminal
-    /// back, so the next step is handed it rather than stopping on SIGTTIN
-    /// behind the dying group.
+    /// The timeout must take the terminal back before the SIGTERM-ignoring group
+    /// dies, so the next step is not stopped on SIGTTIN.
     #[test]
     fn timed_out_step_returns_the_terminal_before_the_next_step() {
         let (pty, _kill, _inner, pid_file, _dir) = spawn_inner("timeout-next");
@@ -700,15 +611,8 @@ mod raw_foreground {
         );
     }
 
-    /// Closing the terminal must still end the run. A hangup delivers
-    /// `SIGHUP` to the terminal's foreground group, which during a raw step
-    /// is the step's group only; the step dies of it and the runner-side
-    /// relay must re-raise it on the inner process, which — with no handler
-    /// installed — dies of it exactly as the shared-group design did. The
-    /// test sends the hangup's `SIGHUP` to the foreground group the way the
-    /// terminal does, rather than closing the master, because a real hangup
-    /// also signals the session leader (the inner itself) directly and
-    /// could not tell the relay apart from that.
+    /// The hangup's SIGHUP goes to the foreground group directly: closing the
+    /// master would also signal the inner itself and hide the relay.
     #[test]
     fn terminal_hangup_on_the_pty_still_ends_the_run() {
         let (pty, _kill, inner, _pid_file, _dir) = spawn_inner("hangup");
@@ -728,8 +632,7 @@ mod raw_foreground {
         // SAFETY: tcgetpgrp only inspects the master's terminal.
         let step_group = unsafe { libc::tcgetpgrp(pty.master.as_raw_fd()) };
         assert!(step_group > 0 && step_group != inner, "the step must hold the foreground");
-        // SAFETY: killpg to the step group the inner spawned; ESRCH if it
-        // is already gone would fail the assertions below, not memory.
+        // SAFETY: killpg to the step group the inner spawned.
         unsafe {
             libc::killpg(step_group, libc::SIGHUP);
         }

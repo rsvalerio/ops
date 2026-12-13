@@ -21,14 +21,8 @@ async fn run_plan_echo_success() {
     let result = &results[0];
     assert_eq!(result.id, "echo_hi");
     assert!(result.success);
-    // TASK-1664: asserted at nanosecond granularity, not milliseconds. The
-    // previous `as_millis() > 0` required the step to be *at least a
-    // millisecond slow*, which is not a property worth having: `echo hi` on a
-    // fast runner completes in under 1ms, `as_millis()` truncates to 0, and the
-    // test fails for being quick. Observed failing on CI while passing locally.
-    //
-    // The invariant actually worth pinning is that the duration was measured at
-    // all rather than left at its default.
+    // Asserted in nanoseconds: a fast `echo` can finish under 1ms, so
+    // `as_millis()` would truncate to 0.
     assert!(
         result.duration.as_nanos() > 0,
         "duration should be measured, got {:?}",
@@ -36,19 +30,7 @@ async fn run_plan_echo_success() {
     );
 }
 
-/// TQ-001: Uses 3s sleep with 1s timeout for reliable timing under CI load.
-/// Previous 10s/1s was too slow; this provides 3x safety margin while staying fast.
-///
-/// # Timing Safety Margin
-///
-/// The 3s/1s ratio provides 3x safety margin for CI environments:
-/// - Sleep duration: 3 seconds (command should run for 3s if not timed out)
-/// - Timeout: 1 second (command is killed after 1s)
-/// - Safety margin: 3x (timeout is 1/3 of sleep)
-///
-/// This is sufficient for most CI environments but may fail under extreme load.
-/// Alternative approaches (mock time, deterministic test doubles) were considered
-/// but would add significant complexity for a single test.
+/// 3s sleep with a 1s timeout: a 3x margin for loaded CI runners.
 #[tokio::test]
 async fn run_exec_timeout() {
     let runner = test_runner(HashMap::new());
@@ -98,16 +80,8 @@ mod exec_unit_tests {
         assert!(result.is_ok());
     }
 
-    /// When the surrounding parallel task is aborted while
-    /// the child is wedged (e.g. `fail_fast` tripped after a sibling failed and
-    /// the current child is stuck on `child.wait()`), the per-stream pipe
-    /// drains spawned inside `spawn_capped` must die with the parent rather
-    /// than detach and keep reading until the wedged child finally exits.
-    /// Regression test: spawn `spawn_capped` against a `sleep 60` child inside
-    /// a `JoinSet`, `abort_all`, and assert wall-clock for the abort path is
-    /// well under the child's runtime. With the pre-fix bare `tokio::spawn`,
-    /// the drain tasks would survive the abort and the test reaches the
-    /// timeout asserting drain-task survival.
+    /// Aborting the parent task must kill `spawn_capped`'s pipe drains too,
+    /// not leave them reading until the wedged child exits.
     #[tokio::test]
     async fn spawn_capped_drains_die_with_parent_joinset_abort() {
         use tokio::time::{timeout, Duration};
@@ -115,8 +89,7 @@ mod exec_unit_tests {
         outer.spawn(async move {
             let mut cmd = tokio::process::Command::new("sleep");
             cmd.arg("60");
-            // Kill on drop so the child is reaped even if abort interrupts us
-            // mid-spawn — keeps the test from leaking processes.
+            // Kill on drop so the child is reaped even if abort interrupts us.
             cmd.kill_on_drop(true);
             let _ = crate::command::exec::spawn_capped_for_test(&mut cmd, 1024).await;
         });
@@ -124,7 +97,6 @@ mod exec_unit_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let start = std::time::Instant::now();
         outer.abort_all();
-        // Drain the JoinSet — every aborted handle yields a JoinError(cancelled).
         timeout(Duration::from_secs(2), async { while outer.join_next().await.is_some() {} })
             .await
             .expect("aborting parent JoinSet must release spawn_capped within 2s");
@@ -135,11 +107,7 @@ mod exec_unit_tests {
         );
     }
 
-    /// a child that floods stdout past the configured cap
-    /// must not buffer the full output. `spawn_capped` reads up to `cap` and
-    /// drains the rest into a sink — the resulting `CommandOutput.stdout` is
-    /// bounded near `cap` (head + the marker line) regardless of how much the
-    /// child actually wrote.
+    /// Output past the cap is drained to a sink, not buffered.
     #[tokio::test]
     async fn spawn_capped_bounds_collected_bytes_near_cap() {
         let cap: usize = 1024;
@@ -149,8 +117,7 @@ mod exec_unit_tests {
         let output =
             crate::command::exec::spawn_capped_for_test(&mut cmd, cap).await.expect("spawn_capped");
         assert!(output.success);
-        // Head + a single short marker line; bound generously to absorb
-        // platform-dependent marker punctuation.
+        // Bound generously to absorb platform-dependent marker punctuation.
         assert!(
             output.stdout.len() < cap + 256,
             "expected bounded stdout near cap={cap}, got {} bytes",
@@ -162,17 +129,9 @@ mod exec_unit_tests {
         );
     }
 
-    /// The captured path must hand the child a *null*
-    /// stdin, so a step that reads stdin terminates immediately instead of
-    /// blocking on `read(0)` forever (`timeout_secs` is opt-in, so nothing
-    /// else bounds it).
-    ///
-    /// The command is deliberately pre-configured with `Stdio::piped()`
-    /// stdin — a pipe whose write end this process holds and never writes
-    /// to, i.e. a stdin that never yields EOF on its own. `spawn_capped`
-    /// must override it. Pre-fix, `spawn_capped` set only stdout/stderr, the
-    /// piped stdin survived, and `read x` parked forever; the outer
-    /// `timeout` below is the assertion, not a convenience.
+    /// The captured path must give the child a null stdin. The command is
+    /// pre-configured with a never-EOF piped stdin that `spawn_capped` must
+    /// override; the outer `timeout` is the assertion.
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_capped_gives_child_null_stdin_so_reader_cannot_hang() {
@@ -188,8 +147,7 @@ mod exec_unit_tests {
         .await
         .expect("captured step must not block on stdin")
         .expect("spawn_capped");
-        // `read` hits EOF straight away and reports failure; the step
-        // completes rather than wedging.
+        // `read` hits EOF at once and fails; the step completes.
         assert!(
             output.stdout.contains("read returned"),
             "child should have run past its stdin read, got {:?}",
@@ -197,13 +155,8 @@ mod exec_unit_tests {
         );
     }
 
-    /// A step whose command exited 0 must not fail just because
-    /// a process *outside* its process group kept the capture pipe open.
-    /// That holder survives the group `SIGKILL`, which is how a concurrent
-    /// spawn that inherited the pipe (macOS `pipe()` + `FD_CLOEXEC` window)
-    /// made a passing `ops check-json` report "pipe held open … step
-    /// abandoned". The step reproduces the holder directly: perl moves
-    /// itself into a fresh process group and keeps the inherited stdout.
+    /// A step that exited 0 must not fail because a process outside its group
+    /// (here perl in a fresh process group) kept the capture pipe open.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pipe_held_outside_the_group_keeps_the_exit_status_and_output() {
@@ -238,15 +191,8 @@ mod exec_unit_tests {
         );
     }
 
-    /// a timed-out step must take its whole process
-    /// *tree* with it, not just the direct child.
-    ///
-    /// The step forks a long-lived grandchild and records its pid, then
-    /// blocks past the 1s timeout. Pre-fix, `kill_on_drop` `SIGKILL`ed the
-    /// `sh` leader alone and the `sleep` survived the runner that spawned
-    /// it — the "cancelled step leaves a compiler fleet pinning the machine"
-    /// failure. With the child spawned as its own process-group leader, the
-    /// cancellation path signals the group and the grandchild goes too.
+    /// A timed-out step must kill its whole process group: the step forks a
+    /// grandchild that must die along with the direct child.
     #[cfg(unix)]
     #[tokio::test]
     async fn timed_out_step_kills_the_whole_process_group() {
@@ -272,14 +218,10 @@ mod exec_unit_tests {
             .trim()
             .parse()
             .expect("grandchild pid");
-        // The group teardown is SIGTERM-then-SIGKILL, and the signal is
-        // delivered from a destructor on the cancellation path, so poll
-        // rather than assuming the grandchild is already reaped.
+        // Teardown is SIGTERM-then-SIGKILL from a destructor, so poll.
         let mut alive = true;
         for _ in 0..100 {
-            // SAFETY: `kill` with signal 0 performs the permission and
-            // existence check only — it delivers nothing and touches no
-            // memory.
+            // SAFETY: signal 0 only checks existence and permission; delivers nothing.
             if unsafe { libc::kill(pid, 0) } != 0 {
                 alive = false;
                 break;
@@ -287,29 +229,21 @@ mod exec_unit_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if alive {
-            // Do not leak a 30s sleep into the rest of the test run.
             // SAFETY: as above; `pid` is the recorded grandchild.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         assert!(!alive, "grandchild {pid} survived cancellation of its parent step");
     }
 
-    /// `child.wait()` returning does not close the
-    /// capture pipes. Here the leader exits at once while a backgrounded
-    /// grandchild keeps the inherited write end open, so `read_capped` never
-    /// sees EOF. Pre-fix the step hung forever (and, with `timeout_secs`
-    /// unset by default, hung the whole plan on a child that had already
-    /// exited). The post-exit drain is now bounded: the deadline expires,
-    /// the process group is killed, the pipes close, and the step completes
-    /// with the output the leader did produce.
+    /// `child.wait()` returning does not close the capture pipes while a
+    /// backgrounded grandchild holds them; the post-exit drain must be bounded.
     #[cfg(unix)]
     #[tokio::test]
     async fn post_exit_drain_is_bounded_when_a_grandchild_holds_the_pipe() {
         use tokio::time::{timeout, Duration as TokioDuration};
         let mut cmd = tokio::process::Command::new("sh");
-        // The grandchild must outlive the outer timeout by a wide margin: if
-        // its sleep were the same magnitude, the test would also pass when the
-        // drain is unbounded and the grandchild simply exits on its own.
+        // The grandchild must far outlive the outer timeout, or the test would
+        // pass even with an unbounded drain.
         cmd.arg("-c").arg("sleep 300 & echo done");
         cmd.kill_on_drop(true);
         let output = timeout(
@@ -433,20 +367,10 @@ mod exec_unit_tests {
         assert_eq!(stderr_events, 1);
     }
 
-    /// a 10k-line stderr step must reuse a single
-    /// shared `Arc<str>` across every emitted `StepOutput` event so the
-    /// per-line cost is an `Arc::clone` (atomic refcount inc) rather than
-    /// a fresh heap allocation. We can't observe allocator counts from
-    /// stable Rust, so the assertion here pins the invariant that every
-    /// emitted line points at the *same* underlying buffer pointer — if a
-    /// future refactor reverts to per-line String allocations, line addresses
-    /// diverge across events and this fails.
-    ///
-    /// a second, wall-clock assertion was removed; see
-    /// the note at the end of the body.
+    /// Every emitted stderr line must share one `Arc<str>` buffer, pinned by
+    /// pointer identity since allocator counts are not observable.
     #[test]
     fn emit_output_events_shares_buffer_across_lines() {
-        // Build a 10k-line stderr payload deterministically.
         let mut payload = String::with_capacity(10_000 * 32);
         for i in 0..10_000 {
             use std::fmt::Write as _;
@@ -465,8 +389,6 @@ mod exec_unit_tests {
             .collect();
         assert_eq!(lines.len(), 10_000, "one event per line");
 
-        // Every line must point at *the same* underlying str buffer — the
-        // canary that verifies Arc-sharing rather than per-line allocs.
         let first_addr = lines[0].as_str().as_ptr().addr();
         let buf_lo = first_addr.saturating_sub(payload.len());
         let buf_hi = first_addr.saturating_add(payload.len());
@@ -477,24 +399,9 @@ mod exec_unit_tests {
                 "line {i} points outside the shared buffer (addr {addr:x}, range {buf_lo:x}..{buf_hi:x})"
             );
         }
-
-        // TEST-15 / TASK-1664: the wall-clock assertion that used to sit here
-        // (10k lines under 250ms) has been removed. Its own comment conceded
-        // it did not detect the regression — "the pre-fix per-line String
-        // allocation passed too, so this is a sanity floor, not a precision
-        // regression detector" — while being the most reliable failure in the
-        // suite once tests run in parallel: it passes in isolation (~0.08s)
-        // and fails on every full-suite run, because a 250ms budget in a debug
-        // build cannot survive sharing a machine with the other tests.
-        //
-        // The pointer-identity check above is the real detector, exactly as
-        // this test's doc comment describes: per-line allocations would make
-        // the line addresses diverge.
     }
 
-    /// Explicit `Arc::ptr_eq` + `strong_count` assertion.
-    /// All emitted lines must share *one* backing `Arc<str>` per stream and
-    /// the `strong_count` must reflect (1 buffer + N line events).
+    /// All lines share one backing `Arc<str>` per stream; `strong_count` is 1 + N.
     #[test]
     fn emit_output_events_arc_ptr_eq_per_stream() {
         let stdout = "a\nb\nc\n";
@@ -517,9 +424,7 @@ mod exec_unit_tests {
                 "all lines in one stream must share one Arc<str>"
             );
         }
-        // 3 events, each holding one Arc clone of the buffer; no extra
-        // owners exist after emit returns. (We did not retain a separate
-        // outer Arc handle in the caller.)
+        // 3 events each hold one clone; no extra owners after emit.
         assert_eq!(
             std::sync::Arc::strong_count(first),
             3,
@@ -550,9 +455,8 @@ mod exec_unit_tests {
     }
 }
 
-/// a non-UTF-8 env value referenced via `${VAR}` in argv
-/// or cwd must surface as a `StepFailed` with a user-visible message instead
-/// of silently flowing the literal `${VAR}` into the spawned command.
+/// A non-UTF-8 env value referenced via `${VAR}` in argv or cwd must fail
+/// the step instead of passing the literal `${VAR}` through.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env_output_cap)]
@@ -615,7 +519,7 @@ mod error_path_tests {
         assert!(result.message.is_some());
     }
 
-    /// TQ-001: Permission denied error path (non-executable file).
+    /// Permission denied error path (non-executable file).
     #[cfg(unix)]
     #[tokio::test]
     async fn run_exec_permission_denied() {

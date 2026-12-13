@@ -32,9 +32,7 @@ impl StepResult {
 
     /// Construct a successful `StepResult` with captured stdout.
     ///
-    /// Out-of-crate callers (CLI tests, downstream tools) cannot use struct
-    /// literals once the type is `#[non_exhaustive]`; this provides a stable
-    /// path for the success-with-output shape.
+    /// Out-of-crate callers cannot use struct literals on a `#[non_exhaustive]` type.
     pub fn success_with_stdout(
         id: impl Into<CommandId>,
         duration: Duration,
@@ -48,21 +46,11 @@ impl StepResult {
         Self { message: Some(message), ..Self::new(id, false, duration) }
     }
 
-    /// Result for a step that never ran because the plan was cancelled:
-    /// a sibling task triggered `fail_fast` (parallel), or the abort flag
-    /// was already set before this task started (`exec_standalone`).
+    /// Result for a step that never ran because the plan was cancelled.
     ///
-    /// Encoded as `success: false` so plan-success aggregation
-    /// (`results.iter().all(|r| r.success)`) yields a non-zero exit code even
-    /// if the originating failure is filtered or buffered out of the same
-    /// result vector. `success: true` would overload "this step succeeded"
-    /// with "this step was cancelled", leaving the two distinguishable only
-    /// by caller convention.
-    ///
-    /// Display still renders the row using the `StepSkipped` event the
-    /// executor emitted; cancelled and skipped look identical on screen by
-    /// design (intent is conveyed by the surrounding failure context, not
-    /// the row itself).
+    /// `success: false` so plan-success aggregation still fails even if the
+    /// originating failure is filtered out of the same result vector. Display
+    /// renders it like a skipped step.
     pub fn cancelled(id: impl Into<CommandId>) -> Self {
         Self::new(id, false, Duration::ZERO)
     }
@@ -74,14 +62,7 @@ impl StepResult {
 }
 
 /// Captured output from a command execution.
-/// Note: Invalid UTF-8 bytes are replaced with U+FFFD replacement character.
-/// This is acceptable for CLI display but loses original byte sequences.
-///
-/// EFF-004: We use `into_owned()` on `Cow<str>` to convert to `String`. This is
-/// necessary because we need owned strings for the `StepResult` struct which may
-/// outlive the original `std::process::Output`. For most CLI outputs (which are
-/// typically small), this overhead is negligible. If processing very large outputs
-/// (e.g., >1MB), consider streaming output directly instead of buffering.
+/// Invalid UTF-8 bytes are replaced with U+FFFD.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct CommandOutput {
@@ -93,93 +74,39 @@ pub struct CommandOutput {
 
 /// Per-stream byte cap for captured stdout/stderr.
 ///
-/// The command runner **streams** each pipe and stops buffering once `cap`
-/// bytes are in memory; the rest is drained to a sink so the byte count is
-/// reported in the truncation marker without keeping the bytes resident.
-/// Peak memory per stream is bounded near `cap` regardless of how much the
-/// child writes.
+/// The runner streams each pipe and stops buffering at `cap` bytes, draining
+/// the rest to a sink so only the count is kept. Override with
+/// `OPS_OUTPUT_BYTE_CAP` (a positive `usize`; anything else falls back with
+/// a warning).
 ///
-/// Override at runtime via `OPS_OUTPUT_BYTE_CAP` (parses as a `usize`;
-/// values `<=0` are ignored and fall back to the default). On 32-bit
-/// targets `usize == u32`, so values above `usize::MAX` (≈4 GiB) cannot
-/// be represented and will fall back to the default with a warn — there
-/// is no point allocating beyond `usize::MAX` bytes regardless.
-///
-/// **In-flight capture budget.** This cap applies *per spawn × per
-/// stream*, so the worst case for buffers being filled at any one moment
-/// is `OPS_MAX_PARALLEL × 2 × cap`. With the defaults
-/// (`OPS_MAX_PARALLEL=32`, `cap=4 MiB`) that's ≤ 256 MiB; raising
-/// `OPS_OUTPUT_BYTE_CAP` to `64M` on a 32-way plan reserves up to 4 GiB
-/// in flight.
-///
-/// **Retention is governed by plan length, not by parallel width.** The
-/// in-flight number above is *not* the runner's peak. `build_step_result`
-/// moves each capped `stdout` / `stderr` `String` into the returned
-/// [`StepResult`], and both `run_plan` and `run_plan_parallel` accumulate
-/// one `StepResult` per step into a `Vec` that lives until the whole plan
-/// finishes and the caller drops it. Retained capture bytes are therefore
-/// bounded by
-///
+/// In flight the worst case is `OPS_MAX_PARALLEL × 2 × cap`, but each step's
+/// capture is retained in its [`StepResult`] until the plan returns, so
+/// retained bytes are bounded by plan length, not parallel width:
 /// ```text
 /// steps × 2 × cap        (not min(steps, OPS_MAX_PARALLEL) × 2 × cap)
 /// ```
 ///
-/// With the defaults, a 200-step plan of noisy steps retains up to 1.6 GiB.
-/// **Dialing `OPS_MAX_PARALLEL` down does not reduce this** — at
-/// `OPS_MAX_PARALLEL=1` the bound is unchanged, because every step's
-/// capture is still held until the plan returns. The knobs that do govern
-/// it are `OPS_OUTPUT_BYTE_CAP` (the bound is linear in it) and the number
-/// of steps in a single plan.
-///
-/// *Success-path captures stay populated.* Dropping
-/// `StepResult.stdout` / `.stderr` for steps whose output has already been
-/// emitted as `StepOutput` events and written to the tap would cut the
-/// bound to the failing steps alone, but both fields are `pub` on a
-/// `#[non_exhaustive]` struct and are part of the shape embedders read
-/// after a plan (`log_step_results` in the CLI is only the in-tree
-/// consumer). Silently emptying them on success would turn a memory fix
-/// into a behavioural change that no type signature announces. The bound is
-/// documented rather than tightened, and the formula above is pinned by
-/// `retained_capture_bytes_scale_with_plan_length`.
-///
-/// There is intentionally no global semaphore on capture bytes — the
-/// per-stream guarantee is the contract, and a global cap would silently
-/// truncate output on parallel-plan pressure rather than the documented
-/// "first cap bytes are kept" behaviour callers depend on.
+/// Success-path captures stay populated because the fields are `pub` and
+/// read by embedders. No global byte semaphore: it would truncate output
+/// under parallel pressure, breaking the "first cap bytes are kept" contract.
 pub const DEFAULT_OUTPUT_BYTE_CAP: usize = 4 * 1024 * 1024; // 4 MiB / stream
 
 const OUTPUT_CAP_ENV: &str = "OPS_OUTPUT_BYTE_CAP";
 
-/// The env-driven cap, resolved once per process.
-///
-/// The value is process-global and constant for a run, so a per-spawn
-/// `std::env::var` lookup would contend on the global env lock under
-/// `MAX_PARALLEL` parallel commands. `OnceLock` preserves the override /
-/// fallback semantics — parsed at first use — without re-reading.
+/// The env-driven cap, resolved once per process (avoids per-spawn env-lock
+/// contention under parallel commands).
 static OUTPUT_BYTE_CAP: OnceLock<usize> = OnceLock::new();
 
-/// Threshold above which the runner warns that the per-stream cap × the
-/// configured parallel ceiling × 2 streams could reserve too many bytes for
-/// in-flight captures. Set at 1 GiB so the default configuration stays silent
-/// and only operator-driven escalations trip the alarm.
-///
-/// The bound covers the **in-flight** budget only. Retained captures scale
-/// with plan length and are invisible to this warning — see the retention
-/// section on [`DEFAULT_OUTPUT_BYTE_CAP`]. The threshold is deliberately not
-/// re-derived from plan length, because the cap resolves once per process,
-/// before any plan is known.
+/// In-flight capture budget above which the runner warns; 1 GiB keeps the
+/// defaults silent. Retained captures scale with plan length and are not
+/// covered, since the cap resolves before any plan is known.
 const PEAK_CAPTURE_WARN_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Pure parser for the `OPS_OUTPUT_BYTE_CAP` env value.
 ///
-/// Returns the resolved cap and, when the input was present-but-unusable, a
-/// human message describing the fallback so the caller can emit a
-/// `tracing::warn!` outside the unit-test path. Keeping it separate from the
-/// process-global `OnceLock` makes the fallback semantics unit-testable.
+/// Returns the cap and, for a present-but-unusable input, a fallback message
+/// for the caller to warn with; kept apart from the `OnceLock` for testing.
 fn parse_output_byte_cap(raw: Option<&str>) -> (usize, Option<String>) {
-    // The unset case is a trivial default, so it leaves through a `let ... else`
-    // early return. That keeps the three-arm `parse` classification below at the
-    // top level instead of nesting it inside a `map_or_else` closure.
     let Some(s) = raw else {
         return (DEFAULT_OUTPUT_BYTE_CAP, None);
     };
@@ -206,18 +133,11 @@ pub fn output_byte_cap() -> usize {
         let raw = std::env::var(OUTPUT_CAP_ENV).ok();
         let (cap, warn_msg) = parse_output_byte_cap(raw.as_deref());
         if let Some(msg) = warn_msg {
-            // ERR-2 / TASK-0840: one-shot warn naturally because we are
-            // inside the OnceLock initialiser. Mirrors OPS_LOG_LEVEL's
-            // warn-on-fallback contract in cli/src/main.rs.
+            // One-shot by construction: we are inside the OnceLock initialiser.
             tracing::warn!(env_var = OUTPUT_CAP_ENV, "{msg}");
         }
-        // PERF-3 / TASK-0995: reuse the parallel orchestrator's resolver
-        // so the peak-RSS warning is computed against the same clamped,
-        // validated `OPS_MAX_PARALLEL` the runner actually uses. The
-        // previous inline parser silently accepted out-of-range values
-        // (computing fictitious worst-cases ~5× higher than reality) and
-        // hid the same misconfiguration that `parallel.rs` already warns
-        // loudly about.
+        // Use the runner's own clamped `OPS_MAX_PARALLEL` so the warning
+        // reflects the real worst case.
         let max_parallel = super::parallel::resolve_max_parallel();
         let peak = cap.saturating_mul(2).saturating_mul(max_parallel);
         if peak > PEAK_CAPTURE_WARN_BYTES {
@@ -236,11 +156,9 @@ pub fn output_byte_cap() -> usize {
 impl CommandOutput {
     /// Build a `CommandOutput` from streamed pipe reads.
     ///
-    /// `stdout` / `stderr` carry the head of each stream (already capped at
-    /// `cap` by the caller) and `*_dropped` carries the count of bytes that
-    /// were drained to a sink past the cap. Used by the streaming exec path
-    /// so a misbehaving child writing far more than `cap` to a pipe does not
-    /// peak the runner's RSS at the full output size.
+    /// `stdout` / `stderr` are each stream's head (already capped) and
+    /// `*_dropped` the bytes drained past the cap, so RSS never peaks at the
+    /// child's full output size.
     pub fn from_streamed(
         status: std::process::ExitStatus,
         stdout: Vec<u8>,
@@ -260,25 +178,17 @@ impl CommandOutput {
 
 /// Turn a streamed `(head, dropped_after)` pair into the final `String`.
 ///
-/// Mirrors the marker shape used by `truncate_lossy` so downstream tap
-/// consumers see a single canonical truncation line.
+/// Uses the same marker shape as `truncate_lossy`.
 fn cap_streamed(mut head: Vec<u8>, dropped_after: u64, cap: usize) -> String {
     let from_head_overflow = head.len().saturating_sub(cap);
     if from_head_overflow > 0 {
         head.truncate(cap);
     }
-    // `usize` is at most 64 bits on every supported target, so widening a
-    // buffer length to u64 is exact and the fallback is unreachable; if it
-    // ever were reached, `u64::MAX` keeps the reported drop count monotone
-    // rather than wrapping it to a small number.
+    // Widening usize to u64 is exact on supported targets; `u64::MAX`
+    // would keep the drop count from wrapping.
     let total_dropped =
         u64::try_from(from_head_overflow).unwrap_or(u64::MAX).saturating_add(dropped_after);
-    // PERF-3 / TASK-1232: try the in-place `String::from_utf8` fast path
-    // first (the common case for cargo / rustc / shell-script stdout), so a
-    // 4 MiB capture transmutes the existing `Vec<u8>` into a `String`
-    // without the lossy-then-copy round trip. Only fall back to the lossy
-    // path when bytes are not valid UTF-8, in which case U+FFFD
-    // substitution is preserved exactly as before.
+    // The in-place fast path avoids a copy for valid UTF-8 (the common case).
     let mut out = match String::from_utf8(head) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
@@ -341,9 +251,7 @@ mod tests {
         );
     }
 
-    /// When the streaming reader sinks bytes past the cap,
-    /// the dropped count flows through `from_streamed` into the marker line
-    /// without those bytes ever being held in memory.
+    /// Bytes sunk past the cap are counted in the marker without being held.
     #[test]
     fn from_streamed_marker_reflects_sinked_bytes() {
         let output = make_test_output(0, b"head", b"");
@@ -353,7 +261,6 @@ mod tests {
         assert!(cmd_output.stdout.contains("dropped 9999 bytes"));
     }
 
-    /// TQ-009: `StepResult` clone produces equal copy.
     #[test]
     fn step_result_clone_produces_equal_copy() {
         let original = StepResult {
@@ -373,7 +280,6 @@ mod tests {
         assert_eq!(cloned.message, original.message);
     }
 
-    /// TQ-009: `StepResult` Debug output includes key fields.
     #[test]
     fn step_result_debug_includes_fields() {
         let result = StepResult::failure("debug_cmd", Duration::from_millis(42), "oops".into());
@@ -383,10 +289,8 @@ mod tests {
         assert!(debug.contains("false"), "Debug should include success=false");
     }
 
-    /// A stream larger than the cap is reduced to a
-    /// `cap`-byte head plus a single marker line. Exercises `cap_streamed`
-    /// directly with an explicit cap (avoids racing the memoized
-    /// `OPS_OUTPUT_BYTE_CAP`).
+    /// Calls `cap_streamed` directly with an explicit cap to avoid racing the
+    /// memoized `OPS_OUTPUT_BYTE_CAP`.
     #[test]
     fn cap_streamed_caps_oversized_input() {
         let huge: Vec<u8> = (b'a'..=b'z').cycle().take(1024).collect();
@@ -404,25 +308,15 @@ mod tests {
         );
     }
 
-    /// `output_byte_cap` is memoized — the first call's
-    /// resolved value sticks across many `from_raw` invocations, even if the
-    /// process env changes mid-run. We can't reset `OnceLock`, so we verify
-    /// that mutating the env after the first read does not change the cap
-    /// observed by subsequent calls.
-    ///
-    /// The `env_output_cap` key is the shared lock for **every** test in
-    /// this crate that mutates the process env or reads an env-derived
-    /// memoized value (`OPS_DRAIN_GRACE`, `OPS_MAX_PARALLEL`, and cap
-    /// readers like `tests/sequential.rs`): memoization means a foreign env
-    /// value set by whichever test runs first is what the later tests
-    /// observe, so they all serialize on one key.
+    /// `OnceLock` cannot be reset, so verify a later env change is not observed.
+    /// The `env_output_cap` key serializes every test that mutates the env or
+    /// reads an env-derived memoized value.
     #[test]
     #[serial_test::serial(env_output_cap)]
     fn output_byte_cap_is_memoized_across_calls() {
         let first = output_byte_cap();
-        // SAFETY: this test mutates a process-global env var, so it is
-        // serialised against other env-mutating tests via `serial_test`;
-        // the project's nextest gate additionally isolates per process.
+        // SAFETY: env mutation is serialized via `serial_test`; nextest also
+        // isolates per process.
         let prev = std::env::var(OUTPUT_CAP_ENV).ok();
         unsafe { std::env::set_var(OUTPUT_CAP_ENV, "1") };
         for _ in 0..100 {
@@ -434,13 +328,10 @@ mod tests {
                 None => std::env::remove_var(OUTPUT_CAP_ENV),
             }
         }
-        // Sanity-check from_streamed goes through the same memoized path.
         let _ = from_output(make_test_output(0, b"x", b"y"));
         assert_eq!(output_byte_cap(), first);
     }
 
-    /// The parser surfaces a fallback warning for non-positive integers and
-    /// parse errors, and stays silent otherwise.
     #[test]
     fn parse_output_byte_cap_warns_on_invalid_inputs() {
         // Unset → silent default.
@@ -475,15 +366,8 @@ mod tests {
         assert_eq!(cap, DEFAULT_OUTPUT_BYTE_CAP);
         assert!(msg.is_some());
 
-        // READ-4 / TASK-1058: a value larger than the platform's
-        // `usize::MAX` must surface a parse-error warn that names the
-        // platform ceiling so 32-bit operators reading the doc see why
-        // their u64-shaped value fell back. Pick `usize::MAX + 1` as a
-        // u128 to stay portable across 32/64-bit targets.
-        // `usize` is never wider than 128 bits, so the widening is exact and
-        // the fallback is unreachable; even if it were taken, `u128::MAX`
-        // (saturating on the +1) is still above `usize::MAX`, which is the
-        // only property this test depends on.
+        // A value above `usize::MAX` must name the platform ceiling in the warn.
+        // Built as u128 to stay portable across 32/64-bit targets.
         let usize_ceiling = u128::try_from(usize::MAX).unwrap_or(u128::MAX);
         let too_big = usize_ceiling.saturating_add(1).to_string();
         let (cap, msg) = parse_output_byte_cap(Some(&too_big));

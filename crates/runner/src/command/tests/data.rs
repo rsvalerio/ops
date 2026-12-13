@@ -1,4 +1,4 @@
-//! TQ-GAP-005: Tests for `CommandRunner::query_data()`.
+//! Tests for `CommandRunner::query_data()`.
 
 use super::*;
 use ops_extension::{Context, DataProvider, DataProviderError, DataRegistry};
@@ -74,13 +74,7 @@ fn query_data_failing_provider_errors() {
     assert!(result.unwrap_err().to_string().contains("provider error"));
 }
 
-/// a provider that fans out to a peer via
-/// `ctx.get_or_provide(other, registry)` should compute the peer exactly
-/// once across two outer `query_data` calls on the same runner. Prior to
-/// `query_data` constructed a fresh `Context` per call and
-/// promoted only the *outer* key into `self.data_cache`; the inner
-/// provider's cached result lived only in the throw-away context, so a
-/// later `runner.query_data("inner")` recomputed it.
+/// A peer computed via `ctx.get_or_provide` is cached across `query_data` calls.
 #[test]
 fn query_data_shares_inner_cache_across_outer_calls() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -130,9 +124,7 @@ fn query_data_shares_inner_cache_across_outer_calls() {
 
     // Outer composes "inner" transitively via ctx.get_or_provide.
     runner.query_data("outer").expect("outer");
-    // Now query "inner" directly. With a single shared Context cache,
-    // this hits the cached inner-value populated during the outer call;
-    // no extra invocation of either CountingInner instance occurs.
+    // Hits the inner value cached during the outer call.
     runner.query_data("inner").expect("inner");
     runner.query_data("inner").expect("inner again");
 
@@ -143,11 +135,7 @@ fn query_data_shares_inner_cache_across_outer_calls() {
     );
 }
 
-/// Register P1 -> `query_data("x`") -> register P2 with a
-/// different impl of "x" -> `query_data("x`") must return P2's value, not the
-/// cached value produced by P1. Previously the runner replaced the
-/// `DataRegistry` but left `data_context.data_cache` populated, so the
-/// second call returned P1's stale `Arc<serde_json::Value>`.
+/// Re-registering a provider invalidates the old provider's cached value.
 #[test]
 fn re_registering_providers_invalidates_cache() {
     let mut registry_a = DataRegistry::new();
@@ -171,9 +159,7 @@ fn re_registering_providers_invalidates_cache() {
     );
 }
 
-/// Capture the cwd `Arc<PathBuf>` inside a provider
-/// and assert its `strong_count` climbs above 1 — proof that `query_data`
-/// hands out shared `Arc::clone`s instead of deep-cloning the inner path.
+/// `query_data` hands out shared `Arc::clone`s of cwd, not deep clones.
 #[test]
 fn query_data_shares_cwd_arc_with_provider() {
     use std::sync::Mutex;
@@ -204,8 +190,7 @@ fn query_data_shares_cwd_arc_with_provider() {
     let inner = captured.lock().unwrap();
     let cwd_arc = inner.as_ref().expect("provider captured cwd");
     let strong_count = std::sync::Arc::strong_count(cwd_arc);
-    // CONC-1: release the capture lock before asserting so a failing assert
-    // panics without holding it.
+    // Release the lock before asserting so a failing assert does not hold it.
     drop(inner);
     assert!(strong_count >= 2, "expected shared cwd Arc, got strong_count = {strong_count}");
 }

@@ -1,44 +1,17 @@
 //! Built-in commands that always resolve, regardless of stack/config/extensions.
 //!
-//! These mirror clap-level subcommands (e.g. `ops end-of-file-fixer`) so that
-//! the composite resolver in [`super::resolve`] sees them by the same name.
-//! Without this store, `commands = ["end-of-file-fixer"]` in a composite
-//! resolves to `unknown command` even though `ops end-of-file-fixer` works
-//! at the top level.
-//!
-//! Each builtin is registered as an [`ExecCommandSpec`] that re-invokes the
-//! current `ops` binary with the matching subcommand. This keeps the
-//! execution path identical to every other exec leaf and avoids a parallel
-//! dispatch table.
-//!
-//! Program resolution, display and scheduling defaults come from
-//! [`ExecCommandSpec::ops_subcommand`], shared with the extension
-//! registrations of the same command ids so the two cannot diverge.
+//! They mirror clap-level subcommands so composites can name them (`commands =
+//! ["end-of-file-fixer"]`); each re-invokes the current `ops` binary via
+//! [`ExecCommandSpec::ops_subcommand`], keeping one execution path.
 
 use indexmap::IndexMap;
 use ops_core::config::{CommandId, CommandSpec, ExecCommandSpec};
 
 /// Build the always-available builtin command store.
 ///
-/// Currently registers the text fixers (`end-of-file-fixer` / `eof`,
-/// `trailing-whitespace` / `tw`) and their `--check` twins
-/// (`end-of-file-fixer-check`, `trailing-whitespace-check`, which every
-/// stack's `verify` names), the config checkers (`check-json`,
-/// `check-yaml`), `sec`, `lint-actions`, `msrv` and the Rust checks
-/// (`foundation`, `release-check`, `semver`, `feature-matrix`, `doc-ids`,
-/// `check-workspaces`). Add new entries here whenever a clap-level
-/// subcommand should also be referenceable from composite `commands = [...]`.
-///
-/// The fixers rewrite files, so they keep `ops_subcommand`'s exclusive
-/// default; their twins and the checkers (`lint-actions`, `foundation`,
-/// `release-check` and `doc-ids` included) only read and are marked [`read_only`]. `msrv`,
-/// `semver` and `feature-matrix` compile into `target/`, so they keep the
-/// exclusive default like any build step. `sec` also
-/// never writes the worktree, but it stays exclusive: Trivy
-/// reads the *whole* tree, build outputs included, and aborts the scan when
-/// a file vanishes mid-walk — which is exactly what a concurrent build or
-/// test step does to `target/`. Overlapping `sec` with those steps is a
-/// race, not a safe read-only overlap.
+/// Read-only builtins may overlap other steps; the fixers (write files),
+/// `msrv`/`semver`/`feature-matrix` (compile into `target/`) and `sec` (see
+/// [`read_only`]) stay exclusive.
 pub(super) fn builtin_commands() -> IndexMap<CommandId, CommandSpec> {
     let mut map = IndexMap::new();
     map.insert(
@@ -89,12 +62,8 @@ fn builtin_exec(subcommand: &'static str, aliases: &[&'static str]) -> ExecComma
 
 /// Let a builtin that never writes to the worktree overlap other steps.
 ///
-/// `sec` is deliberately excluded: although it never *writes*,
-/// its Trivy scan reads the entire tree — build outputs included — and
-/// aborts with `fs scan error … no such file or directory` when a
-/// concurrent build or test step deletes a file mid-walk. A scan that races
-/// the steps around it is not a safe overlap, so `sec` keeps the exclusive
-/// default and runs alone, in list order, in any parallel plan.
+/// Not for `sec`: its Trivy scan reads the whole tree and aborts when a
+/// concurrent build or test step deletes a file mid-walk.
 const fn read_only(mut spec: ExecCommandSpec) -> ExecCommandSpec {
     spec.exclusive = false;
     spec
@@ -153,9 +122,7 @@ mod tests {
         assert!(!exec.program.is_empty(), "expected non-empty: {:?}", exec.program);
     }
 
-    /// Builtins spawn via `current_exe()` (often an absolute path) but must
-    /// render like the extension-registered commands: `ops sec`, not
-    /// `/home/…/bin/ops sec`.
+    /// Builtins spawn via `current_exe()` but must display as `ops sec`.
     #[test]
     fn builtin_exec_displays_as_ops_not_absolute_path() {
         let map = builtin_commands();
@@ -165,10 +132,6 @@ mod tests {
         assert_eq!(exec.display_cmd(), "ops sec");
     }
 
-    /// The fixers rewrite files and must run alone in a parallel plan; the
-    /// read-only checkers may overlap other steps. `sec` is exclusive too —
-    /// see [`read_only`] for why a whole-tree Trivy scan is not a safe
-    /// overlap even though it never writes.
     #[test]
     fn only_file_rewriting_builtins_are_exclusive() {
         let map = builtin_commands();
@@ -194,9 +157,7 @@ mod tests {
         }
     }
 
-    /// Pin `sec` as exclusive on its own, so a future
-    /// refactor that reintroduces the `read_only` wrapper for it fails here
-    /// rather than resurrecting the Trivy-vs-build race in a parallel plan.
+    /// Guards against `sec` regaining `read_only` and racing a concurrent build.
     #[test]
     fn sec_is_registered_exclusive() {
         let map = builtin_commands();

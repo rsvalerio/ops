@@ -36,11 +36,6 @@ fn resolve_by_alias() {
     assert!(runner.resolve("unknown").is_none());
 }
 
-/// `register_commands` merges new aliases incrementally
-/// rather than rebuilding the full alias map on each batch. Verify that:
-/// - aliases registered across N successive 1-entry batches are all resolvable
-/// - re-registering the same id with different aliases prunes the stale ones
-/// - cross-extension alias collisions still surface as before
 #[test]
 fn register_commands_incremental_alias_merge_preserves_resolution() {
     let mut runner = test_runner(HashMap::new());
@@ -85,14 +80,9 @@ fn register_commands_re_registration_prunes_stale_aliases() {
     );
 }
 
-/// When an extension/stack alias collides with a
-/// config-defined alias of the same name, `merge_alias_for` must surface
-/// the cross-store collision via `tracing::warn!`. Pre-fix only same-store
-/// (stack vs extension) collisions warned, so a config alias silently
-/// shadowed an extension alias at lookup time with no audit trail.
+/// A config alias shadowing an extension alias must leave an audit trail.
 #[test]
 fn register_commands_warns_on_cross_store_alias_collision_with_config() {
-    // Seed a config that defines `cfg_cmd` with alias `shared`.
     let mut commands = HashMap::new();
     let mut cfg_spec = exec_spec("echo", &["cfg"]);
     cfg_spec.aliases = vec!["shared".to_string()];
@@ -100,7 +90,6 @@ fn register_commands_warns_on_cross_store_alias_collision_with_config() {
     let mut runner = test_runner(commands);
 
     let logged = ops_core::test_utils::capture_warn(|| {
-        // Register an extension command that re-uses `shared` as its alias.
         let mut ext_spec = exec_spec("echo", &["ext"]);
         ext_spec.aliases = vec!["shared".to_string()];
         runner.register_commands(vec![("ext_cmd".into(), CommandSpec::Exec(ext_spec))]);
@@ -126,80 +115,46 @@ fn expand_to_leaves_via_alias() {
     assert_eq!(plan, vec!["build"]);
 }
 
-/// When a configured command that owns an alias is
-/// deleted (a user edits `.ops.toml` and removes the entry), the alias
-/// must still resolve if the same canonical name exists as a stack
-/// default. The pre-fix `resolve_alias` returned the `None` from
-/// `config.commands.get(name)` directly without consulting the stack /
-/// extension stores; the fix falls through to those stores so the alias
-/// stays usable.
-///
-/// The test seeds a config with a command + alias, deletes the command,
-/// and verifies the alias resolves to a stack default of the same name.
-/// It also exercises the orphan-fallthrough branch added to
-/// `canonical_entry` (behind `resolve` and `canonical_with_spec`) by repopulating the
-/// non-config alias map after deletion (matching what
-/// `register_commands` would do for an extension that owns the alias).
+/// Deleting a config command that owns an alias must let the alias fall
+/// through to a stack default of the same canonical name.
 #[test]
 fn orphan_config_alias_falls_through_to_stack_default() {
     use ops_core::config::CommandId;
 
-    // Seed: config command "build" with alias "b".
     let mut commands = HashMap::new();
     let mut spec = exec_spec("cargo", &["build"]);
     spec.aliases = vec!["b".to_string()];
     commands.insert("build".to_string(), CommandSpec::Exec(spec));
     let mut runner = test_runner(commands);
 
-    // Stack default of the same canonical name. Inserted post-construction
-    // because `test_runner` does not detect a stack from a synthetic
-    // working directory.
+    // Inserted post-construction: `test_runner` detects no stack.
     runner
         .stack_commands
         .insert(CommandId::from("build"), CommandSpec::Exec(exec_spec("echo", &["from-stack"])));
 
-    // Sanity: with the config entry present the alias resolves to the
-    // config spec.
     assert!(runner.resolve("b").is_some());
 
-    // Simulate the config edit that removed the underlying command.
-    // ARCH-9 / TASK-0993: the runner's persistent `data_context` also holds
-    // an `Arc<Config>` clone (single-source-of-truth for the data cache),
-    // so this test no longer has the runner as the unique Config owner.
-    // `Arc::make_mut` clones the Config when shared and rebinds runner.config
-    // to the new Arc; the data_context's stale clone is irrelevant for this
-    // alias-resolution test.
+    // `make_mut` clones the Config, which `data_context` also shares.
     {
         let cfg = Arc::make_mut(&mut runner.config);
         cfg.commands.shift_remove("build");
     }
-    // Mirror the alias on the non-config alias map (what an extension or
-    // stack default that re-declared the alias would produce); without
-    // this entry there is nothing to resolve "b" to in any store.
+    // Mirror the alias on the non-config map, as an extension re-declaring it would.
     runner.non_config_alias_map.insert("b".to_string(), "build".to_string());
 
-    // The alias must still resolve — to the stack default — rather than
-    // returning `None` (the pre-fix bug).
     assert!(
         runner.resolve("b").is_some(),
         "alias `b` must fall through to the stack default after the config command was deleted"
     );
     assert!(runner.resolve("build").is_some(), "canonical name resolves via the stack store");
 
-    // expand_to_leaves drives `canonical_with_spec`; the single-pass
-    // canonical+spec lookup must agree with the double-pass `resolve`
-    // path (AC #3).
+    // `expand_to_leaves` drives `canonical_with_spec`, which must agree with `resolve`.
     let plan =
         runner.expand_to_leaves("b").expect("alias must canonicalize via canonical_with_spec");
     assert_eq!(plan, vec!["build"]);
 }
 
-/// Built-in CLI subcommands (`end-of-file-fixer`, `trailing-whitespace`) and
-/// their visible aliases (`eof`, `tw`) must resolve through the composite
-/// resolver so users can list them in `commands = [...]`. Before the
-/// `builtin_commands` store was added the resolver only walked
-/// config / stack / extension, producing `unknown command: eof` for a
-/// run-before-commit composite that referenced the alias.
+/// Builtins and their aliases must resolve so composites can list them.
 #[test]
 fn builtin_commands_resolve_by_name_and_alias() {
     let runner = test_runner(HashMap::new());
@@ -209,8 +164,6 @@ fn builtin_commands_resolve_by_name_and_alias() {
     assert!(runner.resolve("tw").is_some(), "alias must resolve");
 }
 
-/// `locate` resolves names and aliases to the canonical name and
-/// the store expansion would take the spec from.
 #[test]
 fn locate_names_canonical_and_store() {
     let mut commands = HashMap::new();
@@ -292,19 +245,12 @@ mod proptest_tests {
     }
 }
 
-/// The expanded plan is flat and scheduled as a single unit by its root.
-///
-/// `expand_inner` once OR-folded `parallel` across the whole traversal, so one
-/// `parallel = true` descendant silently promoted a `parallel = false`
-/// ancestor. Now the root decides: a sequential root runs a nested
-/// parallel group sequentially, which is always safe; a parallel root rejects
-/// a nested sequential group, whose ordering it could not honour. `fail_fast`
-/// must agree across the plan.
+/// The expanded plan is flat and scheduled as a single unit by its root; a
+/// parallel root rejects a nested sequential group it could not honour.
 mod schedule_flag_agreement_tests {
     use super::*;
 
-    /// Build a runner with `outer -> inner -> [a, b]`, letting each composite's
-    /// `(parallel, fail_fast)` be set independently.
+    /// `outer -> inner -> [a, b]` with each composite's `(parallel, fail_fast)`.
     fn nested_runner(outer: (bool, bool), inner: (bool, bool)) -> crate::command::CommandRunner {
         let mut commands = HashMap::new();
         commands.insert("a".to_string(), CommandSpec::Exec(echo_cmd("a")));
@@ -323,9 +269,6 @@ mod schedule_flag_agreement_tests {
         test_runner(commands)
     }
 
-    /// Sequential parent, parallel child (a hook group wrapping
-    /// a parallel `verify`) — the child is its own parallel stage, so its
-    /// staged schedule survives under the sequential parent.
     #[test]
     fn parallel_child_under_sequential_parent_gets_its_own_stage() {
         let runner = nested_runner((false, true), (true, true));
@@ -340,15 +283,11 @@ mod schedule_flag_agreement_tests {
                 panic!("a sequential root must expand to a sequence, got {other:?}")
             }
         }
-        // The flat leaf order is unchanged — dry-run and display still list
-        // every step in declaration order.
         assert_eq!(plan.leaf_ids(), vec!["a", "b"]);
         assert!(plan.any_parallel(), "the parallel child schedules its own steps");
         assert!(plan.needs_worker_threads());
     }
 
-    /// Parallel parent, sequential child: `inner` declares `parallel = false`
-    /// but every step would run concurrently, so the plan is rejected.
     #[test]
     fn sequential_child_under_parallel_parent_is_rejected() {
         let runner = nested_runner((true, true), (false, true));
@@ -369,9 +308,6 @@ mod schedule_flag_agreement_tests {
         );
     }
 
-    /// a `fail_fast = false` child under a sequential parent is
-    /// no longer a conflict — each entry keeps its own value, and one
-    /// `false` makes the tree's effective fail-fast false.
     #[test]
     fn fail_fast_false_child_under_sequential_parent_is_allowed() {
         let runner = nested_runner((false, true), (false, false));
@@ -385,9 +321,6 @@ mod schedule_flag_agreement_tests {
         );
     }
 
-    /// Inside one *parallel* stage, `fail_fast` disagreement is still
-    /// rejected: a `false` descendant would silently disable fail-fast for
-    /// a stage whose root enables it.
     #[test]
     fn fail_fast_disagreement_inside_parallel_stage_is_rejected() {
         let runner = nested_runner((true, true), (true, false));
@@ -408,8 +341,6 @@ mod schedule_flag_agreement_tests {
         );
     }
 
-    /// The check rejects *disagreement*, not nesting. Agreeing trees expand
-    /// exactly as before, in both the all-sequential and all-parallel shapes.
     #[test]
     fn agreeing_nested_composites_still_expand() {
         for flags in [(false, true), (true, true), (true, false), (false, false)] {
@@ -421,8 +352,6 @@ mod schedule_flag_agreement_tests {
         }
     }
 
-    /// A parallel root's stage carries the (uniform) declared values, so
-    /// callers scheduling the stage agree with what the config says.
     #[test]
     fn parallel_root_stage_matches_the_agreed_declaration() {
         let runner = nested_runner((true, false), (true, false));
@@ -440,9 +369,6 @@ mod schedule_flag_agreement_tests {
         assert!(!plan.effective_fail_fast());
     }
 
-    /// A diamond (`root -> [x, y]`, both `-> shared`) revisits `shared`. The
-    /// agreement check must not mistake a second visit to an *agreeing* node
-    /// for a conflict — the cycle guard already tolerates this shape.
     #[test]
     fn diamond_revisit_of_agreeing_node_is_not_a_conflict() {
         let mut commands = HashMap::new();
@@ -457,9 +383,7 @@ mod schedule_flag_agreement_tests {
         assert_eq!(plan, vec!["leaf", "leaf"]);
     }
 
-    /// The message is the whole point of choosing rejection over a silent
-    /// winner, so pin that it names both composites, the flag, both values,
-    /// and offers a concrete fix.
+    /// The message is the point of rejecting over a silent winner.
     #[test]
     fn conflict_message_is_actionable() {
         let runner = nested_runner((true, true), (false, true));
@@ -517,16 +441,11 @@ mod nested_composite_tests {
         );
     }
 
-    /// a diamond composite topology (two siblings
-    /// referencing the same composite child) is a DAG, not a cycle. The
-    /// previous "all-time visited" set incorrectly flagged the second visit
-    /// to D as a cycle; the fix tracks only the active recursion stack.
+    /// Cycle detection must track the active recursion stack, not every visited node.
     #[test]
     fn expand_to_leaves_diamond_composite_succeeds() {
         let mut commands = HashMap::new();
         commands.insert("d_leaf".to_string(), CommandSpec::Exec(echo_cmd("d")));
-        // D = composite that wraps a single leaf so it is a composite node
-        // visited from both branches.
         commands.insert("D".to_string(), CommandSpec::Composite(composite_cmd(&["d_leaf"])));
         commands.insert("B".to_string(), CommandSpec::Composite(composite_cmd(&["D"])));
         commands.insert("C".to_string(), CommandSpec::Composite(composite_cmd(&["D"])));
@@ -589,7 +508,6 @@ mod cycle_detection_tests {
     }
 }
 
-/// TQ-012: Tests for depth limit in `expand_to_leaves`.
 mod depth_limit_tests {
     use super::*;
 
@@ -638,24 +556,8 @@ mod depth_limit_tests {
         );
     }
 
-    /// Pin the post-fold hot path. The pre-fix code paid
-    /// two store traversals per node (`canonical_id` + `resolve`); folding
-    /// them into one pass via `canonical_with_spec` cuts the lookups on every
-    /// visit in half.
-    ///
-    /// Asserted by **counting traversals**, not by
-    /// timing. The previous form ran 1k expansions against a two-second
-    /// wall-clock budget, which failed at 9.8s under CPU contention — the
-    /// normal state of a shared CI runner, and the reason this test could not
-    /// be enabled there. The budget was also too coarse to catch what it
-    /// guarded: a 2x regression would not reliably breach two seconds, so it
-    /// only ever caught catastrophic slowdowns.
-    ///
-    /// The count is exact. Expanding the graph below visits 551 nodes
-    /// (1 root + 50 mids + 500 leaves), so a correct single-pass expansion
-    /// performs exactly 551 store walks. Reverting to `canonical_id` +
-    /// `resolve` would report 1102 and fail immediately — precisely the
-    /// regression the wall-clock version was blind to.
+    /// Counts store walks instead of timing, which was flaky on shared CI: a
+    /// single-pass expansion walks exactly once per visited node.
     #[test]
     fn expand_to_leaves_microbench_does_not_regress() {
         let mut commands = HashMap::new();
@@ -675,16 +577,13 @@ mod depth_limit_tests {
 
         let runner = test_runner(commands);
 
-        // One expansion, counted exactly. The counter is process-global and
-        // other tests in this binary also walk the stores, so measure a delta
-        // around a single call rather than an absolute total.
+        // The counter is process-global, so measure a delta around one call.
         let before = crate::command::resolve::store_walk_count();
         let plan = runner.expand_to_leaves("root").expect("expand");
         let walks = crate::command::resolve::store_walk_count() - before;
 
         assert_eq!(plan.len(), 50 * 10);
 
-        // 1 root + 50 mid composites + 500 leaf visits.
         let nodes = 1 + 50 + (50 * 10);
         assert_eq!(
             walks, nodes,
@@ -694,17 +593,12 @@ mod depth_limit_tests {
         );
     }
 
-    /// `[extend.verify]` appends to the stack default `verify` at config
-    /// load; pin the full chain — loader materializes the extended composite
-    /// into `config.commands`, runner expansion includes the appended leaf —
-    /// so the section cannot silently stop affecting the actual plan.
+    /// Pins the full chain from `[extend.verify]` at load to the expanded plan.
     #[test]
     #[serial_test::serial]
     fn expand_includes_commands_appended_by_extend_section() {
         let dir = tempfile::tempdir().unwrap();
-        // Canonicalized like ops-core's (test-only) `canonical_root` helper:
-        // avoids the symlink-refusal path on hosts where the temp dir sits
-        // behind a symlink.
+        // Canonicalized to avoid the symlink-refusal path on symlinked temp dirs.
         let root = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
         let _xdg = ops_core::test_utils::isolate_global_config(&root);
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
@@ -757,8 +651,7 @@ mod after {
             .collect()
     }
 
-    /// A dependent moves behind its dependency and nothing else moves, so
-    /// `--raw` and `--dry-run` walk a valid order.
+    /// Only the dependent moves, so `--raw` and `--dry-run` walk a valid order.
     #[test]
     fn leaves_are_ordered_by_after_and_otherwise_keep_list_order() {
         let runner = plan_of(
@@ -773,8 +666,6 @@ mod after {
         assert_eq!(leaves(&runner), ["b", "c", "a", "d"]);
     }
 
-    /// Reordering stays inside a stage: the exclusive barrier keeps its
-    /// position, so the stage split still describes the list.
     #[test]
     fn reordering_never_crosses_an_exclusive_step() {
         let runner = plan_of(
@@ -806,8 +697,7 @@ mod after {
         );
     }
 
-    /// AC #4: an unknown name fails every expansion, even of a plan that
-    /// does not contain the offender, as a load error would.
+    /// An unknown name fails every expansion, as a load error would.
     #[test]
     fn unknown_after_is_an_error_naming_both_commands() {
         let runner = plan_of(
@@ -833,8 +723,7 @@ mod after {
         assert!(matches!(runner.expand_to_plan("plan"), Err(ExpandError::AfterComposite { .. })));
     }
 
-    /// The loader rejects cycles among config commands; a runner built
-    /// around it still refuses to schedule one, rather than hanging.
+    /// A cycle built outside the loader is refused rather than hanging.
     #[test]
     fn cycle_reaching_the_runner_is_an_error() {
         let runner =
@@ -843,7 +732,6 @@ mod after {
         assert_eq!(err, ExpandError::AfterCycle { steps: vec!["a".to_string(), "b".to_string()] });
     }
 
-    /// A sequential group keeps its list order: `after` has no effect there.
     #[test]
     fn sequential_group_keeps_list_order() {
         let mut commands = HashMap::new();
