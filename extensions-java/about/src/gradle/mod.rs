@@ -1,17 +1,7 @@
-//! Gradle `project_identity` provider — parses `settings.gradle` + `gradle.properties`.
+//! Gradle `project_identity` provider: parses `settings.gradle` + `gradle.properties`.
 //!
-//! Lexer primitives (quote-aware tokenisation, comment stripping, paren
-//! matching) live in [`lexer`]; this module owns the Gradle DSL semantics built
-//! on top of them and the [`GradleIdentityProvider`] impl. Mirrors the
-//! maven/pom split.
-//!
-//! ## Known limits
-//!
-//! The DSL parsers are line-oriented. `//` comments, `/* … */` block comments
-//! and triple-quoted strings are recognised (the last two across lines), so
-//! nothing inside them contributes an `include`, a `rootProject.name`, a
-//! `description` or brace depth. Groovy slashy (`/…/`) and dollar-slashy
-//! strings are not recognised, and a directive must fit on one line.
+//! The parsers are line-oriented: comments and triple-quoted strings are recognised,
+//! slashy strings are not, and a directive must fit on one line.
 
 mod lexer;
 
@@ -82,29 +72,12 @@ struct GradleBuild {
     description: Option<String>,
 }
 
-/// Parse `settings.gradle` (or its `.kts` sibling) for the root project name
-/// and the `include`d subprojects.
+/// Parse `settings.gradle` (or `.kts`) for the root project name and `include`d subprojects.
 ///
-/// `rootProject.name` is only accepted at brace depth 0: an assignment inside
-/// a block belongs to that block, not to the root project. Duplicate
-/// resolution is **first writer wins**, matching the sibling Maven parser's
-/// `try_set_once` (`maven/pom.rs`), so the two parsers in this crate resolve
-/// duplicates the same way.
-///
-/// `include` directives get two further protections, because their count feeds
-/// `module_count` directly:
-///
-/// - **Depth-gated**, like `rootProject.name` above. An `include` inside a
-///   multi-line block (`gradle.beforeSettings { … }`, an `if (…) { … }`
-///   spanning lines) belongs to that block and may never execute, so counting
-///   it inflates the subproject total. (A single-line conditional
-///   `if (…) { include(":x") }` never matches [`parse_include_line`] at all —
-///   it only accepts lines that *start* with the directive.)
-/// - **Deduplicated on the normalised project path** ([`normalise_include`]):
-///   Gradle treats `include` as idempotent on the project path, so
-///   `include ':app'` followed by `include 'app'` is one subproject, not two.
-///   The first raw spelling is kept (first writer wins); only the dedup key is
-///   canonical.
+/// `rootProject.name` and `include` count only at brace depth 0, since a block may
+/// never execute. Duplicates resolve first writer wins, like Maven's `try_set_once`;
+/// includes dedup on [`normalise_include`] because Gradle treats `include` as
+/// idempotent on the project path.
 fn parse_gradle_settings(project_root: &Path) -> Option<GradleSettings> {
     let mut root_project_name: Option<String> = None;
     let mut includes = Vec::new();
@@ -127,7 +100,6 @@ fn parse_gradle_settings(project_root: &Path) -> Option<GradleSettings> {
         .or_else(|| for_each_trimmed_line(&project_root.join("settings.gradle.kts"), &mut scan))?;
     warn_unterminated(&stripper, "settings.gradle");
 
-    // Dedup on the normalised path, first writer wins.
     let mut seen = std::collections::HashSet::new();
     let mut deduped = Vec::with_capacity(includes.len());
     for include in includes {
@@ -139,32 +111,21 @@ fn parse_gradle_settings(project_root: &Path) -> Option<GradleSettings> {
     Some(GradleSettings { root_project_name, includes: deduped })
 }
 
-/// Canonical form of a Gradle project path, used as the include dedup key.
-///
-/// Gradle's path separator is `:` and the leading `:` of an absolute project
-/// path is optional, so `":a"` and `"a"` denote
-/// the same subproject, and `/`- or `\`-separated spellings of the same path
-/// (`"apps/web"` for `"apps:web"`) collapse onto the `:` form.
+/// Include dedup key: Gradle's leading `:` is optional and `/` or `\` spellings
+/// collapse onto the `:` form.
 fn normalise_include(entry: &str) -> String {
     entry.trim().trim_start_matches(':').replace(['\\', '/'], ":")
 }
 
 /// Parse `gradle.properties` for the project `version`.
 ///
-/// This parser resolves duplicates **last writer wins**, deliberately
-/// diverging from the first-wins policy of [`parse_gradle_settings`],
-/// [`parse_gradle_build`] and the Maven `try_set_once`. `gradle.properties` is
-/// a `java.util.Properties` file, and `Properties::load` lets a later entry
-/// override an earlier one for the same key: matching Gradle's own behaviour
-/// matters more here than matching the sibling DSL parsers. A properties file
-/// has no brace nesting, so the depth rule does not apply either.
+/// Last writer wins, unlike the DSL parsers, matching `java.util.Properties::load`.
 fn parse_gradle_properties(project_root: &Path) -> Option<GradleProperties> {
     let mut version = None;
 
     for_each_trimmed_line(&project_root.join("gradle.properties"), |line| {
         if let Some(rest) = line.strip_prefix("version") {
-            // .properties syntax: `key = value`, `key:value`, or `key value`
-            // (we accept = and : here; trailing # / ! is a comment).
+            // Accepts `key = value` and `key:value`; a trailing `#` / `!` is a comment.
             let rest = rest.trim_start();
             let Some(rest) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
                 return;
@@ -179,19 +140,10 @@ fn parse_gradle_properties(project_root: &Path) -> Option<GradleProperties> {
     Some(GradleProperties { version })
 }
 
-/// Parse `build.gradle` (or its `.kts` sibling) for the root project's
-/// `description`.
+/// Parse `build.gradle` (or `.kts`) for the root project's `description`.
 ///
-/// `description` is a standard `Task` property, so a
-/// `tasks.register(…) { description = … }` or `subprojects { description = … }`
-/// block routinely sets it too. Only an assignment at brace depth 0 belongs to
-/// the root project; nested ones are ignored. [`brace_delta`] counts braces
-/// outside string literals and comments, so a `{` inside a quoted value does
-/// not open a phantom block.
-///
-/// Duplicate resolution is **first writer wins**, matching the sibling Maven
-/// parser's `try_set_once` (`maven/pom.rs`) so both parsers in this crate
-/// resolve duplicates the same way.
+/// `description` is also a `Task` property, so only a depth-0 assignment counts;
+/// first writer wins, like Maven's `try_set_once`.
 fn parse_gradle_build(project_root: &Path) -> Option<GradleBuild> {
     let mut description: Option<String> = None;
     let mut depth = 0_i32;
@@ -204,10 +156,8 @@ fn parse_gradle_build(project_root: &Path) -> Option<GradleBuild> {
             description = extract_assignment(line, "description")
                 .or_else(|| extract_bare_method(line, "description"));
         }
-        // Depth is updated *after* the match: a line that both assigns and
-        // opens a block (`description = 'x'` … `foo {`) is still top level.
-        // `max(0)` keeps a stray `}` from pushing depth negative and locking
-        // out every later top-level assignment.
+        // Depth updates after the match so `description = 'x'` … `foo {` stays top level;
+        // `max(0)` stops a stray `}` from locking out later assignments.
         depth = depth.saturating_add(brace_delta(line)).max(0);
     };
 
@@ -218,11 +168,8 @@ fn parse_gradle_build(project_root: &Path) -> Option<GradleBuild> {
     Some(GradleBuild { description })
 }
 
-/// Report a block comment or triple-quoted string still open at end of file.
-///
-/// Every line after its opener was dropped, so the fields parsed before it are
-/// kept and the truncation is surfaced instead of reading as a short script.
-/// `manifest` names the script family; the `.kts` sibling shares the label.
+/// Report a block comment or triple-quoted string still open at end of file, so
+/// the truncation is surfaced instead of reading as a short script.
 fn warn_unterminated(stripper: &MultilineStripper, manifest: &'static str) {
     if let Some(construct) = stripper.unterminated() {
         tracing::warn!(
@@ -233,24 +180,11 @@ fn warn_unterminated(stripper: &MultilineStripper, manifest: &'static str) {
     }
 }
 
-/// Collect the project paths from every Gradle `include` shape that fits on a
-/// single line:
+/// Collect project paths from every single-line `include` shape: Groovy bare or
+/// multi-arg, Kotlin `include("a")`, and several Kotlin calls per line.
 ///
-/// - `include 'a'`                     — Groovy bare
-/// - `include 'a', 'b'`                — Groovy multi-arg
-/// - `include("a", "b")`               — Kotlin DSL
-/// - `include("a"); include("b")`      — Kotlin DSL, multiple per line
-/// - `include 'core' // comment`       — trailing comments stripped first
-///
-/// The Kotlin form splits once on the structural `)` rather than trimming
-/// trailing `)` characters, so a quoted argument containing `)` (e.g.
-/// `include("legacy)module")`) is preserved, and the loop visits every
-/// `include(` occurrence so chained invocations on one line all contribute.
-///
-/// This is the **only** point on the include path where comments are stripped,
-/// and [`strip_trailing_comment`] is quote-aware, so an argument containing
-/// `//` (`include('a//b')`) survives; `extract_quoted_list` deliberately does
-/// not strip again.
+/// The Kotlin form splits on the structural `)`, so `include("legacy)module")`
+/// survives. This is the only place the include path strips comments.
 fn parse_include_line(line: &str, includes: &mut Vec<String>) {
     let stripped = strip_trailing_comment(line).trim_end();
     if stripped.starts_with("include(") {
@@ -269,12 +203,8 @@ fn parse_include_line(line: &str, includes: &mut Vec<String>) {
     }
 }
 
-/// Extract a value from `key = "value"` or `key = 'value'` or `key="value"`.
-/// Requires a word boundary after `key` (next char is `=` or whitespace) so
-/// `descriptionText = …` does not match `description`. Trailing `// ...`
-/// comments are silently ignored: [`extract_quoted`] terminates at the
-/// closing quote, leaving any post-quote text out of the result
-/// (`parse_gradle_settings_root_project_name_with_inline_comment` pins this).
+/// Extract the value of `key = "value"` or `key='value'`, requiring a word boundary
+/// after `key`; post-quote text such as a trailing comment is ignored.
 fn extract_assignment(line: &str, key: &str) -> Option<String> {
     let line = line.trim();
     let rest = line.strip_prefix(key)?;
@@ -286,15 +216,10 @@ fn extract_assignment(line: &str, key: &str) -> Option<String> {
     extract_quoted(rest.trim()).map(str::to_string)
 }
 
-/// Extract a value from the Groovy bare-method form `key "value"` or
-/// `key 'value'` (no `=`). Rejects `keyTask { … }` and similar by requiring
-/// whitespace after `key` and a quoted value immediately after.
+/// Extract the value of the Groovy bare-method form `key "value"`.
 ///
-/// `// …` is deliberately not pre-stripped from `rest`: that would chop a
-/// quoted URL (`description "see https://example.com"`) at the URL's `//` and
-/// drop the value. `extract_quoted` terminates at the closing quote, leaving
-/// any trailing `// comment` outside the result — the same invariant
-/// `extract_assignment` relies on.
+/// `//` is not pre-stripped, since that would chop a quoted URL; [`extract_quoted`]
+/// stops at the closing quote.
 fn extract_bare_method(line: &str, key: &str) -> Option<String> {
     let line = line.trim();
     let rest = line.strip_prefix(key)?;
@@ -305,11 +230,8 @@ fn extract_bare_method(line: &str, key: &str) -> Option<String> {
     extract_quoted(rest).map(str::to_string)
 }
 
-/// Gradle `project_units` provider: one [`ProjectUnit`] per `include` entry.
-///
-/// The identity card counts `include` entries, so the units page lists exactly
-/// those subprojects; otherwise the card's "N subprojects" and the units table
-/// would disagree by construction.
+/// Gradle `project_units` provider: one [`ProjectUnit`] per `include` entry, so the
+/// units table matches the card's subproject count.
 pub struct GradleUnitsProvider;
 
 impl DataProvider for GradleUnitsProvider {
@@ -323,13 +245,8 @@ impl DataProvider for GradleUnitsProvider {
     }
 }
 
-/// Build one [`ProjectUnit`] per `include` entry — the same list the
-/// identity provider counts, so `units.len()` always equals its
-/// `module_count`.
-///
-/// Gradle spells nested projects with `:` separators (`include ":app:core"`),
-/// while enrichment joins `unit.path` against cwd-relative file paths, so the
-/// project path is normalised to the on-disk spelling (`app/core`).
+/// One [`ProjectUnit`] per `include` entry, with `:a:b` paths normalised to the
+/// on-disk `a/b` spelling enrichment joins against.
 fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
     let Some(GradleSettings { includes, .. }) = parse_gradle_settings(cwd) else {
         return Vec::new();

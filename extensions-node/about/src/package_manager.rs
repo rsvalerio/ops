@@ -1,26 +1,19 @@
 //! Detect the active Node package manager from a `packageManager` field
 //! and/or lockfile presence.
 //!
-//! Unknown `packageManager` values (labels we don't enumerate, e.g. `"deno"`
-//! or a typo like `"pnmp"`) are treated as unset, mirroring the
-//! whitespace-only branch: control falls through to the lockfile probe so a
-//! real `pnpm-lock.yaml` / `yarn.lock` / etc. still surfaces in the About
-//! card. A `tracing::debug!` breadcrumb records the unrecognised label.
+//! Unknown `packageManager` labels are treated as unset, so a real lockfile
+//! still surfaces.
 
 use std::path::Path;
 
-/// Resolve the package-manager label for the About card from
-/// `package.json`'s `packageManager` value and the lockfiles present in
+/// Resolve the package-manager label from `packageManager` and the lockfiles in
 /// `project_root`, or `None` when neither identifies one.
 pub fn detect_package_manager(
     project_root: &Path,
     has_packagemanager: Option<&str>,
 ) -> Option<&'static str> {
-    // The `packageManager` field takes precedence, but an empty or
-    // whitespace-only value is a real corepack-disable pattern and an
-    // unrecognised label carries no usable hint. Both are treated as unset so
-    // control reaches the lockfile probe, rather than returning `None` and
-    // hiding a lockfile that is actually there.
+    // An empty value (a corepack-disable pattern) or unrecognised label falls
+    // through to the lockfile probe rather than hiding a lockfile that is there.
     if let Some(pm) = has_packagemanager.map(str::trim).filter(|s| !s.is_empty()) {
         let name = pm.split_once('@').map_or(pm, |(n, _)| n);
         match name {
@@ -36,11 +29,8 @@ pub fn detect_package_manager(
             }
         }
     }
-    // A pure presence probe: the result is a static label (`"pnpm"`,
-    // `"yarn"`, …) and the lockfile contents are never read, so there is no
-    // check-then-read race to collapse. `symlink_metadata` rather than
-    // `exists()` keeps a symlinked lockfile from being followed to an
-    // arbitrary target, and costs one syscall fewer.
+    // Presence-only probe (contents never read); `symlink_metadata` keeps a
+    // symlinked lockfile from being followed to an arbitrary target.
     if probe(project_root, "pnpm-lock.yaml") || probe(project_root, "pnpm-workspace.yaml") {
         return Some("pnpm");
     }

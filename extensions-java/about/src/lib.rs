@@ -1,19 +1,10 @@
 //! Java stack `project_identity` providers (Maven and Gradle).
 //!
-//! Provides two extensions:
-//! - `AboutMavenExtension` (stack: `JavaMaven`) — parses `pom.xml`
-//! - `AboutGradleExtension` (stack: `JavaGradle`) — parses `settings.gradle` + `gradle.properties`
-//!
-//! Parse and read errors fall back to defaults; non-NotFound read errors and
-//! parse errors are reported via `tracing` (`debug!` / `warn!`) so a malformed
-//! manifest does not silently look like a missing one. The Maven provider folds
-//! the parser's `Option<PomData>` through `unwrap_or_default`, and Gradle
-//! line-based scans use `for_each_trimmed_line`, which treats unreadable files
-//! as absent.
+//! Parse and non-NotFound read errors fall back to defaults but are logged via
+//! `tracing`, so a malformed manifest does not look like a missing one.
 
-// `allow`, not `expect`: the suppression is cfg-scoped to `test`, so an
-// `#[expect]` would fire `unfulfilled_lint_expectations` in every non-test
-// build.
+// `allow`, not `expect`: the suppression is test-only, so `#[expect]` would fire
+// `unfulfilled_lint_expectations` in every non-test build.
 #![cfg_attr(
     test,
     allow(
@@ -35,18 +26,12 @@ use ops_about::units::PROJECT_UNITS_PROVIDER;
 /// Registry key both Java identity providers are registered and named under.
 const DATA_PROVIDER_NAME: &str = "project_identity";
 
-// --- Maven ---
-
 const MAVEN_NAME: &str = "about-java-maven";
 const MAVEN_DESCRIPTION: &str = "Java Maven project identity";
 const MAVEN_SHORTNAME: &str = "about-mvn";
 
-/// Datasource extension supplying the Maven stack's about providers
-/// (identity and units, read from `pom.xml`) to the generic `ops_about`
-/// renderers.
-///
-/// `#[non_exhaustive]` because construction goes through the
-/// `impl_extension!` factory, not a struct literal.
+/// Datasource extension supplying the Maven stack's about providers (identity and
+/// units, read from `pom.xml`) to the generic `ops_about` renderers.
 #[non_exhaustive]
 pub struct AboutMavenExtension;
 
@@ -68,18 +53,12 @@ ops_extension::impl_extension! {
     },
 }
 
-// --- Gradle ---
-
 const GRADLE_NAME: &str = "about-java-gradle";
 const GRADLE_DESCRIPTION: &str = "Java Gradle project identity";
 const GRADLE_SHORTNAME: &str = "about-gradle";
 
-/// Datasource extension supplying the Gradle stack's about providers
-/// (identity and units, read from `build.gradle`/`build.gradle.kts` and
-/// `settings.gradle`) to the generic `ops_about` renderers.
-///
-/// `#[non_exhaustive]` because construction goes through the
-/// `impl_extension!` factory, not a struct literal.
+/// Datasource extension supplying the Gradle stack's about providers (identity and
+/// units, read from `build.gradle(.kts)` and `settings.gradle`) to `ops_about`.
 #[non_exhaustive]
 pub struct AboutGradleExtension;
 
@@ -101,12 +80,8 @@ ops_extension::impl_extension! {
     },
 }
 
-// --- Shared ---
-
-// The two Java stacks declare different field sets. The Maven card declares
-// `homepage` because the POM's top-level `<url>` fills it; the Gradle provider
-// parses no homepage source, so its card omits a row that would always be
-// empty.
+// The Maven card declares `homepage` (the POM's top-level `<url>` fills it); Gradle
+// parses no homepage source, so its card omits the always-empty row.
 
 fn maven_about_fields() -> Vec<AboutFieldDef> {
     use std::sync::OnceLock;
@@ -129,10 +104,8 @@ mod tests {
     use super::*;
     use ops_extension::{Context, DataRegistry, Extension};
 
-    /// Builds each extension through its linkme factory and asserts the
-    /// declared metadata — name, shortname, description, type, stack. A wrong
-    /// stack tag registers the extension for the wrong Java build tool while
-    /// every provider-level test stays green, so the tags are pinned here.
+    /// A wrong stack tag passes every provider-level test, so the declared metadata
+    /// is pinned here.
     #[test]
     fn factories_build_extensions_with_declared_metadata() {
         let cfg = ops_core::config::Config::empty();
@@ -159,12 +132,8 @@ mod tests {
         assert_eq!(gradle.data_provider_name(), Some("project_identity"));
     }
 
-    /// Asserts that each `register_data_providers` closure installs *its own
-    /// stack's* identity provider under `project_identity`. The two closures
-    /// are near-identical and a swap would pass a mere presence check, so the
-    /// registered provider is identified by what it answers over a real
-    /// fixture: `stack_detail` "Maven" for the Maven extension, "Gradle" for
-    /// the Gradle one.
+    /// The two closures are near-identical, so the registered provider is identified
+    /// by its `stack_detail` answer, not by mere presence.
     #[test]
     fn each_extension_registers_its_own_stack_identity_provider() {
         let maven_dir = tempfile::tempdir().unwrap();
@@ -209,11 +178,6 @@ mod tests {
         );
     }
 
-    /// Pins both halves of the per-stack field split: `homepage` sits
-    /// immediately before `coverage` in `maven_about_fields` (the POM's
-    /// top-level `<url>` fills it), and `gradle_about_fields` carries no
-    /// `homepage` row at all because the Gradle provider parses no homepage
-    /// source.
     #[test]
     fn about_fields_place_homepage_before_coverage_only_where_fillable() {
         let fields = maven_about_fields();

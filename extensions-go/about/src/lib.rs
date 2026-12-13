@@ -1,20 +1,12 @@
 //! Go stack `project_identity` + `project_units` providers.
 //!
-//! Parses `go.mod` for module name, Go version, and local `replace`
-//! directives, and `go.work` for workspace modules. `go.work` takes
-//! precedence: a project that has one is a workspace whose modules are its
-//! `use` directives, and the root `go.mod` then contributes only identity.
-//!
-//! Parse and read errors fall back to defaults; non-NotFound read errors and
-//! parse errors are reported via `tracing` (`debug!` / `warn!`) so a malformed
-//! manifest does not silently look like a missing one.
+//! Read and parse errors fall back to defaults but are logged, so a malformed
+//! manifest does not look like a missing one.
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-// The four modules below are private, so every `pub` item inside them is
-// crate-internal already — that spelling, rather than `pub(crate)`, is what
-// `clippy::redundant_pub_crate` enforces workspace-wide. The crate's
-// exported surface is `AboutGoExtension` alone.
+// The modules are private, so `pub` inside them is crate-internal
+// (`clippy::redundant_pub_crate` forbids `pub(crate)` there).
 mod go_mod;
 mod go_syntax;
 mod go_work;
@@ -29,9 +21,7 @@ const DESCRIPTION: &str = "Go project identity";
 const SHORTNAME: &str = "about-go";
 const DATA_PROVIDER_NAME: &str = "project_identity";
 
-/// Datasource extension supplying the Go stack's about providers
-/// (identity via `go.mod`, units via `go work`) to the generic `ops_about`
-/// renderers.
+/// Datasource extension supplying the Go stack's about providers.
 #[non_exhaustive]
 pub struct AboutGoExtension;
 
@@ -68,9 +58,7 @@ impl DataProvider for GoIdentityProvider {
             let go_mod = go_mod::parse(root);
             let go_work_use_dirs = go_work::parse_use_dirs(root);
 
-            // The name is the last meaningful segment of the module path:
-            // `last_segment` drops a trailing `/vN` major-version suffix, so
-            // `github.com/openbao/openbao/api/v2` renders as `api`, not `v2`.
+            // `last_segment` drops a trailing `/vN` major-version suffix.
             let name = go_mod
                 .as_ref()
                 .and_then(|m| m.module.as_deref())
@@ -95,20 +83,8 @@ impl DataProvider for GoIdentityProvider {
 
 /// Compute the module count surfaced in the About card.
 ///
-/// A "module" here is exactly what the `project_units` provider lists as a
-/// unit. Go's workspace-member concept is the `go.work` `use` directive, so
-/// the count is the number of use dirs, which `collect_units` (`modules.rs`)
-/// lists one-for-one. A `replace` directive is a dependency substitution, not
-/// a workspace member, so a `go.mod`-only project is a *single*-module
-/// project however many local replaces it carries and reports `None` — the
-/// card omits a meaningless `1`, as it does for single-package Node and
-/// Python projects.
-///
-/// The invariant: wherever `module_count` is `Some`, it equals
-/// `collect_units(...).len()`. The Rust stack holds the same one by taking
-/// `module_count` from `manifest.resolved_members().len()`
-/// (`extensions-rust/about/src/identity/mod.rs`), the exact set its units
-/// provider lists.
+/// Counts `go.work` use dirs only, so it always equals the unit list length;
+/// a `go.mod`-only project reports `None`, since replaces are not members.
 fn compute_module_count(go_work_use_dirs: Option<&[String]>) -> Option<usize> {
     go_work_use_dirs.map(<[String]>::len)
 }
@@ -118,8 +94,6 @@ mod tests {
     use super::*;
     use ops_core::project_identity::ProjectIdentity;
 
-    /// Only `go.work` use dirs are counted — one per workspace member, the
-    /// same set `collect_units` lists.
     #[test]
     fn compute_module_count_counts_go_work_use_dirs() {
         let work = vec!["./a".to_string(), "./b".to_string()];
@@ -127,21 +101,11 @@ mod tests {
         assert_eq!(compute_module_count(Some(&[])), Some(0));
     }
 
-    /// A `go.mod`-only project is a single-module project and reports `None`
-    /// — the card omits a meaningless `1`, as it does for single-package
-    /// Node and Python projects.
     #[test]
     fn compute_module_count_single_mod_project_is_none() {
         assert_eq!(compute_module_count(None), None);
     }
 
-    // --- provider tests ---
-
-    /// The Go provider exposes exactly the base about fields, in the base
-    /// order — no stack-specific extras and none missing. The expected ids
-    /// are pinned here rather than read back from `base_about_fields()`
-    /// (which the implementation delegates to), so a change on either side
-    /// of that delegation fails this test.
     #[test]
     fn provider_about_fields_match_base() {
         let provider = GoIdentityProvider;
@@ -195,16 +159,9 @@ mod tests {
         let id: ProjectIdentity = serde_json::from_value(value).unwrap();
 
         assert_eq!(id.name, "mono");
-        // A `replace` directive is a dependency substitution, not a
-        // workspace member — the single-module project reports no count.
         assert_eq!(id.module_count, None);
     }
 
-    /// The identity card's `module_count` and the units provider's list come
-    /// from one definition of "module". On a `go.mod`-only fixture with local
-    /// `replace` directives the two agree: the units provider lists exactly
-    /// the root module, and the count is `None` — never a count larger than
-    /// the list.
     #[test]
     fn identity_module_count_agrees_with_units_on_local_replaces() {
         let dir = tempfile::tempdir().unwrap();
@@ -213,7 +170,6 @@ mod tests {
             "module github.com/org/mono\n\ngo 1.21\n\nreplace github.com/org/mono/api => ./api\nreplace github.com/org/mono/sdk => ./sdk\n",
         )
         .unwrap();
-        // Real replace targets, so the fixture is representative.
         for target in ["api", "sdk"] {
             std::fs::create_dir(dir.path().join(target)).unwrap();
             std::fs::write(
@@ -256,7 +212,6 @@ mod tests {
         let value = provider.provide(&mut ctx).unwrap();
         let id: ProjectIdentity = serde_json::from_value(value).unwrap();
 
-        // go.work takes precedence over the root go.mod: 3 use dirs.
         assert_eq!(id.module_count, Some(3));
     }
 
@@ -269,7 +224,6 @@ mod tests {
         let value = provider.provide(&mut ctx).unwrap();
         let id: ProjectIdentity = serde_json::from_value(value).unwrap();
 
-        // Falls back to directory name
         let expected = dir.path().file_name().unwrap().to_string_lossy().to_string();
         assert_eq!(id.name, expected);
         assert_eq!(id.stack_label, "Go");
@@ -311,9 +265,6 @@ mod tests {
         assert!(id.repository.is_none());
     }
 
-    /// A `module    ` line (whitespace-only path) drops to `None`, so the
-    /// directory-name fallback fires — the `trim_nonempty` policy the Node
-    /// and Python identity providers also apply.
     #[test]
     fn provide_whitespace_only_module_falls_back_to_dir_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -339,16 +290,9 @@ mod tests {
         let value = provider.provide(&mut ctx).unwrap();
         let id: ProjectIdentity = serde_json::from_value(value).unwrap();
 
-        // No slashes, so name is the whole module path
         assert_eq!(id.name, "myutil");
     }
 
-    /// The real `register_data_providers` closure lands both providers under
-    /// their own registry keys, and each answers with its own payload shape.
-    /// Both halves matter: each `registry.register` result is discarded with
-    /// `let _ =`, so a dropped line silently unregisters a provider, and a
-    /// key collision between the two would be resolved by the registry's
-    /// first-write-wins rejection rather than reported.
     #[test]
     fn extension_registers_identity_and_units_providers() {
         use ops_extension::{DataRegistry, Extension};
@@ -361,8 +305,6 @@ mod tests {
             "both providers must land under distinct keys"
         );
 
-        // Distinct payloads prove distinct providers, not one key answering
-        // twice: identity is a ProjectIdentity object, units an array.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
         std::fs::write(dir.path().join("go.work"), "go 1.22\n\nuse (\n\t.\n)\n").unwrap();

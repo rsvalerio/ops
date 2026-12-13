@@ -1,15 +1,9 @@
 //! Tests for the Gradle DSL parser and its lexer primitives.
-//!
-//! The lexer primitives live in the sibling `lexer` module; tests reach into
-//! both via `super::*` (lexer items are `pub(super)`, so they stay visible
-//! here).
 
 use super::lexer::{MultilineStripper, extract_quoted, extract_quoted_list};
 use super::*;
 
-/// Resolve the tempdir root through macOS's symlinked `/var` prefix so the
-/// `open_refusing_symlinks` guard accepts it (caller-canonicalizes
-/// rule; Linux CI's `/tmp` is not a symlink, so only local runs need this).
+/// Resolve macOS's symlinked `/var` tempdir prefix so `open_refusing_symlinks` accepts it.
 fn canon(dir: &tempfile::TempDir) -> std::path::PathBuf {
     dir.path().canonicalize().unwrap()
 }
@@ -28,28 +22,21 @@ fn extract_quoted_list_bails_on_unbalanced_quote() {
     assert_eq!(out, vec!["core".to_string()]);
 }
 
-/// Backslash-escaped quotes inside a double-quoted Groovy string must not
-/// terminate the value early.
 #[test]
 fn extract_quoted_honors_escaped_double_quotes() {
     assert_eq!(extract_quoted(r#""see \"v2\" docs""#), Some(r#"see \"v2\" docs"#));
 }
 
-/// Same escape handling for single-quoted Groovy strings.
 #[test]
 fn extract_quoted_honors_escaped_single_quotes() {
     assert_eq!(extract_quoted(r"'O\'Brien'"), Some(r"O\'Brien"));
 }
 
-/// A literal `\\` must not eat the closing quote
-/// (the second backslash terminates the escape, so the next quote closes).
 #[test]
 fn extract_quoted_double_backslash_does_not_escape_close() {
     assert_eq!(extract_quoted(r#""path\\"rest"#), Some(r"path\\"));
 }
 
-/// Escaped quotes inside a list element must not truncate the element nor
-/// drop subsequent tokens.
 #[test]
 fn extract_quoted_list_honors_escaped_quotes() {
     let mut out = Vec::new();
@@ -85,7 +72,6 @@ fn extract_assignment_no_match() {
 
 #[test]
 fn extract_assignment_no_equals_does_not_match() {
-    // bare-method form is handled by extract_bare_method, not extract_assignment
     assert_eq!(extract_assignment("description \"val\"", "description"), None);
 }
 
@@ -208,10 +194,7 @@ fn parse_gradle_settings_kotlin_quoted_arg_with_paren() {
 
 #[test]
 fn parse_gradle_settings_root_project_name_with_inline_comment() {
-    // The quote-bounded extract_quoted closes at the second `"`, so any
-    // trailing `// comment` is silently discarded. Pin that contract here
-    // so a future caller can't regress to a greedy match without breaking
-    // a test.
+    // Pins that `extract_quoted` drops a trailing `// comment`.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("settings.gradle"), "rootProject.name = \"myapp\" // primary\n")
         .unwrap();
@@ -229,9 +212,6 @@ fn parse_gradle_settings_inline_comment() {
     assert_eq!(s.includes, vec!["core"]);
 }
 
-/// The Kotlin `include(...)` and Groovy bare-`include` spellings of the same
-/// argument must agree: both quote scans are backslash-aware, so neither
-/// splits at a `)` that sits inside an escaped-quote string.
 #[test]
 fn parse_gradle_settings_escaped_quote_include_parity_between_kotlin_and_groovy() {
     let expected = vec![r#"legacy\")module"#.to_string()];
@@ -253,8 +233,6 @@ fn parse_gradle_settings_escaped_quote_include_parity_between_kotlin_and_groovy(
     assert_eq!(groovy.includes, expected);
 }
 
-/// Comment stripping happens once and is quote-aware, so a module path
-/// containing `//` survives intact.
 #[test]
 fn parse_gradle_settings_include_argument_containing_double_slash_is_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -265,10 +243,6 @@ fn parse_gradle_settings_include_argument_containing_double_slash_is_kept() {
     assert_eq!(s.includes, vec!["a//b".to_string()]);
 }
 
-/// Gradle treats `include` as idempotent on the
-/// project path, so `':app'` and `'app'` are one subproject, not two — the
-/// raw spellings differ but their normalised paths collide, and the first
-/// writer's spelling is kept.
 #[test]
 fn parse_gradle_settings_dedupes_colon_and_bare_include_spellings() {
     let dir = tempfile::tempdir().unwrap();
@@ -279,9 +253,6 @@ fn parse_gradle_settings_dedupes_colon_and_bare_include_spellings() {
     assert_eq!(s.includes, vec![":app".to_string()]);
 }
 
-/// `/`- and `\`-separated spellings of the same
-/// project path collapse onto Gradle's `:` form in the dedup key, so a
-/// Windows- or URL-styled hand edit does not double-count the subproject.
 #[test]
 fn parse_gradle_settings_dedupes_separator_spellings_of_one_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -296,10 +267,6 @@ fn parse_gradle_settings_dedupes_separator_spellings_of_one_path() {
     assert_eq!(s.includes, vec![":apps:web".to_string()]);
 }
 
-/// An `include` nested inside a block is depth-gated exactly like
-/// `rootProject.name`: the block may never execute, so counting its include
-/// would inflate `module_count`. A top-level include after the block still
-/// counts.
 #[test]
 fn parse_gradle_settings_ignores_includes_nested_in_blocks() {
     let dir = tempfile::tempdir().unwrap();
@@ -313,8 +280,6 @@ fn parse_gradle_settings_ignores_includes_nested_in_blocks() {
     assert_eq!(s.includes, vec![":app".to_string()]);
 }
 
-/// `rootProject.name` inside a block is not the root
-/// project's name; a top-level assignment elsewhere in the file still wins.
 #[test]
 fn parse_gradle_settings_nested_root_project_name_ignored() {
     let dir = tempfile::tempdir().unwrap();
@@ -379,8 +344,6 @@ fn parse_gradle_properties_inline_comment() {
 
 #[test]
 fn parse_gradle_properties_value_contains_bang() {
-    // `!` inside the value (no preceding whitespace)
-    // is part of the value, not a comment introducer.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("gradle.properties"), "version=1.0!beta\n").unwrap();
     let p = parse_gradle_properties(&canon(&dir)).unwrap();
@@ -389,8 +352,6 @@ fn parse_gradle_properties_value_contains_bang() {
 
 #[test]
 fn parse_gradle_properties_value_contains_hash() {
-    // `#` inside the value (no preceding whitespace)
-    // is part of the value, not a comment introducer.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("gradle.properties"), "version=1.0#snapshot\n").unwrap();
     let p = parse_gradle_properties(&canon(&dir)).unwrap();
@@ -399,8 +360,6 @@ fn parse_gradle_properties_value_contains_hash() {
 
 #[test]
 fn parse_gradle_properties_real_comment_line_skipped() {
-    // A `# ...` comment line never matches `strip_prefix("version")`, so
-    // a real comment cannot leak through as a version value.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("gradle.properties"), "# version=2.0\nversion=3.0\n").unwrap();
     let p = parse_gradle_properties(&canon(&dir)).unwrap();
@@ -437,8 +396,6 @@ fn parse_gradle_build_bare_method() {
 
 #[test]
 fn parse_gradle_build_bare_method_url_in_description() {
-    // A `//` inside the quoted value (URL) must not
-    // be stripped as a trailing comment.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("build.gradle"), "description \"see https://example.com\"\n")
         .unwrap();
@@ -449,8 +406,6 @@ fn parse_gradle_build_bare_method_url_in_description() {
 
 #[test]
 fn parse_gradle_build_bare_method_trailing_comment_ignored() {
-    // `extract_quoted` terminates at the closing
-    // quote, so any trailing `// ...` is naturally outside the result.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("build.gradle"), "description \"My project\" // primary\n")
         .unwrap();
@@ -472,9 +427,6 @@ fn parse_gradle_build_kts() {
     assert_eq!(b.description, Some("Kotlin Build".to_string()));
 }
 
-/// A `description` inside a task block is that *task's*
-/// description; the root project's own assignment must win regardless of
-/// which comes last in the file.
 #[test]
 fn parse_gradle_build_root_description_wins_over_task_block() {
     let dir = tempfile::tempdir().unwrap();
@@ -492,8 +444,6 @@ fn parse_gradle_build_root_description_wins_over_task_block() {
     assert_eq!(b.description, Some("The real project description".to_string()));
 }
 
-/// With no root-level assignment, a nested one must not be
-/// promoted — the project simply has no description.
 #[test]
 fn parse_gradle_build_task_block_description_alone_yields_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -509,8 +459,6 @@ fn parse_gradle_build_task_block_description_alone_yields_none() {
     assert_eq!(b.description, None);
 }
 
-/// The Groovy bare-method form (`description 'text'`) is
-/// subject to the same depth rule as the assignment form.
 #[test]
 fn parse_gradle_build_bare_method_inside_block_ignored() {
     let dir = tempfile::tempdir().unwrap();
@@ -526,8 +474,6 @@ fn parse_gradle_build_bare_method_inside_block_ignored() {
     assert_eq!(b.description, None);
 }
 
-/// A `{` inside a string literal must not open a phantom
-/// block and lock out the following top-level assignment.
 #[test]
 fn parse_gradle_build_brace_inside_quoted_value_is_not_a_block() {
     let dir = tempfile::tempdir().unwrap();
@@ -542,8 +488,6 @@ fn parse_gradle_build_brace_inside_quoted_value_is_not_a_block() {
     assert_eq!(b.description, Some("Still top level".to_string()));
 }
 
-/// First writer wins, matching the Maven parser's
-/// `try_set_once`.
 #[test]
 fn parse_gradle_build_duplicate_top_level_description_keeps_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -572,18 +516,12 @@ fn gradle_provider_name() {
 fn gradle_provider_about_fields() {
     let fields = GradleIdentityProvider.about_fields();
     assert!(!fields.is_empty());
-    // The Gradle provider parses no homepage source, so its card must not
-    // declare a homepage row that is structurally always empty.
     assert!(
         !fields.iter().any(|f| f.id == "homepage"),
         "Gradle must not advertise a homepage field it can never fill"
     );
 }
 
-/// The units provider's list length must equal the identity
-/// card's `module_count` on the same fixture — one unit per `include`, with
-/// `:a:b` project paths normalised to the on-disk `a/b` spelling enrichment
-/// joins against.
 #[test]
 fn gradle_units_length_equals_identity_module_count() {
     let dir = tempfile::tempdir().unwrap();
@@ -593,9 +531,6 @@ fn gradle_units_length_equals_identity_module_count() {
     )
     .unwrap();
 
-    // canon(): the units provider joins the include paths onto the working
-    // directory, and on macOS the symlinked `/var` tempdir prefix must be
-    // resolved first (same rule as every other test in this module).
     let mut ctx = ops_extension::Context::test_context(canon(&dir));
     let identity = GradleIdentityProvider.provide(&mut ctx).unwrap();
     let units: Vec<ops_core::project_identity::ProjectUnit> =
@@ -637,11 +572,6 @@ fn gradle_provider_provide_full() {
     assert_eq!(result["module_label"], "subprojects");
 }
 
-/// `settings.gradle` exists but declares no
-/// `rootProject.name`, so the identity falls back to the working-directory
-/// name. Asserting the exact value is the whole coverage of that fallback —
-/// `!name.is_empty()` also passes for a hardcoded placeholder or the wrong
-/// ancestor directory.
 #[test]
 fn gradle_provider_provide_settings_without_root_project_name_falls_back_to_dir_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -656,8 +586,7 @@ fn gradle_provider_provide_settings_without_root_project_name_falls_back_to_dir_
     assert!(result["version"].is_null());
 }
 
-/// Feed `lines` through one [`MultilineStripper`], returning each stripped
-/// line and the construct left open at the end.
+/// Run `lines` through one [`MultilineStripper`], returning the output and what is left open.
 fn strip_all(lines: &[&str]) -> (Vec<String>, Option<&'static str>) {
     let mut stripper = MultilineStripper::default();
     let stripped = lines.iter().map(|line| stripper.strip(line).into_owned()).collect();
@@ -671,8 +600,6 @@ fn multiline_stripper_removes_block_comments_within_and_across_lines() {
     assert_eq!(open, None);
 }
 
-/// Comment and triple-quote markers inside a `//` comment or a single-line
-/// string literal are text, not openers.
 #[test]
 fn multiline_stripper_ignores_markers_inside_line_comments_and_strings() {
     let lines = [
@@ -703,8 +630,6 @@ fn multiline_stripper_reports_the_construct_left_open() {
     assert_eq!(strip_all(&[r#"a = """never closed"#]).1, Some("triple-quoted string"));
 }
 
-/// A block-commented `include` and `rootProject.name` are dead code: neither
-/// is counted, and the live directives around the comment still are.
 #[test]
 fn parse_gradle_settings_ignores_block_commented_directives() {
     let dir = tempfile::tempdir().unwrap();
@@ -725,9 +650,6 @@ fn parse_gradle_settings_ignores_block_commented_directives() {
     assert_eq!(s.includes, vec!["core".to_string(), "web".to_string()]);
 }
 
-/// Braces inside a block comment do not move brace depth: an unbalanced `{`
-/// there must not hide the top-level `include` after it, and an unbalanced
-/// `}` must not surface an `include` nested in a real block.
 #[test]
 fn parse_gradle_settings_block_commented_braces_do_not_move_depth() {
     let dir = tempfile::tempdir().unwrap();
@@ -749,8 +671,6 @@ fn parse_gradle_settings_block_commented_braces_do_not_move_depth() {
     assert_eq!(s.includes, vec!["app".to_string(), "lib".to_string()]);
 }
 
-/// A block-commented `description`, and a `{` inside the comment, leave the
-/// real top-level assignment in place.
 #[test]
 fn parse_gradle_build_ignores_block_commented_description_and_braces() {
     let dir = tempfile::tempdir().unwrap();
@@ -768,8 +688,6 @@ fn parse_gradle_build_ignores_block_commented_description_and_braces() {
     assert_eq!(b.description, Some("real".to_string()));
 }
 
-/// Lines inside a multi-line triple-quoted string are string content: their
-/// braces, quotes and directive-shaped text do not reach the parser.
 #[test]
 fn parse_gradle_build_multiline_triple_quoted_string_is_inert() {
     let dir = tempfile::tempdir().unwrap();
@@ -788,8 +706,6 @@ description = "real"
     assert_eq!(b.description, Some("real".to_string()));
 }
 
-/// A block comment left open at end of file drops the rest of the script; the
-/// fields before it are kept and the truncation is reported once.
 #[test]
 fn parse_gradle_settings_unterminated_block_comment_warns() {
     let dir = tempfile::tempdir().unwrap();

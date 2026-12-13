@@ -1,13 +1,7 @@
 //! Go `project_units` data provider.
 //!
-//! Reads `go.work` / `go.mod` to build a list of [`ProjectUnit`] entries
-//! describing each module. LOC/file counts are enriched by the generic
-//! `ops_about::run_about_units` runner.
-//!
-//! `go.work` takes precedence: when the root carries one, its `use`
-//! directives are the unit list and the root `go.mod` is not consulted for
-//! units. Otherwise the root `go.mod` yields a single root-module unit whose
-//! path is the `"."` sentinel.
+//! `go.work` use directives are the unit list when present; otherwise the root
+//! `go.mod` yields one unit at the `"."` root sentinel.
 
 use std::path::{Component, Path};
 
@@ -41,19 +35,9 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
         return vec![];
     };
     let mut unit = ProjectUnit::new(
-        // A module path with no non-empty segment (`/`) has no better
-        // display name than itself.
         last_segment(&module).unwrap_or(&module).to_string(),
-        // Root-module sentinel. A non-workspace `go.mod` lives at the
-        // project root, so its unit subpath is `"."` — the same thing
-        // `normalize_module_path` produces for a `use .` workspace
-        // directive. Enrichment in `extensions/about/src/units.rs` accepts
-        // either `""` or `"."` as that sentinel and takes LOC and file
-        // counts from the project-wide totals instead of the per-module
-        // `starts_with(file, path || '/')` join, so the single-module card
-        // is project-wide by design: non-Go content in cwd (vendored JS,
-        // generated artefacts) counts toward it, as it does for
-        // single-package `package.json` and `pyproject.toml` projects.
+        // Root-module sentinel: enrichment takes project-wide LOC for `"."`, so
+        // non-Go content in cwd counts, as for single-package Node/Python.
         ".".to_string(),
     );
     unit.version = go_version;
@@ -62,25 +46,16 @@ fn collect_units(cwd: &Path) -> Vec<ProjectUnit> {
 }
 
 /// Where a normalized `go.work` `use` directive points, relative to the
-/// project root. This is the crate's one traversal policy for
-/// filesystem-valued directives — the same one `resolve_member_globs`
-/// applies in `extensions/about/src/workspace.rs`, one step stricter — and
-/// each variant fixes the warn, whether the member's `go.mod` is read, and
-/// whether the description is marked `(outside project root)`.
+/// project root; each variant fixes the warn, the `go.mod` read and the marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectivePlacement {
     /// Inside the project root: read `go.mod`, no warn, no marker.
     InTree,
-    /// A leading run of `..` (`use ../shared`): a legal cmd/go sibling
-    /// member, so its `go.mod` is read, but it matches no `tokei_files` row
-    /// under cwd and renders with zero LOC.
+    /// A leading run of `..`: a legal cmd/go sibling, so its `go.mod` is read.
     OutOfTreeReadable,
-    /// Absolute or root-prefixed (`use /etc/secrets`, `use \\?\C:\...`):
-    /// `cwd.join` would return the target verbatim, so no `go.mod` is read.
+    /// Absolute or root-prefixed: `cwd.join` returns it verbatim, so no read.
     OutOfTreeAbsolute,
-    /// A `..` past a real segment (`use ./api/../../etc`): `Path::join` does
-    /// not normalise `..` and the OS resolves it lexically on open, so it
-    /// escapes the root and no `go.mod` is read.
+    /// A `..` past a real segment escapes the root, so no `go.mod` is read.
     EmbeddedTraversal,
 }
 
@@ -95,11 +70,8 @@ impl DirectivePlacement {
         match Path::new(normalized).components().next() {
             Some(Component::RootDir | Component::Prefix(_)) => Self::OutOfTreeAbsolute,
             Some(Component::ParentDir) => Self::OutOfTreeReadable,
-            // Compare the first *segment* against `..`, not the raw string:
-            // `starts_with("..")` would also flag legal directories such as
-            // `..staging/api`. Splitting on `\\` too catches go.work entries
-            // authored on Windows, which `Path` on Unix reads as one
-            // component.
+            // Compare the first segment, not the string (`..staging` is legal); split
+            // on `\\` too for Windows-authored entries.
             _ if normalized.split(['/', '\\']).next() == Some("..") => Self::OutOfTreeReadable,
             _ => Self::InTree,
         }
@@ -109,9 +81,8 @@ impl DirectivePlacement {
         matches!(self, Self::InTree | Self::OutOfTreeReadable)
     }
 
-    /// Emit the one diagnostic this placement carries, if any. The raw
-    /// directive is Debug-formatted so embedded newlines or ANSI escapes
-    /// cannot forge log lines, matching the project-wide path-log policy.
+    /// Emit this placement's diagnostic, if any; the directive is Debug-formatted
+    /// so control characters cannot forge log lines.
     fn warn(self, directive: &str) {
         match self {
             Self::InTree => {}
@@ -140,10 +111,6 @@ impl DirectivePlacement {
 }
 
 /// Build the [`ProjectUnit`] for a single `go.work` `use` directive.
-///
-/// Every directive produces a unit — an out-of-tree workspace member is real
-/// and belongs on the card — and its [`DirectivePlacement`] decides the
-/// warn, the `go.mod` read and the description marker.
 fn unit_from_use_dir(cwd: &Path, dir: &str) -> ProjectUnit {
     let normalized = normalize_module_path(dir);
     let placement = DirectivePlacement::classify(&normalized);
@@ -164,9 +131,7 @@ fn unit_from_use_dir(cwd: &Path, dir: &str) -> ProjectUnit {
 /// paths, which are recorded relative to cwd with no `./` prefix and no
 /// trailing separator.
 ///
-/// A `use .` directive maps to the empty string, the root-module sentinel
-/// enrichment accepts alongside `"."`: such a unit is enriched from
-/// project-wide stats rather than the per-module path join.
+/// `use .` maps to the empty root-module sentinel.
 fn normalize_module_path(dir: &str) -> String {
     let trimmed =
         dir.trim_start_matches("./").trim_start_matches(".\\").trim_end_matches(['/', '\\']);
@@ -175,20 +140,8 @@ fn normalize_module_path(dir: &str) -> String {
 
 /// Extract the module's display name from its path.
 ///
-/// Returns the last `/`-separated segment, except when that segment is a Go
-/// major-version suffix (`v\d+` for `v >= 2`). Per Go module semantics, paths
-/// like `github.com/foo/bar/v2` carry the `/vN` suffix as a versioning
-/// convention; the human-meaningful name is the *preceding* segment (`bar`).
-///
-/// Empty segments are ignored, so a trailing `/` (`example.com/m/`) does not
-/// yield an empty name; `None` only when the path has no non-empty segment.
-///
-/// - `last_segment("github.com/foo/bar/v2")` → `"bar"`
-/// - `last_segment("github.com/openbao/openbao/api/v2")` → `"api"`
-/// - `last_segment("module v2")` → `"module v2"` (no `/`, returned unchanged)
-/// - `last_segment("github.com/foo/bar")` → `"bar"`
-/// - `last_segment("foo/v")` → `"v"` (no digits, not a version suffix)
-/// - `last_segment("example.com/m/")` → `"m"`
+/// A trailing Go major-version suffix (`/v2`) yields the preceding segment;
+/// empty segments are ignored.
 pub fn last_segment(module: &str) -> Option<&str> {
     let mut segments = module.rsplit('/').filter(|s| !s.is_empty());
     let last = segments.next()?;
@@ -253,28 +206,15 @@ mod tests {
             .unwrap();
         let units = collect_units(dir.path());
         assert_eq!(units.len(), 1);
-        // `.` is the root-module sentinel: enrichment
-        // (`extensions/about/src/units.rs::enrich_from_db`) accepts `""` or
-        // `"."` and uses project-wide stats for such a unit.
         assert_eq!(units[0].path, ".");
         assert_eq!(units[0].name, "app");
     }
 
-    /// A non-workspace `go.mod` at cwd produces one unit whose `path` is the
-    /// root-module sentinel, so enrichment
-    /// (`extensions/about/src/units.rs`) uses project-wide LOC and file
-    /// totals — the same single-package behaviour Node (`package.json`) and
-    /// Python (`pyproject.toml`) get, with non-Go content at the root
-    /// counting toward the card.
     #[test]
     fn collect_units_single_mod_with_non_go_files_uses_root_sentinel() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("go.mod"), "module github.com/user/app\n\ngo 1.23\n")
             .unwrap();
-        // Sprinkle non-Go and Go files at the module root to mimic a real
-        // project: vendored JS, generated artefacts, and the actual Go
-        // source. The path filter on the resulting unit decides which of
-        // these contribute to the single-mod LOC card.
         std::fs::write(dir.path().join("main.go"), "package main\nfunc main(){}\n").unwrap();
         std::fs::create_dir_all(dir.path().join("vendor/js")).unwrap();
         std::fs::write(dir.path().join("vendor/js/bundle.js"), "console.log('vendored');\n")
@@ -283,10 +223,6 @@ mod tests {
 
         let units = collect_units(dir.path());
         assert_eq!(units.len(), 1);
-        // Enrichment recognises `""` *or* `"."` as the root-module sentinel.
-        // This provider emits `"."`: it is self-documenting (the relative
-        // directory holding `go.mod`) and is what a `use .` workspace
-        // directive resolves to through enrichment.
         assert!(
             units[0].path == "." || units[0].path.is_empty(),
             "expected root-module sentinel, got {:?}",
@@ -306,9 +242,6 @@ mod tests {
 
     #[test]
     fn collect_units_out_of_tree_use_directive_does_not_panic() {
-        // `use ../shared` is accepted by cmd/go but lives outside cwd, so
-        // the unit's `..` path matches no tokei_files row. The unit is still
-        // emitted (with zero LOC) alongside a diagnostic.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("go.work"), "go 1.21\n\nuse (\n\t../shared\n)\n").unwrap();
         let units = collect_units(dir.path());
@@ -317,19 +250,12 @@ mod tests {
         assert_eq!(units[0].description.as_deref(), Some("(outside project root)"));
     }
 
-    /// The `use` directive reaches `tracing::warn!` through the `?`
-    /// formatter, so embedded newlines or ANSI escapes cannot forge
-    /// multi-line log records.
     #[test]
     fn directive_debug_escapes_control_characters() {
         let dir = "../shared\nINJECTED line\u{1b}[31m";
         ops_about::test_support::assert_debug_escapes_control_chars(dir);
     }
 
-    /// A `use ..staging/api` directive names a legal directory whose first
-    /// component merely *begins* with `..`, so it is in-tree: its `go.mod` is
-    /// read, the description carries no `(outside project root)` suffix, and
-    /// no warn is emitted.
     #[test]
     fn collect_units_dotdot_prefixed_dir_is_in_tree() {
         let dir = tempfile::tempdir().unwrap();
@@ -345,19 +271,15 @@ mod tests {
 
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].path, "..staging/api");
-        // In-tree: description is the bare module name, no suffix.
         assert_eq!(units[0].description.as_deref(), Some("example.com/staging/api"));
         assert!(!units[0].description.as_deref().unwrap_or("").contains("(outside project root)"));
         assert_eq!(warn_count, 0);
     }
 
-    /// A `/vN` major-version suffix is stripped, so the rendered name is the
-    /// preceding segment rather than the literal `v2`.
     #[test]
     fn last_segment_strips_go_major_version_suffix() {
         assert_eq!(last_segment("github.com/foo/bar/v2"), Some("bar"));
         assert_eq!(last_segment("github.com/openbao/openbao/api/v2"), Some("api"));
-        // /v10 is also a valid Go major-version suffix.
         assert_eq!(last_segment("example.com/x/v10"), Some("x"));
     }
 
@@ -368,16 +290,10 @@ mod tests {
 
     #[test]
     fn last_segment_single_segment_unchanged() {
-        // No `/` — a bare module string is returned whole, even when it
-        // contains a `vN`-shaped token.
         assert_eq!(last_segment("module"), Some("module"));
-        // A single segment that happens to be `v2` is not a suffix on
-        // anything; return it verbatim.
         assert_eq!(last_segment("v2"), Some("v2"));
     }
 
-    /// Empty segments are ignored: a trailing `/` does not produce an empty
-    /// name, and a path with no non-empty segment has none.
     #[test]
     fn last_segment_ignores_empty_trailing_segments() {
         assert_eq!(last_segment("example.com/m/"), Some("m"));
@@ -388,7 +304,6 @@ mod tests {
 
     #[test]
     fn last_segment_trailing_v_without_digits_is_not_a_version() {
-        // `v` alone is not a Go major-version suffix; keep it as the name.
         assert_eq!(last_segment("foo/v"), Some("v"));
     }
 
@@ -400,10 +315,7 @@ mod tests {
     fn collect_units_absolute_use_directive_is_marked_out_of_tree() {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        // Place a real go.mod at the absolute target to prove we're not
-        // reading it. If the parser ran against this file the module name
-        // would propagate into the unit description and the assertion would
-        // fail.
+        // A real go.mod at the target proves it is never read.
         std::fs::write(
             other.path().join("go.mod"),
             "module example.com/should-not-be-read\n\ngo 1.21\n",
@@ -417,27 +329,17 @@ mod tests {
             ops_core::test_utils::count_warnings(|| collect_units(dir.path()));
 
         assert_eq!(units.len(), 1);
-        // Out-of-tree marker present on the description.
         assert_eq!(
             units[0].description.as_deref(),
             Some("(outside project root)"),
             "absolute directive should not have populated module via read_mod_info"
         );
-        // The directive triggered exactly one warn.
         assert_eq!(warn_count, 1);
     }
 
-    /// A `use` directive whose normalized path carries a `..` past a real
-    /// segment escapes the project root at the OS layer (`Path::join` does
-    /// not normalise `..`), so it is treated as out-of-tree: no go.mod read
-    /// at the traversal target, no module name in the description, and
-    /// exactly one warn.
     #[cfg(unix)]
     #[test]
     fn collect_units_embedded_parent_dir_use_directive_is_marked_out_of_tree() {
-        // One TempDir owns every path: cwd is `root/project`, and the
-        // traversal `<cwd>/api/../../escaped` resolves to `root/escaped`,
-        // where a real go.mod waits to prove it is never read.
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("project");
         let target = root.path().join("escaped");
@@ -465,9 +367,6 @@ mod tests {
         assert_eq!(warn_count, 1);
     }
 
-    /// A *leading* run of `..` is accepted: its `go.mod` is read and the unit
-    /// is merely marked `(outside project root)`. Only `..` past a real
-    /// segment skips the read outright.
     #[test]
     fn collect_units_leading_parent_dir_use_directive_still_reads_go_mod() {
         let root = tempfile::tempdir().unwrap();
@@ -486,9 +385,6 @@ mod tests {
         );
     }
 
-    /// A malformed go.mod belonging to one workspace member is reported
-    /// under that member's own path, so the operator can tell which of the
-    /// workspace's go.mod files to fix.
     #[test]
     fn nested_use_dir_go_mod_warn_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -516,12 +412,6 @@ mod tests {
         assert!(units.is_empty());
     }
 
-    /// `GoUnitsProvider::provide` driven through a real `Context` over a
-    /// `go.work` fixture: the returned `Value` deserialises back into
-    /// `Vec<ProjectUnit>`, pinning the `serde_json::to_value` step and the
-    /// JSON shape consumers read, not just the private `collect_units`
-    /// helper. The Rust stack holds the same provider-level coverage in
-    /// `extensions-rust/about/src/coverage_provider.rs`.
     #[test]
     fn units_provider_serialises_go_work_modules() {
         let dir = tempfile::tempdir().unwrap();
@@ -552,8 +442,6 @@ mod tests {
         assert_eq!(units[1].version.as_deref(), Some("1.22"));
     }
 
-    /// A directory with no `go.work` / `go.mod` serialises to an empty JSON
-    /// array — not `null`, and not an error.
     #[test]
     fn units_provider_empty_project_is_empty_array() {
         let dir = tempfile::tempdir().unwrap();
