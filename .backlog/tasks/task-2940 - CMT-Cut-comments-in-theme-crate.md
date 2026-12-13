@@ -1,10 +1,10 @@
 ---
 id: TASK-2940
 title: 'CMT: Cut comments in theme crate'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13 14:01'
-updated_date: '2026-12-13 14:01'
+updated_date: '2026-12-13 14:20'
 labels:
   - comments
   - cleanup
@@ -85,8 +85,15 @@ operator prose. Measure with `comment-cleanup`'s `scripts/comments.py measure <p
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Comment lines in these files are cut by at least half
-- [ ] #2 No code change: the diff touches comment and blank lines only
-- [ ] #3 Every remaining comment says something the code does not
-- [ ] #4 The repo's gate passes
+- [x] #1 Comment lines in these files are cut by at least half
+- [x] #2 No code change: the diff touches comment and blank lines only
+- [x] #3 Every remaining comment says something the code does not
+- [x] #4 The repo's gate passes
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Comment lines 1321 -> 430 (67% cut) across the 27 files, measured with comments.py measure. check-diff c3c5d448: ok (comment/blank only). ops verify and cargo test -p ops-theme (all targets + doc) pass. Not halved: config_access.rs 22->17 (remaining lines are the required one-line docs on 16 public accessors), deserialize.rs 4->4 and render_summary.rs 2->2 (module summary plus one needed why).
+<!-- SECTION:NOTES:END -->
