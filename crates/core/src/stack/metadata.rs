@@ -1,27 +1,13 @@
 //! Per-stack manifest list and embedded default-commands TOML.
-//!
-//! Extracted from the monolithic `stack.rs` so adding a
-//! new stack touches only this metadata table — the detection walk and
-//! enum live in sibling modules.
 
 use super::Stack;
 
-/// Single source of truth for per-stack metadata:
-/// (`manifest_files`, `default_commands_toml`, `build_dirs`).
-///
-/// Consolidates parallel match blocks (CD-11) so adding a new stack
-/// updates exactly one match arm.
-///
-/// `build_dirs` are the stack's default build output and
-/// dependency directories — generated artefacts, not source. `ops sec`
-/// skips them at any depth in every Trivy scan so it reads source instead
-/// of `target/`-shaped junk and does not race the builds producing it.
-/// Ansible's collection/role caches install under `$HOME/.ansible` by
-/// default, not inside the repo, so it declares none.
+/// Per-stack `(manifest_files, default_commands_toml, build_dirs)`, one match arm each.
+/// `build_dirs` are generated output skipped at any depth by `ops sec`; Ansible's caches
+/// live under `$HOME/.ansible`, so it declares none.
 pub(super) const fn metadata(
     stack: Stack,
 ) -> (&'static [&'static str], Option<&'static str>, &'static [&'static str]) {
-    // Reduces the include_str!(concat!(env!(...), "/src/", file)) boilerplate to one line per arm.
     macro_rules! meta {
         ($files:expr, $toml:literal, $build_dirs:expr) => {
             (

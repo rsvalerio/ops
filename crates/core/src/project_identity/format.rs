@@ -1,29 +1,22 @@
 //! Formatting and composition helpers for `ProjectIdentity` rendering.
-//!
-//! These helpers translate identity fields into emoji-prefixed, multi-line
-//! text blocks used by [`super::AboutCard`].
 
 use super::{region_display, ProjectIdentity, RegionStat};
 use crate::output::{display_width, pad_to_display_width};
 use crate::text::format_number;
 
-/// Push `s` onto `parts` iff non-empty, so the
-/// non-empty-then-push idiom lives in one place.
 fn push_non_empty(parts: &mut Vec<String>, s: &str) {
     if !s.is_empty() {
         parts.push(s.to_string());
     }
 }
 
-/// `Option`-aware sibling of [`push_non_empty`].
 fn push_non_empty_opt(parts: &mut Vec<String>, opt: Option<&str>) {
     if let Some(s) = opt {
         push_non_empty(parts, s);
     }
 }
 
-/// Map a field (key, value) pair to its emoji prefix. The `stack` field is
-/// value-aware so each language gets its own glyph.
+/// Map a field (key, value) pair to its emoji prefix; `stack` is value-aware.
 pub(super) fn field_emoji(key: &str, value: &str) -> &'static str {
     match key {
         "stack" => stack_emoji(value),
@@ -40,40 +33,21 @@ pub(super) fn field_emoji(key: &str, value: &str) -> &'static str {
     }
 }
 
-/// Language-specific emoji derived from the stack label (first token of the
-/// `stack` field value, e.g. `"Rust · Edition 2021"` → `"Rust"` → 🦀).
-///
-/// Delegates to [`language_emoji`] for the shared
-/// language-to-glyph mapping. Two cases are deliberately divergent:
-///
-/// 1. **Node / JavaScript**: the stack field renders the Node ecosystem
-///    glyph (⬢) — a runtime / package-manager identity, since the stack
-///    line describes *which platform built this*. The codebase breakdown
-///    renders the language glyph (🟨) for JavaScript files. These are two
-///    different rendering intents on purpose.
-/// 2. **Generic fallback**: 📚 ("multi-language project") on the stack
-///    line vs 📄 ("plain document") in the codebase breakdown.
+/// Stack-line emoji from the label's first token, via [`language_emoji`] except for
+/// Node/JavaScript (runtime glyph ⬢ rather than 🟨) and the generic fallback (📚 rather than 📄).
 fn stack_emoji(value: &str) -> &'static str {
     let label = value.split_whitespace().next().unwrap_or("");
     match label {
         "Node" | "JavaScript" => "\u{2b22}", // ⬢ runtime/platform glyph
-        // Defer to the canonical language table so adding a new language
-        // is a one-line edit on language_emoji rather than a two-table
-        // change. The fallback below handles the stack-specific generic.
         other => match language_emoji(other) {
-            // language_emoji's generic fallback is 📄; the stack line
-            // wants 📚 for "multi-language project" — translate it here.
             "\u{1f4c4}" => "\u{1f4da}",
             glyph => glyph,
         },
     }
 }
 
-/// Canonical language-to-glyph mapping, consumed by [`stack_emoji`] for the
-/// stack field. Falls back to a generic document icon when no specific
-/// mapping is known.
-// "Markdown" resolves to the same glyph as the fallback, but the explicit arm
-// records that it is a deliberate choice rather than a missing mapping.
+/// Canonical language-to-glyph mapping, falling back to a generic document icon.
+// The explicit "Markdown" arm records a deliberate choice, not a missing mapping.
 #[allow(clippy::match_same_arms)]
 fn language_emoji(name: &str) -> &'static str {
     match name {
@@ -108,9 +82,7 @@ fn language_emoji(name: &str) -> &'static str {
     }
 }
 
-/// Per-region glyph for the codebase breakdown, keyed by the display name
-/// [`region_display`] returns. Unrecognised regions fall back to the ▸
-/// generic, matching [`field_emoji`]'s fallback.
+/// Per-region glyph for the codebase breakdown, falling back to ▸ like [`field_emoji`].
 fn region_emoji(name: &str) -> &'static str {
     match name {
         "production" => "\u{1f3ed}", // 🏭
@@ -120,15 +92,9 @@ fn region_emoji(name: &str) -> &'static str {
     }
 }
 
-/// Render the production / test / example split: a header with the summed
-/// code lines, then one line per region with its code lines, share of the
-/// total, and file count. Regions render in [`REGION_ORDER`](super::REGION_ORDER)
-/// order regardless of the input order.
-///
-/// The header total is computed from the regions themselves so it always
-/// agrees with the lines under it. The share clause is omitted when the
-/// total is zero — every percentage would be a division by zero dressed up
-/// as `0.0%` (the same guard `about loc`'s totals line applies).
+/// Render the region split: a header with the summed code lines (so it always agrees
+/// with the rows), then one row per region in [`REGION_ORDER`](super::REGION_ORDER) order.
+/// The share clause is omitted when the total is zero.
 fn format_region_breakdown(regions: &[RegionStat]) -> Vec<String> {
     let mut sorted: Vec<&RegionStat> = regions.iter().collect();
     sorted.sort_by(|a, b| {
@@ -141,9 +107,7 @@ fn format_region_breakdown(regions: &[RegionStat]) -> Vec<String> {
     let total_code: i64 = sorted.iter().map(|r| r.code).sum();
     let mut lines = vec![format!("{} loc", format_number(total_code))];
 
-    // Align by display width, not byte length — an unknown region keeps its
-    // raw key verbatim, so a future non-ASCII key would otherwise misalign
-    // the column. Pattern mirrors theme_cmd / help.rs.
+    // Display width, not byte length: unknown keys render verbatim.
     let name_width =
         sorted.iter().map(|r| display_width(region_display(&r.region).1)).max().unwrap_or(0);
     let code_width = sorted.iter().map(|r| format_number(r.code).len()).max().unwrap_or(0);
@@ -151,21 +115,14 @@ fn format_region_breakdown(regions: &[RegionStat]) -> Vec<String> {
     for region in sorted {
         let (_, name) = region_display(&region.region);
         let share = if total_code > 0 {
-            // `i64 -> f64` has no `From` impl, so these two casts stay.
-            // Line counts never approach f64's 2^53 exact-integer range
-            // (~9e15 lines), so both conversions are exact, and the result
-            // is rendered to one decimal place anyway.
+            // No `From<i64>` for f64; line counts never reach 2^53, so the casts are exact.
             #[allow(clippy::cast_precision_loss, clippy::as_conversions)]
             let pct = region.code as f64 * 100.0 / total_code as f64;
             format!(" ({pct:.1}%)")
         } else {
             String::new()
         };
-        // Pad the glyph to a fixed two-cell slot (the same `EMOJI_COLS`
-        // contract as `card::render_field`) so the width-1 ▸ fallback for
-        // an unknown region does not shift that row's columns; pad the
-        // name through the shared helper so a future tightening
-        // (tab/ZWJ handling) lands once.
+        // Same two-cell `EMOJI_COLS` slot as `card::render_field`.
         let padded_emoji = pad_to_display_width(region_emoji(name), 2);
         let padded_name = pad_to_display_width(name, name_width);
         lines.push(format!(
@@ -213,11 +170,8 @@ pub(super) fn compose_project_value(id: &ProjectIdentity) -> Option<String> {
     }
 }
 
-/// Compose the `codebase` field value. With a region split available the
-/// value is that split — total code lines, one line per region, then the
-/// distinct file count — matching the `about loc` page's data. Without one
-/// (every non-Rust stack: `rust-loc` only registers on Rust) the value is
-/// bare totals. Returns `None` when none of the inputs are present.
+/// Compose the `codebase` field value: the region split plus distinct file count when
+/// available, bare totals otherwise; `None` when no input is present.
 pub(super) fn compose_codebase_value(id: &ProjectIdentity) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if id.regions.is_empty() {
@@ -243,10 +197,7 @@ pub(super) fn compose_codebase_value(id: &ProjectIdentity) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Shared language entries must agree across
-    /// `stack_emoji` and `language_emoji`. The Node/JavaScript case and
-    /// the generic fallback are deliberately divergent and asserted
-    /// explicitly below.
+    /// The Node/JavaScript case and the generic fallback deliberately diverge.
     #[test]
     fn shared_languages_agree_across_stack_and_codebase() {
         for lang in ["Rust", "Go", "Python", "Java", "Terraform", "Ansible"] {
@@ -267,25 +218,17 @@ mod tests {
 
     #[test]
     fn fallback_glyphs_diverge_intentionally() {
-        // Generic stack: 📚 (multi-language project)
         assert_eq!(stack_emoji("Brainfuck"), "\u{1f4da}");
-        // Generic codebase: 📄 (plain document)
         assert_eq!(language_emoji("Brainfuck"), "\u{1f4c4}");
     }
 
-    /// The region
-    /// name column must align by display width, so a non-ASCII unknown
-    /// region key lines up under an ASCII sibling at the same terminal
-    /// column.
     #[test]
     fn region_breakdown_aligns_non_ascii_names_by_display_width() {
         let regions = vec![RegionStat::new("日本語", 1, 100), RegionStat::new("main", 1, 100)];
         let lines = format_region_breakdown(&regions);
         assert_eq!(lines.len(), 3);
 
-        // The numeric value column starts after "  <emoji> <name><pad>  "; using
-        // display_width on the prefix preceding the value gives the column
-        // position. Both rows must put "100" at the same column.
+        // Both rows must put "100" at the same display column.
         let col = |line: &str| -> usize {
             let idx = line.find(|c: char| c.is_ascii_digit()).expect("value digit present");
             display_width(line.get(..idx).expect("find returns a char boundary"))
@@ -293,9 +236,6 @@ mod tests {
         assert_eq!(col(&lines[1]), col(&lines[2]));
     }
 
-    /// The split renders in canonical production / test / example order
-    /// whatever order the input arrives in, with each region's code lines,
-    /// share of the summed total, and file count.
     #[test]
     fn region_breakdown_sorts_canonically_and_renders_share() {
         let regions = vec![
@@ -304,9 +244,7 @@ mod tests {
             RegionStat::new("main", 10, 700),
         ];
         let lines = format_region_breakdown(&regions);
-        // Canonical order is positional: the input arrived test, example,
-        // main; the output must be production, test, example. The header
-        // total is the sum of the regions, not any caller-supplied `loc`.
+        // Input arrived test, example, main; the header total sums the regions, not `loc`.
         assert_eq!(lines[0], "1,000 loc");
         assert!(lines[1].contains("production"), "got: {}", lines[1]);
         assert!(lines[1].contains("700 (70.0%)"), "got: {}", lines[1]);
@@ -317,9 +255,6 @@ mod tests {
         assert!(lines[3].contains("50 (5.0%)"), "got: {}", lines[3]);
     }
 
-    /// A zero-code split drops the share clause instead of printing `NaN%`
-    /// or a row of meaningless zeroes — the same guard `about loc`'s totals
-    /// line applies.
     #[test]
     fn region_breakdown_omits_shares_when_no_code() {
         let regions = vec![RegionStat::new("main", 2, 0)];

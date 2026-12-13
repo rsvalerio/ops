@@ -1,36 +1,23 @@
 //! Shared `Mutex` poison policy: propagate, never recover.
 //!
-//! A poisoned `Mutex` means a thread panicked while holding the guard, so
-//! the protected value may be mid-update (a cache `map` and its eviction
-//! `order` queue out of step, a dedup set half-inserted). Nothing in the
-//! type tells the next reader which half was applied, so the workspace
-//! never reaches inside a poisoned lock: no `PoisonError::into_inner`, no
-//! `get_ref`/`get_mut`, no `clear_poison()`. The poisoning panic
-//! is re-raised in every later holder instead, and surfaces through the
-//! normal failure path (a `spawn_blocking` `JoinError`, a failed step, or
-//! the process exit).
+//! A poisoned `Mutex` may hold a mid-update value (a cache map and its eviction
+//! queue out of step), so the workspace never reaches inside one: no
+//! `into_inner`, `get_ref`/`get_mut` or `clear_poison()`. The panic is re-raised
+//! in every later holder.
 //!
-//! "This lock guards no multi-step invariant" is deliberately *not* an
-//! exemption: it is a claim about today's critical sections that nobody
-//! re-checks when one grows a second statement — several of the caches
-//! this module serves already do evict-then-insert under one guard.
+//! A lock with no multi-step invariant today gets no exemption: critical sections grow.
 //!
-//! [`lock`] is the workspace's single statement of that policy. It is
-//! public so extension crates use it instead of growing per-crate copies.
+//! [`lock`] is public so extension crates share it.
 
 use std::sync::{Mutex, MutexGuard};
 
 /// Acquire `m`, propagating poison as a panic naming the lock.
 ///
-/// `name` identifies the lock in the panic message so a poisoned-lock
-/// failure points at the seam that observed it, not at a later
-/// value-mismatch.
+/// `name` points the panic at the seam that observed the poison.
 ///
 /// # Panics
 ///
-/// Panics when `m` is poisoned, i.e. when a previous holder panicked while
-/// holding the guard. That panic *is* the handling: the protected
-/// state may be torn, so continuing with it is never correct.
+/// When `m` is poisoned: the protected state may be torn.
 #[track_caller]
 #[expect(
     clippy::panic,
@@ -45,10 +32,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// Poison `m` from a scoped thread that panics while holding the guard,
-    /// then return so the caller observes a poisoned lock. Scoped rather than
-    /// `thread::spawn` so the mutex can live on the stack — the tests touch no
-    /// process-global state.
+    /// Poison `m` from a scoped thread, so the mutex can live on the stack.
     fn poison(m: &Mutex<u32>) {
         let joined = std::thread::scope(|s| {
             s.spawn(|| {

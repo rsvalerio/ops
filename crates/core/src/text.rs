@@ -5,63 +5,34 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Default cap on manifest-style file reads
-/// (`Cargo.toml`, `go.mod`, `package.json`, `requirements.txt`, …).
+/// Default cap on manifest-style file reads.
 ///
-/// `ops` runs in user-controlled working directories where an adversarial
-/// repository could otherwise force unbounded allocations via an oversized
-/// or `/dev/zero`-symlinked manifest. 4 MiB is well above any realistic
-/// manifest while keeping a single oversize read bounded.
+/// An adversarial repo could otherwise force unbounded allocations via an
+/// oversized or `/dev/zero`-symlinked manifest.
 pub const MANIFEST_MAX_BYTES_DEFAULT: u64 = 4 * 1024 * 1024;
 
-/// Env knob mirroring `OPS_PLAN_JSON_MAX_BYTES`. Positive integer; values
-/// that fail to parse or are zero fall back to [`MANIFEST_MAX_BYTES_DEFAULT`].
+/// Env override for [`MANIFEST_MAX_BYTES_DEFAULT`]; unparseable or zero values fall back to it.
 pub const MANIFEST_MAX_BYTES_ENV: &str = "OPS_MANIFEST_MAX_BYTES";
 
-/// Resolve the env-driven cap once per process. The
-/// value is process-global and constant for a run, and parallel
-/// stack-detection probes call this from `read_capped_to_string` for every
-/// manifest read — a per-call `std::env::var` lookup would contend on the
-/// global env lock. `OnceLock` keeps the override / fallback semantics
-/// (parsed at first use) without re-reading. Mirrors
-/// `crates/runner/src/command/results.rs::output_byte_cap`.
+/// Cached: parallel stack probes read manifests concurrently, and a per-call
+/// `std::env::var` would contend on the global env lock.
 static MANIFEST_MAX_BYTES: OnceLock<u64> = OnceLock::new();
 
 /// Hard upper bound for any byte-cap env knob (1 GiB).
 ///
-/// `parse_byte_cap_env` clamps values larger than this to the bound and emits
-/// a one-shot warn from [`cached_byte_cap_env`]. Without the clamp, a
-/// misconfigured `OPS_MANIFEST_MAX_BYTES=18446744073709551615` (`u64::MAX`)
-/// combined with `read_capped_to_string_with`'s `cap.saturating_add(1)` and
-/// `Read::take(limit)` reduces the read cap to "unlimited" with
-/// no breadcrumb — the inverse of what operators set the variable for.
-/// Mirrors the clamp pattern at
-/// `crates/runner/src/subprocess.rs::parse_subprocess_timeout`'s
-/// `MAX_TIMEOUT_SECS`.
+/// Larger values are clamped with a warn; otherwise `u64::MAX` plus
+/// `saturating_add(1)` would make the cap effectively unlimited.
 pub const BYTE_CAP_ENV_MAX: u64 = 1024 * 1024 * 1024;
 
-/// Pure parser for a positive
-/// "byte cap from env" value. Returns the resolved cap and, when the input
-/// was present-but-unusable, a human message describing the fallback so the
-/// caller can emit a `tracing::warn!` outside the unit-test path. Factored
-/// out so the fallback semantics are unit-testable without poking the
-/// process-global `OnceLock`.
-///
-/// Shared with [`cached_byte_cap_env`]. Both
-/// `manifest_max_bytes` and `ops_toml_max_bytes` route through this so the
-/// "unset / unparseable / zero / valid" matrix has one implementation.
-///
-/// Values above [`BYTE_CAP_ENV_MAX`] are clamped (with a
-/// one-shot warn surfaced via the returned message) so a misconfigured
-/// `u64::MAX` cannot silently defeat the cap contract.
+/// Parse a positive byte cap from env, returning the cap and, when the input
+/// was unusable or clamped to [`BYTE_CAP_ENV_MAX`], a warn message.
+/// Pure so the fallback matrix is testable without the process-global `OnceLock`.
 pub(crate) fn parse_byte_cap_env(
     env_var: &str,
     raw: Option<&str>,
     default: u64,
 ) -> (u64, Option<String>) {
-    // The `Some` arm is a four-arm classification match over `parse`; hoisting
-    // it into a `map_or_else` closure would put the trivial `None` default
-    // ahead of the logic it defaults for and bury the matrix one level deeper.
+    // A four-arm classification match reads clearer than a `map_or_else` closure.
     #[allow(clippy::option_if_let_else)]
     match raw {
         None => (default, None),
@@ -87,19 +58,10 @@ pub(crate) fn parse_byte_cap_env(
     }
 }
 
-/// Resolve a positive byte-cap-from-env value once per
-/// process.
+/// Resolve a positive byte-cap-from-env value once per process.
 ///
-/// Both [`manifest_max_bytes`] and
-/// `crate::config::loader::ops_toml_max_bytes` (and any future sibling caps)
-/// route through this so the cache discipline, fallback semantics, and
-/// one-shot warn diagnostic stay aligned across the codebase. The shared shape
-/// mirrors `crates/runner/src/command/results.rs::output_byte_cap`.
-///
-/// Unset / zero / unparseable values fall back to `default` with a one-shot
-/// `tracing::warn!` emitted from the `OnceLock` initialiser. Tests that
-/// need to override the cap must set the env var before the first
-/// resolver call; later changes are ignored.
+/// Unset, zero or unparseable values fall back to `default` with a one-shot warn.
+/// Later env changes are ignored, so tests must set the var before the first call.
 pub fn cached_byte_cap_env(slot: &OnceLock<u64>, env_var: &'static str, default: u64) -> u64 {
     *slot.get_or_init(|| {
         let raw = std::env::var(env_var).ok();
@@ -111,16 +73,7 @@ pub fn cached_byte_cap_env(slot: &OnceLock<u64>, env_var: &'static str, default:
     })
 }
 
-/// Effective manifest read cap.
-///
-/// Resolved from the env knob on the first call and cached behind a
-/// `OnceLock<u64>` for the remainder of the process — subsequent calls do
-/// not touch `std::env`. Tests that need to override the cap must set
-/// `OPS_MANIFEST_MAX_BYTES` before any call to `manifest_max_bytes`
-/// (directly or via `read_capped_to_string` / `for_each_trimmed_line`);
-/// changes after the first read are ignored. Unparseable / zero values
-/// fall back to [`MANIFEST_MAX_BYTES_DEFAULT`] with a one-shot
-/// `tracing::warn!` from the `OnceLock` initialiser.
+/// Effective manifest read cap, resolved from [`MANIFEST_MAX_BYTES_ENV`] once per process.
 #[must_use]
 pub fn manifest_max_bytes() -> u64 {
     cached_byte_cap_env(&MANIFEST_MAX_BYTES, MANIFEST_MAX_BYTES_ENV, MANIFEST_MAX_BYTES_DEFAULT)
@@ -129,77 +82,27 @@ pub fn manifest_max_bytes() -> u64 {
 /// Open `path` for reading, enforcing that the opened object is a **regular
 /// file reached without traversing a symlink at any component**.
 ///
-/// # Boundary enforced
+/// On Unix the path is walked one component at a time with `openat(2)` and
+/// `O_NOFOLLOW` from the previous directory descriptor, so no component is a
+/// symlink, intermediates are directories, the final one is a regular file,
+/// and a swap between steps cannot redirect the walk. Ancestors need only
+/// search permission where `O_PATH`/`O_SEARCH` exist; elsewhere they need read
+/// permission and fail closed with `EACCES`.
 ///
-/// On Unix the resolution is performed one component at a time with
-/// `openat(2)` from the previously opened directory descriptor, each step
-/// carrying `O_NOFOLLOW`, so the guarantee is:
+/// An adversarial repo can plant `package.json -> /etc/passwd`, or `evil -> /etc`
+/// as a workspace member; a bare `O_NOFOLLOW` guards only the last component.
+/// The final open is `O_NONBLOCK` and type-checked with `fstat(2)` before any
+/// read, so a planted FIFO cannot wedge `ops`.
 ///
-/// 1. **No component of `path` is a symlink** — not just the final one.
-/// 2. Every intermediate component is a **directory**, and the final one is a
-///    **regular file**; FIFOs, sockets, and character / block devices are
-///    refused.
-/// 3. The walk cannot be raced: each component is resolved relative to a
-///    descriptor already proven to be a symlink-free directory, so a swap
-///    between two steps cannot redirect a later one outside the chain
-///    (`..` and `/` are resolved by the kernel and are never symlinks).
-///
-/// The walk needs only search (`+x`) permission on the ancestors, as plain
-/// path resolution does, on targets that can open a directory for search
-/// alone: Linux and Android open each ancestor `O_PATH`, and Apple targets,
-/// FreeBSD and NetBSD open it `O_SEARCH`. Every ancestor is held as an open
-/// descriptor and the next component is resolved relative to it, so a
-/// checked directory is never resolved by path a second time. Unix targets
-/// with neither flag open each ancestor for reading, which also needs read
-/// permission: a directory that can be searched but not read fails the walk
-/// with the platform `EACCES` (fail closed) rather than being stepped over
-/// by path.
-///
-/// `ops` is invoked on third-party repos; an
-/// adversarial repo can plant
-/// `package.json -> /etc/passwd` (or `.ops.toml -> /etc/shadow`) and leak
-/// privileged file contents through diagnostics. A bare `O_NOFOLLOW` guards
-/// only the last component, so `members = ["evil"]` plus a symlink
-/// `evil -> /etc` still reached `/etc/Cargo.toml`. The component walk closes
-/// that one directory level up.
-///
-/// The final open also carries `O_NONBLOCK` and the
-/// descriptor's type is checked with `fstat(2)` **before** any read, so a
-/// `mkfifo go.mod` in a hostile checkout cannot wedge `ops` inside `open(2)`
-/// waiting for a writer. `O_NONBLOCK` is cleared once the type check passes,
-/// so the subsequent read keeps ordinary blocking semantics.
+/// Callers that must accept a symlinked prefix canonicalize their root once and
+/// join repo-supplied components onto it.
 ///
 /// # Errors
 ///
-/// A refused symlink and a refused non-regular file both surface as
-/// [`std::io::ErrorKind::InvalidInput`] with a stable message
-/// (`refusing to follow symlink at <path>` / `refusing to open non-regular
-/// file at <path>`), so tests pin a single surface across libc variants
-/// (Linux returns `ELOOP`; some BSDs return `EMLINK`). A directory at the
-/// final component keeps the platform `IsADirectory` surface. Every other
-/// failure propagates verbatim.
-///
-/// On non-Unix targets the helper falls back to a `symlink_metadata` probe of
-/// the final component only: it does **not** enforce (1) or (3), and the gap
-/// between the probe and the open is TOCTOU-prone. That is acceptable because
-/// the adversarial-repo threat model is exercised on Unix.
-///
-/// Refusing a symlink at *any* component also refuses a legitimately
-/// symlinked directory above the workspace root (a monorepo that symlinks a
-/// shared subproject, an embedder that hands `ops` an unresolved root). A
-/// caller that must support such a prefix canonicalizes its root once and
-/// joins repo-supplied components onto the resolved path: the prefix is
-/// then symlink-free by construction, and the strict walk applies exactly
-/// to the attacker-influenced suffix — the boundary
-/// `std::env::current_dir()` and `find_workspace_root` already give their
-/// callers.
-///
-/// Because such a refusal degrades output in ways that are hard to trace,
-/// the refusal at an intermediate component emits a `tracing::warn!`
-/// breadcrumb naming the offending component (see
-/// `unix_open::refused_symlink_component`): a degraded about card or a
-/// failed `.ops.toml` layer is traceable to the symlink that caused it
-/// instead of surfacing as a bare `InvalidInput`.
+/// A refused symlink or non-regular file is [`std::io::ErrorKind::InvalidInput`]
+/// with a stable message across libc variants; a directory keeps the platform
+/// `IsADirectory` error; everything else propagates verbatim. On non-Unix only
+/// the final component is probed, with a TOCTOU gap.
 pub(crate) fn open_refusing_symlinks(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -220,23 +123,15 @@ pub(crate) fn open_refusing_symlinks(path: &Path) -> std::io::Result<std::fs::Fi
 }
 
 /// Open `path` as a regular file, **following** symlinks, without ever
-/// blocking in `open(2)`.
+/// blocking in `open(2)`: for paths where a symlink is legitimate input.
 ///
-/// The counterpart of the strict no-symlink walk for paths where a symlink is
-/// legitimate input: a source file in a scanned tree, a pointer file reached
-/// through a symlinked ancestor of the working directory, the user's own
-/// dotfiles. The open carries `O_NONBLOCK`, so a FIFO planted at `path`
-/// cannot wedge the caller waiting for a writer, and the type check runs on
-/// the opened descriptor (`fstat(2)`), so nothing can be swapped in between.
-/// `O_NONBLOCK` is cleared again before the handle is returned.
+/// The open carries `O_NONBLOCK` (cleared before return) and the type check
+/// runs on the descriptor, so a planted FIFO cannot wedge the caller.
 ///
 /// # Errors
 ///
-/// A FIFO, socket or device surfaces as [`std::io::ErrorKind::InvalidInput`]
-/// (`refusing to open non-regular file at <path>`), a directory as the
-/// platform `IsADirectory` error, and every other open failure verbatim.
-/// On non-Unix targets the type check still runs on the handle, but the open
-/// itself is a plain `File::open`.
+/// A FIFO, socket or device is [`std::io::ErrorKind::InvalidInput`], a directory
+/// the platform `IsADirectory` error, and every other failure verbatim.
 pub fn open_regular_following(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -259,8 +154,7 @@ pub fn open_regular_following(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// Stable `InvalidInput` surface for a refused symlink. Shared by the Unix
-/// walk and the non-Unix fallback so both spell the message identically.
+/// Shared by the Unix walk and the non-Unix fallback so the message matches.
 fn refused_symlink(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -268,7 +162,6 @@ fn refused_symlink(path: &Path) -> std::io::Error {
     )
 }
 
-/// Stable `InvalidInput` surface for a refused FIFO / socket / device.
 fn refused_non_regular(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -276,20 +169,10 @@ fn refused_non_regular(path: &Path) -> std::io::Error {
     )
 }
 
-/// Component-by-component `openat`
-/// walk backing [`open_refusing_symlinks`] on Unix.
+/// Component-by-component `openat` walk backing [`open_refusing_symlinks`] on Unix.
 ///
-/// # Miri
-///
-/// This walk cannot run under Miri: every descriptor operation here is a
-/// direct foreign call into libc (`openat`, `fstat`, `fcntl`) for which
-/// Miri provides no shims. The substitute evidence is (1) the per-block
-/// `// SAFETY:` prose on each call below and (2) the
-/// symlink / FIFO / non-regular refusal tests in this file's test module,
-/// which exercise every refusal branch of the walk under the ordinary Test
-/// job. The pure-memory unsafe of this crate's atomic-write path
-/// (`config::edit::build_tmp_basename`) *is* run under Miri — see the
-/// `miri` job in `.github/workflows/ci.yml`.
+/// Not runnable under Miri (direct libc calls without shims); the refusal tests
+/// below cover every branch.
 #[cfg(unix)]
 #[expect(
     unsafe_code,
@@ -302,60 +185,30 @@ mod unix_open {
     use std::os::unix::io::{AsRawFd, FromRawFd as _, IntoRawFd as _, OwnedFd};
     use std::path::{Component, Path};
 
-    /// Flags for the **final** component — the one the caller reads from.
+    /// Flags for the **final** component. `O_NONBLOCK` keeps a planted FIFO from
+    /// blocking `open(2)`; it is cleared after the type check.
     ///
-    /// * `O_RDONLY` — the caller gets a readable `File`.
-    /// * `O_NOFOLLOW` — the component must not be a symlink.
-    /// * `O_NONBLOCK` — a FIFO planted at the final component cannot block the
-    ///   `open(2)` itself; cleared once the type check has passed.
-    /// * `O_CLOEXEC` — the descriptor must not leak into the subprocesses
-    ///   `ops` spawns.
-    ///
-    /// `O_DIRECTORY` is deliberately **not** set: combined with `O_NOFOLLOW`
-    /// it makes Linux report a symlink as `ENOTDIR`, which is
-    /// indistinguishable from "a plain file in the middle of the path".
-    /// Opening without it yields an unambiguous `ELOOP`, and the `fstat`
-    /// below enforces the type requirement instead.
+    /// No `O_DIRECTORY`: with `O_NOFOLLOW` Linux would report a symlink as
+    /// `ENOTDIR`, indistinguishable from a file mid-path; without it we get `ELOOP`.
     pub(super) const FILE_FLAGS: libc::c_int =
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
-    /// Flags for the **intermediate** components, which are only ever used as
-    /// the `dirfd` of the next `openat` and as the subject of an `fstat`.
+    /// Flags for **intermediate** components, used only as `openat` dirfd and
+    /// `fstat` subject; `O_PATH` needs only search (`+x`) permission.
     ///
-    /// On Linux that is exactly what `O_PATH` is for: it yields a handle
-    /// usable for path resolution without opening the directory for reading,
-    /// so the walk demands only search permission on every ancestor of the
-    /// manifest (search permission — `+x` — is enough, which is what plain
-    /// path resolution requires). Both operations the walk performs on these
-    /// descriptors are explicitly supported for `O_PATH` handles: `fstat(2)`
-    /// works, and an `O_PATH` descriptor may be passed as the `dirfd` of
-    /// `openat(2)`.
-    ///
-    /// `O_PATH` ignores `O_NONBLOCK` (nothing is opened, so a FIFO planted
-    /// mid-path cannot block regardless), and it honours `O_NOFOLLOW` and
-    /// `O_CLOEXEC`.
-    ///
-    /// The one behavioural difference: `O_PATH | O_NOFOLLOW` does **not**
-    /// fail with `ELOOP` on a symlink — it returns a descriptor referring to
-    /// the symlink itself. [`open_dir_component`] therefore rejects `S_IFLNK`
-    /// from the `fstat` explicitly, which keeps the refusal surface identical
-    /// to the `O_RDONLY` path.
+    /// `O_PATH | O_NOFOLLOW` returns a descriptor to a symlink instead of failing
+    /// with `ELOOP`, so [`open_dir_component`] rejects `S_IFLNK` explicitly.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) const DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
-    /// Without `O_PATH`, `O_SEARCH` opens a directory for search only, so the
-    /// walk still needs nothing beyond `+x` on each ancestor. `O_DIRECTORY`
-    /// (implied by `O_SEARCH` on Apple targets) makes the kernel report a
-    /// symlink as `ENOTDIR` rather than `ELOOP`; [`open_dir_component`]
-    /// relabels that case with the stable symlink refusal.
+    /// `O_SEARCH` needs only `+x`; its implied `O_DIRECTORY` reports a symlink as
+    /// `ENOTDIR`, which [`open_dir_component`] relabels as the symlink refusal.
     #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
     pub(super) const DIR_FLAGS: libc::c_int =
         libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
-    /// With neither `O_PATH` nor `O_SEARCH`, intermediate components use the
-    /// same flags as the final one, which need read permission on the
-    /// directory. A directory that is searchable but not readable answers
-    /// `EACCES` and the walk fails closed with it.
+    /// Without `O_PATH`/`O_SEARCH` ancestors need read permission; a search-only
+    /// directory fails closed with `EACCES`.
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
@@ -365,14 +218,11 @@ mod unix_open {
     )))]
     pub(super) const DIR_FLAGS: libc::c_int = FILE_FLAGS;
 
-    /// `openat(2)` relative to `dir` (or the process cwd when `dir` is
-    /// `None`), returning an owned descriptor.
+    /// `openat(2)` relative to `dir`, or the cwd when `None`.
     fn openat(dir: Option<&OwnedFd>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
         let dirfd = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
-        // SAFETY: `dirfd` is either `AT_FDCWD` or a descriptor owned by the
-        // live `OwnedFd` borrowed for this call, and `name` is a
-        // NUL-terminated C string that outlives the call. `openat` returns a
-        // fresh descriptor or -1.
+        // SAFETY: `dirfd` is `AT_FDCWD` or borrowed from a live `OwnedFd`, and
+        // `name` is NUL-terminated and outlives the call.
         let raw = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
         if raw < 0 {
             return Err(io::Error::last_os_error());
@@ -382,7 +232,6 @@ mod unix_open {
         Ok(unsafe { OwnedFd::from_raw_fd(raw) })
     }
 
-    /// `st_mode & S_IFMT` for an open descriptor.
     fn file_type_bits(fd: &OwnedFd) -> io::Result<libc::mode_t> {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `fd` is a live descriptor and `stat` is a valid, properly
@@ -396,10 +245,7 @@ mod unix_open {
         Ok(stat.st_mode & libc::S_IFMT)
     }
 
-    /// Drop `O_NONBLOCK` from an open descriptor so the caller's reads keep
-    /// ordinary blocking semantics. A no-op for regular files on every
-    /// mainstream kernel, but the flag is not part of the contract callers
-    /// expect from a `std::fs::File`.
+    /// Drop `O_NONBLOCK` so callers get ordinary blocking reads.
     fn clear_nonblock(fd: &OwnedFd) -> io::Result<()> {
         // SAFETY: `fd` is a live descriptor; `F_GETFL` / `F_SETFL` take no
         // pointer arguments.
@@ -415,9 +261,7 @@ mod unix_open {
         Ok(())
     }
 
-    /// Open `path` **following** symlinks, under `O_NONBLOCK`, and hand it
-    /// back only when the descriptor is a regular file. Backs
-    /// [`super::open_regular_following`].
+    /// Backs [`super::open_regular_following`].
     pub(super) fn open_regular_following(path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         // std already sets `O_CLOEXEC`; `O_NONBLOCK` keeps a FIFO from
@@ -447,18 +291,11 @@ mod unix_open {
         })
     }
 
-    /// The refusal surface for an **intermediate**
-    /// component. A symlinked directory above
-    /// the file is often benign (a monorepo symlinking a shared subproject,
-    /// an embedder passing an unresolved root), and the caller usually
-    /// degrades rather than fails — an about-card field disappears, a
-    /// `.ops.toml` layer does not load. Naming the offending component at
-    /// `warn` is what makes that degradation explainable; the returned error
-    /// is byte-for-byte the one [`super::refused_symlink`] produces, so the
-    /// documented `InvalidInput` surface is unchanged.
+    /// Refusal for an **intermediate** symlink. Callers usually degrade rather than
+    /// fail, so the `warn` naming the component is what makes that explainable;
+    /// the returned error matches [`super::refused_symlink`].
     fn refused_symlink_component(path: &Path, name: &CStr, kind: &'static str) -> io::Error {
-        // Debug-format path and component so an attacker-controlled repo
-        // path containing newlines / ANSI escapes cannot forge log lines.
+        // Debug-format so a hostile path cannot forge log lines.
         tracing::warn!(
             path = ?path.display(),
             component = ?name.to_string_lossy(),
@@ -487,8 +324,7 @@ mod unix_open {
         Ok(stat.st_mode & libc::S_IFMT)
     }
 
-    /// Accept `mode` only for a directory; refuse a symlink with the
-    /// documented surface.
+    /// Accept only a directory; refuse a symlink with the stable surface.
     fn require_dir(
         mode: libc::mode_t,
         name: &CStr,
@@ -502,7 +338,6 @@ mod unix_open {
         }
     }
 
-    /// Open one intermediate component and prove it is a directory.
     fn open_dir_component(
         cur: Option<&OwnedFd>,
         name: &CStr,
@@ -514,10 +349,8 @@ mod unix_open {
             Err(e) if is_symlink_refusal(&e) => {
                 return Err(refused_symlink_component(path, name, "openat"));
             }
-            // With `O_DIRECTORY` the open already refused a symlink, but as
-            // `ENOTDIR`. Inspecting the entry through the same parent
-            // descriptor only picks the error label; nothing is opened
-            // through it.
+            // `O_DIRECTORY` already refused a symlink, but as `ENOTDIR`; re-inspect the
+            // entry only to pick the error label.
             Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
                 return Err(match lstat_type_bits(cur, name) {
                     Ok(libc::S_IFLNK) => refused_symlink_component(path, name, "openat"),
@@ -526,9 +359,7 @@ mod unix_open {
             }
             Err(e) => return Err(e),
         };
-        // A symlink is reachable here only on the `O_PATH` path, where
-        // `O_NOFOLLOW` hands back the symlink itself instead of failing with
-        // `ELOOP`. Spell the refusal the same way either way.
+        // Only reachable with `O_PATH`, where `O_NOFOLLOW` yields the symlink itself.
         require_dir(file_type_bits(&fd)?, name, path, "fstat")?;
         Ok(fd)
     }
@@ -547,21 +378,18 @@ mod unix_open {
     ) -> io::Result<std::fs::File> {
         let components: Vec<Component<'_>> = path.components().collect();
         let Some((last, prefix)) = components.split_last() else {
-            // An empty path never names a file; report it the way `open(2)`
-            // would rather than inventing a new surface.
+            // Report an empty path the way `open(2)` would.
             return Err(io::Error::from_raw_os_error(libc::ENOENT));
         };
         let mut cur: Option<OwnedFd> = None;
         for component in prefix {
             let name: &[u8] = match component {
                 Component::RootDir => b"/",
-                // `..` and `.` are entries the kernel resolves; neither can be
-                // a symlink, so the walk stays anchored.
+                // The kernel resolves `.` and `..`; neither can be a symlink.
                 Component::ParentDir => b"..",
                 Component::CurDir => continue,
                 Component::Normal(name) => name.as_bytes(),
-                // Unreachable on Unix (`Prefix` is a Windows drive/UNC form),
-                // but refusing beats silently skipping an unmodelled segment.
+                // Windows-only; refuse rather than silently skip.
                 Component::Prefix(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -573,8 +401,7 @@ mod unix_open {
             cur = Some(open_dir_component(cur.as_ref(), &c_name, path, dir_flags)?);
         }
         let Component::Normal(final_name) = last else {
-            // `/`, `.`, or `..` as the whole path: a directory, never a
-            // manifest. Keep the platform surface callers already classify.
+            // `/`, `.` or `..` as the whole path is a directory, never a manifest.
             return Err(io::Error::from_raw_os_error(libc::EISDIR));
         };
         let c_name = to_cstring(final_name.as_bytes(), path)?;
@@ -585,7 +412,6 @@ mod unix_open {
                 e
             }
         })?;
-        // Type-check before the caller reads a byte.
         match file_type_bits(&fd)? {
             libc::S_IFREG => {}
             libc::S_IFDIR => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
@@ -600,28 +426,17 @@ mod unix_open {
 
 /// Read `path` to a `String`, capped at [`manifest_max_bytes`] bytes.
 ///
-/// On a file larger than the cap, returns `Err` with `ErrorKind::InvalidData`
-/// (and a message naming the cap) without holding the full content in memory:
-/// the read is bounded by `Read::take(cap + 1)`.
-///
-/// `NotFound` and other IO errors are returned verbatim so callers can
-/// classify (silent fall-through vs warn-and-skip vs hard fail).
-///
 /// # Errors
 ///
-/// If `path` cannot be opened or read, if it is not valid UTF-8, or if it
-/// exceeds the configured byte cap.
+/// If `path` cannot be opened or read, is not valid UTF-8, or exceeds the cap
+/// (`InvalidData`; the read is bounded by `cap + 1`).
 pub fn read_capped_to_string(path: &Path) -> std::io::Result<String> {
     read_capped_to_string_with(path, manifest_max_bytes())
 }
 
-/// Internal: same as [`read_capped_to_string`] but with an explicit cap.
-/// Used by unit tests to exercise the cap-handling behaviour without
-/// depending on the process-global memoised [`manifest_max_bytes`] value.
+/// [`read_capped_to_string`] with an explicit cap, so tests avoid the memoised global.
 fn read_capped_to_string_with(path: &Path, cap: u64) -> std::io::Result<String> {
-    // Attach the path to every io::Error so a bare
-    // `PermissionDenied`/`NotFound`/`IsADirectory` surfaces with the file
-    // name, matching the oversize `InvalidData` branch.
+    // Attach the path so a bare `PermissionDenied`/`NotFound` names the file.
     read_capped_utf8_with_policy(path, cap, SymlinkPolicy::Refuse).map_err(|e| match e {
         CappedReadError::NotFound(e) | CappedReadError::Open(e) | CappedReadError::Read(e) => {
             with_path(&e, path)
@@ -633,8 +448,7 @@ fn read_capped_to_string_with(path: &Path, cap: u64) -> std::io::Result<String> 
                 path.display()
             ),
         ),
-        // Under the cap: a genuinely corrupt file, with the same
-        // `InvalidData` kind `read_to_string` produced before.
+        // Under the cap: a genuinely corrupt file.
         CappedReadError::InvalidUtf8(e) => {
             with_path(&std::io::Error::new(std::io::ErrorKind::InvalidData, e), path)
         }
@@ -644,30 +458,10 @@ fn read_capped_to_string_with(path: &Path, cap: u64) -> std::io::Result<String> 
 /// Whether a byte-capped open refuses symlinks, and the trust boundary that
 /// decides it.
 ///
-/// [`SymlinkPolicy::Refuse`] goes through [`open_refusing_symlinks`], which
-/// refuses a symlink at any path component and a non-regular final component
-/// (FIFO, socket, device) without blocking. [`SymlinkPolicy::Follow`] goes
-/// through [`open_regular_following`], which follows symlinks but still
-/// refuses a non-regular file without blocking, for paths the user owns
-/// rather than the repository.
-/// The config loader is the one caller with both kinds of path, and its
-/// **two paths are not the same trust boundary**:
-///
-/// - **Workspace-relative** (`.ops.toml`, `.ops.d/*.toml`) is content supplied
-///   by whatever repository `ops` happens to be run inside. It is attacker
-///   controlled, and a symlink there is refused ([`SymlinkPolicy::Refuse`]).
-/// - **The global config** (`~/.config/ops/config.toml`) belongs to the user
-///   running `ops`. It is not a privilege boundary — a user who can symlink
-///   inside their own `$HOME` can equally well edit the file — and a symlink
-///   there is the *normal* state under GNU Stow, chezmoi, and nix
-///   home-manager, the mainstream dotfile managers. Applying the repo policy
-///   there bought no security and broke the whole layered load, because
-///   `load_config_at` propagates the refusal with `?` **before** the local
-///   layers are read: a symlinked global config cost the user every command,
-///   theme, and stack setting from the repo's own `.ops.toml` and `.ops.d`.
-///   So the global layer follows ([`SymlinkPolicy::Follow`]).
-///
-/// Do not widen `Follow` back over the workspace paths.
+/// Workspace-relative config (`.ops.toml`, `.ops.d/*.toml`) is attacker
+/// controlled and uses [`SymlinkPolicy::Refuse`]. The global config belongs to
+/// the user, where a symlink is normal under dotfile managers, and uses
+/// [`SymlinkPolicy::Follow`]. Do not widen `Follow` over workspace paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SymlinkPolicy {
     /// Refuse to open through a symlink (workspace-relative config paths).
@@ -676,22 +470,17 @@ pub(crate) enum SymlinkPolicy {
     Follow,
 }
 
-/// Why a byte-capped read produced no content.
-///
-/// The variants carry no path: each caller names the file in its own error
-/// shape (an `io::Error` message, an `anyhow` context, a `tracing` field).
+/// Why a byte-capped read produced no content; callers attach the path.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CappedReadError {
     /// The file (or a component on the way to it) does not exist.
     NotFound(std::io::Error),
-    /// The open failed for any other reason, including a refused symlink or
-    /// non-regular file (`InvalidInput`, see `open_refusing_symlinks`).
+    /// Any other open failure, including a refused symlink or non-regular file.
     Open(std::io::Error),
     /// The open succeeded but reading the bytes failed.
     Read(std::io::Error),
-    /// The file holds more than `cap` bytes; nothing past `cap + 1` bytes
-    /// was read.
+    /// More than `cap` bytes; nothing past `cap + 1` was read.
     TooLarge {
         /// The byte cap the file exceeded.
         cap: u64,
@@ -714,30 +503,17 @@ impl std::fmt::Display for CappedReadError {
 impl std::error::Error for CappedReadError {}
 
 /// Read at most `cap` bytes of `path`, refusing symlinks at any component and
-/// non-regular files (FIFO, socket, device) without blocking.
-///
-/// The cap is enforced on the raw bytes before any decoding, so callers that
-/// decode lossily cannot be pushed past it by replacement-character
-/// expansion.
+/// non-regular files without blocking. The cap applies to raw bytes, before decoding.
 ///
 /// # Errors
 ///
-/// [`CappedReadError::NotFound`] when the file is absent,
-/// [`CappedReadError::Open`] for a refused or failed open,
-/// [`CappedReadError::Read`] for a failed read, and
-/// [`CappedReadError::TooLarge`] when the file exceeds `cap`.
+/// [`CappedReadError::NotFound`], `Open`, `Read`, or `TooLarge`.
 pub fn read_capped_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, CappedReadError> {
     read_capped_bytes_with_policy(path, cap, SymlinkPolicy::Refuse)
 }
 
-/// [`read_capped_bytes`], but **following** symlinks: the open goes through
-/// [`open_regular_following`], so a FIFO, socket or device is still refused
-/// without blocking.
-///
-/// For paths where a symlink is legitimate input, such as a file reached
-/// through a symlinked ancestor of the working directory. Prefer
-/// [`read_capped_bytes`] wherever the path is repository-supplied and its
-/// prefix is already canonical.
+/// [`read_capped_bytes`], but **following** symlinks; a FIFO, socket or device
+/// is still refused. Prefer the strict form for repository-supplied paths.
 ///
 /// # Errors
 ///
@@ -764,17 +540,11 @@ pub(crate) fn read_capped_bytes_with_policy(
             CappedReadError::Open(e)
         }
     })?;
-    // Read **bytes**, not a `String`. `read_to_string` decodes the truncated
-    // `cap + 1` window and fails with "stream did not contain valid UTF-8"
-    // whenever byte `cap` lands inside a multi-byte sequence — which any
-    // oversized non-ASCII file does routinely — so the size check would
-    // never report the cap. Size first, decode second.
+    // Read bytes, not a `String`: decoding the `cap + 1` window fails whenever byte
+    // `cap` splits a multi-byte char, hiding the size error. Size first, decode second.
     let mut bytes = Vec::new();
     file.take(cap.saturating_add(1)).read_to_end(&mut bytes).map_err(CappedReadError::Read)?;
-    // `usize` is never wider than `u64` on any target rustc supports, so the
-    // widening is total and the fallback is unreachable; saturating to
-    // `u64::MAX` would report the file as oversize, which is the safe
-    // direction for a size cap.
+    // `usize` to `u64` is total; saturating would report oversize, the safe side.
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
         return Err(CappedReadError::TooLarge { cap });
     }
@@ -795,39 +565,18 @@ fn with_path(e: &std::io::Error, path: &Path) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// Whether `c` is a codepoint that must not
-/// reach an operator-facing surface (About cards, JSON, log records) from
-/// untrusted input.
+/// Whether `c` must not reach an operator-facing surface (About cards, JSON,
+/// log records) from untrusted input: Unicode `Cc`, `Cf`, `Zl` and `Zp`.
 ///
-/// The policy is whole-codepoint and covers the Unicode general categories
-/// `Cc` / `Cf` / `Zl` / `Zp` — `char::is_control` matches `Cc` completely
-/// (C0, DEL, and C1), so no separate ASCII byte pass is required: every
-/// ASCII control byte is a single-byte `char`, and multi-byte sequences
-/// never contain bytes below `0x80`. `Cf` is carried as the exhaustive
-/// Unicode 16.0 range table (see the comment at the match), so the
-/// zero-width family, BOM, the bidi overrides and isolates, and the newer
-/// script-specific format controls are all rejected by construction; `Zl` /
-/// `Zp` (line / paragraph separators) are pinned explicitly since they are
-/// not part of `Cf`.
-///
-/// Shared with `ops-git` so `ops-git`, `ops-about`, and every About
-/// provider that renders manifest-controlled text reject the same set.
-/// Each call site keeps its own drop-versus-escape decision; this
-/// predicate only defines what is rejected.
+/// Shared with `ops-git` so every renderer of manifest-controlled text rejects
+/// the same set; each caller keeps its own drop-versus-escape decision.
 #[must_use]
 pub const fn is_unsafe_display_char(c: char) -> bool {
     if c.is_control() {
         return true;
     }
-    // The Cf (format) category, exhaustive, generated from the Unicode 16.0
-    // UCD (`DerivedGeneralCategory.txt`, lines tagged `Cf`) — the whole
-    // category rather than a hand-picked "most-abused" subset, which would
-    // miss e.g. U+061C (Arabic Letter Mark), a live bidi spoof, and
-    // silently widen the gap at every Unicode bump. Regenerate the ranges
-    // from the UCD when Unicode moves; this list is the whole category, so
-    // the bidi overrides and isolates, the zero-width family, BOM, the
-    // interlinear annotation controls and the tag characters are all
-    // covered by construction rather than by enumeration.
+    // The whole Cf category from the Unicode 16.0 UCD (`DerivedGeneralCategory.txt`);
+    // a hand-picked subset misses spoofs like U+061C. Regenerate on Unicode bumps.
     matches!(
         c,
         '\u{00AD}' // SOFT HYPHEN
@@ -851,19 +600,15 @@ pub const fn is_unsafe_display_char(c: char) -> bool {
         | '\u{1D173}'..='\u{1D17A}' // musical format controls
         | '\u{E0001}' // LANGUAGE TAG
         | '\u{E0020}'..='\u{E007F}' // tag characters
-        // Zl / Zp — line and paragraph separators are newlines to terminals
-        // and report lines; they are their own categories, not Cf, so they
-        // are pinned explicitly.
+        // Zl / Zp are not Cf but act as newlines in terminals.
         | '\u{2028}' | '\u{2029}'
     )
 }
 
-/// String-level form of [`is_unsafe_display_char`]: whether `raw` carries any
-/// codepoint the display-safety policy rejects.
+/// Whether `raw` carries any codepoint [`is_unsafe_display_char`] rejects.
 ///
-/// Callers drop the whole field on rejection (never strip
-/// — stripping silently concatenates the attacker-controlled tail into a
-/// clickable value) so the field surfaces as missing.
+/// Callers drop the whole field rather than strip, which would splice the
+/// attacker-controlled tail into a clickable value.
 #[must_use]
 pub fn contains_unsafe_display_chars(raw: &str) -> bool {
     raw.chars().any(is_unsafe_display_char)
@@ -887,9 +632,7 @@ pub fn format_number(n: i64) -> String {
             .map_or_else(|| n.unsigned_abs().to_string(), |positive| positive.to_string());
         return format!("-{}", insert_thousands_separators(&magnitude));
     }
-    // Sub-1000 magnitudes (the dominant case in
-    // language-breakdown / about-card rendering) reuse the digit string
-    // directly instead of paying a second allocation via `to_string()`.
+    // Sub-1000 magnitudes reuse the digit string without a second allocation.
     let digits = n.to_string();
     match insert_thousands_separators(&digits) {
         Cow::Borrowed(_) => digits,
@@ -897,37 +640,22 @@ pub fn format_number(n: i64) -> String {
     }
 }
 
-/// Single forward pass over ASCII digits, no second
-/// allocation or `chars().rev()` round-trip. Callers in render hot paths
-/// (`format_number` from About-card / table rendering) hit this for every
-/// numeric cell. The input is always the decimal rendering of a non-negative
-/// integer (`u64`/`i64::to_string` magnitude) so all bytes are ASCII digits;
-/// indexing by byte position is therefore safe and avoids UTF-8 char iteration.
-///
-/// Strategy: compute the leading-group length (`len % 3`, falling back to 3
-/// when the input length is a multiple of 3), copy that prefix, then for each
-/// remaining 3-digit group push a separator followed by the group. The fast
-/// path for fewer than four digits returns the input unchanged with no comma
-/// allocation overhead beyond the single output `String`.
+/// Insert `,` every three digits. `digits` is all ASCII (a non-negative
+/// integer rendering), so byte indexing is safe.
 fn insert_thousands_separators(digits: &str) -> Cow<'_, str> {
     let bytes = digits.as_bytes();
     let len = bytes.len();
     if len <= 3 {
-        // Zero-comma fast path returns the input
-        // verbatim — callers (`format_number`) can reuse the digit string
-        // they already own without a second allocation.
         return Cow::Borrowed(digits);
     }
-    // `len > 3` here (the `len <= 3` fast path returned above), so
-    // `len - 1` is exact.
+    // `len > 3` here, so the subtraction is exact.
     let mut result = String::with_capacity(len.saturating_add(len.saturating_sub(1) / 3));
     let head = match len % 3 {
         0 => 3,
         n => n,
     };
-    // `digits` are ASCII (the caller passes an `i64::to_string` magnitude), so
-    // the group boundaries are always char boundaries; `split_at_checked` keeps
-    // that assumption from turning into a panic if it ever stops holding.
+    // ASCII digits, so group boundaries are char boundaries; `split_at_checked`
+    // avoids a panic if that ever stops holding.
     let (first_group, mut rest) = digits.split_at_checked(head).unwrap_or((digits, ""));
     result.push_str(first_group);
     while let Some((group, tail)) = rest.split_at_checked(3) {
@@ -944,37 +672,21 @@ pub fn dir_name(path: &Path) -> &str {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("project")
 }
 
-/// Read `path` as UTF-8 text and invoke `f` on each line, with surrounding
-/// whitespace trimmed.
+/// Read `path` as UTF-8 and invoke `f` on each trimmed line.
 ///
-/// Returns `Some(())` when the file was read, `None` if it was missing,
-/// unreadable, or larger than [`manifest_max_bytes`] bytes. Used by line-based
-/// manifest parsers (`go.mod`, `go.work`, `gradle.properties`, etc.) to share
-/// the read-and-iterate skeleton.
-///
-/// Non-NotFound IO errors (`PermissionDenied`, `IsADirectory`, oversize, etc.) are
-/// logged at `tracing::warn!` so operators can diagnose "manifest exists but is
-/// unreadable" without changing log levels. `NotFound` remains silent — a missing
-/// manifest is a normal condition for optional stacks.
-///
-/// The read is byte-capped via [`read_capped_to_string`] so
-/// an adversarial manifest cannot OOM the process before the first callback.
+/// Returns `None` if the file is missing, unreadable, or over
+/// [`manifest_max_bytes`]. Failures other than `NotFound` are logged at warn.
 pub fn for_each_trimmed_line<F: FnMut(&str)>(path: &Path, f: F) -> Option<()> {
     for_each_trimmed_line_with(path, manifest_max_bytes(), f)
 }
 
-/// Internal: same as [`for_each_trimmed_line`] but with an explicit cap.
-/// Used by unit tests to exercise the cap-handling behaviour without
-/// depending on the process-global memoised [`manifest_max_bytes`] value.
+/// [`for_each_trimmed_line`] with an explicit cap, so tests avoid the memoised global.
 fn for_each_trimmed_line_with<F: FnMut(&str)>(path: &Path, cap: u64, mut f: F) -> Option<()> {
     let content = match read_capped_to_string_with(path, cap) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            // Debug-format path/error so a manifest path
-            // under user-controlled CWD (`go.mod`, `gradle.properties`,
-            // `requirements.txt`, ...) containing newlines or ANSI escapes
-            // cannot forge log lines.
+            // Debug-format so a hostile path cannot forge log lines.
             tracing::warn!(
                 path = ?path.display(),
                 error = ?e,
@@ -995,10 +707,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Pin the shared rejected set at the
-    /// codepoints the policy names — C0 / DEL / C1 controls plus the
-    /// zero-width, BOM, bidi, and separator list. A codepoint added to one
-    /// consumer's local copy must show up here or the copies have drifted.
+    /// A codepoint added to one consumer's local copy must show up here.
     #[test]
     fn is_unsafe_display_char_rejects_control_and_formatting_set() {
         // C0, DEL, C1 (the whole Cc category).
@@ -1020,10 +729,7 @@ mod tests {
         for c in ['\u{2028}', '\u{2029}'] {
             assert!(is_unsafe_display_char(c), "{c:?} must be rejected");
         }
-        // Codepoints the previous hand-picked list missed — the gap the
-        // exhaustive Unicode 16.0 Cf table closed. U+061C (Arabic Letter
-        // Mark) is a live bidi spoof; the rest are first/last members of
-        // the newly covered Cf ranges.
+        // Cf members a hand-picked list would miss; U+061C is a live bidi spoof.
         for c in [
             '\u{061C}', // ARABIC LETTER MARK
             '\u{00AD}', // SOFT HYPHEN
@@ -1041,8 +747,7 @@ mod tests {
         ] {
             assert!(is_unsafe_display_char(c), "{c:?} must be rejected");
         }
-        // Boundaries: codepoints just outside the Cf ranges are ordinary
-        // text and must stay accepted.
+        // Just outside the Cf ranges: ordinary text.
         for c in [
             '\u{00AE}',  // just past SOFT HYPHEN (00AD)
             '\u{0606}',  // just past the Arabic number signs (0600..0605)
@@ -1055,9 +760,7 @@ mod tests {
         }
     }
 
-    /// Ordinary text — including multi-byte content, emoji, and combining
-    /// marks — must pass; the predicate is about display-safety, not about
-    /// non-ASCII.
+    /// Display-safety, not ASCII-only: multi-byte text must pass.
     #[test]
     fn is_unsafe_display_char_accepts_ordinary_text() {
         for c in "ab\u{e9}漢字🎉 Caf\u{e9}".chars() {
@@ -1067,8 +770,6 @@ mod tests {
         assert!(!contains_unsafe_display_chars("~> 1.5, >= 1.0"));
     }
 
-    /// The motivating spoof shapes: a RIGHT-TO-LEFT OVERRIDE and a zero-width
-    /// space inside an otherwise clean URL are rejected.
     #[test]
     fn contains_unsafe_display_chars_rejects_bidi_and_zero_width() {
         assert!(contains_unsafe_display_chars("https://host/\u{202e}fake/repo"));
@@ -1122,8 +823,6 @@ mod tests {
 
     #[test]
     fn format_number_i64_min_does_not_panic() {
-        // i64::MIN cannot be negated; ensure we render the magnitude with the
-        // standard separator without panicking or wrapping.
         assert_eq!(format_number(i64::MIN), "-9,223,372,036,854,775,808");
     }
 
@@ -1166,14 +865,7 @@ mod tests {
         assert!(res.is_none());
     }
 
-    /// Files larger than the cap must be rejected by the
-    /// shared reader without slurping the full content into memory. The
-    /// callback in `for_each_trimmed_line` must not run.
-    ///
-    /// Uses the `_with(cap)` internal variants so the test does not depend on
-    /// the process-global `OnceLock`-memoised cap (which can be initialised by
-    /// any earlier test in the same binary and then sticks for the rest of the
-    /// run).
+    /// Uses the `_with(cap)` variants: the global cap is memoised by whichever test runs first.
     #[test]
     fn for_each_trimmed_line_oversize_returns_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -1196,11 +888,7 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    /// an oversized file whose cap boundary splits a
-    /// multi-byte character must still report the cap and the override env
-    /// var. Before the size/decode reorder, `read_to_string` failed first
-    /// with "stream did not contain valid UTF-8" and the cap branch was dead
-    /// for exactly the inputs that needed it.
+    /// A cap boundary splitting a multi-byte char must still report the cap.
     #[test]
     fn read_capped_to_string_oversize_multibyte_boundary_reports_cap() {
         let dir = tempfile::tempdir().unwrap();
@@ -1217,8 +905,6 @@ mod tests {
         assert!(msg.contains(MANIFEST_MAX_BYTES_ENV), "must name the override env var, got: {msg}");
     }
 
-    /// The reorder must not swallow a genuine encoding
-    /// failure — an under-cap file that is not valid UTF-8 still errors.
     #[test]
     fn read_capped_to_string_under_cap_invalid_utf8_still_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1250,10 +936,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
-    /// a symlink at a manifest path must not be
-    /// followed — even if the link target is readable — because an
-    /// adversarial repo can plant `package.json -> /etc/passwd` to leak
-    /// privileged file contents through diagnostics.
     #[cfg(unix)]
     #[test]
     fn read_capped_to_string_refuses_to_follow_symlink() {
@@ -1272,10 +954,6 @@ mod tests {
         );
     }
 
-    /// a symlink at an *intermediate* component must be
-    /// refused too. `O_NOFOLLOW` alone only guards the final component, so a
-    /// hostile repo shipping `members = ["evil"]` plus `evil -> /etc` used to
-    /// reach `/etc/Cargo.toml`.
     #[cfg(unix)]
     #[test]
     fn read_capped_to_string_refuses_symlinked_intermediate_directory() {
@@ -1291,10 +969,6 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "error should mention symlink, got {err}");
     }
 
-    /// The intermediate-component refusal must leave a
-    /// breadcrumb naming the offending component, so a degraded about card or
-    /// an unloadable `.ops.toml` layer is explainable rather than surfacing as
-    /// a bare `InvalidInput` from somewhere in the read stack.
     #[cfg(unix)]
     #[test]
     fn read_capped_to_string_logs_breadcrumb_for_symlinked_intermediate_directory() {
@@ -1318,8 +992,6 @@ mod tests {
         );
     }
 
-    /// The walk must still read an ordinary nested file —
-    /// the refusal is for symlinked components, not for depth.
     #[cfg(unix)]
     #[test]
     fn read_capped_to_string_reads_through_real_nested_directories() {
@@ -1333,10 +1005,7 @@ mod tests {
         assert_eq!(got, "[package]");
     }
 
-    /// The intermediate components are opened `O_PATH` on Linux, so the walk
-    /// needs only *search* permission (`+x`) on the ancestors — the same
-    /// privilege ordinary path resolution requires. A search-only directory
-    /// used to fail with `EACCES` under the old `O_RDONLY` walk.
+    /// Ancestors opened `O_PATH` need only search permission (`+x`).
     #[cfg(target_os = "linux")]
     #[test]
     fn read_capped_to_string_traverses_a_search_only_directory() {
@@ -1363,7 +1032,6 @@ mod tests {
         );
     }
 
-    /// Read `p` through the walk with explicit intermediate-component flags.
     #[cfg(unix)]
     fn read_with_dir_flags(p: &Path, dir_flags: libc::c_int) -> std::io::Result<String> {
         unix_open::open_regular_no_symlink_with(p, dir_flags).and_then(|mut f| {
@@ -1372,9 +1040,7 @@ mod tests {
         })
     }
 
-    /// On targets that open ancestors for search alone (`O_PATH` or
-    /// `O_SEARCH`), the default walk steps through a directory that is
-    /// searchable but not readable, at any depth below it.
+    /// Where `O_PATH`/`O_SEARCH` exist, a searchable but unreadable ancestor is stepped through.
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -1408,10 +1074,8 @@ mod tests {
         assert_eq!(nested, Ok("[inner]".to_string()));
     }
 
-    /// With neither `O_PATH` nor `O_SEARCH` the walk opens ancestors for
-    /// reading. A directory that is searchable but not readable must fail
-    /// the walk closed, not be stepped over by path, which a concurrent
-    /// writer could swap for a symlink between the check and the use.
+    /// Without `O_PATH`/`O_SEARCH`, a search-only ancestor must fail closed rather
+    /// than be stepped over by path, which a writer could swap for a symlink.
     #[cfg(unix)]
     #[test]
     fn walk_with_read_flags_fails_closed_on_a_search_only_directory() {
@@ -1434,11 +1098,8 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
-    /// A symlinked intermediate component is refused with the stable
-    /// `InvalidInput` surface under every flag set the walk uses: the
-    /// platform default, the plain read flags, and read flags carrying
-    /// `O_DIRECTORY`, which report the symlink as `ENOTDIR` the way
-    /// `O_SEARCH` does on Apple targets.
+    /// `O_DIRECTORY` read flags report the symlink as `ENOTDIR`, as `O_SEARCH` does
+    /// on Apple; the refusal surface must stay the same.
     #[cfg(unix)]
     #[test]
     fn walk_refuses_a_symlinked_component_under_every_dir_flag_set() {
@@ -1461,8 +1122,6 @@ mod tests {
         }
     }
 
-    /// A symlink planted inside a search-only directory is refused too when
-    /// the walk holds that directory as a search-only descriptor.
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -1493,13 +1152,7 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "error should mention symlink, got {err}");
     }
 
-    /// a FIFO planted at a manifest path must be refused,
-    /// not opened. `open(2)` on a FIFO without `O_NONBLOCK` blocks until a
-    /// writer appears, which wedged `ops` with no error and no diagnostic —
-    /// every downstream byte-cap defence lives *after* the open.
-    ///
-    /// The call runs on a helper thread with a wall-clock budget so a
-    /// regression fails the test instead of hanging the suite.
+    /// Runs on a helper thread with a deadline so a regression fails instead of hanging.
     #[cfg(unix)]
     #[test]
     fn read_capped_to_string_refuses_fifo_without_blocking() {
@@ -1533,8 +1186,6 @@ mod tests {
         );
     }
 
-    /// The symlink-following open still refuses a FIFO without blocking, and
-    /// reads a regular file reached through a symlink.
     #[cfg(unix)]
     #[test]
     fn read_capped_bytes_following_refuses_fifo_and_follows_symlinks() {
@@ -1573,9 +1224,6 @@ mod tests {
         );
     }
 
-    /// `PermissionDenied` (and other propagated io
-    /// errors) must include the path in the message so callers that
-    /// surface the bare error to users still get a useful diagnostic.
     #[cfg(unix)]
     #[test]
     fn read_capped_to_string_permission_denied_includes_path() {
@@ -1587,8 +1235,7 @@ mod tests {
 
         let err = read_capped_to_string_with(&path, 1024);
 
-        // Restore perms before asserting so a failure doesn't leak an
-        // unreadable file into the tempdir teardown.
+        // Restore perms before asserting so teardown can clean up.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         // Root (e.g. some CI sandboxes) bypasses the perm check, so only
@@ -1602,10 +1249,6 @@ mod tests {
         }
     }
 
-    /// Pin the `parse_byte_cap_env` shared parser across
-    /// the unset / zero / unparseable / valid matrix. Both
-    /// `manifest_max_bytes` and `ops_toml_max_bytes` route through this so
-    /// fixing the matrix here pins both surfaces.
     #[test]
     fn parse_byte_cap_env_unset_returns_default_no_warn() {
         let (cap, warn) = parse_byte_cap_env("X", None, 100);
@@ -1634,10 +1277,6 @@ mod tests {
         assert!(warn.is_none());
     }
 
-    /// an oversized cap (here, `u64::MAX`) must clamp to
-    /// [`BYTE_CAP_ENV_MAX`] and surface a one-shot warn message so a
-    /// misconfigured `OPS_MANIFEST_MAX_BYTES=18446744073709551615` cannot
-    /// silently defeat the byte-cap contract.
     #[test]
     fn parse_byte_cap_env_u64_max_clamps_with_warn() {
         let (cap, warn) = parse_byte_cap_env("X", Some(&u64::MAX.to_string()), 100);
@@ -1647,8 +1286,6 @@ mod tests {
         assert!(msg.contains(&BYTE_CAP_ENV_MAX.to_string()), "warn must name the bound: {msg}");
     }
 
-    /// a value exactly at [`BYTE_CAP_ENV_MAX`] is the
-    /// boundary — accept it unchanged with no warn.
     #[test]
     fn parse_byte_cap_env_at_bound_is_accepted() {
         let (cap, warn) = parse_byte_cap_env("X", Some(&BYTE_CAP_ENV_MAX.to_string()), 100);
@@ -1658,9 +1295,6 @@ mod tests {
 
     #[test]
     fn manifest_max_bytes_invalid_env_falls_back_to_default() {
-        // Don't touch env here — just verify the default constant matches
-        // the runtime resolver when the env knob is unset (the most common
-        // path).
         let resolved = manifest_max_bytes();
         assert!(
             resolved == MANIFEST_MAX_BYTES_DEFAULT || std::env::var(MANIFEST_MAX_BYTES_ENV).is_ok(),
@@ -1668,10 +1302,7 @@ mod tests {
         );
     }
 
-    /// The warn event in `for_each_trimmed_line`
-    /// Debug-formats the path so a manifest path containing newlines or
-    /// ANSI escapes cannot forge log records. Pin the value-level escape
-    /// without a tracing-subscriber dev-dep.
+    /// Pins the Debug escape without a tracing-subscriber dev-dep.
     #[test]
     fn for_each_trimmed_line_path_debug_escapes_control_characters() {
         let p = Path::new("a\nb\u{1b}[31mc/go.mod");
@@ -1681,15 +1312,8 @@ mod tests {
         assert!(rendered.contains("\\n"));
     }
 
-    /// The `chmod 0o000` mechanism only synthesises a
-    /// `PermissionDenied` read error for non-root callers; the kernel skips
-    /// DAC checks for effective UID 0, so this assertion silently inverts
-    /// (read succeeds, callback runs, `for_each_trimmed_line` returns
-    /// `Some(())`) under rootful CI (Docker default UID, privileged
-    /// self-hosted runners, rootful devcontainers). Skip the assertion on
-    /// root rather than emit a green-but-meaningless result. DO NOT remove
-    /// this guard without also replacing the chmod-based denial mechanism
-    /// (e.g. open-then-revoke via `/proc/self/fd/X`).
+    /// Root bypasses DAC checks, so the chmod-based denial is skipped under root;
+    /// keep the guard unless the denial mechanism changes.
     #[cfg(unix)]
     #[test]
     fn for_each_trimmed_line_unreadable_file_returns_none() {

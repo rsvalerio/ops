@@ -12,44 +12,27 @@ use crate::text::format_number;
 use crate::ui::sanitise_line;
 
 /// Rendering-ready about card, derived from [`ProjectIdentity`].
-///
-/// Identity fields (name, version, stack, license) are rendered as
-/// ordinary fields rather than a title/badge header.
-///
-/// Derives `Debug` and `Clone` (C-DEBUG, C-CLONE) so
-/// downstream extension structs that wrap an `AboutCard` get the derives
-/// mechanically and `tracing::debug!(card = ?card, ...)` compiles.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AboutCard {
     pub description: Option<String>,
-    /// Key-value fields: [("name", "ops v0.10.0"), ("stack", "Rust · Edition 2021"), ("project", "/path"), ...]
+    /// Key-value fields, e.g. `("stack", "Rust · Edition 2021")`, in render order.
     pub fields: Vec<(String, String)>,
 }
 
-/// Named about-card field row so callers read by name
-/// (`spec.label`, `spec.value`) instead of remembering positional slot order
-/// in a tuple. The field id is the dispatch key in [`shown_field_specs`] and
-/// is not carried inside the spec.
 struct FieldSpec {
     label: String,
     value: Option<String>,
 }
 
-/// Clone an `Option<String>` only when it has non-empty,
-/// non-whitespace content. Centralises the shared
-/// `as_ref().filter(...).cloned()` idiom so a future tightening lands once.
+/// Clone an `Option<String>` only when it has non-whitespace content.
 fn non_empty_clone(opt: Option<&String>) -> Option<String> {
     opt.filter(|s| !s.trim().is_empty()).cloned()
 }
 
-/// Compute only those field specs the caller
-/// will actually show. `show` returns `true` for every field id the caller
-/// wants rendered; we skip the (potentially allocation-heavy)
-/// `compose_*_value` / `format!` work for every other id.
+/// Compute only the field specs `show` accepts, skipping the value-building work for the rest.
 fn shown_field_specs(id: &ProjectIdentity, show: &dyn Fn(&str) -> bool) -> Vec<FieldSpec> {
-    // Field order is the canonical render order — keep this in sync with
-    // BASE_ABOUT_FIELDS / extension overrides; the renderer trusts this order.
+    // Canonical render order: keep in sync with BASE_ABOUT_FIELDS.
     let ids: [&'static str; 8] = [
         "project",
         "stack",
@@ -77,9 +60,7 @@ fn shown_field_specs(id: &ProjectIdentity, show: &dyn Fn(&str) -> bool) -> Vec<F
             "dependencies" => FieldSpec {
                 label: "dependencies".into(),
                 value: id.dependency_count.filter(|&c| c > 0).map(|c| {
-                    // Avoid `as i64` narrowing: saturate so an
-                    // unrealistically large usize still renders a sensible string
-                    // instead of wrapping into a negative i64.
+                    // Saturate rather than wrap into a negative i64.
                     let n = i64::try_from(c).unwrap_or(i64::MAX);
                     format!("{} dependenc{}", format_number(n), if c == 1 { "y" } else { "ies" })
                 }),
@@ -91,9 +72,7 @@ fn shown_field_specs(id: &ProjectIdentity, show: &dyn Fn(&str) -> bool) -> Vec<F
             "homepage" => {
                 FieldSpec { label: "homepage".into(), value: non_empty_clone(id.homepage.as_ref()) }
             }
-            // Unreachable: `ids` is the array literal a few lines above and
-            // every entry has an arm. Rendering an empty field keeps the
-            // helper total if the two ever drift.
+            // Unreachable: every entry of `ids` has an arm.
             _ => FieldSpec { label: (*fid).to_string(), value: None },
         })
         .collect()
@@ -109,10 +88,7 @@ fn push_special_fields(
         let label = if id.authors.len() == 1 { "author" } else { "authors" };
         fields.push((label.to_string(), id.authors.join(", ")));
     }
-    // Coverage: show the percentage when known. When unknown, only render the
-    // "not collected" placeholder if the user has explicitly asked for the
-    // coverage field via config (visible_fields); otherwise hide it so the
-    // card stays compact for stacks that haven't wired up coverage yet.
+    // Unknown coverage renders "not collected" only when explicitly requested.
     if show("coverage") {
         match id.coverage_percent {
             Some(pct) => fields.push(("coverage".to_string(), format!("{pct:.1}%"))),
@@ -125,11 +101,7 @@ fn push_special_fields(
 }
 
 impl AboutCard {
-    /// Builder so a future field addition stays
-    /// non-breaking. The previous `AboutCard::new(description, fields)`
-    /// positional constructor exposed every current field — adding a
-    /// third would have been a breaking signature change, defeating
-    /// `#[non_exhaustive]`.
+    /// Start an [`AboutCardBuilder`].
     #[must_use]
     pub fn builder() -> AboutCardBuilder {
         AboutCardBuilder::default()
@@ -145,8 +117,6 @@ impl AboutCard {
     /// `visible_fields` (`None` shows every field).
     #[must_use]
     pub fn from_identity_filtered(id: &ProjectIdentity, visible_fields: Option<&[String]>) -> Self {
-        // Hash the filter set once so every per-field `show()` check is
-        // O(1) instead of O(N) linear scan — the same pattern as about_cmd.
         let visible: Option<HashSet<&str>> =
             visible_fields.map(|f| f.iter().map(String::as_str).collect());
         let show =
@@ -162,17 +132,13 @@ impl AboutCard {
         Self::builder().description(id.description.clone()).fields(fields).build()
     }
 
-    /// Render the about card as styled text lines.
-    ///
-    /// Pass `is_tty = true` to enable ANSI colors in the output.
+    /// Render the about card as styled text lines; `is_tty` enables ANSI colors.
     #[must_use]
     pub fn render(&self, is_tty: bool) -> String {
         let mut lines: Vec<String> = Vec::new();
 
         if let Some(desc) = &self.description {
-            // Descriptions come from Cargo.toml /
-            // package.json metadata, which is attacker-controlled under a
-            // hostile workspace. Strip ANSI/control bytes before stdout.
+            // Descriptions come from attacker-controllable manifests: strip control bytes.
             lines.push(String::new());
             lines.push(format!("  {}", sanitised(desc)));
         }
@@ -181,10 +147,7 @@ impl AboutCard {
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            // Align by display width, not byte length, so
-            // multi-byte keys do not shift the value column by one cell per
-            // non-ASCII char. Mirrors the format_language_breakdown / theme_cmd
-            // alignment pattern.
+            // Align by display width, not byte length.
             let max_key_len = self.fields.iter().map(|(k, _)| display_width(k)).max().unwrap_or(0);
             let cont_indent = continuation_indent(max_key_len);
             for (key, value) in &self.fields {
@@ -196,13 +159,7 @@ impl AboutCard {
     }
 }
 
-/// Builder for [`AboutCard`]. New fields land as
-/// additional setter methods rather than positional constructor args, so
-/// downstream code that built via `AboutCard::builder().description(...)
-/// .fields(...).build()` keeps compiling unchanged.
-///
-/// Derives `Debug` / `Clone` (C-DEBUG) for symmetry
-/// with the built [`AboutCard`].
+/// Builder for [`AboutCard`].
 #[derive(Debug, Clone, Default)]
 pub struct AboutCardBuilder {
     description: Option<String>,
@@ -231,31 +188,17 @@ impl AboutCardBuilder {
     }
 }
 
-// Name the prefix column structure used by `render_field`
-// so `continuation_indent` reads as structure, not opaque arithmetic.
-// Layout of each rendered row is:
-//   `"  " (LEADING) + emoji (EMOJI_COLS) + " " (KEY_SEP) + padded_key
-//      (max_key_len + KEY_PAD) + " " (VALUE_SEP) + value`
+// Row layout: LEADING + emoji (EMOJI_COLS) + KEY_SEP + key padded to
+// `max_key_len + KEY_PAD` + VALUE_SEP + value.
 const LEADING_COLS: usize = 2;
-/// The emoji column is a **fixed two-cell slot**, not
-/// an assertion about the glyph. Measured against the workspace's pinned
-/// `unicode-width`, two of the glyphs [`field_emoji`] can return are one cell
-/// wide — ⬢ (`U+2B22`, the Node/JavaScript stack glyph) and ▸ (`U+25B8`, the
-/// catch-all fallback, which `module_label = "crate"` reaches) — while the
-/// rest are two. Interpolating the glyph unmeasured therefore started those
-/// rows' key column one cell to the left, and their continuation lines
-/// (built from this constant) one cell to the right of their own first value
-/// line. [`render_field`] now pads every glyph to this width with
-/// `pad_to_display_width`, so the constant describes the rendered column
-/// rather than asserting a property of the glyph set.
+/// The emoji column is a fixed two-cell slot: some glyphs (⬢, ▸) are one cell wide, so
+/// [`render_field`] pads every glyph to this width.
 const EMOJI_COLS: usize = 2;
 const KEY_SEP_COLS: usize = 1;
 const KEY_PAD_COLS: usize = 2;
 const VALUE_SEP_COLS: usize = 1;
 
-/// Number of leading spaces to align value continuation lines under the
-/// first value line. Derived from the named column constants used by
-/// [`render_field`] so a future column-width tweak lands in one place.
+/// Spaces aligning value continuation lines under the first value line.
 fn continuation_indent(max_key_len: usize) -> String {
     " ".repeat(
         LEADING_COLS
@@ -266,9 +209,7 @@ fn continuation_indent(max_key_len: usize) -> String {
     )
 }
 
-/// Route one line of attacker-controlled text through
-/// the shared `ui::sanitise_line` defence (escapes ESC/control bytes) before
-/// it reaches stdout.
+/// Escape ESC/control bytes in attacker-controlled text before it reaches stdout.
 fn sanitised(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     sanitise_line(line, &mut out);
@@ -285,15 +226,9 @@ fn render_field(
     is_tty: bool,
 ) -> Vec<String> {
     let styled = |s: &str| dim_gated(s, is_tty).into_owned();
-    // Pad the glyph to the measured `EMOJI_COLS` slot
-    // so a width-1 glyph does not shift this row's key and value columns —
-    // and so `cont_indent`, which is derived from the same constant, matches
-    // this row's actual emoji width.
     let emoji = pad_to_display_width(field_emoji(key, value), EMOJI_COLS);
     let mut value_lines = value.split('\n');
     let first = value_lines.next().unwrap_or("");
-    // Route through the shared pad helper so a future
-    // tightening of width-aware padding lands once.
     let padded_key = pad_to_display_width(key, max_key_len.saturating_add(KEY_PAD_COLS));
     let mut out = vec![format!("  {} {} {}", emoji, padded_key, styled(&sanitised(first)))];
     for cont in value_lines {
@@ -306,9 +241,7 @@ fn render_field(
 mod tests {
     use super::*;
 
-    /// a multi-byte key must not shift the value column
-    /// by one cell per non-ASCII char. The value should start at the same
-    /// display column as it would for an ASCII-only key of equal width.
+    /// A multi-byte key must not shift the value column.
     #[test]
     fn render_field_aligns_multi_byte_key_by_display_width() {
         let card = AboutCardBuilder::default()
@@ -332,11 +265,7 @@ mod tests {
         );
     }
 
-    /// a width-2 glyph row (`license` → 📜) and a
-    /// width-1 glyph row (`stack` → ⬢ for Node, the fallback ▸ for an
-    /// unmapped key) must start their value column at the same terminal
-    /// column. The pre-existing test above cannot see this: both of its rows
-    /// take the same ▸ fallback, so their equally-wrong widths cancel out.
+    /// Width-1 and width-2 glyph rows must start their value at the same column.
     #[test]
     fn render_field_aligns_rows_mixing_width_1_and_width_2_glyphs() {
         let card = AboutCardBuilder::default()
@@ -356,7 +285,6 @@ mod tests {
             let idx = line.find(value).unwrap();
             display_width(line.get(..idx).expect("find returns a char boundary"))
         };
-        // Sanity-check the premise: the two glyphs really do differ in width.
         assert_eq!(display_width(field_emoji("stack", "Node")), 1);
         assert_eq!(display_width(field_emoji("license", "alpha")), 2);
 
@@ -372,11 +300,7 @@ mod tests {
         );
     }
 
-    /// `continuation_indent` is built from the
-    /// fixed `EMOJI_COLS` slot, so a width-1-emoji row's continuation lines
-    /// used to land one column right of that row's own first value line. The
-    /// Node stack row is exactly this shape — `compose_stack_value` appends
-    /// the stack detail as a second line.
+    /// A width-1-emoji row's continuation lines align with its first value line.
     #[test]
     fn multi_line_value_on_width_1_emoji_row_aligns_its_continuation() {
         let card = AboutCardBuilder::default()
@@ -402,9 +326,6 @@ mod tests {
         );
     }
 
-    /// The non-empty-clone helper must treat
-    /// whitespace-only `Option<String>` as `None` so a future tightening of
-    /// the empty-field semantics lands in one place.
     #[test]
     fn non_empty_clone_treats_whitespace_as_none() {
         assert_eq!(non_empty_clone(None), None);
@@ -414,11 +335,6 @@ mod tests {
         assert_eq!(non_empty_clone(Some(&"foo".to_string())), Some("foo".to_string()));
     }
 
-    /// Filtered card rendering must skip computing
-    /// field values for ids not in `visible_fields`. The `match`-by-id
-    /// dispatch in [`shown_field_specs`] structurally enforces this; this
-    /// test pins the observable side: rendering for `["project"]` yields
-    /// only the project row, even when other fields would be present.
     #[test]
     fn filtered_card_skips_codebase_when_only_project_requested() {
         let id = ProjectIdentity {
@@ -436,9 +352,6 @@ mod tests {
         assert_eq!(ids, vec!["project"], "only project should be rendered");
     }
 
-    /// Attacker-controlled identity fields containing
-    /// ESC / control bytes must not reach stdout verbatim. The card render
-    /// path routes every value line through `ui::sanitise_line`.
     #[test]
     fn render_strips_ansi_escapes_from_field_values() {
         let id = ProjectIdentity {

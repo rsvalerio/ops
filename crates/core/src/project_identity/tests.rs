@@ -25,8 +25,7 @@ fn about_card_from_identity_full() {
     };
     let card = AboutCard::from_identity(&id);
     assert_eq!(card.description, Some("Task runner".to_string()));
-    // project, stack, license, crates, codebase, repository, author
-    // (no coverage — hidden when empty + all-fields mode)
+    // No coverage row: hidden when empty in all-fields mode.
     assert_eq!(card.fields.len(), 7);
     assert_eq!(card.fields[0], ("project".to_string(), "ops\nv0.10.0\n/home/user/ops".to_string()));
     assert_eq!(card.fields[1], ("stack".to_string(), "Rust\nEdition 2021".to_string()));
@@ -60,15 +59,12 @@ fn about_card_from_identity_minimal() {
     };
     let card = AboutCard::from_identity(&id);
     assert!(card.description.is_none());
-    // project, stack — no license, no coverage (empty).
     assert_eq!(card.fields.len(), 2);
     assert_eq!(card.fields[0], ("project".to_string(), "myproject\n/tmp/myproject".to_string()));
     assert_eq!(card.fields[1], ("stack".to_string(), "Generic".to_string()));
 }
 
-/// Without a region split (every non-Rust stack — `rust-loc` only
-/// registers on Rust) the codebase field is bare totals; the language mix
-/// no longer renders even when `languages` is populated.
+/// Without a region split the codebase field is bare totals, even with `languages` set.
 #[test]
 fn about_card_codebase_without_regions_renders_bare_totals() {
     let id = ProjectIdentity {
@@ -98,9 +94,6 @@ fn about_card_codebase_without_regions_renders_bare_totals() {
     assert_eq!(codebase, "555,910 loc\n4,929 files");
 }
 
-/// With a region split, the field renders that split — the header total is
-/// the summed region code, not `loc`, so the two can never disagree —
-/// followed by the distinct file total.
 #[test]
 fn about_card_codebase_with_regions() {
     let id = ProjectIdentity {
@@ -133,7 +126,6 @@ fn about_card_codebase_with_regions() {
         card.fields.iter().find(|(k, _)| k == "codebase").expect("codebase field").1.clone();
     let lines: Vec<&str> = codebase.split('\n').collect();
     assert_eq!(lines[0], "467,910 loc", "got: {codebase}");
-    // Canonical order regardless of input order: production, test, example.
     assert!(lines[1].contains("production"), "got: {codebase}");
     assert!(lines[1].contains("268,548 (57.4%)"), "got: {codebase}");
     assert!(lines[1].contains("936 files"), "got: {codebase}");
@@ -231,7 +223,6 @@ fn render_non_tty_contains_description() {
 fn render_tty_contains_ansi_escapes() {
     let card = AboutCard::from_identity(&sample_identity());
     let output = card.render(true);
-    // ANSI escape codes start with \x1b[
     assert!(output.contains("\x1b["), "TTY output should contain ANSI escapes: {output}");
 }
 
@@ -269,7 +260,7 @@ fn render_minimal_card_no_description() {
     let output = card.render(false);
     assert!(output.contains("bare"), "got: {output}");
     assert!(output.contains("/tmp"), "got: {output}");
-    // stack, project — project spans 2 lines (name + path). 3 output lines.
+    // project spans 2 lines (name + path).
     assert_eq!(output.matches('\n').count(), 2);
 }
 
@@ -285,8 +276,7 @@ fn file_count_singular() {
 
 #[test]
 fn dependency_count_usize_max_does_not_panic() {
-    // SEC-15 / TASK-0339: a usize > i64::MAX must not narrow to a negative
-    // i64. We saturate to i64::MAX and render a sensible string instead.
+    // A usize > i64::MAX saturates rather than narrowing to a negative i64.
     let mut id = sample_identity();
     id.dependency_count = Some(usize::MAX);
     let card = AboutCard::from_identity(&id);

@@ -1,8 +1,4 @@
 //! Filesystem walk that resolves a [`Stack`] from manifest presence.
-//!
-//! Extracted from the monolithic `stack.rs` so the
-//! ancestor-walk and per-extension probe code lives separately from the
-//! enum + embedded TOML metadata table.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -11,29 +7,14 @@ use strum::IntoEnumIterator;
 
 use super::Stack;
 
-/// Canonicalize is one stat per path component plus a
-/// symlink dereference each level. `Stack::detect` runs once per CLI
-/// dispatch and on a deep cwd / NFS / FUSE mount the syscall fan-out shows
-/// up on the critical-path. Cache the resolved `(start -> canonical)`
-/// mapping per process so repeat invocations from the same start path
-/// skip the syscalls entirely. Fallback behaviour (lexical walk + tracing
-/// debug breadcrumb on error) is preserved on the first miss; subsequent
-/// hits replay the cached resolution.
-///
-/// Bounded by [`CANONICALIZE_CACHE_CAP`] with FIFO
-/// eviction, mirroring the `OPS_ROOT_CACHE_CAP` shape in `expand.rs`, so a
-/// long-lived embedder rotating start paths cannot grow the map without
-/// bound. Production `ops` calls `detect()` at most a couple of times per
-/// short-lived process, so eviction only fires under adversarial input —
-/// but every process-lifetime cache in this crate states its bound where
-/// the reviewer can see it.
+/// Per-process `start -> canonical` cache: canonicalize costs a stat per component, which
+/// shows up on deep or network mounts. FIFO-bounded by [`CANONICALIZE_CACHE_CAP`] so a
+/// long-lived embedder rotating start paths cannot grow it without bound.
 struct CanonicalizeCache {
     map: HashMap<PathBuf, PathBuf>,
     order: VecDeque<PathBuf>,
 }
 
-/// Maximum number of distinct start paths cached
-/// before evicting the oldest. See [`CanonicalizeCache`] for the rationale.
 const CANONICALIZE_CACHE_CAP: usize = 64;
 
 static CANONICALIZE_CACHE: OnceLock<Mutex<CanonicalizeCache>> = OnceLock::new();
@@ -42,9 +23,7 @@ fn canonicalize_cached(start: &Path) -> PathBuf {
     let cache = CANONICALIZE_CACHE.get_or_init(|| {
         Mutex::new(CanonicalizeCache { map: HashMap::new(), order: VecDeque::new() })
     });
-    // Poison propagates (CONC-16) via the shared `sync::lock`: the insert
-    // path below evicts from `order` and updates `map` in separate steps, so
-    // a panic mid-update leaves them torn. Mirrors `expand.rs`.
+    // Poison propagates: eviction updates `order` and `map` in separate steps.
     if let Some(p) = crate::sync::lock(cache, "canonicalize_cache").map.get(start) {
         return p.clone();
     }
@@ -60,14 +39,11 @@ fn canonicalize_cached(start: &Path) -> PathBuf {
         }
     };
     let mut guard = crate::sync::lock(cache, "canonicalize_cache");
-    // Re-check after the syscall window — another thread may have resolved
-    // and inserted the same start path meanwhile. Skipping the insert keeps
-    // `order` free of duplicate keys, which the FIFO eviction below relies on.
+    // Another thread may have inserted meanwhile; skipping keeps `order` free of
+    // duplicates, which FIFO eviction relies on.
     if guard.map.contains_key(start) {
         return resolved;
     }
-    // Evict the oldest entry when at cap so a new
-    // distinct start path still fits.
     if guard.map.len() >= CANONICALIZE_CACHE_CAP {
         if let Some(oldest) = guard.order.pop_front() {
             guard.map.remove(&oldest);
@@ -79,10 +55,8 @@ fn canonicalize_cached(start: &Path) -> PathBuf {
     resolved
 }
 
-/// Test seam: returns `true` once `start` has been resolved and cached
-/// by [`canonicalize_cached`]. Queries the cache directly rather than a
-/// shared counter, so the answer is per-path and unaffected by other
-/// tests' `detect()` calls.
+/// Test seam: whether `start` is cached by [`canonicalize_cached`] (per-path, unaffected
+/// by other tests).
 #[cfg(test)]
 pub(super) fn canonicalize_cache_contains(start: &Path) -> bool {
     CANONICALIZE_CACHE
@@ -90,15 +64,13 @@ pub(super) fn canonicalize_cache_contains(start: &Path) -> bool {
         .is_some_and(|c| crate::sync::lock(c, "canonicalize_cache").map.contains_key(start))
 }
 
-/// Test seam for the bounded-cache regression test —
-/// mirrors `ops_root_cache_len` in `expand.rs`.
+/// Test seam: cache size.
 #[cfg(test)]
 pub(super) fn canonicalize_cache_len() -> usize {
     CANONICALIZE_CACHE.get().map_or(0, |c| crate::sync::lock(c, "canonicalize_cache").map.len())
 }
 
-/// Test seam clearing the cache between assertions —
-/// mirrors `reset_ops_root_cache` in `expand.rs`.
+/// Test seam clearing the cache.
 #[cfg(test)]
 pub(super) fn reset_canonicalize_cache() {
     if let Some(c) = CANONICALIZE_CACHE.get() {
@@ -114,9 +86,7 @@ pub(super) fn manifest_present(path: &Path) -> bool {
     match path.try_exists() {
         Ok(present) => present,
         Err(err) => {
-            // Debug-format path/error so a CWD-relative
-            // ancestor probe path containing newlines / ANSI escapes cannot
-            // forge log records.
+            // Debug-format so paths with newlines / ANSI escapes cannot forge log records.
             tracing::debug!(
                 path = ?path.display(),
                 error = ?err,
@@ -142,14 +112,7 @@ pub(super) fn has_manifest_in_dir(stack: Stack, dir: &Path) -> bool {
     }
     let extensions = manifest_extensions(stack);
     if !extensions.is_empty() {
-        // The directory-level failure gets the same
-        // breadcrumb policy as `manifest_present` above and the per-entry arm
-        // below. `if let Ok(..)` dropped it, and this is where the *likely*
-        // error lands — EACCES on an unreadable directory during the ancestor
-        // walk. Terraform is the only extension-detected stack, so a silent
-        // `read_dir` failure made an unreadable directory report "no
-        // manifest", the walk moved to the parent, and the user got `Generic`
-        // with no signal at any log level.
+        // An unreadable dir (EACCES) would otherwise silently report "no manifest".
         let entries = match dir.read_dir() {
             Ok(entries) => Some(entries),
             Err(e) => {
@@ -161,12 +124,7 @@ pub(super) fn has_manifest_in_dir(stack: Stack, dir: &Path) -> bool {
                 None
             }
         };
-        // Still "no manifest here" so the ancestor walk continues — this is a
-        // diagnostics fix, not a behaviour change.
         if let Some(entries) = entries {
-            // Explicit match so a per-entry IO error
-            // leaves a `tracing::debug` breadcrumb instead of silently
-            // making the manifest "not found".
             for entry in entries {
                 let entry = match entry {
                     Ok(e) => e,
@@ -190,19 +148,13 @@ pub(super) fn has_manifest_in_dir(stack: Stack, dir: &Path) -> bool {
     false
 }
 
-/// The canonicalize cache must stay bounded under a
-/// stream of distinct start paths (e.g. an embedder rotating workspaces).
-/// Insert past the cap and assert the map size clamps to
-/// [`CANONICALIZE_CACHE_CAP`] with FIFO eviction so a new distinct start
-/// path still gets cached — mirrors `ops_root_cache_is_bounded_with_fifo_eviction`.
+/// The cache stays bounded at [`CANONICALIZE_CACHE_CAP`] with FIFO eviction.
 #[test]
 #[serial_test::serial(canonicalize_cache)]
 fn canonicalize_cache_is_bounded_with_fifo_eviction() {
     reset_canonicalize_cache();
     let cap = CANONICALIZE_CACHE_CAP;
-    // Synthetic non-existent paths: canonicalize() fails and the raw start
-    // path becomes the cached value — the test pins the eviction policy,
-    // not filesystem behaviour.
+    // Non-existent paths: canonicalize fails and the raw path is cached.
     for i in 0..(cap * 2) {
         let start = PathBuf::from(format!("/synthetic/canonicalize/bound/{i}"));
         let _ = canonicalize_cached(&start);
@@ -215,17 +167,11 @@ fn canonicalize_cache_is_bounded_with_fifo_eviction() {
     reset_canonicalize_cache();
 }
 
-/// Walk ancestors of `start` looking for a manifest match.
-///
-/// Canonicalize once so the `pop()` walk operates on
-/// the resolved chain. Reaching the cwd through a symlink would otherwise
-/// let lexical `..` traversal yield ancestors outside the canonical
-/// workspace, picking up a sibling project's manifests.
+/// Walk ancestors of `start` looking for a manifest match, from the canonical path so a
+/// symlinked cwd cannot reach a sibling project's manifests through lexical `..`.
 pub(super) fn detect(start: &Path) -> Option<Stack> {
     let mut current = canonicalize_cached(start);
-    // Detection priority follows the `Stack` variant
-    // declaration order; `Generic` has no manifest and is skipped via
-    // `manifest_files().is_empty()`.
+    // Priority is `Stack` declaration order; `Generic` has no manifest.
     for _ in 0..Stack::MAX_DETECT_DEPTH {
         if let Some(stack) = Stack::iter()
             .filter(|s| !s.manifest_files().is_empty())

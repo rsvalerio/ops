@@ -12,41 +12,23 @@ pub fn display_width(s: &str) -> usize {
 
 /// Append spaces to `name` until its display width reaches `target_cols`.
 ///
-/// `help.rs::render_grouped_sections` and
-/// `theme_cmd.rs::run_theme_list_to` each implemented the same
-/// `display_width` measure + manual space-pad loop. Centralising here
-/// ensures any future tightening (e.g. tab expansion, ZWJ-emoji handling)
-/// lands once and the list views stay column-aligned together.
-///
-/// Returns `name` unchanged when it already meets or exceeds `target_cols`,
-/// avoiding spurious allocations on the no-pad fast path. The padding
-/// counts in display columns (terminal cells) rather than `char` count, so
-/// CJK / wide emoji align with ASCII names in the same column.
+/// Counts terminal columns, not `char`s, so wide glyphs align with ASCII.
 #[must_use]
 pub fn pad_to_display_width(name: &str, target_cols: usize) -> String {
     let cols = display_width(name);
     if cols >= target_cols {
         return name.to_string();
     }
-    // Guarded above by `cols >= target_cols`, so this subtraction is exact.
     let pad = target_cols.saturating_sub(cols);
-    // Bulk extend replaces the per-char push loop;
-    // `String::extend` over `repeat(' ').take(pad)` lowers to a single
-    // reserve + memset rather than `pad` separate push branches.
     let mut out = String::with_capacity(name.len().saturating_add(pad));
     out.push_str(name);
     out.extend(std::iter::repeat_n(' ', pad));
     out
 }
 
-/// Live terminal width in columns reported by the OS (`ioctl(TIOCGWINSZ)` or
-/// the Windows console handle), or `None` when no terminal is attached.
+/// Live terminal width reported by the OS, or `None` when no terminal is attached.
 ///
-/// Prefer this over reading the `COLUMNS` environment
-/// variable, which is set on demand by interactive shells but is unset under
-/// most non-interactive parents (CI, `cargo run`, IDE terminals before the
-/// first resize). Callers should fall back to `COLUMNS` only when stdout is
-/// not a TTY.
+/// Preferred over `COLUMNS`, which non-interactive parents usually leave unset.
 #[must_use]
 pub fn detect_terminal_width() -> Option<usize> {
     static WIDTH: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -56,14 +38,8 @@ pub fn detect_terminal_width() -> Option<usize> {
     })
 }
 
-/// Per-process counter for `terminal_size` ioctl
-/// invocations issued by [`detect_terminal_width`]. Incremented exactly
-/// once inside the `OnceLock::get_or_init` closure. The cached width is
-/// stable across a single command run: firing a fresh `ioctl(TIOCGWINSZ)`
-/// per emitted row (step-line, about-card, table-sizing) would be wasteful
-/// when existing column-resolution paths already assume a stable width per
-/// command. Interactive resize during a single command
-/// is intentionally not observed mid-render.
+/// Counts `terminal_size` probes by [`detect_terminal_width`]. The width is
+/// cached for the whole command; a resize mid-render is not observed.
 static TERMINAL_WIDTH_PROBES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -81,37 +57,21 @@ pub fn tail_lines<T>(lines: &[T], n: usize) -> &[T] {
 
 /// Format the last `n` lines of stderr for error display.
 ///
-/// Scans the buffer from the end via byte-wise newline
-/// search, decoding only the tail segments instead of decoding the entire
-/// `stderr` (which can be megabytes under a failed `cargo test`). Memory and
-/// CPU cost are O(n * average-line-length) regardless of input size.
-///
-/// CR/LF normalisation contract:
-/// - A single trailing `\n` (optionally preceded by `\r`) is treated as a
-///   line terminator and dropped, so a buffer ending in `"...\n"` does not
-///   surface a phantom empty last line.
-/// - A single trailing bare `\r` (no following `\n`) is also treated as a
-///   terminator and dropped — this prevents stray CR bytes from rendering
-///   as cursor-control characters in operator terminals.
-/// - Within each emitted line, any trailing `\r` (from CRLF input) is
-///   stripped and any embedded bare `\r` bytes are replaced with `\n` so
-///   they cannot move the terminal cursor when the tail is rendered.
+/// Only the tail is decoded, so cost is O(n * line length) however large
+/// `stderr` is. A single trailing terminator is dropped, and trailing `\r` is
+/// stripped and embedded bare `\r` replaced with `\n` so the tail cannot move
+/// the terminal cursor.
 #[must_use]
 pub fn format_error_tail(stderr: &[u8], n: usize) -> String {
     format_error_tail_with_stats(stderr, n).0
 }
 
-/// Internal: returns `(rendered_tail, line_scans)` where `line_scans` is the
-/// number of backwards newline searches performed. Used by structural
-/// regression tests to assert that the byte-walk is bounded by `n`
-/// (and therefore independent of total buffer size) without resorting to
-/// flaky wall-clock timing assertions.
+/// Also returns the number of backwards line scans, so tests can assert the
+/// walk is bounded by `n` without wall-clock timing.
 fn format_error_tail_with_stats(stderr: &[u8], n: usize) -> (String, usize) {
     if n == 0 || stderr.is_empty() {
         return (String::new(), 0);
     }
-    // Each phase (trim, collect, decode) is now an
-    // isolated helper so its byte/line invariants can be read in isolation.
     let trimmed_end = trim_trailing_terminator(stderr);
     let buf = stderr.get(..trimmed_end).unwrap_or(stderr);
     let mut ranges = TailRanges::new(n);
@@ -123,15 +83,9 @@ fn format_error_tail_with_stats(stderr: &[u8], n: usize) -> (String, usize) {
     (out, line_scans)
 }
 
-/// Trim a single trailing line terminator (CRLF, LF,
-/// or bare CR). Returns the new logical end index of `stderr`. A stray `\r`
-/// at end-of-buffer would otherwise survive into the rendered tail and
-/// render as a cursor-control byte in operator terminals.
+/// Trim a single trailing CRLF, LF or bare CR; returns the new logical end.
 const fn trim_trailing_terminator(stderr: &[u8]) -> usize {
-    // Slice patterns rather than indexing: they read the tail bytes with no
-    // bounds check to get wrong, and unlike `slice::get` they are callable
-    // from a `const fn`. Each pattern also proves the length it subtracts —
-    // two bytes matched, then one — so `saturating_sub` is exactly `-` here.
+    // Slice patterns work in a `const fn` and prove the length each arm subtracts.
     match stderr {
         [.., b'\r', b'\n'] => stderr.len().saturating_sub(2),
         [.., b'\n' | b'\r'] => stderr.len().saturating_sub(1),
@@ -139,9 +93,7 @@ const fn trim_trailing_terminator(stderr: &[u8]) -> usize {
     }
 }
 
-/// Collect up to `n` tail line ranges, walking backwards
-/// from the end of `buf`. Returns the number of backwards line scans
-/// performed (asserted by the structural regression test).
+/// Collect up to `n` tail line ranges walking backwards; returns the scan count.
 fn collect_tail_ranges(buf: &[u8], n: usize, ranges: &mut TailRanges) -> usize {
     let mut tail_end = buf.len();
     let mut line_scans = 0usize;
@@ -154,8 +106,6 @@ fn collect_tail_ranges(buf: &[u8], n: usize, ranges: &mut TailRanges) -> usize {
             .map_or(0, |idx| idx.saturating_add(1));
         // Strip a trailing CR so CRLF-terminated lines render cleanly.
         let mut line_end = tail_end;
-        // `line_end > start >= 0` implies `line_end >= 1`, so both
-        // subtractions below are exact under the guard.
         if line_end > start && buf.get(line_end.saturating_sub(1)) == Some(&b'\r') {
             line_end = line_end.saturating_sub(1);
         }
@@ -168,22 +118,14 @@ fn collect_tail_ranges(buf: &[u8], n: usize, ranges: &mut TailRanges) -> usize {
     line_scans
 }
 
-/// Decode the collected ranges
-/// into a single `String`, substituting embedded bare CR with `\n` inline so
-/// progress-bar-style stderr cannot move the cursor in operator terminals.
-/// The inline substitution replaces the previous
-/// `from_utf8_lossy(..).replace('\r', "\n")` pair (two allocations per
-/// CR-bearing line) with a single push pass into the output buffer.
+/// Decode the ranges into one `String`, replacing embedded bare CR with `\n`
+/// so progress-bar stderr cannot move the cursor.
 fn decode_with_cr_normalisation(buf: &[u8], ranges: &TailRanges) -> String {
-    // Ranges are built as `(start, line_end)` with `line_end >= start`, so
-    // each `e - s` is exact.
     let total_len: usize = ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
     let mut out = String::with_capacity(total_len.saturating_add(ranges.len()));
     let mut first = true;
     for &(s, e) in ranges.iter() {
-        // Ranges are produced by `collect_tail_ranges` from this same buffer,
-        // so `get` always hits; skipping on a miss keeps the decode total,
-        // rather than panicking, if that invariant ever drifts.
+        // Ranges come from this buffer; skipping a miss keeps the decode total.
         let Some(line) = buf.get(s..e) else { continue };
         if !first {
             out.push('\n');
@@ -197,22 +139,15 @@ fn decode_with_cr_normalisation(buf: &[u8], ranges: &TailRanges) -> String {
     out
 }
 
-/// Stack-backed ring for tail line ranges. The error-tail
-/// formatter is invoked per failed step with `n` config-bounded to a small
-/// value (5 by default; the largest external caller passes 10). A
-/// `[(usize, usize); STACK_CAP]` inline buffer covers the dominant path
-/// with zero heap allocations; for the rare oversized `n` we spill into an
-/// owned `Vec` only on overflow, keeping the inline buffer cold.
+/// Inline capacity for tail ranges; `n` is small (5 by default), and a larger
+/// `n` spills to a `Vec`.
 const TAIL_STACK_CAP: usize = 32;
 
 struct TailRanges {
     stack: [(usize, usize); TAIL_STACK_CAP],
     stack_len: usize,
-    // Spill: populated only when `n > TAIL_STACK_CAP`. Holds the ranges
-    // older than everything in `stack`, in **push order** — i.e. newest
-    // first, oldest last, because the collector walks the buffer backwards.
-    // `iter` reverses it to restore buffer order. For the typical small-n
-    // path this stays `Vec::new()` (no allocation).
+    // Ranges older than everything in `stack`, newest first; `iter` reverses it.
+    // Empty (unallocated) unless `n > TAIL_STACK_CAP`.
     spill: Vec<(usize, usize)>,
 }
 
@@ -234,28 +169,11 @@ impl TailRanges {
         self.stack_len == 0 && self.spill.is_empty()
     }
 
-    /// Insert `range` as the new oldest entry. Backward walking emits the
-    /// most-recent line first, so each successive push is older than every
-    /// range collected so far.
+    /// Insert `range` as the new oldest entry.
     ///
-    /// The ordering invariant [`Self::iter`] depends
-    /// on is
-    ///
-    /// > `spill` reversed, then `stack[0..stack_len]`, is buffer order
-    /// > (oldest → newest).
-    ///
-    /// While the inline array has room the new (older) range is shifted in at
-    /// index 0, so `stack[0]` is the oldest and `stack[stack_len - 1]` the
-    /// newest. Once it is full it already holds the newest `TAIL_STACK_CAP`
-    /// ranges and is **left untouched**: every further push is older than all
-    /// of them, so it is appended to the spill, which therefore runs
-    /// newest → oldest and is reversed by `iter`.
-    ///
-    /// The previous overflow branch evicted `stack[TAIL_STACK_CAP - 1]` — the
-    /// *newest* entry — into the front of the spill, hoisting the two newest
-    /// lines to the top of the rendered tail for any `n > TAIL_STACK_CAP`.
-    /// Appending also makes the oversized path O(1) per push rather than the
-    /// O(len) front-insert that made collecting `n` ranges O(n²).
+    /// Invariant for [`Self::iter`]: `spill` reversed, then `stack[0..stack_len]`,
+    /// is buffer order. Once the array is full it holds the newest ranges and is
+    /// left untouched; further (older) pushes append to the spill in O(1).
     fn push_oldest_front(&mut self, range: (usize, usize)) {
         if self.stack_len < TAIL_STACK_CAP {
             self.stack.copy_within(0..self.stack_len, 1);
@@ -273,10 +191,7 @@ impl TailRanges {
 
 /// Logical status of a step for step-line rendering.
 ///
-/// Marked `#[non_exhaustive]` so adding a new variant
-/// (e.g. `Cancelled`) is not a breaking change for downstream consumers
-/// (themes, runner, extensions). Out-of-crate `match` sites must include a
-/// wildcard arm.
+/// `#[non_exhaustive]`: out-of-crate matches need a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StepStatus {
@@ -288,10 +203,6 @@ pub enum StepStatus {
 }
 
 /// Data for one step line: status, command label, and optional elapsed time.
-///
-/// Marked `#[non_exhaustive]` so adding fields is not a
-/// breaking change for downstream consumers. Construct via [`StepLine::new`]
-/// rather than struct-literal syntax.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct StepLine {
@@ -301,8 +212,7 @@ pub struct StepLine {
 }
 
 impl StepLine {
-    /// Constructor used by themes / runner / tests in place of struct-literal
-    /// initialization, which is forbidden under `#[non_exhaustive]`.
+    /// Constructor; struct literals are unavailable under `#[non_exhaustive]`.
     #[must_use]
     pub fn new(status: StepStatus, label: impl Into<String>, elapsed: Option<f64>) -> Self {
         Self { status, label: label.into(), elapsed }
@@ -310,11 +220,6 @@ impl StepLine {
 }
 
 /// Error details shown inline below a failed step line.
-///
-/// Contains the exit message and an optional tail of stderr output.
-///
-/// Marked `#[non_exhaustive]` so adding fields is not a
-/// breaking change. Construct via [`ErrorDetail::new`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ErrorDetail {
@@ -325,7 +230,7 @@ pub struct ErrorDetail {
 }
 
 impl ErrorDetail {
-    /// Constructor used in place of struct-literal initialization.
+    /// Constructor; struct literals are unavailable under `#[non_exhaustive]`.
     #[must_use]
     pub fn new(message: impl Into<String>, stderr_tail: Vec<String>) -> Self {
         Self { message: message.into(), stderr_tail }
@@ -333,10 +238,6 @@ impl ErrorDetail {
 }
 
 /// All possible step statuses, used by themes to compute max icon width.
-///
-/// This constant contains all 5 variants of [`StepStatus`] in a fixed array.
-/// Themes iterate over this to find the widest icon and pad narrower icons
-/// for column alignment in step-line rendering.
 pub const ALL_STATUSES: [StepStatus; 5] = [
     StepStatus::Pending,
     StepStatus::Running,
@@ -399,8 +300,6 @@ mod tests {
         assert_eq!(detail.stderr_tail.len(), 2);
     }
 
-    // -- TQ-011: Edge cases for display_width --
-
     #[test]
     fn display_width_empty_string() {
         assert_eq!(display_width(""), 0);
@@ -433,12 +332,7 @@ mod tests {
         assert_eq!(display_width("abc\u{2713}def"), 7);
     }
 
-    // -- Tests for format_error_tail --
-
-    /// Repeated `detect_terminal_width` calls must not
-    /// re-invoke the underlying `terminal_size` ioctl. Probe counter
-    /// advances by at most one across N calls (zero when another test in
-    /// the process already primed the `OnceLock`, one when this is first).
+    /// The probe counter advances at most once: another test may have primed it.
     #[test]
     fn detect_terminal_width_memoises_probe() {
         let before = detect_terminal_width_probe_count();
@@ -467,10 +361,7 @@ mod tests {
         assert_eq!(result, "line1\nline2");
     }
 
-    /// `n = 33` is the first value that overflows the
-    /// inline `TAIL_STACK_CAP` array. The overflow branch used to evict the
-    /// *newest* stack entry into the front of the spill, so the rendered tail
-    /// opened with the two newest lines.
+    /// `n = 33` is the first value that overflows the inline array.
     #[test]
     fn format_error_tail_preserves_buffer_order_at_first_overflow() {
         let lines: Vec<String> = (1..=40).map(|i| format!("line{i}")).collect();
@@ -480,8 +371,6 @@ mod tests {
         assert_eq!(result, expected);
     }
 
-    /// The same property well past the cap, where the
-    /// old branch migrated one further line per push.
     #[test]
     fn format_error_tail_preserves_buffer_order_well_past_cap() {
         let lines: Vec<String> = (1..=60).map(|i| format!("line{i}")).collect();
@@ -491,11 +380,7 @@ mod tests {
         assert_eq!(result, expected);
     }
 
-    /// The oversized path appends to the spill
-    /// instead of front-inserting, so the array is left untouched once full
-    /// and each push is O(1). Asserting the split — exactly
-    /// `TAIL_STACK_CAP` inline entries and the remainder in the spill —
-    /// pins the O(n) shape structurally rather than by timing.
+    /// Pins the O(n) shape structurally: `TAIL_STACK_CAP` inline, the rest spilled.
     #[test]
     fn tail_ranges_overflow_appends_to_spill_and_leaves_stack_intact() {
         let mut ranges = TailRanges::new(40);
@@ -524,18 +409,8 @@ mod tests {
         assert!(result.contains("line3"));
     }
 
-    /// a multi-MiB stderr buffer must not be fully
-    /// decoded just to surface the last 5 lines. Pre-fix this allocated the
-    /// full buffer via `String::from_utf8_lossy(stderr).into_owned()` —
-    /// noticeable on failed builds and easy to regress under refactor.
-    ///
-    /// The original test asserted a wall-clock budget
-    /// of 50 ms which flaked on loaded CI hosts. The contract is now
-    /// expressed structurally: the number of backwards line scans must be
-    /// exactly `n`, independent of the input buffer size, and the decoded
-    /// output length must equal the sum of the last `n` line lengths
-    /// (proving we never decoded the prefix). This holds deterministically
-    /// under `--release`, `--test-threads=1`, and on virtualised runners.
+    /// The scan count must be exactly `n` and the output only the last `n` lines,
+    /// proving the prefix was never decoded.
     #[test]
     fn format_error_tail_does_not_decode_entire_buffer() {
         let mut buf = Vec::with_capacity(4 * 1024 * 1024);
@@ -544,19 +419,12 @@ mod tests {
         }
         let buf_len = buf.len();
         let (tail, line_scans) = format_error_tail_with_stats(&buf, 5);
-        // Correctness: last 5 lines decoded.
         assert!(tail.ends_with("line 199999"));
         assert!(tail.contains("line 199995"));
-        // Structural PERF-1 invariant: backwards scans bounded by n,
-        // independent of buffer size.
         assert_eq!(
             line_scans, 5,
             "byte-walk should perform exactly n=5 backwards scans, got {line_scans}"
         );
-        // The rendered tail length must be a tiny fraction of the input —
-        // proves we did not allocate a full-buffer decode. Last 5 lines
-        // (`line 199995`..`line 199999` joined by `\n`) are well under 100
-        // bytes; the input is ~2.2 MiB.
         assert!(tail.len() < 1024, "tail length {} should be O(n*line) not O(buffer)", tail.len());
         assert!(buf_len > 1_000_000, "sanity: input buffer should be multi-MiB, got {buf_len}");
     }
@@ -585,11 +453,8 @@ mod tests {
         );
     }
 
-    // -- PATTERN-1 / TASK-1094: bare CR must not survive into the rendered tail --
-
     #[test]
     fn format_error_tail_strips_trailing_bare_cr() {
-        // Buffer that ends in a bare `\r` (no following `\n`).
         let stderr = b"line1\nline2\r";
         let result = format_error_tail(stderr, 5);
         assert!(!result.contains('\r'), "rendered tail must not contain a raw CR; got {result:?}");
@@ -598,7 +463,6 @@ mod tests {
 
     #[test]
     fn format_error_tail_strips_leading_bare_cr() {
-        // The ACs require b"\rfoo" to render without a raw \r.
         let stderr = b"\rfoo";
         let result = format_error_tail(stderr, 5);
         assert!(!result.contains('\r'), "rendered tail must not contain a raw CR; got {result:?}");
@@ -607,8 +471,7 @@ mod tests {
 
     #[test]
     fn format_error_tail_normalises_embedded_bare_cr() {
-        // Bare CR inside a line (e.g. progress-bar updates) would otherwise
-        // move the cursor to column 0 in operator terminals.
+        // A bare CR would move the cursor to column 0.
         let stderr = b"first\nbar\rbaz\n";
         let result = format_error_tail(stderr, 5);
         assert!(!result.contains('\r'), "rendered tail must not contain a raw CR; got {result:?}");
@@ -616,8 +479,6 @@ mod tests {
 
     #[test]
     fn format_error_tail_only_bare_cr_buffer() {
-        // A corrupt single-byte input of just `\r` should render as empty,
-        // not as a literal CR.
         let stderr = b"\r";
         let result = format_error_tail(stderr, 5);
         assert!(!result.contains('\r'), "rendered tail must not contain a raw CR; got {result:?}");
