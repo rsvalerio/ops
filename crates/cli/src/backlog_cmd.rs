@@ -2,14 +2,7 @@
 //! and maps the clap actions onto the ops-backlog handlers.
 //!
 //! Config precedence: a non-empty `[backlog]` section in `.ops.toml` wins
-//! entirely (unset keys fall back to the built-in defaults); otherwise
-//! `backlog.config.yml`; otherwise the defaults. ops-backlog knows nothing
-//! about `.ops.toml`, so this crate — which depends on both — owns the
-//! resolution and the init flow that writes either file.
-//!
-//! No config and no tree are required: the resolution falls back to the
-//! built-in defaults, and every action that adds tasks creates
-//! `<backlog_directory>/tasks/` on first use.
+//! entirely; otherwise `backlog.config.yml`; otherwise the defaults.
 
 use std::io::Write;
 use std::path::Path;
@@ -22,17 +15,12 @@ use ops_core::config::{BacklogSection, Config};
 
 use crate::args::{BacklogAction, BacklogTaskAction, BacklogWaveAction};
 
-/// Resolve the effective backlog config: `.ops.toml`'s `[backlog]` section
-/// when it sets any key, else `backlog.config.yml` (absent = defaults).
-///
-/// A present-but-empty section is treated as absent, and — matching
-/// `BacklogConfig::parse` — an empty `statuses` list inside a section is
-/// ignored rather than blanking the columns.
+/// A present-but-empty section counts as absent, and an empty `statuses`
+/// list is ignored (as `BacklogConfig::parse` does).
 ///
 /// # Errors
 ///
-/// The yml fallback path is taken and `backlog.config.yml` is present but
-/// unparseable (the error names the file).
+/// The yml fallback is taken and `backlog.config.yml` is unparseable.
 fn resolve_backlog_config(
     cwd: &Path,
     section: Option<&BacklogSection>,
@@ -59,16 +47,12 @@ fn resolve_backlog_config(
     Ok(cfg)
 }
 
-/// The config as it stands on disk right now — the post-init read-back that
-/// decides where the tasks tree lands. Reads the workspace `.ops.toml` and
-/// `backlog.config.yml` (the two files init itself writes) rather than the
-/// full loader chain: the backlog section in a global config or `.ops.d`
-/// fragment is exotic, and init's contract is about these two files.
+/// The config on disk now, read from the two files init writes rather than
+/// the full loader chain.
 ///
 /// # Errors
 ///
-/// `.ops.toml` is present but unparseable, or the yml fallback path hit an
-/// unparseable `backlog.config.yml` — both name the file.
+/// `.ops.toml` or `backlog.config.yml` is unparseable.
 fn effective_backlog_config(cwd: &Path) -> anyhow::Result<BacklogConfig> {
     let overlay = ops_core::config::read_config_file(&cwd.join(".ops.toml"))?;
     resolve_backlog_config(cwd, overlay.as_ref().and_then(|o| o.backlog.as_ref()))
@@ -77,17 +61,12 @@ fn effective_backlog_config(cwd: &Path) -> anyhow::Result<BacklogConfig> {
 /// Which config file `ops backlog init` writes beside the tasks tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitConfig {
-    /// The default: only the tasks tree; no config file is written.
     TreeOnly,
-    /// `--ops-toml`: a `[backlog]` section in `.ops.toml`.
     OpsToml,
-    /// `--backlog-md`: a `backlog.config.yml` for the npm `backlog` CLI.
     BacklogMd,
 }
 
-/// `ops backlog init`: bootstrap the tasks tree and, on request, a config
-/// file. See [`run_backlog_init_to`] for the steps; this is the
-/// stdout-facing shell.
+/// `ops backlog init` writing to stdout.
 ///
 /// # Errors
 ///
@@ -96,10 +75,7 @@ pub fn run_backlog_init(cwd: &Path, config: InitConfig) -> anyhow::Result<()> {
     run_backlog_init_to(cwd, config, &mut std::io::stdout())
 }
 
-/// The init flow, writer-injectable for tests (`run_init_to` idiom):
-/// ensure the requested config ([`ensure_backlog_config_to`]) then the
-/// tasks tree ([`ensure_tasks_tree_to`]). Every step is idempotent and
-/// never destructive; reruns report what they skipped.
+/// The init flow: config, then tasks tree. Idempotent and never destructive.
 ///
 /// # Errors
 ///
@@ -113,23 +89,13 @@ pub fn run_backlog_init_to(
     ensure_tasks_tree_to(cwd, out)
 }
 
-/// The config half of init. [`InitConfig::TreeOnly`] writes nothing.
-/// [`InitConfig::BacklogMd`]: write `backlog.config.yml` (the five-key
-/// subset ops honors) when absent; `.ops.toml` is untouched.
-/// [`InitConfig::OpsToml`]: insert a `[backlog]` section with the sane
-/// defaults into `.ops.toml` — but only when the backlog is not already
-/// configured somewhere: an existing `.ops.toml` section is left
-/// byte-unchanged, and an existing `backlog.config.yml` keeps ownership
-/// (writing the section anyway would let its defaults shadow the yml's
-/// real values, since the section wins at resolve time). The file's
-/// formatting and comments survive the edit (`toml_edit`); a missing
-/// `.ops.toml` is created carrying only the section.
+/// The config half of init. `--ops-toml` inserts the section only when the
+/// backlog is not configured anywhere: an existing `backlog.config.yml` keeps
+/// ownership, since the section would shadow it at resolve time.
 ///
 /// # Errors
 ///
-/// `.ops.toml`/`backlog.config.yml` is present but unparseable (read is
-/// refused before anything is written), a write fails, or writing `out`
-/// failed — each names the path.
+/// A config file is unparseable (refused before any write), or a write fails.
 pub fn ensure_backlog_config_to(
     cwd: &Path,
     config: InitConfig,
@@ -144,9 +110,8 @@ pub fn ensure_backlog_config_to(
             writeln!(out, "backlog.config.yml already exists, left unchanged")
                 .context("printing the already-exists notice")?;
         } else {
-            // write_config_yml claims the name with a no-clobber atomic
-            // link, so a file appearing between the check above and the
-            // write fails the claim with an error — never an overwrite.
+            // No-clobber atomic link: a file appearing since the check fails
+            // the claim instead of being overwritten.
             ops_backlog::config::write_config_yml(cwd, &BacklogConfig::default())?;
             writeln!(out, "Created backlog.config.yml")
                 .context("printing the created-config notice")?;
@@ -184,29 +149,23 @@ pub fn ensure_backlog_config_to(
 }
 
 /// The tree half of init: create `<backlog_directory>/tasks/` under the
-/// config that now applies, saying so only when it did not already exist.
+/// config that now applies.
 ///
 /// # Errors
 ///
-/// A config file is present but unparseable, the directory cannot be
-/// created, or writing `out` failed — each names the path.
+/// A config file is unparseable, the directory cannot be created, or writing
+/// `out` failed.
 pub fn ensure_tasks_tree_to(cwd: &Path, out: &mut dyn Write) -> anyhow::Result<()> {
     let cfg = effective_backlog_config(cwd)?;
     ensure_tasks_tree_with(cwd, &cfg, out)
 }
 
-/// The tree-creation step with the config already resolved: what every
-/// task-adding backlog action runs before opening the store (see
-/// [`bootstraps_tree`]), and the fallback `ops init` drives when the
-/// backlog bootstrap cannot read `.ops.toml` (malformed TOML): the location
-/// comes from the yml-or-defaults config instead, so the tree still lands
-/// while the broken manifest is only reported, matching `ops init`'s
-/// keep-working contract.
+/// Create the tasks tree with the config already resolved; `ops init` uses it
+/// when `.ops.toml` is malformed so the tree still lands.
 ///
 /// # Errors
 ///
-/// The directory cannot be created, or writing `out` failed — each names
-/// the path.
+/// The directory cannot be created, or writing `out` failed.
 pub fn ensure_tasks_tree_with(
     cwd: &Path,
     cfg: &BacklogConfig,
@@ -222,8 +181,7 @@ pub fn ensure_tasks_tree_with(
 }
 
 /// Land the section's set keys in a fresh `[backlog]` table, in the yml
-/// writer's key order. `skip_serializing_if` keeps unset keys out, so only
-/// the `Some` fields of a partial section are written.
+/// writer's key order.
 ///
 /// # Errors
 ///
@@ -243,8 +201,6 @@ fn insert_backlog_section(
         table.insert("statuses", toml_edit::value(arr));
     }
     if let Some(n) = section.zero_padded_ids {
-        // TOML integers are i64; a padding width that does not fit is a
-        // config no integer file can express.
         let n = i64::try_from(n).context("zero_padded_ids exceeds the TOML integer range")?;
         table.insert("zero_padded_ids", toml_edit::value(n));
     }
@@ -257,22 +213,8 @@ fn insert_backlog_section(
     Ok(())
 }
 
-/// Resolve the workspace root (cwd) and the effective backlog config, open
-/// the `.backlog` store, and run the action with stdout. `config` is the
-/// already-loaded ops config — threading it keeps one config load per
-/// invocation; only its `[backlog]` section feeds the backlog resolution.
-///
-/// The backlog actions that write the tree but have no preview
-/// mode, named as the user typed them. Under the global `--dry-run` these
-/// are refused rather than run: the flag promises "preview without
-/// executing", and silently writing a task file (and allocating its id)
-/// under it breaks that promise. Actions with their own preview
-/// (`cleanup`, `create-review-tasks`, `create-coderabbit-tasks`, `wave
-/// migrate` — the global flag
-/// reaches their local field) and read-only actions return `None`.
-///
-/// Every variant is matched explicitly, so a new mutating action fails to
-/// compile here until it is classified.
+/// Tree-writing actions with no preview mode, refused under the global
+/// `--dry-run`. Matched exhaustively so a new action must be classified.
 const fn unpreviewable_mutation(action: &BacklogAction) -> Option<&'static str> {
     match action {
         BacklogAction::Init { .. } => Some("init"),
@@ -298,15 +240,8 @@ const fn unpreviewable_mutation(action: &BacklogAction) -> Option<&'static str> 
     }
 }
 
-/// The actions that add task files to the tree, and so create
-/// `<backlog_directory>/tasks/` on first use instead of requiring
-/// `ops backlog init`. Actions that only read, or only rewrite files that
-/// must already exist (`task edit`, `commit`, `cleanup`), leave a missing
-/// tree alone: it reads as an empty backlog. A local `--dry-run` writes
-/// nothing, the directory included.
-///
-/// Every variant is matched explicitly, so a new action fails to compile
-/// here until it is classified.
+/// Actions that add task files, and so create the tasks tree on first use.
+/// Matched exhaustively so a new action must be classified.
 const fn bootstraps_tree(action: &BacklogAction) -> bool {
     match action {
         BacklogAction::Task { action } => matches!(action, BacklogTaskAction::Create(_)),
@@ -321,7 +256,6 @@ const fn bootstraps_tree(action: &BacklogAction) -> bool {
         },
         BacklogAction::CreateReviewTasks { dry_run }
         | BacklogAction::CreateCoderabbitTasks { dry_run, .. } => !*dry_run,
-        // init creates the tree itself.
         BacklogAction::Init { .. }
         | BacklogAction::Commit { .. }
         | BacklogAction::Search { .. }
@@ -329,22 +263,13 @@ const fn bootstraps_tree(action: &BacklogAction) -> bool {
     }
 }
 
-/// Dispatch one `ops backlog` action. `None` — bare `ops backlog` — prints
-/// the bird's-eye overview (the [`run_about_backlog`] page): read-only, so
-/// it also runs under the global `--dry-run` and a missing tree reads as an
-/// empty backlog. `dry_run` is the global `--dry-run`; a mutating action
-/// without a preview mode fails under it (see [`unpreviewable_mutation`])
-/// before anything is read or written. A task-adding action (see
-/// [`bootstraps_tree`]) creates the tasks tree first, announcing it on
-/// stdout — but never under the global `--dry-run`, which promises that
-/// nothing is written; a read-only action on a missing tree sees an empty
-/// backlog.
+/// Dispatch one `ops backlog` action; `None` prints the overview. Under the
+/// global `dry_run` nothing is written, the tasks tree included.
 ///
 /// # Errors
 ///
-/// `--dry-run` on an action that cannot preview, a config file that is
-/// present but unparseable, a tasks tree that cannot be created, or any
-/// error of the dispatched handler.
+/// `--dry-run` on an action that cannot preview, an unparseable config, a
+/// tasks tree that cannot be created, or any handler error.
 pub fn run_backlog(
     cwd: &Path,
     config: &Config,
@@ -363,7 +288,6 @@ pub fn run_backlog(
             );
         }
     }
-    // init runs without a store — creating the tree is its job.
     if let BacklogAction::Init { ops_toml, backlog_md } = action {
         return run_backlog_init(cwd, init_config(ops_toml, backlog_md));
     }
@@ -373,14 +297,11 @@ pub fn run_backlog(
     if !dry_run && bootstraps_tree(&action) {
         ensure_tasks_tree_with(cwd, &cfg, &mut std::io::stdout())?;
     }
-    // create-review-tasks runs without a store — the engine scans the
-    // tree and writes the task files itself — and it needs the full config
-    // to build the data registry holding the review_targets provider.
+    // Store-less: the engine writes the task files itself and needs the full
+    // config for the review_targets provider.
     if let BacklogAction::CreateReviewTasks { dry_run } = action {
         return crate::subcommands::run_create_review_tasks(config, dry_run);
     }
-    // create-coderabbit-tasks without --run files a request through the
-    // same store-less engine; with --run it files findings through the store.
     if let BacklogAction::CreateCoderabbitTasks { crates, run: false, dry_run, .. } = &action {
         return crate::subcommands::run_create_coderabbit_request(config, crates, *dry_run);
     }
@@ -389,8 +310,7 @@ pub fn run_backlog(
     run_with_store(&store, &cfg, cwd, config, action)
 }
 
-/// The store-backed half of [`run_backlog`]: every action once the tree
-/// is resolved and the store is open.
+/// [`run_backlog`] once the store is open.
 ///
 /// # Errors
 ///
@@ -403,21 +323,16 @@ fn run_with_store(
     action: BacklogAction,
 ) -> anyhow::Result<()> {
     match action {
-        // Unreachable past the early returns in `run_backlog` — the type
-        // cannot express "not Init" — so the arm repeats the idempotent
-        // call rather than panicking; if a refactor ever drops the early
-        // return, init still lands here.
+        // Unreachable past the early return in `run_backlog`; the idempotent
+        // call keeps the match total without panicking.
         BacklogAction::Init { ops_toml, backlog_md } => {
             run_backlog_init(cwd, init_config(ops_toml, backlog_md))
         }
-        // Same shape as Init: unreachable past the early return above, and
-        // the repeated call keeps the arm total if that return ever moves.
         BacklogAction::CreateReviewTasks { dry_run } => {
             crate::subcommands::run_create_review_tasks(config, dry_run)
         }
         BacklogAction::CreateCoderabbitTasks { crates, run, fresh, use_credits, dry_run } => {
             if !run {
-                // Unreachable past the early return above; kept total.
                 return crate::subcommands::run_create_coderabbit_request(config, &crates, dry_run);
             }
             let opts = ops_create_coderabbit_tasks::RunOptions {
@@ -459,15 +374,10 @@ fn run_with_store(
     }
 }
 
-/// The `ops lock` name `backlog commit` holds while it commits: the lock a
-/// code-review wave holds across rebase, integration verify and its
-/// `--ff-only` merge onto the landing branch. A bookkeeping commit landing
-/// on that branch in between would make the fast-forward fail, so it waits
-/// for the merge instead. Skipped when an enclosing `ops lock` already
-/// holds it (see [`crate::lock_cmd::HELD_ENV`]).
+/// Held by a code-review wave across its `--ff-only` merge; a bookkeeping
+/// commit landing in between would make the fast-forward fail.
 const COMMIT_SERIALIZES_WITH: &str = "code-review-merge";
 
-/// Map the two `init` flags (clap keeps them exclusive) onto the mode.
 const fn init_config(ops_toml: bool, backlog_md: bool) -> InitConfig {
     if backlog_md {
         InitConfig::BacklogMd
@@ -478,15 +388,11 @@ const fn init_config(ops_toml: bool, backlog_md: bool) -> InitConfig {
     }
 }
 
-/// `ops about backlog`: the same config + store preamble as [`run_backlog`],
-/// then the read-only overview (a missing tree is an empty backlog). Kept
-/// here so every path into the backlog tree resolves `.backlog` through one
-/// config load.
+/// `ops about backlog`: read-only overview through the same config load.
 ///
 /// # Errors
 ///
-/// A config file is present but unparseable, a task file anywhere in the
-/// tree does not parse, or writing stdout failed.
+/// A config or task file does not parse, or writing stdout failed.
 pub fn run_about_backlog(cwd: &Path, section: &BacklogSection) -> anyhow::Result<()> {
     let cfg = resolve_backlog_config(cwd, Some(section))?;
     let backlog_root = cwd.join(&cfg.backlog_directory);
@@ -494,7 +400,6 @@ pub fn run_about_backlog(cwd: &Path, section: &BacklogSection) -> anyhow::Result
     cmd::run_about_backlog(&store, &cfg, &mut std::io::stdout())
 }
 
-/// Map the clap edit args onto the handler options.
 fn edit_options_from(edit: Box<crate::args::BacklogEditArgs>) -> cmd::EditOptions {
     let crate::args::BacklogEditArgs {
         task_id,
@@ -543,7 +448,6 @@ fn edit_options_from(edit: Box<crate::args::BacklogEditArgs>) -> cmd::EditOption
     }
 }
 
-/// Map the clap wave args onto the wave handlers.
 fn run_wave_action(
     store: &Store,
     cfg: &BacklogConfig,
@@ -690,18 +594,11 @@ mod tests {
         String::from_utf8(out).expect("utf8")
     }
 
-    /// Dispatch one `ops backlog …` argv against `root` with the config
-    /// loaded from it (defaults when the workspace carries none).
     fn run_in(root: &Path, argv: &[&str]) -> anyhow::Result<()> {
         let config = ops_core::config::load_config_or_default_at(root, "test");
         run_backlog(root, &config, Some(parse_backlog(argv)), false)
     }
 
-    /// Bare `ops backlog` — no subcommand — prints the bird's-eye overview
-    /// (the `ops about backlog` page): it parses to no action, is read-only
-    /// (a missing tree stays missing, reading as an empty backlog), and
-    /// stays runnable under the global `--dry-run`. The page itself is
-    /// `about`'s render, tested in the backlog crate.
     #[test]
     fn bare_backlog_prints_the_overview_without_touching_the_tree() {
         use clap::Parser as _;
@@ -712,8 +609,6 @@ mod tests {
         };
         assert!(action.is_none(), "bare `ops backlog` carries no action");
 
-        // An empty workspace: the overview reads as an empty backlog and
-        // must not create the tree.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = crate::test_utils::canonical_root(&dir);
         let config = ops_core::config::load_config_or_default_at(root.as_path(), "test");
@@ -722,9 +617,6 @@ mod tests {
         assert!(!root.join(".backlog").exists(), "the overview must not create the tree");
     }
 
-    /// No `.ops.toml`, no `backlog.config.yml`, no `.backlog/`: `task
-    /// create` creates the tree on first use and the task is readable
-    /// through the store afterwards.
     #[test]
     fn task_create_in_an_empty_workspace_bootstraps_the_tree() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -739,8 +631,6 @@ mod tests {
         assert_eq!(task.doc.frontmatter.title, "first");
     }
 
-    /// Read-only actions on a missing tree see an empty backlog: no error,
-    /// and nothing is created.
     #[test]
     fn read_only_actions_in_an_empty_workspace_succeed_without_creating_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -759,8 +649,6 @@ mod tests {
         assert!(msg.contains("TASK-1"), "the error names the task, got: {msg}");
     }
 
-    /// Only task-adding actions bootstrap the tree; a local `--dry-run`
-    /// never does.
     #[test]
     fn bootstraps_tree_classifies_every_action() {
         for (argv, expected) in [
@@ -782,8 +670,6 @@ mod tests {
         }
     }
 
-    /// The default init writes only the tasks tree — no `.ops.toml`, no
-    /// `backlog.config.yml` — and the defaults still resolve.
     #[test]
     fn init_default_writes_only_the_tasks_tree() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -797,13 +683,11 @@ mod tests {
             effective_backlog_config(root.as_path()).expect("resolve"),
             BacklogConfig::default()
         );
-        // The rerun is silent and changes nothing.
         assert_eq!(run_init(root.as_path(), InitConfig::TreeOnly), "");
     }
 
-    /// The two crates each own a copy of the sane defaults; init writes the
-    /// ops-core copy while every handler reads the ops-backlog copy, so they
-    /// must agree.
+    /// Each crate owns a copy of the defaults (init writes ops-core's, handlers
+    /// read ops-backlog's), so they must agree.
     #[test]
     fn sane_defaults_agree_with_backlog_config_defaults() {
         let section = BacklogSection::sane_defaults();
@@ -815,8 +699,6 @@ mod tests {
         assert_eq!(section.backlog_directory.as_deref(), Some(defaults.backlog_directory.as_str()));
     }
 
-    /// A non-default `.ops.toml` section wins entirely; its unset keys fall
-    /// back to the built-in defaults, never to the yml.
     #[test]
     fn ops_toml_section_wins_over_the_yml() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -833,8 +715,6 @@ mod tests {
         assert_eq!(cfg.task_prefix, "TASK", "unset key = built-in default");
     }
 
-    /// An absent-or-empty section means the yml applies; with no yml either,
-    /// the built-in defaults do.
     #[test]
     fn yml_applies_when_the_section_is_absent_or_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -849,14 +729,11 @@ mod tests {
         assert_eq!(cfg.default_status, "To Do");
         assert_eq!(cfg.task_prefix, "ISSUE");
 
-        // An explicitly empty section is still "not configured here".
         std::fs::write(root.join(".ops.toml"), "[backlog]\n").expect("toml");
         let cfg = effective_backlog_config(root.as_path()).expect("resolve");
         assert_eq!(cfg.default_status, "To Do", "empty section must not mask the yml");
     }
 
-    /// `--ops-toml` in an empty workspace: `.ops.toml` with the
-    /// sane-default section, plus the tasks tree.
     #[test]
     fn init_ops_toml_creates_the_section_and_tasks_tree() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -868,15 +745,12 @@ mod tests {
         assert!(toml.contains("[backlog]"), "got: {toml}");
         assert!(toml.contains("default_status = \"Triage\""));
         assert!(root.join(".backlog/tasks").is_dir());
-        // What init wrote is what the resolver reads back.
         assert_eq!(
             effective_backlog_config(root.as_path()).expect("resolve"),
             BacklogConfig::default()
         );
     }
 
-    /// An existing `.ops.toml` gains the section in place — its other
-    /// content, formatting, and comments survive byte-for-byte.
     #[test]
     fn init_adds_the_section_to_an_existing_ops_toml_without_touching_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -891,8 +765,6 @@ mod tests {
         assert!(toml.contains("[backlog]"));
     }
 
-    /// A rerun is a no-op: both messages say "left unchanged", and nothing
-    /// is rewritten.
     #[test]
     fn rerun_reports_and_changes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -912,8 +784,6 @@ mod tests {
         );
     }
 
-    /// `--backlog-md` writes the yml instead — `.ops.toml` is never created —
-    /// and the file carries exactly the five-key subset.
     #[test]
     fn backlog_md_writes_the_yml_and_never_touches_ops_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -928,7 +798,6 @@ mod tests {
             BacklogConfig::default().to_yaml(),
             "the yml is the five-key subset with the sane defaults"
         );
-        // And the rerun refuses to overwrite it.
         std::fs::write(root.join("backlog.config.yml"), "kept").expect("seed");
         let text = run_init(root.as_path(), InitConfig::BacklogMd);
         assert!(text.contains("backlog.config.yml already exists, left unchanged"), "got: {text}");
@@ -938,9 +807,6 @@ mod tests {
         );
     }
 
-    /// The tasks tree lands under the configured directory — an existing
-    /// section's `backlog_directory` steers init even though it writes
-    /// nothing.
     #[test]
     fn tasks_tree_honours_an_existing_sections_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -954,9 +820,6 @@ mod tests {
         );
     }
 
-    /// An existing `backlog.config.yml` keeps ownership: `--ops-toml` must
-    /// not write a `.ops.toml` section whose sane defaults would shadow the
-    /// yml's real values (the section wins at resolve time).
     #[test]
     fn existing_yml_keeps_ownership_of_the_config() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -980,8 +843,6 @@ mod tests {
         );
     }
 
-    /// A malformed `.ops.toml` is a hard error — init never edits through a
-    /// document it cannot parse.
     #[test]
     fn malformed_ops_toml_is_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -999,8 +860,7 @@ mod tests {
 
     fn parse_backlog(argv: &[&str]) -> BacklogAction {
         use clap::Parser as _;
-        // The same argv pipeline `main` runs: preprocess, then the
-        // `backlog task <id>` → `view` shorthand, then clap.
+        // The same argv pipeline `main` runs.
         let args: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
         let cli = crate::args::Cli::parse_from(crate::args::expand_backlog_task_shorthand(
             crate::args::preprocess_args(args),
@@ -1018,9 +878,6 @@ mod tests {
             .collect()
     }
 
-    /// Under the global `--dry-run`, every mutating backlog
-    /// action without a preview mode fails with an explicit error and writes
-    /// nothing — no task file, no allocated id, no edit, no init.
     #[test]
     fn dry_run_refuses_every_unpreviewable_mutation_and_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1073,8 +930,6 @@ mod tests {
         );
     }
 
-    /// Read-only actions and actions with their own preview stay allowed
-    /// under the global `--dry-run`.
     #[test]
     fn dry_run_allows_read_only_and_previewing_actions() {
         for argv in [
@@ -1096,10 +951,6 @@ mod tests {
         }
     }
 
-    /// `ops backlog task <id>` dispatches as a view of that task (the
-    /// backlog.md shorthand): every id form resolves the created task, and
-    /// an unknown id fails naming it — the same outcome as the spelled-out
-    /// `task view <id>`.
     #[test]
     fn task_id_shorthand_dispatches_as_view() {
         let dir = tempfile::tempdir().expect("tempdir");

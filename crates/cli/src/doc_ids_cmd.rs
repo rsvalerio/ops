@@ -1,10 +1,7 @@
 //! `ops doc-ids`: no tracker or review-rule ids in Rust doc comments.
 //!
-//! Doc comments are published API documentation, where an id such as a task
-//! number means nothing to the reader. Plain `//` comments are not checked.
-//! Needs no external tool. The scan is line based: `///` and `//!` lines count
-//! (`////` does not), `/** */` blocks and `#[doc]` attributes do not, and a
-//! multi-line string with a line that starts `///` reads as a comment.
+//! Line based: `///` and `//!` lines count (`////` does not); `/** */` blocks and
+//! `#[doc]` attributes are not checked.
 
 use std::io::Write;
 use std::path::Path;
@@ -59,13 +56,11 @@ fn scan_source(path: &str, source: &str) -> Vec<Finding> {
         .collect()
 }
 
-/// `ops doc-ids`: scan every non-ignored `*.rs` file under `root`, nested
-/// workspaces included, and report each id. Returns failure on any id.
+/// `ops doc-ids`: scan every non-ignored `*.rs` file under `root` and report each id.
 ///
 /// # Errors
 ///
-/// The walk failed, or a file could not be read, either of which would
-/// otherwise pass an unscanned file as clean.
+/// The walk failed or a file could not be read; neither passes as clean.
 pub fn run_doc_ids(root: &Path, w: &mut dyn Write) -> anyhow::Result<ExitCode> {
     let found = ops_text_fixers::discovery::discover(root, ops_text_fixers::discovery::Scope::Walk)
         .with_context(|| format!("walking {}", root.display()))?;

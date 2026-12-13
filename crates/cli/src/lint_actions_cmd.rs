@@ -1,28 +1,9 @@
 //! `ops lint-actions`: the GitHub workflow supply-chain policy.
 //!
-//! Two rules over every `.github/workflows/*.yml` / `*.yaml` and every
-//! composite action manifest (`action.yml` / `action.yaml` at the root, or one
-//! directory deep under `.github/actions/` or `actions/`), whose steps pin
-//! third-party actions the same way:
-//!
-//! - every `uses:` is pinned to a full 40-hex commit SHA with a trailing
-//!   `# vX.Y.Z` comment naming the version. A tag is repointable by its
-//!   maintainer, or by anyone who compromises the upstream repo, with no
-//!   visible change here; the comment keeps the pin reviewable. Local
-//!   references (`./…`, and GitHub's self-repository `$/…`) and prefixes allow-listed under `[lint_actions]
-//!   allow` in `.ops.toml` or with `--allow` are exempt; `docker://` images must carry a
-//!   `@sha256:` digest.
-//! - no job forwards every repository secret with `secrets: inherit`, except
-//!   a job that calls a workflow of this repository at the caller's own
-//!   commit with `uses: $/…`. dist's generated release.yml writes its custom
-//!   publish jobs that way and cannot be told otherwise; the secrets stay in
-//!   this repository's own code, which forwards to anything else only what
-//!   it names.
-//!
-//! The scan is line-based, like the grep guard it replaces: a `uses:` key
-//! written inside a `run: |` block would be read as a reference too.
-//! Symlinked files and directories are skipped — the scan never follows a
-//! link out of the workspace.
+//! Over every workflow and composite action manifest: each `uses:` is pinned to a
+//! 40-hex commit SHA with a `# vX.Y.Z` comment (tags are repointable upstream), and no
+//! job uses `secrets: inherit` except a same-repo `uses: $/…` call, which dist's
+//! release.yml cannot avoid. The scan is line-based and never follows symlinks.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,12 +16,9 @@ use ops_core::ui::sanitise_to_string;
 
 const WORKFLOWS_DIR: &str = ".github/workflows";
 
-/// Directories whose immediate subdirectories may each hold a composite
-/// action manifest: the local-action convention and the layout of repos that
-/// publish several actions (forge's `actions/<name>/action.yml`).
+/// Directories whose immediate subdirectories may each hold a composite action manifest.
 const ACTION_DIRS: [&str; 2] = [".github/actions", "actions"];
 
-/// A composite action's manifest file names.
 const ACTION_MANIFESTS: [&str; 2] = ["action.yml", "action.yaml"];
 
 /// One policy violation: 1-based line and what is wrong.
@@ -50,9 +28,7 @@ struct Finding {
     message: String,
 }
 
-/// `ops lint-actions`: lint every workflow and composite action manifest
-/// under `root`, print one
-/// `path:line: message` per violation, and fail when there is any.
+/// `ops lint-actions`: print one `path:line: message` per violation and fail when there is any.
 ///
 /// # Errors
 ///
@@ -97,8 +73,7 @@ pub fn run_lint_actions(root: &Path, allow: &[String]) -> anyhow::Result<ExitCod
     }
 }
 
-/// Regular `*.yml` / `*.yaml` files directly in `dir`, sorted. A missing
-/// directory is an empty list.
+/// Regular `*.yml` / `*.yaml` files directly in `dir`, sorted; none when it is missing.
 fn workflow_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -122,10 +97,8 @@ fn workflow_files(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Composite action manifests: `action.yml` / `action.yaml` at `root`, and in
-/// each immediate subdirectory of the [`ACTION_DIRS`], sorted. Missing
-/// directories contribute nothing; symlinked directories and manifests are
-/// skipped.
+/// Composite action manifests at `root` and one level under each of [`ACTION_DIRS`],
+/// sorted, skipping symlinks.
 fn action_files(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = manifests_in(root)?;
     for dir in ACTION_DIRS.map(|d| root.join(d)) {
@@ -137,7 +110,6 @@ fn action_files(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         for entry in entries {
             let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
             let path = entry.path();
-            // `DirEntry::file_type` does not follow symlinks.
             let file_type =
                 entry.file_type().with_context(|| format!("reading {}", path.display()))?;
             if file_type.is_dir() {
@@ -149,7 +121,6 @@ fn action_files(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// The composite action manifests directly in `dir` that are regular files.
 fn manifests_in(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in ACTION_MANIFESTS.map(|name| dir.join(name)) {
@@ -241,10 +212,8 @@ fn uses_problem(value: &str, rest: &str, allow: &[String]) -> Option<String> {
     None
 }
 
-/// Whether the job whose `secrets:` key is on line `at` calls a workflow of
-/// this repository with GitHub's self-repository syntax: a `uses: $/…` key at
-/// the same indentation in the same block. `./…` is not enough, because it
-/// names whatever is at that path on the runner.
+/// Whether the job with `secrets:` on line `at` has a `uses: $/…` key at the same
+/// indentation. `./…` is not enough: it names whatever is at that path on the runner.
 fn calls_own_workflow(lines: &[&str], at: usize) -> bool {
     let indent = |l: &str| l.len().saturating_sub(l.trim_start().len());
     let Some(own) = lines.get(at).map(|l| indent(l)) else {
@@ -338,7 +307,6 @@ mod tests {
         assert!(lines(text, &[]).is_empty(), "{:?}", lines(text, &[]));
     }
 
-    /// dist's generated release.yml, which cannot be told to name its secrets.
     #[test]
     fn secrets_inherit_is_accepted_only_on_a_self_repository_call() {
         let job = |uses: &str| {
@@ -483,8 +451,7 @@ mod tests {
         assert_eq!(run_lint_actions(dir.path(), &[]).unwrap(), ExitCode::FAILURE);
     }
 
-    /// The repository's own workflows satisfy the policy under the
-    /// allow-list the CI Workflow Guard job passes.
+    /// Uses the allow-list the CI Workflow Guard job passes.
     #[test]
     fn this_repository_passes() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

@@ -18,8 +18,7 @@ fn format_list(items: &[String]) -> String {
     }
 }
 
-/// Run `ops extension list`: print the compiled-in extensions, generic ones
-/// first then grouped by stack.
+/// Run `ops extension list`.
 pub fn run_extension_list(config: &ops_core::config::Config) -> anyhow::Result<()> {
     run_extension_list_to(config, &mut std::io::stdout())
 }
@@ -37,7 +36,6 @@ fn run_extension_list_to(
         return Ok(());
     }
 
-    // Partition extensions: generic (no stack) first, then grouped by stack.
     let mut generic: Vec<(&str, &dyn ops_extension::Extension)> = Vec::new();
     let mut by_stack: indexmap::IndexMap<
         ops_core::stack::Stack,
@@ -68,16 +66,11 @@ fn run_extension_list_to(
     Ok(())
 }
 
-/// Maximum display width for the description column in extension/provider tables.
+/// Description column width in extension/provider tables.
 const DESC_TRUNCATION_WIDTH: u16 = 40;
-/// Wider truncation budget for the narrower provider-field table.
 const PROVIDER_DESC_TRUNCATION_WIDTH: u16 = 50;
 
-/// Shared helper for the "Description" column lookup used by both
-/// `write_extension_table` and `print_provider_info`.
-// Both callers pass a header array literal from this module that contains
-// "Description"; a miss is a compile-time editing mistake, not a runtime
-// condition (docs/clippy.md layer 3).
+// Callers pass header literals containing "Description"; a miss is an editing mistake.
 #[allow(clippy::expect_used)]
 fn description_col(headers: &[&str]) -> usize {
     headers.iter().position(|&h| h == "Description").expect("Description header must exist")
@@ -93,15 +86,8 @@ fn write_extension_table(
     let mut table = OpsTable::new();
     table.set_header(headers.to_vec());
 
-    // Hoist `extension_summary` out of the per-row loop. It can perform
-    // I/O (legacy extensions without static `command_names` run
-    // `register_commands`) and was previously called once per render
-    // pass — N rows ⇒ N register_commands invocations. Compute once per
-    // extension up front and feed the precomputed summary into each row.
-    //
-    // Own the self-shadow dedupe set locally so the "warn once per CLI
-    // invocation" guarantee scopes to *this* handler call, not the
-    // process.
+    // Computed once per extension: the summary can run `register_commands` (I/O).
+    // The dedupe set is per handler call, not per process.
     let mut warned: SelfShadowWarnedSet = SelfShadowWarnedSet::new();
     let summaries: Vec<(Vec<String>, Vec<String>)> = exts
         .iter()
@@ -121,35 +107,11 @@ fn write_extension_table(
     Ok(())
 }
 
-/// Collect extension type flags and registered command names.
-///
-/// Dedupe-state for self-shadow warnings, scoped to one top-level CLI
-/// handler invocation. Owned by the caller (`run_extension_list_to` /
-/// `print_extension_details`) so two in-process invocations — or two test
-/// runs in the same binary — emit independently. Previously the dedupe set
-/// lived in a process-global `OnceLock<Mutex<HashSet>>`, which:
-///
-/// 1. coupled production logging to test isolation, and
-/// 2. mismatched the docstring claim that dedup is "per CLI invocation" —
-///    the set was actually per *process*, growing unbounded over the
-///    binary's lifetime.
-///
-/// The set is an in-handler cache only; passing it explicitly lets callers
-/// construct fresh state per invocation without unsafe `reset_for_tests`
-/// dances.
+/// Self-shadow warnings already emitted in one CLI handler invocation.
 pub type SelfShadowWarnedSet = std::collections::HashSet<(String, String)>;
 
-/// Prefer the static `command_names()` accessor (set via
-/// `impl_extension! { command_names: &[..] }`) so list/show paths do not
-/// re-run `register_commands` (which can perform I/O for some extensions).
-/// Falls back to a one-shot `register_commands` only when an extension
-/// does not expose a static list, preserving the previous behaviour for
-/// legacy extensions.
-///
-/// Dedupes self-shadow warnings to a single emission per
-/// `(extension, command)` pair *per CLI handler invocation*. The caller
-/// owns `warned` so two in-process invocations get independent dedupe
-/// state.
+/// Prefer the static `command_names()` so list/show do not re-run
+/// `register_commands`, which can perform I/O.
 fn extension_summary(ext: &dyn ops_extension::Extension) -> (Vec<String>, Vec<String>) {
     let info = ext.info();
     let mut types = Vec::new();
@@ -162,10 +124,6 @@ fn extension_summary(ext: &dyn ops_extension::Extension) -> (Vec<String>, Vec<St
     let commands: Vec<String> = if info.command_names.is_empty() {
         let mut cmd_registry = CommandRegistry::new();
         ext.register_commands(&mut cmd_registry);
-        // In-extension duplicates surface via the audit helper at the call
-        // site (`audit_command_self_shadow`); the summary stays pure so
-        // callers that just want the (types, commands) tuple don't have to
-        // thread a dedupe set.
         cmd_registry.keys().map(std::string::ToString::to_string).collect()
     } else {
         info.command_names.iter().map(|s| (*s).to_string()).collect()
@@ -173,16 +131,11 @@ fn extension_summary(ext: &dyn ops_extension::Extension) -> (Vec<String>, Vec<St
     (types, commands)
 }
 
-/// Drain `register_commands` for `ext`, emit one `tracing::warn!` per
-/// `(extension, command)` self-shadow pair, deduplicating against `warned`
-/// so the list and show handlers share one warning per CLI invocation.
-/// Kept separate from [`extension_summary`] so the summary's return
-/// contract is not coupled to the audit's side effects.
+/// Emit one `tracing::warn!` per self-shadowing `(extension, command)` pair,
+/// deduplicated against `warned`.
 fn audit_command_self_shadow(ext: &dyn ops_extension::Extension, warned: &mut SelfShadowWarnedSet) {
     let info = ext.info();
     if !info.command_names.is_empty() {
-        // Static accessor was used — no register_commands probe, no audit
-        // signal to drain.
         return;
     }
     let mut cmd_registry = CommandRegistry::new();
@@ -200,10 +153,6 @@ fn audit_command_self_shadow(ext: &dyn ops_extension::Extension, warned: &mut Se
 }
 
 /// Build a table row for a single extension.
-///
-/// Takes a precomputed `summary` (types + command names) so the caller
-/// hoists the potentially-I/O `extension_summary` call out of a per-row
-/// loop.
 fn build_extension_row(
     table: &OpsTable,
     config_name: &str,
@@ -215,8 +164,7 @@ fn build_extension_row(
 
     let data_provider = info.data_provider_name.map_or_default(std::string::ToString::to_string);
 
-    // Extension metadata is registry-supplied text, so
-    // every cell here is built through `OpsTable`'s sanitising constructors.
+    // Registry-supplied text: build every cell via `OpsTable`'s sanitising constructors.
     let data_cell = if table.is_tty() && !data_provider.is_empty() {
         OpsTable::text_cell(&data_provider).fg(Color::Green)
     } else {
@@ -233,8 +181,7 @@ fn build_extension_row(
     ]
 }
 
-/// Run `ops extension show [name]`: print one extension's details, or open
-/// the interactive picker when `name` is absent.
+/// Run `ops extension show [name]`; no name opens the interactive picker.
 pub fn run_extension_show(
     config: &ops_core::config::Config,
     name: Option<&str>,
@@ -242,9 +189,6 @@ pub fn run_extension_show(
     run_extension_show_to(&mut std::io::stdout(), config, name, crate::tty::is_prompt_tty)
 }
 
-/// Writer-injected entry point for `ops extension show`.
-/// Contains the TTY / picker logic; tests construct a buffer and assert on
-/// the rendered output directly without going through `std::io::stdout()`.
 fn run_extension_show_to<F>(
     w: &mut dyn Write,
     config: &ops_core::config::Config,
@@ -255,20 +199,11 @@ where
     F: FnOnce() -> bool,
 {
     let cwd = crate::cwd()?;
-    // Enumerate `EXTENSION_REGISTRY` exactly once per `extension show`
-    // invocation. Both the picker / lookup AND the
-    // schema-building path consume this same `compiled` vector — the
-    // latter via `build_data_registry_from`. Previously
-    // `print_extension_details` re-walked the registry inside
-    // `build_data_registry`, doubling factory probes (and their I/O) plus
-    // the per-slot `tracing::debug!` decline breadcrumbs.
+    // Walk the registry once; the schema path reuses `compiled`.
     let compiled = collect_compiled_extensions(config, &cwd);
 
-    // Surface "no extensions compiled in" before the
-    // TTY check so a binary built with no extension features reports the
-    // real cause regardless of whether stdout is attached to a terminal.
-    // The TTY check is a precondition for the interactive picker; the
-    // picker is only useful when there is something to pick.
+    // Report "no extensions compiled in" before the TTY check so it shows
+    // whatever stdout is.
     let resolved_name: String = if let Some(n) = name {
         n.to_string()
     } else {
@@ -298,11 +233,7 @@ where
         .iter()
         .position(|(config_name, _)| *config_name == resolved_name.as_str())
         .ok_or_else(|| {
-            // Sort the available list so two
-            // consecutive failed `show <missing>` calls produce
-            // byte-identical messages. EXTENSION_REGISTRY slot order is
-            // link-time-dependent; without sorting the rendered list
-            // shifts between builds and breaks bug-report skim-ability.
+            // Registry slot order is link-time-dependent; sort for stable messages.
             let mut available: Vec<&str> = compiled.iter().map(|(n, _)| *n).collect();
             available.sort_unstable();
             anyhow::anyhow!(
@@ -346,9 +277,6 @@ fn print_extension_details(
     writeln!(w, "  Data provider: {data_provider}")?;
 
     if let Some(provider_name) = info.data_provider_name {
-        // Build the data registry from the already-collected `compiled`
-        // vector so the registry walk happens once per invocation rather
-        // than twice.
         match build_data_registry_from(compiled, config, cwd) {
             Ok(registry) => {
                 if let Some(provider) = registry.get(provider_name) {
@@ -357,15 +285,6 @@ fn print_extension_details(
                 }
             }
             Err(e) => {
-                // Surface the failure on a single channel — the
-                // user-facing writer.
-                // Operators see the message inline with the other
-                // `extension show` output; structured-log readers don't
-                // see a duplicate, and we no longer pre-stringify the
-                // anyhow chain through `%format!("{e:#}")` (which
-                // bypassed tracing's field-recorder escaping for newline
-                // / ANSI bytes embedded in workspace paths or subprocess
-                // stderr).
                 writeln!(w, "\nschema unavailable for provider '{provider_name}': {e:#}")?;
             }
         }
@@ -373,10 +292,7 @@ fn print_extension_details(
     Ok(())
 }
 
-/// Shared "KIND: name\ndescription\n" preamble for
-/// [`print_extension_details`] and [`print_provider_info`]. Collapses two
-/// byte-identical 8-line blocks into one helper so future heading-style
-/// changes (e.g. bold KIND label, alignment tweak) land in one place.
+/// Shared "KIND: name\ndescription\n" preamble.
 fn write_object_header(
     w: &mut dyn Write,
     kind: &str,
@@ -436,7 +352,6 @@ mod tests {
         let mut buf = Vec::new();
         run_extension_list_to(&config, &mut buf).expect("should succeed");
         let output = String::from_utf8(buf).unwrap();
-        // Should contain table headers or extension names
         assert!(
             output.contains("Name") || output.contains("extensions"),
             "should produce meaningful output: {output}"
@@ -478,11 +393,6 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("interactive terminal"));
     }
 
-    /// When no extensions are compiled in, the
-    /// "no extensions compiled in" diagnosis must win over the TTY
-    /// gate. Pre-fix, a non-TTY invocation got the misleading
-    /// "interactive terminal" error and the operator never saw the
-    /// real cause until they re-ran interactively.
     #[test]
     fn run_extension_show_no_extensions_wins_over_no_tty() {
         let (_dir, _guard) = crate::test_utils::with_temp_config(
@@ -493,19 +403,9 @@ enabled = []
         );
         let config = ops_core::config::load_config_or_default("test");
         let mut buf = Vec::new();
-        // Stub `compiled` would be empty under `enabled = []` only for
-        // builtin_extensions; collect_compiled_extensions still returns
-        // all compiled-in. Under default features extensions are
-        // compiled in, so this test instead asserts that the no-TTY
-        // path does NOT erroneously claim "no extensions compiled in"
-        // when extensions actually are compiled in.
         let result = run_extension_show_to(&mut buf, &config, None, || false);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        // When extensions ARE compiled in, the TTY error is the right
-        // one; when they aren't, the no-extensions error is. The
-        // ordering invariant is what we pin here: no-TTY error must
-        // never appear if extensions are missing.
         let compiled_count = collect_compiled_extensions(&config, &crate::cwd().unwrap()).len();
         if compiled_count == 0 {
             assert!(
@@ -520,11 +420,6 @@ enabled = []
         }
     }
 
-    /// Happy-path render of `ops extension show <name>`
-    /// must be observable through an injected writer (no stdout
-    /// interception). Pre-fix, `run_extension_show_to`
-    /// constructed `let mut w = std::io::stdout()` internally so the
-    /// EXTENSION header / field rows could not be asserted from tests.
     #[test]
     #[cfg(feature = "stack-rust")]
     fn run_extension_show_to_writes_extension_header_to_buffer() {
@@ -543,8 +438,6 @@ enabled = []
             "captured buffer must contain a field row, got: {output}"
         );
     }
-
-    // -- print_provider_info --
 
     #[test]
     fn print_provider_info_with_fields() {
@@ -573,8 +466,6 @@ enabled = []
         assert!(output.contains("No fields documented"));
     }
 
-    // -- extension_summary --
-
     #[cfg(feature = "stack-rust")]
     #[test]
     fn extension_summary_returns_types_and_commands() {
@@ -587,8 +478,6 @@ enabled = []
         }
     }
 
-    // -- run_extension_list edge cases --
-
     #[test]
     fn run_extension_list_with_no_extensions() {
         let (_dir, _guard) = crate::test_utils::with_temp_config(
@@ -597,8 +486,6 @@ enabled = []
 enabled = []
 ",
         );
-        // With empty enabled list, collect_compiled_extensions still returns all,
-        // but the list output should still work
         let config = ops_core::config::load_config_or_default("test");
         let mut buf = Vec::new();
         let result = run_extension_list_to(&config, &mut buf);
@@ -607,8 +494,6 @@ enabled = []
 
     #[test]
     fn print_extension_details_surfaces_registry_build_error() {
-        // When build_data_registry fails, the user must see a visible
-        // note instead of a debug log they will not have enabled.
         let config = ops_core::config::Config {
             extensions: ops_core::config::ExtensionConfig {
                 enabled: Some(vec![
@@ -638,13 +523,6 @@ enabled = []
         );
     }
 
-    /// The schema-build failure is surfaced on the user-facing writer
-    /// only. The structured
-    /// tracing channel must NOT emit a duplicate, and the user message
-    /// no longer pre-stringifies the anyhow chain through
-    /// `%format!("{e:#}")` — paths or stderr embedded in the chain
-    /// reach the writer once, untransformed, while the tracing field
-    /// recorder is no longer bypassed.
     #[test]
     fn print_extension_details_registry_error_emits_only_to_writer() {
         let config = ops_core::config::Config {
@@ -672,11 +550,6 @@ enabled = []
         );
     }
 
-    /// An extension that registers the same command id
-    /// twice must surface a WARN through `extension_summary`, mirroring the
-    /// runner-wiring path's behaviour. Without this, the operator-facing
-    /// `extension show`/`extension list` paths silently collapsed duplicate
-    /// inserts and the diagnostic only fired on the runner path.
     #[test]
     fn extension_summary_warns_on_self_shadow() {
         use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -712,14 +585,6 @@ enabled = []
         );
     }
 
-    /// Emit at most one self-shadow WARN per `(extension, command)` pair
-    /// per CLI handler invocation. Both list and show handlers fan
-    /// through `extension_summary`; a follow-up call site would compound
-    /// the warns. The dedupe set is now owned by the caller (one set per
-    /// handler invocation), so two distinct invocations in the same
-    /// process emit independently — the pre-fix shape relied on a
-    /// process-global `OnceLock<Mutex<HashSet>>` which made this test
-    /// order-dependent and impossible to repeat within one binary.
     #[test]
     fn extension_summary_warn_is_dedup_per_cli_invocation() {
         use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -744,8 +609,6 @@ enabled = []
 
         fn run_one_invocation_and_count_warns(ext: &DupExt) -> usize {
             crate::test_utils::capture_warnings(|| {
-                // Mirror `extension list` then `extension show` calling on
-                // the same compiled extension within one CLI invocation.
                 let mut warned: SelfShadowWarnedSet = SelfShadowWarnedSet::new();
                 audit_command_self_shadow(ext, &mut warned);
                 audit_command_self_shadow(ext, &mut warned);
@@ -756,14 +619,12 @@ enabled = []
         }
 
         let ext = DupExt;
-        // First invocation: dedupe collapses three calls into one warn.
         assert_eq!(
             run_one_invocation_and_count_warns(&ext),
             1,
             "self-shadow warning must be emitted exactly once per CLI invocation"
         );
-        // Second invocation in the same process: a fresh warned-set means
-        // the warn fires again, exactly once.
+        // A fresh warned-set fires the warn again, exactly once.
         assert_eq!(
             run_one_invocation_and_count_warns(&ext),
             1,
@@ -789,9 +650,7 @@ enabled = []
         assert_eq!(format_list(&items), "DATASOURCE, COMMAND");
     }
 
-    /// Esc / Ctrl-C at this command's picker is a user cancel —
-    /// it must reach `main` as the shared cancellation error (exit 130, no
-    /// `ops: error:` frame), not as a plain anyhow failure exiting 1.
+    /// A picker cancel must reach `main` as the cancellation error (exit 130).
     #[test]
     fn extension_show_cancel_exits_130_without_an_error_frame() {
         for err in

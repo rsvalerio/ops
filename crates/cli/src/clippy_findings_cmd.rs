@@ -1,24 +1,8 @@
-//! `ops clippy-findings`: survey-mode Clippy, one normalized row per
-//! diagnostic.
+//! `ops clippy-findings`: survey-mode Clippy, one normalized row per diagnostic.
 //!
-//! This is not a gate. It runs `cargo clippy --message-format=json` with the
-//! caller's lint flags — never adding `-D warnings` — and prints a versioned
-//! JSON report whose rows are stable finding identities:
-//!
-//! - the lint name without its `clippy::` prefix;
-//! - the package as `name@version` plus its repo-relative manifest directory,
-//!   never the raw `package_id` (which embeds the absolute checkout path);
-//! - the target name and kind;
-//! - the primary span's repo-relative file, line and column — a diagnostic
-//!   with no span is attributed to the crate's `Cargo.toml` at line 0;
-//! - the message, verbatim.
-//!
-//! Spans outside the repository (registry sources, the toolchain, `OUT_DIR`
-//! and anything else under the target directory) are dropped and counted;
-//! plain rustc lint warnings are counted separately. Rows are sorted and
-//! de-duplicated, so the report of one commit is byte-identical from any
-//! checkout path — Cargo compiles in parallel and emits in completion order,
-//! and a library's lib and unit-test builds report the same diagnostic twice.
+//! Not a gate: never adds `-D warnings`. Paths are repo-relative and rows sorted and
+//! de-duplicated, so one commit's report is byte-identical from any checkout path;
+//! out-of-tree spans and plain rustc warnings are only counted.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -29,17 +13,13 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Wire format of the JSON report; add a version on any incompatible row
-/// change.
+/// Wire format of the JSON report; add a version on any incompatible row change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(into = "u32")]
 pub enum SchemaVersion {
-    /// `snake_case` keys (`schema_version`, `manifest_dir`, …), for readers
-    /// that predate v2 (`--schema-version 1`).
+    /// `snake_case` keys.
     V1,
-    /// v1 with every key renamed to camelCase (`schemaVersion`,
-    /// `manifestDir`, …), matching the other versioned ops JSON reports.
-    /// The default.
+    /// camelCase keys, matching the other versioned ops JSON reports.
     #[default]
     V2,
 }
@@ -68,17 +48,13 @@ impl From<SchemaVersion> for u32 {
 /// The `kind` discriminator of the JSON report.
 const REPORT_KIND: &str = "clippy-findings";
 
-/// How the survey selects the build: lockfile policy and feature set.
-///
-/// The default is the `clippy` gate's build (`--all-features`) under
-/// `--locked`, so a survey never rewrites `Cargo.lock`: a stale or missing
-/// lock makes Cargo refuse and the survey fail instead.
+/// How the survey selects the build. The default is the `clippy` gate's build
+/// under `--locked`, so a survey never rewrites `Cargo.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurveyOptions {
     /// Pass `--locked`.
     pub locked: bool,
-    /// Pass `--all-features`. Off, Cargo builds the default features plus
-    /// `features`, minus the defaults when `no_default_features` is set.
+    /// Pass `--all-features`.
     pub all_features: bool,
     /// Pass `--no-default-features`.
     pub no_default_features: bool,
@@ -95,12 +71,10 @@ impl Default for SurveyOptions {
 /// Default wait for `cargo metadata --no-deps` (no network, no build).
 const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// One Clippy diagnostic. Field order is the report's sort order; the field
-/// names are the v1 keys.
+/// One Clippy diagnostic. Field order is the report's sort order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Finding {
-    /// Repo-relative file of the primary span, `/`-separated; the crate's
-    /// `Cargo.toml` for a spanless diagnostic.
+    /// Repo-relative primary-span file; the crate's `Cargo.toml` when spanless.
     pub file: String,
     /// 1-based line, or 0 for a spanless diagnostic.
     pub line: u64,
@@ -112,23 +86,19 @@ pub struct Finding {
     pub package: String,
     /// Repo-relative manifest directory; `.` for a root package.
     pub manifest_dir: String,
-    /// Target name (e.g. `ops`, `ops_core`).
     pub target: String,
-    /// Target kinds, comma-joined (e.g. `lib`, `bin`, `test`).
+    /// Target kinds, comma-joined.
     pub target_kind: String,
-    /// The diagnostic message, verbatim.
     pub message: String,
 }
 
-/// The versioned JSON report printed on stdout. Serializing it directly
-/// writes v1; [`Report::write_json`] honours `schema_version`.
+/// The versioned JSON report; serialize via [`Report::write_json`].
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub schema_version: SchemaVersion,
     pub kind: &'static str,
     pub findings: Vec<Finding>,
-    /// Distinct Clippy diagnostics dropped because their span (or package)
-    /// lies outside the repository.
+    /// Distinct Clippy diagnostics dropped as out of tree.
     pub dropped_out_of_tree: usize,
     /// Distinct plain rustc lint warnings (not Clippy findings).
     pub rustc_warnings: usize,
@@ -199,7 +169,6 @@ impl Report {
     }
 }
 
-/// A workspace member as the report names it.
 #[derive(Debug, Clone)]
 struct Package {
     id: String,
@@ -209,8 +178,7 @@ struct Package {
 /// The workspace layout needed to normalize Cargo's paths.
 #[derive(Debug)]
 pub struct Workspace {
-    /// `workspace_root` exactly as Cargo reports it; relative span paths are
-    /// relative to it.
+    /// `workspace_root` as Cargo reports it; relative span paths are relative to it.
     root: PathBuf,
     /// Target directory relative to `root`, when it lives inside it.
     target_rel: Option<PathBuf>,
@@ -235,8 +203,7 @@ struct MetadataPackage {
 }
 
 impl Workspace {
-    /// Build the layout from `cargo metadata --no-deps` JSON; `repo_prefix`
-    /// maps the workspace root to its offset under the repository toplevel.
+    /// Build the layout from `cargo metadata --no-deps` JSON.
     fn from_metadata(json: &[u8], repo_prefix: impl FnOnce(&Path) -> PathBuf) -> Result<Self> {
         let meta: Metadata =
             serde_json::from_slice(json).context("parsing `cargo metadata` output")?;
@@ -271,9 +238,8 @@ impl Workspace {
     }
 }
 
-/// Lexically normalize a relative path: drop `.`, reject `..` and any root
-/// or prefix component, so the result can never escape the base it is
-/// joined to.
+/// Lexically normalize a relative path, rejecting `..` and roots so the result
+/// cannot escape its base.
 fn normalize(rel: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for component in rel.components() {
@@ -333,8 +299,7 @@ struct Span {
     is_primary: bool,
 }
 
-/// Identity of a diagnostic that is counted rather than reported, so the
-/// lib and unit-test builds of one crate count it once.
+/// Identity of a counted diagnostic, so lib and unit-test builds count it once.
 type CountKey = (Option<PathBuf>, String, String, u64, u64, String);
 
 /// Accumulates Cargo's JSON message stream into a [`Report`].
@@ -350,9 +315,7 @@ impl Collector {
     ///
     /// # Errors
     ///
-    /// Returns an error when the line is not a JSON object — Cargo's JSON
-    /// mode writes nothing else to stdout, so anything else means the
-    /// stream is not what this parser was built for.
+    /// Returns an error when the line is not a JSON object.
     pub fn push_line(&mut self, ws: &Workspace, line: &str) -> Result<()> {
         if line.trim().is_empty() {
             return Ok(());
@@ -438,9 +401,8 @@ impl Collector {
 }
 
 impl SurveyOptions {
-    /// Build from the CLI's opt-out flags. Selecting features explicitly
-    /// (`--features`, `--no-default-features`) drops `--all-features`, which
-    /// would otherwise override them.
+    /// Build from the CLI's opt-out flags. Explicit feature selection drops
+    /// `--all-features`, which would override it.
     #[must_use]
     pub const fn from_flags(
         no_locked: bool,
@@ -482,12 +444,9 @@ fn clippy_args(opts: &SurveyOptions, lint_flags: &[String]) -> Vec<String> {
     args
 }
 
-/// The workspace root's offset under the git toplevel, or empty when there
-/// is no repository (or the workspace is not inside it).
+/// The workspace root's offset under the git toplevel, or empty outside a repository.
 fn repo_prefix(ws_root: &Path) -> PathBuf {
-    // The shared `ops_backlog::cmd::git::toplevel` owns the spawn and the
-    // hook-env scrub (GIT_DIR & co) so a stray env var cannot redirect the
-    // toplevel, and returns the canonicalized root.
+    // `toplevel` scrubs hook env (GIT_DIR & co) so a stray var cannot redirect it.
     let (Some(toplevel), Ok(root)) =
         (ops_backlog::cmd::git::toplevel(ws_root).ok(), ws_root.canonicalize())
     else {
@@ -515,15 +474,10 @@ fn load_workspace(cwd: &Path) -> Result<Workspace> {
 
 /// Run the survey from `cwd` and print the JSON report on stdout.
 ///
-/// Cargo's progress and any compile errors stream to stderr untouched.
-///
 /// # Errors
 ///
-/// Fails when `cargo metadata` or `cargo clippy` cannot run, when clippy
-/// exits non-zero (a compile error, or a `-D` lint flag the caller passed —
-/// the finding set would be incomplete, so no report is printed; under
-/// `--locked` this includes a stale or missing `Cargo.lock`), or when the
-/// JSON stream does not parse.
+/// Fails when `cargo metadata` or `cargo clippy` cannot run, when clippy exits
+/// non-zero (the finding set would be incomplete), or when the JSON stream does not parse.
 pub fn run_clippy_findings(
     cwd: &Path,
     opts: &SurveyOptions,
@@ -786,9 +740,7 @@ mod tests {
         assert_eq!(spanless, vec![("Cargo.toml", "."), ("crates/cli/Cargo.toml", "crates/cli")]);
     }
 
-    /// Pins the v1 wire format (`--schema-version 1`): `snake_case` keys. A
-    /// rename here breaks existing consumers — add a `SchemaVersion`
-    /// instead.
+    /// A rename breaks existing consumers; add a `SchemaVersion` instead.
     #[test]
     fn v1_report_keys_are_snake_case() {
         let report = report_as("/home/a/ops", SchemaVersion::V1);
@@ -813,7 +765,6 @@ mod tests {
         );
     }
 
-    /// v1 and v2 carry the same rows, in the same order, under renamed keys.
     #[test]
     fn v1_and_v2_carry_the_same_values() {
         let v1 = report_as("/home/a/ops", SchemaVersion::V1);
@@ -846,9 +797,7 @@ mod tests {
         assert_eq!(SchemaVersion::from_number(3), None);
     }
 
-    /// Pins the v2 wire format: camelCase keys, like every other ops JSON
-    /// report. A rename here is an incompatible change — add a
-    /// `SchemaVersion` and update this list.
+    /// A rename is an incompatible change; add a `SchemaVersion`.
     #[test]
     fn v2_report_keys_are_camel_case() {
         let report = report("/home/a/ops");

@@ -1,6 +1,4 @@
-//! Tests for the registry module — exercises both the discovery and
-//! registration submodules through the public `crate::registry::*`
-//! re-exports.
+//! Tests for the registry module through its public re-exports.
 
 use super::*;
 use crate::test_utils::capture_warnings;
@@ -20,11 +18,6 @@ fn builtin_extensions_rejects_unknown_extension() {
     assert!(err.contains("not compiled in"));
 }
 
-/// The "available extensions" list in the
-/// "not compiled in" error message must be sorted alphabetically and
-/// deterministic across consecutive invocations. `HashMap` iteration order
-/// is randomised per process, so an unsorted message would shuffle on
-/// every call and break snapshot tests / bug-report skim-ability.
 #[test]
 fn builtin_extensions_unknown_lists_available_in_sorted_order() {
     let config = Config {
@@ -32,21 +25,13 @@ fn builtin_extensions_unknown_lists_available_in_sorted_order() {
         ..Default::default()
     };
 
-    // Two consecutive invocations must yield identical messages — pinning
-    // determinism, not the exact name set (which depends on which
-    // extension crates are compiled into this build).
-    //
-    // Use a stable tempdir as workspace_root (not `Path::new(".")`): the
-    // cwd is process-global and parallel `CwdGuard`-using tests can flip
-    // the detected stack between these two calls, which would change
-    // which extensions survive stack filtering and so the "available"
-    // list — a process-level race, not a discovery-layer bug.
+    // A tempdir, not ".": parallel `CwdGuard` tests can change the cwd and so the
+    // detected stack between the two calls.
     let workspace = tempfile::tempdir().expect("tempdir");
     let err1 = builtin_extensions(&config, workspace.path()).err().unwrap().to_string();
     let err2 = builtin_extensions(&config, workspace.path()).err().unwrap().to_string();
     assert_eq!(err1, err2, "available list must be deterministic across calls");
 
-    // The "available: " segment must be sorted ascending.
     let available_segment =
         err1.split("available: ").nth(1).expect("error contains `available:` segment");
     let names: Vec<&str> = available_segment.split(", ").collect();
@@ -65,17 +50,6 @@ fn builtin_extensions_empty_enabled_list() {
     assert!(exts.is_empty(), "empty enabled list should return no extensions");
 }
 
-/// When `extensions.enabled` is absent, the loader returns every
-/// compiled-in extension that survived the stack filter. The property
-/// is split across two arms:
-/// - **Stack-feature build**: at least one extension must load.
-/// - **No-stack build**: the loader may still return generic
-///   (`stack() == None`) extensions like the text-fixers and
-///   config-checkers builtins that are always linked into the CLI.
-///
-/// Both arms assert non-empty, unique names so a regression that
-/// produced empty or colliding `name()` strings is caught regardless
-/// of which feature set runs the test.
 #[test]
 fn builtin_extensions_none_enabled_loads_all() {
     let config = Config::default();
@@ -108,12 +82,6 @@ fn builtin_extensions_none_enabled_loads_all() {
     );
 }
 
-/// Assert a behavioural property that holds for any
-/// feature set — `collect_compiled_extensions` must not panic on
-/// `Config::default()` and the names it returns must be non-empty AND
-/// pairwise unique. Pre-fix the `for ext in &compiled` body executed
-/// zero iterations under default features, masking any regression that
-/// returned duplicate or empty names.
 #[test]
 fn collect_compiled_extensions_returns_entries() {
     let config = Config::default();
@@ -129,13 +97,6 @@ fn collect_compiled_extensions_returns_entries() {
     }
 }
 
-/// Actually exercise the "unfiltered by enabled"
-/// invariant. The pre-fix body discarded `compiled` via `let _ = compiled`
-/// and only asserted on `filtered`, so a regression that taught
-/// `collect_compiled_extensions` to honour `extensions.enabled` would
-/// still pass. We pin the unfiltered-superset shape: every name in the
-/// filtered set must appear in the unfiltered one, and
-/// `compiled.len() >= filtered.len()`.
 #[test]
 fn collect_compiled_extensions_unfiltered_by_config() {
     let config =
@@ -157,11 +118,6 @@ fn collect_compiled_extensions_unfiltered_by_config() {
     }
 }
 
-/// Exercise `collect_extension_info` regardless of
-/// feature flags by routing inline stub extensions through it. Pre-fix
-/// the `for info in &infos` loop ran zero iterations under default
-/// features, so a regression that dropped `collect_extension_info`
-/// entries silently passed.
 #[test]
 fn extension_info_provides_metadata() {
     use ops_extension::{CommandRegistry, Extension, ExtensionInfo, ExtensionType};
@@ -206,13 +162,6 @@ fn extension_info_provides_metadata() {
     }
 }
 
-/// When two extensions claim the same command id,
-/// the registry must observe the collision (later wins, matching prior
-/// behaviour) and the cli wiring layer must log a warning (verified by
-/// virtue of the late-write taking effect — the warning itself requires
-/// a tracing subscriber that we deliberately do not pull in for one
-/// test). We do verify the count: two extensions × 1 command each that
-/// share an id collapse to a single entry.
 #[test]
 fn register_extension_commands_detects_duplicate_command_id() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -252,10 +201,6 @@ fn register_extension_commands_detects_duplicate_command_id() {
     }
 }
 
-/// A single extension that calls `insert` twice for
-/// the same id must surface the self-shadow via a tracing warning. Prior
-/// to the fix the `IndexMap` silently overwrote the first registration and
-/// the cross-extension warning loop only fires for foreign owners.
 #[test]
 fn register_extension_commands_warns_on_self_shadow() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -291,10 +236,6 @@ fn register_extension_commands_warns_on_self_shadow() {
     assert_eq!(registry.len(), 1, "only the surviving entry remains");
 }
 
-/// The WARN emitted on a collision against a
-/// pre-seeded registry entry must NOT surface the internal sentinel
-/// `<pre-existing>` in any field; it is an implementation detail that
-/// leaked into the user-facing log line before the typed-enum refactor.
 #[test]
 fn register_extension_commands_collision_with_pre_existing_omits_sentinel() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -311,9 +252,7 @@ fn register_extension_commands_collision_with_pre_existing_omits_sentinel() {
         }
     }
 
-    // Pre-seed the registry as the wiring layer does for config-defined
-    // commands so the first extension's contribution collides against an
-    // existing entry.
+    // Pre-seed as the wiring layer does for config-defined commands.
     let mut registry = CommandRegistry::new();
     registry.insert(
         "shared".into(),
@@ -335,11 +274,7 @@ fn register_extension_commands_collision_with_pre_existing_omits_sentinel() {
     );
 }
 
-/// The invariant this test pins is *preservation*: a zero-extension call
-/// must leave any pre-seeded entries exactly as they were. Passing `&[]`
-/// to a pre-empty registry and asserting `is_empty()` instead would be a
-/// tautology provable at the type level (zero extensions cannot mutate
-/// the registry).
+/// Seeded entries make this a real check: an empty registry would trivially stay empty.
 #[test]
 fn register_extension_commands_zero_extensions_preserves_existing_entries() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -362,11 +297,6 @@ fn register_extension_commands_zero_extensions_preserves_existing_entries() {
     }
 }
 
-/// When two extensions register the same data provider name, the wiring
-/// layer must (a) keep the first registration
-/// (first-write-wins, the security-trusted default) and (b) emit a
-/// `tracing::warn!` that names both extensions and the provider so the
-/// collision is visible to operators.
 #[test]
 fn register_extension_data_providers_warns_on_cross_extension_collision() {
     use ops_extension::{
@@ -416,16 +346,9 @@ fn register_extension_data_providers_warns_on_cross_extension_collision() {
         "warning must name both extensions and the provider, got: {logs}"
     );
     let kept = registry.get("shared").expect("first-write-wins must keep the first registration");
-    // Pin which extension's provider survived. ExtA
-    // registered StubProvider("a"); first-write-wins means that, not
-    // StubProvider("b"), is the one we get back.
     assert_eq!(kept.name(), "a", "first-write-wins must keep ExtA's provider, not ExtB's");
 }
 
-/// Parallel pin for the *commands* path: register two
-/// colliding command ids and verify last-write-wins (the second extension
-/// replaces the first). The asymmetric policy is documented at the module
-/// level — this test ensures a future refactor can't quietly flip it.
 #[test]
 fn register_extension_commands_pins_last_write_wins() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -469,10 +392,6 @@ fn register_extension_commands_pins_last_write_wins() {
     }
 }
 
-/// A single extension that calls `register` twice for
-/// the same provider name must surface the duplicate via the wiring
-/// layer's audit drain (parallel to `take_duplicate_inserts` for
-/// commands), rather than silently dropping the second registration.
 #[test]
 fn register_extension_data_providers_warns_on_in_extension_duplicate() {
     use ops_extension::{
@@ -511,10 +430,6 @@ fn register_extension_data_providers_warns_on_in_extension_duplicate() {
         logs.contains("double_register") && logs.contains("provider_x"),
         "in-extension duplicate warning must name the extension and provider, got: {logs}"
     );
-    // Pin first-write-wins on the data-provider
-    // path. Without asserting the registry's post-state, a future
-    // regression that warned but corrupted the registry (kept both,
-    // kept neither, last-write-wins) would still pass.
     assert_eq!(
         registry.provider_names(),
         vec!["provider_x".to_string()],
@@ -530,11 +445,6 @@ fn register_extension_data_providers_warns_on_in_extension_duplicate() {
 fn register_extension_data_providers_empty_inputs() {
     let mut registry = DataRegistry::new();
     register_extension_data_providers(&[], &mut registry);
-    // Assert observable emptiness via the public
-    // `provider_names()` view (which returns a sorted Vec of registered
-    // provider names). A previous shape ended with `let _ = registry`,
-    // exercising only panic-freeness — any future regression that
-    // registered a hidden default provider would slip past.
     assert!(
         registry.provider_names().is_empty(),
         "registry must remain empty when no extensions register, got: {:?}",
@@ -543,14 +453,6 @@ fn register_extension_data_providers_empty_inputs() {
     assert!(registry.get("any_name").is_none(), "an unregistered name must resolve to None");
 }
 
-/// Pin the "aggregation does not drop entries"
-/// contract using two inline stub extensions so the assertion fires on
-/// every feature combination — including builds that compile in zero
-/// extensions. The previous shape early-returned silently when
-/// `builtin_extensions` yielded fewer than two extensions (the common
-/// `cargo test -p ops` case), reading as a coverage win in dashboards
-/// while exercising nothing. The stub pattern mirrors
-/// `register_extension_commands_detects_duplicate_command_id`.
 #[test]
 fn register_extension_commands_aggregates_across_multiple_extensions() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -606,12 +508,6 @@ fn extension_types_methods_work() {
     assert!(cmd.is_command());
 }
 
-/// When two compiled-in extensions self-register under the same
-/// `config_name` (e.g. via colliding `impl_extension!` invocations), the
-/// discovery layer must not silently drop the earlier `Box<dyn Extension>`
-/// — it must emit a `tracing::warn!` audit breadcrumb naming both slots.
-/// Resolution policy: last-write-wins, matching
-/// `register_extension_commands`.
 #[test]
 fn dedup_compiled_extensions_warns_on_duplicate_config_name() {
     use ops_extension::{CommandRegistry, Extension};
@@ -632,7 +528,6 @@ fn dedup_compiled_extensions_warns_on_duplicate_config_name() {
         fn register_commands(&self, _registry: &mut CommandRegistry) {}
     }
 
-    // Two distinct extensions sharing the same config_name "shared".
     let pairs: Vec<(&'static str, Box<dyn Extension>)> =
         vec![("shared", Box::new(ExtA)), ("shared", Box::new(ExtB))];
 
@@ -642,7 +537,6 @@ fn dedup_compiled_extensions_warns_on_duplicate_config_name() {
     });
     let map = map_holder.unwrap();
 
-    // Last-write-wins: ExtB survives.
     assert_eq!(map.len(), 1, "duplicate config_name collapses to one entry");
     assert_eq!(
         map.get("shared").unwrap().name(),
@@ -663,14 +557,7 @@ fn dedup_compiled_extensions_warns_on_duplicate_config_name() {
     );
 }
 
-/// When `extensions.enabled` is unset, the `enabled = None` branch of
-/// `builtin_extensions` must yield extensions in a stable order so that
-/// `register_extension_commands` (last-write-wins) picks the same winner
-/// every process. The pre-fix branch returned a `HashMap::into_values()`
-/// iterator, randomising the command-id collision winner per process. We simulate the wiring directly
-/// (`dedup_compiled_extensions` → `register_extension_commands`) so the test
-/// is hermetic — independent of which extension crates are linked into this
-/// build — and re-run it N=100 times to catch any stochastic flips.
+/// Hermetic: stub extensions instead of whatever is linked into this build.
 #[test]
 fn dedup_then_register_pins_command_winner_across_invocations() {
     use ops_core::config::{CommandSpec, ExecCommandSpec};
@@ -701,8 +588,7 @@ fn dedup_then_register_pins_command_winner_across_invocations() {
         }
     }
 
-    // Distinct config_names — sorted ascending, "alpha" < "beta", so beta
-    // (ExtB) is the last to write under BTreeMap iteration and must win.
+    // "alpha" < "beta", so ExtB writes last and must win.
     let expected_winner = "from_b";
     for i in 0..100 {
         let pairs: Vec<(&'static str, Box<dyn Extension>)> =

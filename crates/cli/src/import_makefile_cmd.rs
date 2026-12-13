@@ -1,11 +1,7 @@
 //! `ops import-makefile` — interactively import Makefile targets as commands.
 //!
-//! Parses the project's `Makefile`, presents a multi-select checklist of its
-//! targets, and appends each selected one to `.ops.toml` as
-//! `[commands.<target>] program = "make" args = ["<target>"]` so it becomes
-//! runnable as `ops <target>`. Running through `make` (rather than inlining
-//! the recipe) preserves prerequisite chains like `check: fmt clippy test`
-//! and multi-line recipes verbatim.
+//! Each target runs through `make` rather than inlining its recipe, preserving
+//! prerequisite chains and multi-line recipes.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +17,7 @@ use crate::SIGINT_EXIT;
 /// Filenames probed for in `make`'s own lookup order.
 const MAKEFILE_NAMES: &[&str] = &["GNUmakefile", "makefile", "Makefile"];
 
-/// A parsed Makefile target: its name plus the optional `## description`
-/// doc comment (the `make help` self-documentation convention).
+/// A parsed Makefile target and its optional `## description` comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MakeTarget {
     pub name: String,
@@ -52,9 +47,7 @@ where
     let importable = load_importable_targets(workspace_root, file, &mut stdout)?;
 
     let chosen = match prompt_target_selection(&importable)? {
-        // Esc / Ctrl-C is a user-initiated cancel, surfaced with the shared
-        // SIGINT exit convention (mirrors `prompt_hook_install`) rather
-        // than an `ops: error:` frame and exit 1.
+        // Esc / Ctrl-C is a user cancel: shared SIGINT exit, not an error frame.
         None => {
             writeln!(stdout, "Cancelled; .ops.toml left untouched.")?;
             return Ok(ExitCode::from(SIGINT_EXIT));
@@ -71,18 +64,14 @@ where
     Ok(ExitCode::SUCCESS)
 }
 
-/// Resolve, read, and parse the Makefile; emit the include-directive note
-/// and per-target skip notes to `stdout`; error when no importable targets
-/// remain.
+/// Resolve, read and parse the Makefile, print include and skip notes, and
+/// error when no importable targets remain.
 fn load_importable_targets<W: Write>(
     workspace_root: &Path,
     file: Option<PathBuf>,
     stdout: &mut W,
 ) -> anyhow::Result<Vec<MakeTarget>> {
     let makefile_path = resolve_makefile_path(workspace_root, file)?;
-    // ERR-4: .with_context preserves the io::Error as source() (rendered
-    // identically via anyhow's chained Display) instead of flattening it
-    // into the message string.
     let content = std::fs::read_to_string(&makefile_path)
         .with_context(|| format!("could not read {}", makefile_path.display()))?;
 
@@ -114,10 +103,7 @@ fn load_importable_targets<W: Write>(
     Ok(importable)
 }
 
-/// Run the interactive `MultiSelect` over the importable targets. Returns
-/// `None` when the user cancels (Esc / Ctrl-C — the help message advertises
-/// "esc to cancel", so honour it), `Some(chosen)` otherwise (possibly empty
-/// when everything was deselected).
+/// Run the interactive `MultiSelect`. `None` on cancel; `Some` may be empty.
 fn prompt_target_selection(importable: &[MakeTarget]) -> anyhow::Result<Option<Vec<&MakeTarget>>> {
     let options: Vec<SelectOption> = importable
         .iter()
@@ -138,8 +124,7 @@ fn prompt_target_selection(importable: &[MakeTarget]) -> anyhow::Result<Option<V
     else {
         return Ok(None);
     };
-    // Every option handed to the prompt was cloned out of `importable`, so
-    // the lookup below always hits (docs/clippy.md layer 3).
+    // Every option was cloned out of `importable`, so the lookup always hits.
     #[allow(clippy::expect_used)]
     let chosen = selected
         .iter()
@@ -153,8 +138,7 @@ fn prompt_target_selection(importable: &[MakeTarget]) -> anyhow::Result<Option<V
     Ok(Some(chosen))
 }
 
-/// Resolve which Makefile to parse: an explicit `--file` wins, otherwise the
-/// first of `GNUmakefile` / `makefile` / `Makefile` under `workspace_root`.
+/// An explicit `--file` wins, otherwise the first of [`MAKEFILE_NAMES`] under `workspace_root`.
 fn resolve_makefile_path(workspace_root: &Path, file: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if let Some(file) = file {
         let path = if file.is_absolute() { file } else { workspace_root.join(file) };
@@ -174,29 +158,20 @@ fn resolve_makefile_path(workspace_root: &Path, file: Option<PathBuf>) -> anyhow
     )
 }
 
-/// Make directives whose first token must never be parsed as a target
-/// name, even when the line contains a `:` (e.g. `export FOO: bar` is a
-/// target-specific variable assignment, not a rule for `export`/`FOO`).
+/// Directives never parsed as a target even with a `:` (`export FOO: bar` is a
+/// target-specific variable assignment).
 const DIRECTIVES: &[&str] = &[
     "export", "unexport", "override", "private", "vpath", "define", "endef", "undefine", "include",
     "-include", "sinclude", "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif",
 ];
 
 /// True when `line` is a recipe line under the current `.RECIPEPREFIX`.
-/// Shared by [`parse_targets`] and [`count_include_directives`] so the two
-/// scanners cannot diverge on what counts as a recipe line.
 fn is_recipe_line(line: &str, recipe_prefix: char) -> bool {
     line.starts_with('\t') || line.starts_with(recipe_prefix)
 }
 
-/// Observe a (trim-started) line for a `.RECIPEPREFIX` reassignment,
-/// updating `recipe_prefix` when it carries an assignment. Returns `true`
-/// when the line is a `.RECIPEPREFIX` directive (the caller skips it).
-///
-/// GNU make 3.82+: `.RECIPEPREFIX = >` switches the recipe-line marker
-/// from tab to `>`; an empty assignment switches back to tab. Guards
-/// against `.RECIPEPREFIX`-prefixed identifiers, which return `false` and
-/// fall through to the caller's own filters.
+/// Track a GNU make `.RECIPEPREFIX` reassignment (empty resets to tab).
+/// Returns `true` when the line is such a directive.
 fn observe_recipe_prefix(trimmed: &str, recipe_prefix: &mut char) -> bool {
     let Some(rest) = trimmed.strip_prefix(".RECIPEPREFIX") else {
         return false;
@@ -210,13 +185,8 @@ fn observe_recipe_prefix(trimmed: &str, recipe_prefix: &mut char) -> bool {
     true
 }
 
-/// Count `include` / `-include` / `sinclude` directive lines. The parser is
-/// single-file on purpose, so targets defined in included makefiles are
-/// invisible — callers surface the count as a note (partial picker) or an
-/// error hint (no targets at all) instead of failing silently.
-///
-/// Tracks `.RECIPEPREFIX` like [`parse_targets`] so a custom-prefix recipe
-/// line such as `>include extra.conf` is not miscounted as a directive.
+/// Count `include` / `-include` / `sinclude` directive lines. Included makefiles
+/// are not followed, so callers surface the count instead of failing silently.
 pub fn count_include_directives(content: &str) -> usize {
     let mut recipe_prefix = '\t';
     let mut count: usize = 0;
@@ -234,13 +204,9 @@ pub fn count_include_directives(content: &str) -> usize {
     count
 }
 
-/// Extract target names (and `## description` doc comments) from Makefile
-/// text. Line-oriented on purpose: recipe lines (tab- or
-/// `.RECIPEPREFIX`-indented), comments, directives ([`DIRECTIVES`]),
-/// variable assignments (`:=`, `::=`, `?=`, `+=`, `=`), special targets
-/// (`.PHONY` etc.), and pattern rules (`%`) are skipped, as is anything
-/// needing make-time expansion (`$`). Duplicate names keep the first
-/// occurrence (matching how the `make help` grep convention lists them).
+/// Extract target names and `## description` comments from Makefile text.
+/// Assignments, directives, special and pattern targets, and anything needing
+/// `$` expansion are skipped; duplicate names keep the first occurrence.
 pub fn parse_targets(content: &str) -> Vec<MakeTarget> {
     let mut targets: Vec<MakeTarget> = Vec::new();
     let mut recipe_prefix = '\t';
@@ -285,7 +251,7 @@ pub fn parse_targets(content: &str) -> Vec<MakeTarget> {
 /// Why a target was withheld from the checklist.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SkipReason {
-    /// Name fails `validate_command_name` (built-in collision, bad chars).
+    /// Name fails `validate_command_name`.
     InvalidName(String),
     /// `[commands.<name>]` already exists in `.ops.toml`.
     AlreadyConfigured,
@@ -293,10 +259,8 @@ pub enum SkipReason {
     Reserved,
 }
 
-/// Names reserved by ops itself. `help` is not a clap-registered subcommand
-/// (the `External` catch-all disables clap's implicit help), so it slips past
-/// `validate_command_name` — but importing it would shadow the conventional
-/// `ops help` meaning, so it is explicitly barred here.
+/// Names reserved by ops itself. `help` slips past `validate_command_name` (the
+/// `External` catch-all disables clap's implicit help) but would shadow `ops help`.
 const RESERVED_NAMES: &[&str] = &["help"];
 
 /// A target withheld from the checklist, paired with why.
@@ -306,13 +270,11 @@ pub struct SkippedTarget {
     pub reason: SkipReason,
 }
 
-/// Split parsed targets into importable ones and skipped ones (with reason).
 fn partition_importable(
     workspace_root: &Path,
     targets: Vec<MakeTarget>,
 ) -> anyhow::Result<(Vec<MakeTarget>, Vec<SkippedTarget>)> {
-    // Missing `.ops.toml` means no commands; a malformed one is a hard
-    // error so we never offer an import we would refuse to write.
+    // A malformed `.ops.toml` is a hard error so we never offer an import we would refuse to write.
     let existing = command_names(&workspace_root.join(".ops.toml"))?;
     let mut importable = Vec::new();
     let mut skipped = Vec::new();
@@ -360,9 +322,7 @@ fn write_imported_confirmation<W: Write>(w: &mut W, chosen: &[&MakeTarget]) -> i
     )
 }
 
-/// Append every chosen target to `.ops.toml` in a single edit so the write
-/// is all-or-nothing — a duplicate (raced in since the partition) aborts the
-/// whole batch rather than leaving half the selection behind.
+/// Append every chosen target in one edit so a duplicate aborts the whole batch.
 fn append_targets_to_config(workspace_root: &Path, chosen: &[&MakeTarget]) -> anyhow::Result<()> {
     let config_path = workspace_root.join(".ops.toml");
     edit_ops_toml(&config_path, |doc| {
@@ -472,8 +432,6 @@ clean: ## Remove build artifacts
 
     #[test]
     fn parse_targets_skips_directive_lines() {
-        // `export FOO: bar` is a target-specific variable assignment;
-        // neither `export` nor `FOO` is a target.
         let targets = parse_targets(
             "export FOO: bar\noverride CFLAGS: -O2\nifeq (a:b, a:b)\nendif\nbuild:\n\tmake\n",
         );
@@ -482,8 +440,6 @@ clean: ## Remove build artifacts
 
     #[test]
     fn parse_targets_honours_recipeprefix() {
-        // GNU make 3.82+: with `.RECIPEPREFIX = >` recipe lines start with
-        // `>` instead of tab; a colon in the recipe must not become a target.
         let targets = parse_targets(".RECIPEPREFIX = >\ndeploy:\n>echo deploying to host:port\n");
         assert_eq!(names(&targets), vec!["deploy"]);
     }
@@ -503,14 +459,10 @@ clean: ## Remove build artifacts
 
     #[test]
     fn count_include_directives_honours_recipeprefix() {
-        // Under `.RECIPEPREFIX = >`, `>include …` is
-        // a recipe line, not an include directive.
         assert_eq!(
             count_include_directives(".RECIPEPREFIX = >\ndeploy:\n>include extra.conf\n"),
             0
         );
-        // Real directives outside recipes still count; the empty
-        // reassignment switches back to tab.
         assert_eq!(
             count_include_directives(
                 ".RECIPEPREFIX = >\ninclude a.mk\n>include b.mk\n.RECIPEPREFIX =\ninclude c.mk\n"
@@ -578,11 +530,8 @@ clean: ## Remove build artifacts
         let targets = vec![
             MakeTarget { name: "build".into(), description: None },
             MakeTarget { name: "test".into(), description: None },
-            // `init` collides with the built-in `ops init` subcommand.
             MakeTarget { name: "init".into(), description: None },
-            // `help` is not a clap built-in (the `External` catch-all
-            // disables clap's implicit help subcommand) but is reserved by
-            // ops, so it must never be importable.
+            // `help` is reserved by ops, not a clap built-in.
             MakeTarget { name: "help".into(), description: None },
         ];
 
@@ -681,10 +630,6 @@ clean: ## Remove build artifacts
         assert!(out.ends_with('\n'));
     }
 
-    /// Esc / Ctrl-C at the target picker is a user cancel. This
-    /// command handles it itself (prints `Cancelled; .ops.toml left
-    /// untouched.` and returns `SIGINT_EXIT`), so the shared classifier must
-    /// hand it back as `Ok(None)` rather than an error.
     #[test]
     fn target_selection_cancel_is_ok_none() {
         for err in
@@ -699,7 +644,6 @@ clean: ## Remove build artifacts
         }
     }
 
-    /// A non-cancel prompt failure still names the prompt source.
     #[test]
     fn target_selection_real_error_names_the_prompt() {
         let err = crate::prompt::classify_prompt_result(

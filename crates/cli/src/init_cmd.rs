@@ -17,11 +17,8 @@ fn run_init_to(
     sections: &ops_core::config::InitSections,
     w: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    // Capture cwd once and join to an absolute path so
-    // the create and the parent fsync target the same directory even if cwd
-    // changes mid-call (signal handler, threaded init template). Using a
-    // relative ".ops.toml" while reading current_dir separately leaves a
-    // small TOCTOU window between the two filesystem ops.
+    // One absolute path, so the create and the parent fsync target the same
+    // directory even if cwd changes mid-call.
     let cwd = crate::cwd()?;
     let path = cwd.join(".ops.toml");
     let workspaces = nested_cargo_workspaces(&cwd);
@@ -30,28 +27,15 @@ fn run_init_to(
     match write_init(&path, content.as_bytes(), force) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            // Debug-format the path so newlines / ANSI in a hostile cwd
-            // cannot forge log records. Mirrors the manifest-probe sweep.
+            // Debug-format so a hostile cwd cannot forge log records.
             tracing::warn!(
                 path = ?path.display(),
                 "ops.toml already exists; not overwriting (use --force to overwrite)"
             );
-            // Mirror the warn through the same user-facing
-            // writer the success branch uses, so a no-op `ops init` reports
-            // its outcome on stdout. Without this the user only sees a
-            // tracing::warn line on stderr — invisible under `2>/dev/null` and
-            // asymmetric with the `--force` path that does write to stdout.
+            // Also on stdout: a warn alone is invisible under `2>/dev/null`.
             writeln!(w, ".ops.toml already exists; pass --force to overwrite")?;
-            // The backlog bootstrap still runs on the existing file: the
-            // shared init step (`--ops-toml` mode) inserts `[backlog]` when the section is
-            // absent and then ensures the tasks tree. A `.ops.toml` that
-            // step cannot parse must not abort `ops init` — the early-load
-            // contract in `run()` keeps `ops init` working over a broken
-            // manifest while surfacing the diagnostic. The file is still
-            // never edited through (the refusal lives in the bootstrap),
-            // and the tree is created from the yml-or-defaults config,
-            // which does not read `.ops.toml`. Standalone
-            // `ops backlog init` keeps the hard error.
+            // The backlog bootstrap still runs, and a `.ops.toml` it cannot parse
+            // must not abort `ops init` (the early-load contract in `run()`).
             if let Err(err) = crate::backlog_cmd::run_backlog_init_to(
                 &cwd,
                 crate::backlog_cmd::InitConfig::OpsToml,
@@ -69,14 +53,8 @@ fn run_init_to(
         }
         Err(e) => return Err(e.into()),
     }
-    // Debug-format the path on the success info event too
-    // so a hostile cwd cannot smuggle newlines / ANSI into the structured-log
-    // pipeline through the same field.
     tracing::info!(path = ?path.display(), "created .ops.toml");
-    // The template just written already carries `[backlog]`, so the backlog
-    // bootstrap only needs its tree half here (`--force` rewrote the file
-    // with the section too). The config half runs in the already-exists
-    // branch above, where the pre-existing file may lack the section.
+    // The template already carries `[backlog]`, so only the tree half is needed.
     crate::backlog_cmd::ensure_tasks_tree_to(&cwd, w)?;
     if sections.commands {
         let stack = ops_core::stack::Stack::detect(&cwd);
@@ -103,8 +81,8 @@ fn run_init_to(
     Ok(())
 }
 
-/// The cargo workspaces nested in a Rust project at `root`, each with the
-/// reason it counts as one; empty outside a Rust project.
+/// The cargo workspaces nested in a Rust project at `root`, with the reason
+/// each counts; empty outside a Rust project.
 #[cfg(feature = "stack-rust")]
 fn nested_cargo_workspaces(root: &Path) -> Vec<(String, String)> {
     if ops_core::stack::Stack::detect(root) != Some(ops_core::stack::Stack::Rust) {
@@ -124,10 +102,8 @@ const fn nested_cargo_workspaces(_root: &Path) -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// Append `[cargo] workspaces` naming the root and every nested workspace,
-/// each commented with why it was picked. Written as text because the
-/// template serializer cannot emit comments; the template never carries a
-/// `[cargo]` table of its own.
+/// Append `[cargo] workspaces`, each commented with why it was picked. Written
+/// as text because the template serializer cannot emit comments.
 fn append_cargo_workspaces(content: &mut String, workspaces: &[(String, String)]) {
     use std::fmt::Write as _;
     if workspaces.is_empty() {
@@ -146,24 +122,14 @@ fn append_cargo_workspaces(content: &mut String, workspaces: &[(String, String)]
     );
     for (dir, reason) in workspaces {
         let quoted = toml::Value::String(dir.clone()).to_string();
-        // Writing to a String cannot fail.
-        // The reason can name a directory; a newline in it would end the
-        // comment and leave bare text inside the array.
+        // A newline in the reason would end the comment inside the array.
         let _ = writeln!(content, "    {quoted}, # {}", sanitise_to_string(reason));
     }
     content.push_str("]\n");
 }
 
-/// Collapse the prior `path.exists()` + `fs::write` pair into atomic
-/// primitives.
-///
-/// - Without `--force`, `OpenOptions::create_new` fails with
-///   `AlreadyExists` if the target is present, so an attacker (or a racing
-///   second `ops init`) cannot insert the file between the existence check
-///   and the write.
-/// - With `--force`, the user has explicitly asked to clobber. Delegate to
-///   `ops_core::config::atomic_write` so the staged-temp + `rename(2)` +
-///   parent-dir fsync hardening stays in one place.
+/// Without `--force`, `create_new` so nothing can slip in between check and
+/// write; with it, `atomic_write`.
 fn write_init(path: &Path, bytes: &[u8], force: bool) -> std::io::Result<()> {
     if force {
         return atomic_write(path, bytes);
@@ -175,33 +141,18 @@ fn write_init(path: &Path, bytes: &[u8], force: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Parent-directory fsync after `create_new`, extracted out of `write_init`
-/// so the orchestrator reads as force-vs-no-force branching only. The unix
-/// branch mirrors `edit::atomic_write`'s open-or-warn / sync-or-warn ladder;
-/// the non-unix branch documents the Windows portability gap.
-///
-/// Persist the new directory entry so a crash between the file-fsync above
-/// and the next sync(2) does not lose the `.ops.toml` link on ext4/xfs. The
-/// --force branch already gets this via `atomic_write`'s parent fsync; the
-/// no-force path is the common case (first run in a clean repo), so the
-/// asymmetry was the loud bug. We cannot fold this branch
-/// into `atomic_write` without losing the `create_new` exclusion that gives
-/// no-force its "do not clobber" guarantee, hence the helper.
+/// Fsync the parent after `create_new` so a crash does not lose the new
+/// `.ops.toml` link; `atomic_write` cannot be used here without losing the
+/// `create_new` no-clobber guarantee.
 #[cfg(unix)]
 fn parent_fsync_after_create(path: &Path) {
     let Some(parent) = path.parent() else { return };
-    // Empty parent path means cwd; open(".") instead.
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    // A failing parent fsync (ENOSPC, EIO) is non-fatal
-    // because the file write has already returned success, but it is the only
-    // signal that crash-safety is currently broken. Warn rather than swallow.
-    // The parent open failure is also surfaced for the same reason: silently
-    // skipping the fsync hides the regression.
+    // Non-fatal, since the write succeeded, but warn: it is the only signal
+    // that crash-safety is broken.
     match std::fs::File::open(parent) {
         Ok(dir) => {
             if let Err(e) = dir.sync_all() {
-                // Debug-format the parent path so a hostile cwd cannot
-                // forge log records.
                 tracing::warn!(
                     parent = ?parent.display(),
                     error = %e,
@@ -219,15 +170,7 @@ fn parent_fsync_after_create(path: &Path) {
     }
 }
 
-/// Windows `std::fs` exposes no portable directory-fsync
-/// analogue (FlushFileBuffers operates on file handles, not directory entries;
-/// the equivalent durability contract is normally obtained via the
-/// `MOVEFILE_WRITE_THROUGH` flag of MoveFileEx, which the no-force branch's
-/// `create_new` path does not exercise). Document the platform gap explicitly
-/// so operators reading the Unix branch's "may not survive a power loss"
-/// warning do not implicitly extend that guarantee to Windows. The --force
-/// branch goes through `atomic_write`, which surfaces the same Windows
-/// breadcrumb at the analogous site.
+/// Windows has no portable directory fsync, so this only records the gap.
 #[cfg(not(unix))]
 fn parent_fsync_after_create(path: &Path) {
     tracing::debug!(
@@ -250,8 +193,6 @@ mod tests {
         ops_core::config::InitSections::from_flags(false, false, false)
     }
 
-    /// A Rust project with a nested workspace gets `[cargo] workspaces`
-    /// listing it, commented, whatever the section flags.
     #[cfg(feature = "stack-rust")]
     #[test]
     fn run_init_writes_detected_cargo_workspaces() {
@@ -282,8 +223,6 @@ mod tests {
         assert!(output.contains("Detected 2 cargo workspaces (., fuzz)"), "{output}");
     }
 
-    /// `--commands` writes the defaults verbatim; on load those copies must
-    /// still run over every listed workspace.
     #[cfg(feature = "stack-rust")]
     #[test]
     fn run_init_with_commands_still_fans_out_over_workspaces() {
@@ -312,8 +251,6 @@ mod tests {
         }
     }
 
-    /// A control character in a detected directory cannot break the
-    /// generated TOML: the value is quoted and the comment escaped.
     #[test]
     fn append_cargo_workspaces_survives_a_newline_in_a_directory() {
         let mut content = String::new();
@@ -353,10 +290,6 @@ mod tests {
         assert!(content.contains("[themes.classic]"), "should contain classic theme");
     }
 
-    /// Without `--force` the template is not rewritten, but the backlog
-    /// bootstrap still runs: `[backlog]` is inserted into the existing file
-    /// (which must be valid TOML — an unparseable one is a hard error, not
-    /// something init edits through) and the tasks tree is created.
     #[test]
     fn run_init_no_overwrite_without_force() {
         let (dir, _guard) = crate::test_utils::with_temp_config("[output]\ntheme = \"existing\"\n");
@@ -378,13 +311,6 @@ mod tests {
         assert!(content.contains("[output]"), "file should be overwritten with defaults");
     }
 
-    /// Both `write_init` branches must reach the parent
-    /// fsync codepath and produce byte-identical output for the same input,
-    /// so a crash between file-fsync and the next sync(2) is the only
-    /// scenario in which the directory entry could be lost — and that
-    /// scenario is now covered by the parent fsync on both branches. Direct
-    /// fault injection is impractical from a test, so we pin the symmetry
-    /// of the success path instead.
     #[test]
     fn write_init_force_and_no_force_produce_identical_bytes() {
         let dir_a = ops_core::test_utils::canonical_tempdir().expect("tempdir");
@@ -394,7 +320,6 @@ mod tests {
 
         let dir_b = ops_core::test_utils::canonical_tempdir().expect("tempdir");
         let path_b = dir_b.path().join(".ops.toml");
-        // Pre-existing file so the --force branch actually clobbers.
         std::fs::write(&path_b, b"old content").expect("seed");
         write_init(&path_b, bytes, true).expect("force write");
 
@@ -429,7 +354,6 @@ mod tests {
             output.contains("Created .ops.toml"),
             "force overwrite should produce creation message, got: {output}"
         );
-        // Verify the file was actually overwritten
         let content = std::fs::read_to_string(dir.path().join(".ops.toml")).unwrap();
         assert!(content.contains("[output]"), "should be new content, got: {content}");
     }
@@ -437,7 +361,6 @@ mod tests {
     #[test]
     fn run_init_to_output_message_commands_no_stack() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
-        // No Cargo.toml, no package.json — no stack detected
         let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
         let mut buf = Vec::new();
         let sections = ops_core::config::InitSections::from_flags(true, false, true);
@@ -446,10 +369,6 @@ mod tests {
         assert!(output.contains("Add commands"), "no-stack message expected, got: {output}");
     }
 
-    /// A malformed `.ops.toml` must not abort `ops init` (the early-load
-    /// contract in `run()`): the file is never edited through, the
-    /// diagnostic is surfaced, and the tasks tree is still created from the
-    /// yml-or-defaults config.
     #[test]
     fn run_init_over_malformed_ops_toml_warns_and_still_creates_the_tree() {
         let (dir, _guard) = crate::test_utils::with_temp_config("not [ valid toml");
@@ -471,16 +390,7 @@ mod tests {
         );
     }
 
-    /// The file must land in the directory that was
-    /// cwd at entry, and the path used internally must be absolute (not the
-    /// bare relative `".ops.toml"`). Prior to the fix, `path` was relative
-    /// while `cwd` was captured separately, so a cwd change mid-call (signal
-    /// handler, threaded init template) could split create vs. parent fsync
-    /// across two directories. The fix joins cwd with the filename once, so
-    /// both ops target the same absolute path. We pin that the file lands at
-    /// the captured-cwd absolute path (resolved via canonicalize, since
-    /// macOS tmpdirs go through a /private symlink) and that no stray
-    /// `.ops.toml` is created elsewhere.
+    /// Canonicalized because macOS tmpdirs go through a /private symlink.
     #[test]
     fn run_init_writes_to_captured_cwd_absolute_path() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
@@ -496,19 +406,12 @@ mod tests {
             ".ops.toml must land in the captured cwd at {}",
             landed.display()
         );
-        // No stray copy in the parent — would indicate the relative path
-        // escaped or was re-resolved against a different cwd.
         assert!(
             !dir.path().join(".ops.toml").exists(),
             "no .ops.toml should leak into the parent tempdir"
         );
     }
 
-    /// The warn / info / fsync-warn events in `init_cmd`
-    /// format paths via the `?` (Debug) formatter so newlines / ANSI in a
-    /// hostile cwd-derived path cannot forge log records. This pins the
-    /// value-level escape contract directly without spinning up a tracing
-    /// subscriber, mirroring `stack_detection_path_debug_escapes_control_characters`.
     #[test]
     fn init_cmd_path_debug_escapes_control_characters() {
         let raw = "/tmp/dir\n\u{1b}[31m/.ops.toml";
@@ -519,13 +422,6 @@ mod tests {
         assert!(rendered.contains("\\n"));
     }
 
-    /// `ops init` over an existing `.ops.toml` must write a
-    /// visible "already exists; pass --force" line through the test-injectable
-    /// writer, not only via tracing. Previously the `AlreadyExists` arm emitted a
-    /// `tracing::warn!` and returned `Ok(())` with no stdout output, so users
-    /// scripting `ops init 2>/dev/null` saw nothing at all and reasonably
-    /// concluded the file had been created. The backlog bootstrap lines land
-    /// in the same writer.
     #[test]
     fn run_init_to_already_exists_writes_hint_to_writer() {
         let (_dir, _guard) =
@@ -548,26 +444,18 @@ mod tests {
         );
     }
 
-    /// Smoke test for the extracted `parent_fsync_after_create`
-    /// helper. Direct fault injection (ENOSPC/EIO) is impractical from a test;
-    /// pin that the helper runs cleanly for an existing parent on both unix
-    /// and non-unix builds (the non-unix branch is a tracing breadcrumb-only
-    /// no-op). The orchestrator-level symmetry is covered by
-    /// `write_init_force_and_no_force_produce_identical_bytes`.
     #[test]
     fn parent_fsync_after_create_runs_for_existing_parent() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
         let file = dir.path().join(".ops.toml");
         std::fs::write(&file, b"x").expect("seed");
-        // Must not panic and must not return — the helper swallows errors as
-        // tracing warnings by contract.
+        // Errors become tracing warnings, never a panic.
         parent_fsync_after_create(&file);
     }
 
     #[test]
     fn run_init_to_output_message_with_commands_and_rust_stack() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
-        // Write a Cargo.toml so Stack::detect returns Some(Rust)
         std::fs::write(
             dir.path().join("Cargo.toml"),
             "[package]\nname = \"test\"\nversion = \"0.1.0\"\n",

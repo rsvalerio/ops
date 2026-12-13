@@ -1,16 +1,4 @@
 //! Extension glue: resolve stack, collect compiled-in extensions, register commands/data providers.
-//!
-//! This module was originally an 832-line file mixing discovery,
-//! registration, and audit machinery. Split into:
-//!
-//! - [`discovery`] — stack resolution, compiled-in extension enumeration,
-//!   stack/config filtering, ref-conversion helpers.
-//! - [`registration`] — symmetric command + data-provider registration with
-//!   the shared [`registration::Owner`]-tracked collision audit pipeline, plus
-//!   [`build_data_registry`] convenience.
-//!
-//! Public surface is unchanged: callers under `crate::registry::*` get the
-//! same names via the re-exports below.
 
 mod discovery;
 mod registration;

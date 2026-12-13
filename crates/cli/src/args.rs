@@ -24,9 +24,7 @@ pub struct Cli {
     /// - Verifying config changes before running
     /// - Auditing what commands are defined
     /// - Debugging composite command expansion
-    // No `short`: `-d` is reserved for subcommand-local flags (e.g.
-    // `backlog task create -d`), and a global short would collide with them
-    // under clap's duplicate-short debug assert.
+    // No `short`: `-d` belongs to subcommand-local flags; a global one trips clap's duplicate-short assert.
     #[arg(long, global = true)]
     pub dry_run: bool,
 
@@ -193,11 +191,7 @@ pub enum CoreSubcommand {
     /// Setup git pre-push hook to run an ops command of your choice.
     ///
     /// Without a subcommand, runs the configured command.
-    //
-    // No per-variant `next_help_heading` — `help::builtin_category` already
-    // categorizes this command under "Setup". No `--changed-only` because
-    // no pre-push preflight exists; carrying the flag here previously
-    // silently no-op'd.
+    // No `--changed-only`: there is no pre-push preflight.
     RunBeforePush {
         #[command(subcommand)]
         action: Option<RunBeforePushAction>,
@@ -961,24 +955,12 @@ pub enum AboutAction {
     Setup,
     /// Display detailed test coverage table (requires `cargo install cargo-llvm-cov` and `rustup component add llvm-tools-preview`).
     Coverage,
-    // `about code` renders SQLite-backed code statistics (LOC by language).
-    // Gating the variant under the `sqlite` feature keeps the CLI surface
-    // honest — without the database the binary has no way to compute the stats,
-    // so the subcommand simply doesn't exist in help / parse / tab
-    // completion instead of bailing at runtime after a successful parse.
-    //
-    // The rationale is a plain comment, not a doc comment: clap folds every
-    // `///` line on a variant into the user-facing help text.
+    // Gated on `sqlite`: without the database the subcommand should not exist.
+    // Plain comments here: clap folds `///` on a variant into the help text.
     #[cfg(feature = "sqlite")]
     /// Display code statistics (lines of code, languages).
     Code,
-    // `about loc` renders the Rust production / test / example split from
-    // the `rust-loc` provider. Feature-gated for the same reason as `Code`:
-    // the breakdown is stored in the database, so without that feature the binary
-    // cannot answer and the subcommand should not parse.
-    //
-    // The rationale is a plain comment, not a doc comment: clap folds every
-    // `///` line on a variant into the user-facing help text.
+    // Gated on `sqlite` like `Code`: the breakdown lives in the database.
     #[cfg(feature = "sqlite")]
     /// Display Rust line counts split into production, test and example.
     Loc {
@@ -1007,11 +989,7 @@ pub enum AboutAction {
         #[arg(long, value_name = "TRIPLE", requires = "duplicates")]
         target: Vec<String>,
     },
-    // `crates` and `modules` render the same stack-aware project-units view
-    // via `ops_about::units::run_about_units`; the alias keeps the
-    // Go-idiomatic name working without duplicating dispatch. Plain comment so
-    // the rationale stays out of the user-facing help (clap folds `///` lines
-    // on a variant into the help text).
+    // `modules` is the Go-idiomatic alias for the same units view.
     #[command(visible_alias = "modules")]
     /// Display project units — crates (Rust) or modules (Go).
     Crates {
@@ -1087,29 +1065,15 @@ pub fn hide_irrelevant_commands(mut cmd: clap::Command, stack: Option<Stack>) ->
     cmd
 }
 
-/// Every token clap resolves to a builtin before the `External` catch-all:
-/// each registered subcommand's name, every alias (`tw`, `eof`, …) and the
-/// auto-generated `help`. A `[commands.<name>]` entry — user-defined or a
-/// stack default — named any of these parses as the builtin and is never
-/// reachable as `ops <name>`.
-///
-/// Derived from clap's own built command tree (so a new `CoreSubcommand`
-/// is covered without editing a list) and cached for the process lifetime:
+/// Every token clap resolves to a builtin before the `External` catch-all: names, aliases and
+/// `help`. A `[commands.<name>]` entry with one of these names is unreachable. Cached because
 /// `new-command` validates on every keystroke.
 pub fn builtin_subcommand_names() -> &'static HashSet<String> {
     static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
     NAMES.get_or_init(|| builtin_tokens().keys().cloned().collect())
 }
 
-/// The pristine built clap command tree, once per process.
-///
-/// `Cli::command()` walks the full derive metadata and rebuilds the tree on
-/// every call — and a typical invocation used to build it three times (the
-/// value-taking-globals probe on the help path, `run()`'s parse tree, and
-/// [`builtin_tokens`]), each in its own `OnceLock`. One cache serves all
-/// consumers; `build()` materialises the implicit `help` subcommand so every
-/// consumer sees the same shape. Callers that mutate (hide commands, parse)
-/// clone first — `clap::Command::clone` is the cheap copy clap itself uses.
+/// The pristine built clap command tree, once per process; callers that mutate clone first.
 pub fn command_tree() -> &'static clap::Command {
     static TREE: OnceLock<clap::Command> = OnceLock::new();
     TREE.get_or_init(|| {
@@ -1171,8 +1135,6 @@ pub fn warn_shadowed_config_commands(config: &ops_core::config::Config) {
 /// (cargo-style invocation); everything else passes through unchanged.
 pub fn preprocess_args(args: Vec<OsString>) -> Vec<OsString> {
     if args.get(1).is_some_and(|arg| arg == "ops") {
-        // Drop the redundant `ops` token in `ops ops <cmd>` (cargo-style
-        // invocation) without needing to re-assert that argv[0] exists.
         let mut args = args;
         args.remove(1);
         args
@@ -1181,21 +1143,9 @@ pub fn preprocess_args(args: Vec<OsString>) -> Vec<OsString> {
     }
 }
 
-/// Rewrite `ops backlog task <id> [flags…]` into `ops backlog task view <id>
-/// [flags…]`: the backlog.md CLI accepts `backlog task <id>` as a view, and
-/// agents reach for that form. Only the *leading command chain* — argv\\[0\\],
-/// global flags, then the `backlog task` command tokens and the id candidate
-/// — is considered, never a `backlog task <id>` sequence deeper in argv:
-/// after a `--` passthrough (`ops lock review -- backlog task 1765`) or
-/// among another command's positionals (`ops run echo backlog task 1765`)
-/// those tokens belong to a child program and pass through untouched. The
-/// rewrite fires only when the candidate is task-id-shaped (`TASK-N`, `N`,
-/// `N.M`, case-insensitive, any prefix — the same shape
-/// [`ops_backlog::store::task_id_key`] parses) *and* not a `task`
-/// subcommand name, so subcommands keep priority and no id can shadow
-/// `create`/`edit`/`list`/`view`. Anything else — a non-id token, a flag —
-/// passes through untouched and fails in clap with the same
-/// unrecognized-subcommand error as before.
+/// Rewrite `ops backlog task <id> [flags…]` into `ops backlog task view <id> [flags…]`, as the
+/// backlog.md CLI accepts. Only the leading command chain is considered, so a child program's
+/// argv passes through; subcommand names keep priority over id-shaped tokens.
 pub fn expand_backlog_task_shorthand(args: Vec<OsString>) -> Vec<OsString> {
     let Some(id_at) = backlog_task_id_position(&args) else {
         return args;
@@ -1205,16 +1155,7 @@ pub fn expand_backlog_task_shorthand(args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
-/// Index of the token the leading `backlog task` chain presents as the task
-/// id — the position `view` must be inserted at — or `None`.
-///
-/// The walk starts after argv\\[0\\] and steps over the root's global flags
-/// (with the value those that take one consume) to each command-position
-/// token; the first must be `backlog`, the next `task`, and the one after
-/// that is the id candidate. Anything else — a different subcommand, `--`,
-/// the end of argv — stops with no rewrite, which is what keeps child
-/// programs' own argv (`-- backlog task 1765`) and other commands'
-/// positionals out of the rewrite's reach.
+/// Index of the id candidate in the leading `backlog task` chain, where `view` is inserted.
 fn backlog_task_id_position(args: &[OsString]) -> Option<usize> {
     let mut i = 1;
     for expected in ["backlog", "task"] {
@@ -1229,16 +1170,8 @@ fn backlog_task_id_position(args: &[OsString]) -> Option<usize> {
     (looks_like_task_id(token) && !is_task_subcommand_token(token)).then_some(id_at)
 }
 
-/// Advance `i` past global flags to the next command-position token, or
-/// `None` when the chain ends first — at `--` (everything after it is a
-/// child program's argv, never ours to rewrite) or at the end of argv.
-///
-/// Only flags the built tree marks `global` on the root command are
-/// stepped over — the only tokens clap lets sit before a subcommand — with
-/// `--flag value` consuming the value token and `--flag=value` needing no
-/// second one. Any other token ends the skip: it is a command-position
-/// token (or a typo clap will report itself). A non-UTF-8 token cannot be
-/// a flag; it ends the skip the same way.
+/// Advance `i` past the root's global flags to the next command-position token, or `None` at
+/// `--` or the end of argv.
 fn skip_global_flags(args: &[OsString], mut i: usize) -> Option<usize> {
     while let Some(arg) = args.get(i) {
         let Some(token) = arg.to_str() else {
@@ -1251,9 +1184,6 @@ fn skip_global_flags(args: &[OsString], mut i: usize) -> Option<usize> {
             let (name, attached) = long.split_once('=').unwrap_or((long, ""));
             let Some(shape) = global_flag_shapes().iter().find(|f| f.long.as_deref() == Some(name))
             else {
-                // Not one of the root's global flags: a command-position
-                // token (a subcommand-level flag like `--plain`, or a
-                // typo clap will report itself). The walk stops here.
                 return Some(i);
             };
             let value_token = usize::from(attached.is_empty() && shape.takes_value);
@@ -1261,9 +1191,8 @@ fn skip_global_flags(args: &[OsString], mut i: usize) -> Option<usize> {
             continue;
         }
         if token.starts_with('-') && token.len() > 1 {
-            // A short cluster only counts while every char is a known
-            // global short; the value follows as its own token when the
-            // last char is a value-taking one.
+            // A short cluster counts only while every char is a global short; a value-taking last char
+            // takes the next token.
             let shorts = token.chars().skip(1).collect::<Vec<char>>();
             if !shorts.iter().copied().all(|c| global_flag_shorts().contains(&c)) {
                 return Some(i);
@@ -1286,8 +1215,7 @@ struct GlobalFlagShape {
     takes_value: bool,
 }
 
-/// The root's global flags, derived from the built command tree so a new
-/// global arg is covered without editing a list.
+/// The root's global flags, derived from the built command tree.
 fn global_flag_shapes() -> &'static Vec<GlobalFlagShape> {
     static SHAPES: OnceLock<Vec<GlobalFlagShape>> = OnceLock::new();
     SHAPES.get_or_init(|| {
@@ -1315,9 +1243,7 @@ fn global_flag_shorts_takes_value(short: char) -> bool {
     global_flag_shapes().iter().any(|f| f.takes_value && f.short == Some(short))
 }
 
-/// Is `token` a name clap resolves to a `backlog task` subcommand (including
-/// aliases and the implicit `help`)? Derived from the built command tree so a
-/// new `BacklogTaskAction` variant is covered without editing a list.
+/// Is `token` a `backlog task` subcommand name, alias or `help`?
 fn is_task_subcommand_token(token: &str) -> bool {
     command_tree()
         .find_subcommand("backlog")
@@ -1339,9 +1265,6 @@ fn looks_like_task_id(token: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A stack default named like a builtin (or a builtin's
-    /// alias) parses as the builtin and never runs as `ops <name>`. Pin
-    /// that every stack's default command is reachable.
     #[test]
     fn every_stack_default_command_is_reachable() {
         use strum::IntoEnumIterator as _;
@@ -1363,9 +1286,6 @@ mod tests {
         }
     }
 
-    /// A config command named like a builtin or a builtin's
-    /// alias is reported with the builtin that shadows it; a hook builtin's
-    /// own config command is its input, not shadowed.
     #[test]
     fn shadowed_config_commands_names_the_builtin() {
         let config: ops_core::config::Config = toml::from_str(
@@ -1388,8 +1308,6 @@ mod tests {
             assert!(builtins.contains(name), "missing {name} in {builtins:?}");
         }
     }
-
-    // -- Subcommand parsing --
 
     #[test]
     fn parse_direct_external_subcommand() {
@@ -1461,8 +1379,6 @@ mod tests {
         );
     }
 
-    // -- preprocess_args --
-
     #[test]
     fn preprocess_args_strips_ops_prefix() {
         let args: Vec<OsString> = vec!["ops".into(), "ops".into(), "build".into()];
@@ -1495,14 +1411,8 @@ mod tests {
         assert_eq!(result, vec![OsString::from("ops")]);
     }
 
-    // -- hide_irrelevant_commands --
-
     #[test]
     fn hide_irrelevant_commands_preserves_non_stack_commands() {
-        // Build the clap command tree exactly once and
-        // pre-compute the set of originally-hidden subcommand names instead
-        // of calling `Cli::command()` inside the loop, which would
-        // re-walk the entire derive metadata on every iteration.
         let original = Cli::command();
         let originally_hidden: std::collections::HashSet<String> = original
             .get_subcommands()
@@ -1510,10 +1420,6 @@ mod tests {
             .map(|s| s.get_name().to_string())
             .collect();
         let result = hide_irrelevant_commands(original, None);
-        // Compute the set of stack-specific subcommand names once, then assert
-        // that every *other* visible, non-hidden subcommand remains visible —
-        // future non-stack built-ins are covered automatically without having
-        // to edit this list.
         let stack_specific: std::collections::HashSet<&'static str> =
             stack_specific_commands().iter().map(|(n, _)| *n).collect();
         for sub in result.get_subcommands() {
@@ -1521,9 +1427,7 @@ mod tests {
             if stack_specific.contains(name) {
                 continue;
             }
-            // Skip subcommands that were already hidden before our call (clap
-            // may ship internal hidden helpers); we only guarantee we don't
-            // flip a previously-visible non-stack command to hidden.
+            // Only previously-visible commands must stay visible; clap may ship hidden helpers.
             if originally_hidden.contains(name) {
                 continue;
             }
@@ -1531,15 +1435,8 @@ mod tests {
         }
     }
 
-    /// Pin the visibility of every name returned
-    /// by `stack_specific_commands()` under a chosen `Option<Stack>`.
-    /// Checking each name against a hand-written list would let a feature
-    /// combo that drops every stack-specific subcommand run an empty loop
-    /// and pass without checking anything.
-    /// Sourcing the expected names from `stack_specific_commands()` covers
-    /// future additions automatically and the up-front presence check
-    /// fails loudly when no stack-specific subcommand is registered at
-    /// all.
+    /// Expected names come from `stack_specific_commands()`, with a presence check so an empty set
+    /// cannot pass vacuously.
     #[cfg(feature = "stack-rust")]
     fn assert_stack_specific_visibility(stack: Option<Stack>) {
         let expected = stack_specific_commands();
@@ -1590,8 +1487,6 @@ mod tests {
     fn hide_irrelevant_commands_wrong_stack_hides() {
         assert_stack_specific_visibility(Some(Stack::Go));
     }
-
-    // -- parse subcommand edge cases --
 
     // `clippy-findings` is a survey beside the gate: `ops clippy` must still
     // resolve to the config-defined gate command, not the built-in.
@@ -1668,9 +1563,6 @@ mod tests {
         assert!(cli.dry_run);
     }
 
-    /// `-d` belongs to the backlog subcommand, not the (long-only) global
-    /// dry-run: two args sharing one short would trip clap's duplicate-short
-    /// debug assert, which is why the global dropped its short.
     #[test]
     fn parse_backlog_task_create_short_d_binds_description() {
         let cli = Cli::parse_from(["ops", "backlog", "task", "create", "-d", "the body", "T"]);
@@ -1685,9 +1577,6 @@ mod tests {
         assert!(!cli.dry_run, "-d must not leak into the global dry-run");
     }
 
-    /// `task create --parent <id>` parses onto the create args — the
-    /// same-call link `task edit --parent` would otherwise need a second
-    /// invocation for.
     #[test]
     fn parse_backlog_task_create_parent() {
         let cli = Cli::parse_from([
@@ -1765,9 +1654,7 @@ mod tests {
         assert!(!dry_run);
     }
 
-    /// The subcommand-local `--dry-run` (the `backlog cleanup` idiom, not
-    /// the global flag) must reach the variant's field — the handler reads
-    /// it there, never `cli.dry_run`.
+    /// The handler reads the variant's field, never `cli.dry_run`.
     #[test]
     fn parse_create_review_tasks_dry_run() {
         let cli = Cli::parse_from(["ops", "backlog", "create-review-tasks", "--dry-run"]);
@@ -1805,8 +1692,6 @@ mod tests {
         assert!(run && fresh && use_credits && !dry_run);
     }
 
-    /// `--fresh` and `--use-credits` only mean something to a review that
-    /// runs now.
     #[test]
     fn coderabbit_review_flags_require_run() {
         for flag in ["--fresh", "--use-credits"] {
@@ -1817,12 +1702,8 @@ mod tests {
         }
     }
 
-    /// The global `--dry-run` spelled *before* the subcommand must still
-    /// reach the backlog actions' local flag: clap propagates global args
-    /// down, and the local field shares the global's arg id. Dispatch reads
-    /// only the variant field, so this propagation is the contract that
-    /// makes `ops --dry-run backlog create-review-tasks` a dry run — pin it
-    /// before anyone "simplifies" the id coincidence away.
+    /// Dispatch reads only the variant field; it shares the global's arg id so clap propagates
+    /// `ops --dry-run backlog …` into it.
     #[test]
     fn global_dry_run_propagates_into_backlog_local_flags() {
         for argv in [
@@ -1883,9 +1764,6 @@ mod tests {
         );
     }
 
-    /// `ops about modules` must continue to parse — it is
-    /// the Go-idiomatic alias for the stack-aware project-units view
-    /// (`AboutAction::Crates`).
     #[test]
     fn parse_about_modules_aliases_crates() {
         let cli = Cli::parse_from(["ops", "about", "modules"]);
@@ -1897,10 +1775,6 @@ mod tests {
         }
     }
 
-    /// Under a build without the `sqlite` feature the
-    /// `about code` subcommand must not appear in `about`'s help output —
-    /// the binary cannot compute the stats so the CLI surface must reflect
-    /// that. Mirrors the `Tools` gating already in place.
     #[cfg(not(feature = "sqlite"))]
     #[test]
     fn about_code_not_in_help_without_sqlite_feature() {
@@ -1925,9 +1799,6 @@ mod tests {
         );
     }
 
-    /// `about loc` is gated on `sqlite` exactly like `about code` — the
-    /// region breakdown lives in the database, so a build without it must not
-    /// offer a subcommand it cannot answer.
     #[cfg(not(feature = "sqlite"))]
     #[test]
     fn about_loc_not_in_help_without_sqlite_feature() {
@@ -1952,10 +1823,6 @@ mod tests {
         );
     }
 
-    /// `ops about --help` shows only the one-line summaries of the
-    /// subcommands, never the internal rationale behind a variant (clap
-    /// folds every `///` line on a variant into the help text, so
-    /// rationale lives in plain `//` comments on the enum).
     #[test]
     fn about_help_keeps_internal_rationale_out_of_user_facing_text() {
         let mut cmd = Cli::command();
@@ -1988,8 +1855,6 @@ mod tests {
         }
     }
 
-    /// The machine-readable flags parse
-    /// onto their subcommands.
     #[test]
     fn parse_about_json_flags() {
         let action_of = |args: &[&str]| match Cli::parse_from(args).subcommand {
@@ -2100,9 +1965,6 @@ mod tests {
         }
     }
 
-    /// `run-before-push` does not accept `--changed-only`
-    /// because no pre-push preflight exists. The flag previously parsed and
-    /// silently no-op'd; clap now rejects it so the user is not misled.
     #[test]
     fn parse_run_before_push_changed_only_is_rejected() {
         let err = Cli::try_parse_from(["ops", "run-before-push", "--changed-only"])
@@ -2135,8 +1997,6 @@ mod tests {
         );
     }
 
-    // -- expand_backlog_task_shorthand --
-
     fn expanded(argv: &[&str]) -> Vec<String> {
         let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
         expand_backlog_task_shorthand(args)
@@ -2145,8 +2005,6 @@ mod tests {
             .collect()
     }
 
-    /// `ops backlog task <id>` gains `view`; every id form the store's
-    /// `task_id_key` accepts is rewritten, and trailing flags pass through.
     #[test]
     fn shorthand_inserts_view_before_every_id_form() {
         for id in ["1765", "TASK-1765", "task-1765", "1764.02", "TASK-1764.02", "TASK-0042"] {
@@ -2163,9 +2021,6 @@ mod tests {
         );
     }
 
-    /// Subcommand names keep priority — no id-shaped rewrite for them — and
-    /// a non-id token passes through untouched to fail in clap with the
-    /// same unrecognized-subcommand error as before.
     #[test]
     fn shorthand_leaves_subcommands_and_non_ids_alone() {
         for argv in [
@@ -2182,8 +2037,6 @@ mod tests {
         }
     }
 
-    /// A flag directly after `task` is not an id, even a numeric one —
-    /// `--plain` and the clap negative-number-ish `-1` stay flags.
     #[test]
     fn shorthand_never_treats_a_flag_as_an_id() {
         for argv in [
@@ -2194,11 +2047,6 @@ mod tests {
         }
     }
 
-    /// A `backlog task <id>` sequence beyond the leading command chain is a
-    /// child program's own argv and must pass through untouched — the
-    /// rewrite must not hand a child program an inserted `view`. After a
-    /// `--` passthrough (`ops lock review -- backlog task 1765 --plain`)
-    /// and among another command's positionals (`ops run echo …`).
     #[test]
     fn shorthand_leaves_child_program_arguments_alone() {
         for argv in [
@@ -2210,8 +2058,6 @@ mod tests {
         }
     }
 
-    /// Global flags before `backlog` — including a value-taking one in both
-    /// spellings — do not hide the chain from the walk.
     #[test]
     fn shorthand_sees_through_leading_global_flags() {
         for argv in [
@@ -2227,8 +2073,6 @@ mod tests {
         }
     }
 
-    /// The rewritten argv parses as `task view` carrying the id and flags —
-    /// the end-to-end contract `ops backlog task 1765 --plain` relies on.
     #[test]
     fn rewritten_argv_parses_as_view() {
         for (argv, plain, json) in [

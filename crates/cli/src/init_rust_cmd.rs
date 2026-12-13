@@ -1,9 +1,4 @@
-//! Handler for `ops init --rust [--release|--service]`, `ops init --rust
-//! [--release|--service] --check` and `ops release-check`.
-//!
-//! The templates, the scaffold and the semantic drift check live in
-//! `ops-rust-foundation`; this module resolves the project root, feeds in the
-//! `[foundation.waivers]` from `.ops.toml`, and renders the report.
+//! Handler for `ops init --rust` (scaffold or `--check`) and `ops release-check`.
 
 use std::io::Write;
 use std::path::Path;
@@ -59,9 +54,7 @@ impl Scope {
     }
 }
 
-/// Run `ops init --rust` / `ops init --rust --check`: scaffold or
-/// drift-check the Rust foundation files via `ops_rust_foundation`, plus
-/// the release config under `--release`.
+/// Run `ops init --rust`: scaffold or drift-check the Rust foundation files.
 pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode> {
     let cwd = crate::cwd()?;
     let mut out = std::io::stdout().lock();
@@ -78,8 +71,7 @@ pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode
     }
 }
 
-/// Run `ops release-check`: the static release rules, or nothing when the
-/// repo has no release config.
+/// Run `ops release-check`; a repo without release config passes.
 pub fn run_release_check(config: &Config) -> anyhow::Result<ExitCode> {
     run_release_check_to(&crate::cwd()?, &config.foundation.waivers, &mut std::io::stdout().lock())
 }
@@ -388,7 +380,6 @@ mod tests {
     #[test]
     fn release_yml_is_generated_only_when_missing_or_forced() {
         let dir = rust_project();
-        // `true` stands in for a dist that succeeds.
         let text =
             output(|w| run_scaffold_to(dir.path(), false, Scope::Release("true"), w).map(drop));
         assert!(
@@ -430,8 +421,6 @@ mod tests {
         );
     }
 
-    /// The scaffolded wrappers call forge by tag, so the repo passes
-    /// `ops lint-actions` only through the allow entry the scaffold adds.
     #[test]
     fn a_release_scaffold_passes_lint_actions_with_its_own_ops_toml() {
         let dir = rust_project();
@@ -455,8 +444,6 @@ mod tests {
         );
     }
 
-    /// The foundation writes ci.yml first, so the service scaffold has a
-    /// `jobs:` table to append the deb job to.
     #[test]
     fn a_service_scaffold_passes_its_check_and_lint_actions() {
         let dir = rust_project();
