@@ -159,6 +159,10 @@ ops bump [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
    covers tracked files and files the bump created. A file that was already untracked
    (allowed by `skip_untracked`) and that a hook edits is not restored, and is never
    committed either.
+
+   The exact hook `cargo set-version {{version}}` is not run: ops makes the same edit
+   itself, in the hook's place in the order (see "Native set-version"). Any other form of it
+   runs as a normal command and needs cargo-edit.
 9. **Commit and tag** with `git`, as libgit2 does it in cog: `git commit --no-verify
    --no-gpg-sign`, so no `pre-commit` or `commit-msg` hook runs, and `git tag --no-sign`,
    so `tag.gpgSign` cannot turn the lightweight tag into a signed annotated one.
@@ -192,6 +196,32 @@ checked against fixtures.
   footer adds `, <name>`, mapped the same way. Breaking commits start with
   `![BREAKING](https://img.shields.io/badge/BREAKING-red) `.
 - **Insertion:** after the first `- - -`: a newline, the section, then `\n- - -\n`.
+
+### Native set-version
+
+Every repo on forge's bump has the hook `cargo set-version {{version}}`, and it is the only
+thing the bump needs cargo-edit for. ops recognises that exact string, so no `cog.toml`
+changes and `engine: cog` still works with the same file.
+
+- **Members** come from `cargo metadata --no-deps`, which gives names and manifest paths
+  and does not probe rustc. Not from the `metadata` data provider: it runs the full
+  `cargo metadata --locked`, which fails on a missing rustc wrapper (forge TASK-0059), and
+  it can answer from the SQLite cache.
+- **Edits**, with `toml_edit` and `ops_core::config::atomic_write`, so formatting and
+  comments survive:
+  - `version` in the root `[workspace.package]`, and in each member's `[package]` that
+    does not inherit it;
+  - `version` on every path dependency that names a member, in the root
+    `[workspace.dependencies]` and in the members' dependency tables;
+  - the `version` of each member's entry (the ones with no `source`) in the root
+    `Cargo.lock`, when there is one.
+- **Other shapes:** when the members do not all share one version, ops runs the real
+  command. No repo on forge's bump is like that.
+- Separate workspaces, such as dbsec's `fuzz/`, are not touched, as with cargo-edit.
+
+Checked on 2026-12-27: a prototype of these edits replayed all 234 past bump commits of ops
+(143), dbsec (70), valycheck (12), valypost (6) and forge-testbed (3), and every
+`Cargo.toml` and root `Cargo.lock` matched byte for byte.
 
 ### Where it lives
 
@@ -265,8 +295,8 @@ read before editing, as AGENTS.md requires.
 
 ### Phase 3: the real bump
 
-- Preconditions, hooks with restore-on-failure, changelog write, commit, lightweight tag,
-  `--skip-ci`, `--github-output`, the exit codes.
+- Preconditions, hooks with restore-on-failure, the native set-version, changelog write,
+  commit, lightweight tag, `--skip-ci`, `--github-output`, the exit codes.
 - **Done when:**
   - every fixture's commit tree, message and tag match cog's, apart from the deliberate
     differences, which have their own tests;
@@ -275,6 +305,9 @@ read before editing, as AGENTS.md requires.
     cog-bump's own `::error::` text;
   - a commit and tag made with `pre-commit` hooks installed and `commit.gpgsign` and
     `tag.gpgSign` set are the same as without;
+  - the native set-version reproduces the `Cargo.toml` and root `Cargo.lock` changes of
+    past bumps in ops, dbsec, valycheck, valypost and forge-testbed byte for byte, and
+    works with cargo-edit absent and `RUSTC_WRAPPER` naming a missing program;
   - `ops bump` on a clone of ops itself reproduces the v0.102.1 bump commit's diff.
 
 ### Phase 4: forge switches
@@ -285,9 +318,12 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
   `ops bump --skip-ci --github-output`; with `cog` it runs `cog-bump.sh` unchanged, so the
   fallback keeps the scrape, the newline repair and the env export (forge TASK-0058 to
   0060) until phase 6.
-- `bump.yml`: the `install-tools` default becomes `cargo-edit,ops` (it installs
-  `cargo-edit,cocogitto` today, not ops). An `engine: cog | ops` input defaults to `ops` so
-  a consumer can fall back, until phase 6; with `cog`, the default tools include cocogitto.
+- `bump.yml`: the `install-tools` default becomes `ops` (it is `cargo-edit,cocogitto`
+  today). An `engine: cog | ops` input defaults to `ops` so a consumer can fall back, until
+  phase 6; with `cog`, the default tools stay `cargo-edit,cocogitto`. The Rust toolchain
+  is still installed: the native set-version and dbsec's hooks call cargo.
+- cargo-edit stays in the repos' and forge's `mise.toml`: `ops deps` uses its
+  `cargo upgrade`.
 - The ops pin in forge's `mise.toml` (0.90.1) moves to a release with `ops bump`. So does
   the pin of any caller with `tool-pins: repo`, forge-testbed (0.77.0) first.
 - dbsec adds a `[changelog]` section with `template = "remote"`, `remote`, `owner`,
@@ -331,6 +367,7 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
 | Section order depends on declaration order and on which type's commit is newest, which no cog doc states | Both are phase 0 fixtures; observed on 7.0.0 on 2026-12-27 |
 | The developer's git config (hooks, signing) changes the commit or the tag | Explicit `--no-verify`, `--no-gpg-sign` and `--no-sign`, with a test |
 | Squash merges: a `!` only in the PR body never reaches the subject | Same as with cog today: the rule in `docs/releasing.md` stays; no new behaviour |
+| The native set-version differs from cargo-edit on a manifest shape no repo has yet | It handles only the exact hook on members that share one version; anything else runs the real command. Replays of past bumps are the test |
 | A failed hook leaves a half-written tree on the runner | Restore and exit 1, with a fixture; the runner is disposable either way |
 | Owning a SemVer and Conventional Commits parser | The scope is the table above and nothing more; the parser is small and fully fixture-tested |
 
