@@ -84,6 +84,8 @@ cog.toml edit:
 | An unprefixed tag counts as a version, then fails the bump (`revspec 'v0.9.0' not found`, exit 1) | Ignored | A stray tag must not block releases |
 | With HEAD on the latest tag, re-reads the history before it and releases again (`v0.3.0` → `v0.3.1` from the tagged `fix` itself) | Nothing to release | Re-running Bump on a bump commit must not cut an empty release |
 | A pre-release tag above the latest stable one becomes the base, and the changelog gains a section for the pre-release too | Refused, exit 2 | Pre-releases are out of scope, and half-supporting them writes a changelog nobody asked for |
+| Exits 1 on a refusal: a branch not whitelisted, a `--version` below the latest tag or with a `v` prefix | Exit 2 | Exit 1 is kept for a failing hook |
+| `--version` accepts a pre-release version | Refused, exit 2 | Pre-releases are out of scope |
 | `--version` with the current version exits 0 and does nothing | Refused, exit 2 | Asking for a release and getting none is an error |
 | `--version` with HEAD on the latest tag lists the already released commits again | Refused, exit 2 | There is nothing to put in the release |
 | Commits and tags through libgit2: no git hooks, no signing | `git` with hooks and signing turned off | Same result on a developer machine with git hooks, `commit.gpgsign` or `tag.gpgSign` set |
@@ -142,9 +144,12 @@ ops bump [--version <x.y.z>] [--dry-run] [--skip-ci] [--json] [--github-output] 
      `skip_untracked` is set.
    - Every file ops itself writes (the changelog, and the manifests and `Cargo.lock` of the
      native set-version) must be inside the repository. An absolute path, a `..`, a symlink
-     at the file, or a parent that resolves outside is refused, as AGENTS.md requires. This
-     reuses `ensure_inside` and `ensure_real_dir` from `extensions-rust/foundation`, moved to
-     `ops-core`. Hooks are the repo's own commands and are not checked.
+     at the file, or a parent that resolves outside is refused, as AGENTS.md requires. The
+     check only reads: a missing file is judged by its nearest existing parent, and no
+     directory is created. `ensure_inside` and `ensure_real_dir` in
+     `extensions-rust/foundation` are the model but cannot be used as they are: the first
+     accepts any missing path, and the second creates missing directories. Hooks are the
+     repo's own commands and are not checked.
    - A set-version hook that ops cannot do natively needs `cargo-set-version` on PATH.
 2. **Latest tag.** Take `<tag_prefix><semver>` tags reachable from HEAD and pick the highest
    stable one by semver, not by date. With none, start from 0.0.0, so a first `feat` gives
@@ -153,7 +158,7 @@ ops bump [--version <x.y.z>] [--dry-run] [--skip-ci] [--json] [--github-output] 
    compare link `v0.5.0-rc.1..v0.5.0` and a second changelog section for `v0.5.0-rc.1`.
 3. **Commits.** Walk all of `<latest>..HEAD`, not first-parent, newest first. With no tag
    the range includes the root commit. An empty range (HEAD is the tagged commit) is
-   nothing to release. `ignore_merge_commits` means two different filters:
+   nothing to release, or a refusal (exit 2) with `--version`. `ignore_merge_commits` means two different filters:
    - the version skips commits with more than one parent;
    - the changelog skips messages starting with `Merge`, so a merge commit titled
      `feat: …` is listed but does not count towards the version.
@@ -309,10 +314,11 @@ read before editing, as AGENTS.md requires.
   - a dirty tree (a tracked edit, and an untracked file with and without
     `skip_untracked`), a non-whitelisted branch, a failing hook;
   - a missing and an existing `CHANGELOG.md`;
-  - `--version`: above, equal to and below the latest tag, with a `v` prefix, over a range
+  - `--version`: above, equal to and below the latest tag, with a `v` prefix, a pre-release, over a range
     of only `chore`, over one where nothing parses, and with HEAD on the tag;
   - `cargo set-version` over every requirement form listed in "Native set-version".
-- For each, run `cog bump --auto` (and `--dry-run`, `--skip-ci`) and record the version,
+- For each, run `cog bump --auto`, or `cog bump --version <its version>` for the `--version`
+  fixtures (and `--dry-run`, `--skip-ci`), and record the version,
   stdout, exit status, commit message, tag type and message, and the changelog bytes.
 - Commit the recordings as golden files. A script regenerates them from a pinned
   `cog`, so upgrading cog before the switch is one diff to review.
@@ -351,8 +357,10 @@ read before editing, as AGENTS.md requires.
     `post-commit` hooks installed, and `commit.gpgsign` and `tag.gpgSign` set, are the same
     as without;
   - a failed commit and a failed tag each leave HEAD, the tree and the tags as they were;
-  - a changelog path that is absolute, has `..` or goes through a symlink, a symlinked
-    member and an outer workspace are each refused with nothing written, in a dry run too;
+  - a changelog path that is absolute, has `..`, goes through a symlink (dangling, or
+    pointing inside the repository, included) or is missing under an outside parent, a
+    symlinked member and an outer workspace are each refused with no file or directory
+    created, in a dry run too;
   - every wrapper-prefixed hook that `ops release-check` accepts works without cargo-edit,
     and an unrecognised one is refused before any write;
   - the native set-version reproduces the `Cargo.toml` and root `Cargo.lock` changes of
