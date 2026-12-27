@@ -88,6 +88,9 @@ cog.toml edit:
 | `--version` accepts a pre-release version | Refused, exit 2 | Pre-releases are out of scope |
 | `--version` with the current version exits 0 and does nothing | Refused, exit 2 | Asking for a release and getting none is an error |
 | `--version` with HEAD on the latest tag lists the already released commits again | Refused, exit 2 | There is nothing to put in the release |
+| Writes a changelog, and cargo-edit a manifest, through a symlink or outside the repository | Refused, exit 2 | AGENTS.md: ops must not follow symlinks out of the workspace. Refusing every symlink keeps the rule simple |
+| Runs post-bump hooks, and supports the keys and templates listed above as out of scope | Refused, exit 2 | Out of scope, and never silently ignored |
+| Finds a compound requirement or a missing cargo-edit only when the hook runs, after writing the changelog | Refused before the first write, exit 2 | Nothing to undo |
 | Commits and tags through libgit2: no git hooks, no signing | `git` with hooks and signing turned off | Same result on a developer machine with git hooks, `commit.gpgsign` or `tag.gpgSign` set |
 
 The rules in this plan were read from cog's source, and the ones that matter were run
