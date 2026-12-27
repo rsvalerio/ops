@@ -35,6 +35,7 @@ docs/releasing.md`, forge `docs/consuming.md`):
 |---|---|
 | `cog bump --auto` | The one command: next version from conventional commits since the latest tag |
 | `cog bump --auto --dry-run` | Print the next version, or nothing to release, with no side effects |
+| `cog bump --version <x.y.z>` | Only by hand, in `docs/releasing.md`: leaving 0.x, and the emergency release |
 | `--skip-ci` | Append `skip_ci` to the bump commit message |
 | `-vvv` | Log detail on CI |
 | `cog get-version` | Only in docs, for a manual tag push (`ops docs/releasing.md`) |
@@ -44,14 +45,13 @@ docs/releasing.md`, forge `docs/consuming.md`):
 
 **Not used, and out of scope:** `cog commit`, `cog verify`, `cog edit`, `cog log`,
 `cog init`, git hooks, monorepo packages and tags, bump profiles (`-H`), pre-releases
-(`--pre`, `pre`), `--version`/`--major`/`--minor`/`--patch`, custom changelog templates, the
+(`--pre`, `pre`), `--major`/`--minor`/`--patch`, custom changelog templates, the
 `default` and `full_hash` templates, `bump_minor`/`bump_patch`/`order` on commit types,
 `disable_changelog`, `disable_bump_commit`, `ignore_fixup_commits`, `scopes`. A `cog.toml`
 that sets one of these keys, or whose `[changelog]` does not set `template = "remote"`, is a
 config error (exit 2), never silently ignored. So is a key in neither list: the config
 types deny unknown fields. `from_latest_tag` is accepted with either value, or absent
-(dbsec omits it), and changes nothing: the range always starts at the latest tag. Leaving
-0.x (`cog bump --version 1.0.0`) is open question 2.
+(dbsec omits it), and changes nothing: the range always starts at the latest tag.
 
 **The exception is dbsec.** It has no `[changelog]` section, so its changelog comes from
 cog's `default` template; it gets a `remote` section before it switches (phase 4). Its
@@ -84,7 +84,9 @@ cog.toml edit:
 | An unprefixed tag counts as a version, then fails the bump (`revspec 'v0.9.0' not found`, exit 1) | Ignored | A stray tag must not block releases |
 | With HEAD on the latest tag, re-reads the history before it and releases again (`v0.3.0` → `v0.3.1` from the tagged `fix` itself) | Nothing to release | Re-running Bump on a bump commit must not cut an empty release |
 | A pre-release tag above the latest stable one becomes the base, and the changelog gains a section for the pre-release too | Refused, exit 2 | Pre-releases are out of scope, and half-supporting them writes a changelog nobody asked for |
-| Commits and tags through libgit2: no git hooks, no signing | `git` with hooks and signing turned off | Same result on a developer machine with `pre-commit` hooks, `commit.gpgsign` or `tag.gpgSign` set |
+| `--version` with the current version exits 0 and does nothing | Refused, exit 2 | Asking for a release and getting none is an error |
+| `--version` with HEAD on the latest tag lists the already released commits again | Refused, exit 2 | There is nothing to put in the release |
+| Commits and tags through libgit2: no git hooks, no signing | `git` with hooks and signing turned off | Same result on a developer machine with git hooks, `commit.gpgsign` or `tag.gpgSign` set |
 
 The rules in this plan were read from cog's source, and the ones that matter were run
 against the real binary. **Phase 0 confirms them** as fixtures, and the fixtures are the spec.
@@ -94,12 +96,17 @@ against the real binary. **Phase 0 confirms them** as fixtures, and the fixtures
 ### Command
 
 ```
-ops bump [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
+ops bump [--version <x.y.z>] [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
 ```
 
 - Reads `cog.toml` from `--dir` (default: the current directory). The file keeps its
   name and keys, so no consumer but dbsec changes anything to switch. Moving the config into
   `.ops.toml` is open question 1, not part of this plan.
+- `--version <x.y.z>` releases that version instead of computing one: how a repo leaves 0.x,
+  and the emergency release. It must be a plain `x.y.z` (no prefix, pre-release or build
+  part) above the latest tag, with at least one commit since; anything else is exit 2. As in
+  cog, the commits need not call for a bump: a range of only `chore` is released, and one
+  where nothing parses gets a heading with no entries.
 - `--dry-run` computes and prints, and runs no hooks. It checks the config and the
   preconditions like a real bump (cog's dry run also fails on a branch that is not
   whitelisted), so a dry run never passes on a repo the real bump would refuse.
@@ -110,6 +117,7 @@ ops bump [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
   - `base` is the HEAD hash before the bump, which is what `cog-bump.sh` outputs as
     `base` and what forge replays the commit onto.
   - `commit` is the bump commit's hash, and null in a dry run.
+  - `bump` is null with `--version`.
   - `commits` counts the commits that parsed, `skipped` the ones that did not or whose
     type is not configured.
   - With `"outcome": "nothing"` the object has only `outcome`, `previous`, `base`,
@@ -119,22 +127,30 @@ ops bump [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
   do not change. With nothing to release it writes only `bumped=false`.
 - Exit codes: `0` for both released and nothing to release (`outcome` says which), `1`
   when a hook fails, `2` for bad config or a failed precondition (branch not
-  whitelisted, dirty tree, a pre-release tag above the latest stable one), `3` for git
-  failures. A failure never reads as a quiet day.
+  whitelisted, dirty tree, a pre-release tag above the latest stable one, a tag that
+  already exists, a refused `--version`, a write outside the repository, a missing
+  cargo-edit), `3` for git failures. A failure never reads as a quiet day.
 
 ### Algorithm
 
-1. **Config and preconditions**, all exit 2, and all checked in a dry run too.
+1. **Config and preconditions**, all exit 2, and all checked before the first write, in a
+   dry run too.
    - An unsupported or unknown key, or any post-bump hook, is a config error.
    - The current branch must match a `branch_whitelist` glob, when any is set. A detached
      HEAD is the branch `HEAD`, as in cog, so it fails any whitelist.
    - Modified tracked files are always refused; untracked files are refused unless
      `skip_untracked` is set.
+   - Every file ops itself writes (the changelog, and the manifests and `Cargo.lock` of the
+     native set-version) must be inside the repository. An absolute path, a `..`, a symlink
+     at the file, or a parent that resolves outside is refused, as AGENTS.md requires. This
+     reuses `ensure_inside` and `ensure_real_dir` from `extensions-rust/foundation`, moved to
+     `ops-core`. Hooks are the repo's own commands and are not checked.
+   - A set-version hook that ops cannot do natively needs `cargo-set-version` on PATH.
 2. **Latest tag.** Take `<tag_prefix><semver>` tags reachable from HEAD and pick the highest
    stable one by semver, not by date. With none, start from 0.0.0, so a first `feat` gives
-   0.1.0 and a first `fix` 0.0.1. A pre-release tag above it is refused (exit 2). cog takes it as the base instead: `v0.3.0`, `v0.5.0-rc.1` and a `fix`
-   give `v0.5.0`, with the compare link `v0.5.0-rc.1..v0.5.0` and a second changelog
-   section for `v0.5.0-rc.1`.
+   0.1.0 and a first `fix` 0.0.1. A pre-release tag above it is refused (exit 2). cog takes
+   it as the base instead: `v0.3.0`, `v0.5.0-rc.1` and a `fix` give `v0.5.0`, with the
+   compare link `v0.5.0-rc.1..v0.5.0` and a second changelog section for `v0.5.0-rc.1`.
 3. **Commits.** Walk all of `<latest>..HEAD`, not first-parent, newest first. With no tag
    the range includes the root commit. An empty range (HEAD is the tagged commit) is
    nothing to release. `ignore_merge_commits` means two different filters:
@@ -146,7 +162,9 @@ ops bump [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
    not configured, are skipped and counted.
 5. **Bump.** A breaking change bumps major, `feat` minor and `fix` patch, and the
    highest wins. **On 0.x the breaking mark is ignored** and the type decides: `feat!` is
-   minor, `fix!` patch, and `chore!` releases nothing.
+   minor, `fix!` patch, and `chore!` releases nothing. `--version` replaces this step.
+   If the new tag already exists anywhere in the repository, reachable from HEAD or not, the
+   bump is refused here (exit 2).
 6. **Dry run** stops here.
 7. **Changelog.** Render the section and insert it after the first `- - -`. Create the file
    with cog's header and footer when missing. This comes **before** the hooks, as in
@@ -160,12 +178,17 @@ ops bump [--dry-run] [--skip-ci] [--json] [--github-output] [--dir <path>]
    (allowed by `skip_untracked`) and that a hook edits is not restored, and is never
    committed either.
 
-   The exact hook `cargo set-version {{version}}` is not run: ops makes the same edit
-   itself, in the hook's place in the order (see "Native set-version"). Any other form of it
-   runs as a normal command and needs cargo-edit.
-9. **Commit and tag** with `git`, as libgit2 does it in cog: `git commit --no-verify
-   --no-gpg-sign`, so no `pre-commit` or `commit-msg` hook runs, and `git tag --no-sign`,
-   so `tag.gpgSign` cannot turn the lightweight tag into a signed annotated one.
+   The hook `cargo set-version {{version}}` is not run: ops makes the same edit itself, in
+   the hook's place in the order (see "Native set-version").
+9. **Commit and tag** with `git`, as libgit2 does it in cog: no git hooks and no signing.
+   - Both commands run with `-c core.hooksPath=<an empty directory>`. `--no-verify` is not
+     enough: `prepare-commit-msg` and `post-commit` still run with it, and the first can
+     rewrite the message and lose `[skip ci]`.
+   - `git commit --no-gpg-sign`, and `git tag --no-sign`, so `tag.gpgSign` cannot turn the
+     lightweight tag into a signed annotated one.
+   - When the commit fails, the tree is restored as in step 8. When the tag fails, the
+     branch also moves back to `base`. Both exit 3 and leave the repository as it was, so a
+     retry does not bump twice.
 
 Post-bump hooks never run: step 1 refuses a config that has any. No repo on forge's bump
 has one; oxydraw does, and stays on cog.
@@ -200,28 +223,41 @@ checked against fixtures.
 ### Native set-version
 
 Every repo on forge's bump has the hook `cargo set-version {{version}}`, and it is the only
-thing the bump needs cargo-edit for. ops recognises that exact string, so no `cog.toml`
-changes and `engine: cog` still works with the same file.
+thing the bump needs cargo-edit for. ops recognises the hook, so no `cog.toml` changes and
+`engine: cog` still works with the same file. It recognises `cargo set-version {{version}}`,
+with or without `--workspace`, and behind the prefixes `ops release-check` accepts for a rustc
+wrapper: an optional `env`, then `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` set empty (`=`,
+`=""` or `=''`).
 
 - **Members** come from `cargo metadata --no-deps`, which gives names and manifest paths
   and does not probe rustc. Not from the `metadata` data provider: it runs the full
   `cargo metadata --locked`, which fails on a missing rustc wrapper (forge TASK-0059), and
-  it can answer from the SQLite cache.
+  it can answer from the SQLite cache. Its `workspace_root` must be `--dir`; a checkout
+  nested in an outer workspace is refused, as is a member outside the repository (step 1).
 - **Edits**, with `toml_edit` and `ops_core::config::atomic_write`, so formatting and
   comments survive:
   - `version` in the root `[workspace.package]`, and in each member's `[package]` that
     does not inherit it;
-  - `version` on every path dependency that names a member, in the root
-    `[workspace.dependencies]` and in the members' dependency tables;
+  - `version` on every path dependency that names a member **and already has a
+    `version`**, in the root `[workspace.dependencies]` and in the members' dependency
+    tables. A path-only entry, like all of ops's own, stays path-only;
+  - the requirement keeps its operator and precision, as cargo-edit does. Going to 0.105.0,
+    `0.104` becomes `0.105`, `^0.104` `^0.105`, `=0.104.1` `=0.105.0` and `0.104.*`
+    `0.105.*`; `0` and `*` stay. A compound range (`>=0.104, <0.106`) is refused (exit 2):
+    cargo-edit fails on it too;
   - the `version` of each member's entry (the ones with no `source`) in the root
     `Cargo.lock`, when there is one.
-- **Other shapes:** when the members do not all share one version, ops runs the real
-  command. No repo on forge's bump is like that.
+- **Other shapes:** any other form of the hook, or members that do not all share one
+  version, runs the real command. Step 1 checks that cargo-edit is installed first, so this
+  never fails after the changelog is written, and the error says to add `cargo-edit` to
+  `install-tools`. No repo on forge's bump is like that.
 - Separate workspaces, such as dbsec's `fuzz/`, are not touched, as with cargo-edit.
 
 Checked on 2026-12-27: a prototype of these edits replayed all 234 past bump commits of ops
 (143), dbsec (70), valycheck (12), valypost (6) and forge-testbed (3), and every
-`Cargo.toml` and root `Cargo.lock` matched byte for byte.
+`Cargo.toml` and root `Cargo.lock` matched byte for byte. No repo in that history has a
+partial or operator requirement, so those rules come from running cargo-edit on a throwaway
+workspace, and are fixtures.
 
 ### Where it lives
 
@@ -272,26 +308,34 @@ read before editing, as AGENTS.md requires.
   - `doc` and `docs` sharing a title, with the newest commit of each type in turn;
   - a dirty tree (a tracked edit, and an untracked file with and without
     `skip_untracked`), a non-whitelisted branch, a failing hook;
-  - a missing and an existing `CHANGELOG.md`.
+  - a missing and an existing `CHANGELOG.md`;
+  - `--version`: above, equal to and below the latest tag, with a `v` prefix, over a range
+    of only `chore`, over one where nothing parses, and with HEAD on the tag;
+  - `cargo set-version` over every requirement form listed in "Native set-version".
 - For each, run `cog bump --auto` (and `--dry-run`, `--skip-ci`) and record the version,
   stdout, exit status, commit message, tag type and message, and the changelog bytes.
 - Commit the recordings as golden files. A script regenerates them from a pinned
   `cog`, so upgrading cog before the switch is one diff to review.
+- A fixture that hits a row of "Deliberate differences" also gets a hand-written `ops`
+  expectation naming that row. The later phases compare with it where it exists, and with
+  cog's recording everywhere else.
 - **Done when:** every rule in this plan has a fixture, and the plan is corrected wherever
   one disagrees.
 
 ### Phase 1: version computation and `--dry-run`
 
 - Config loading, tag discovery, the commit walk, parsing and the bump rule; `--json`.
-- **Done when:** the dry-run outcome and version match every phase 0 fixture.
+- **Done when:** the dry-run outcome and version match every phase 0 fixture's expectation:
+  the `ops` one where there is one, cog's otherwise.
 
 ### Phase 2: changelog renderer
 
-- Replay recent releases of ops, valycheck and valypost: check out `<tag>^`, delete the
-  later tags, bump, and compare `CHANGELOG.md` with the tagged one. cog 7.0.0 already
-  reproduces ops v0.102.1 this way.
-- **Done when:** the goldens and the replays match byte for byte, except a newly created
-  file, which ends in exactly one newline.
+- Replay recent releases of ops, valycheck and valypost: in a clone, `git checkout -B main
+  <tag>^` (a detached HEAD fails the `main` whitelist), delete the tag and later ones,
+  bump, and compare `CHANGELOG.md` with the tagged one. cog 7.0.0 already reproduces ops
+  v0.102.1 this way.
+- **Done when:** the fixtures' expectations (as in phase 1) and the replays match byte for
+  byte.
 
 ### Phase 3: the real bump
 
@@ -303,8 +347,14 @@ read before editing, as AGENTS.md requires.
   - forge's `cog-bump.test.sh` cases are ported to `ops bump` and pass. The script cannot
     be pointed at it as is: it hardwires `cog-bump.sh`, needs `cog` on PATH and asserts
     cog-bump's own `::error::` text;
-  - a commit and tag made with `pre-commit` hooks installed and `commit.gpgsign` and
-    `tag.gpgSign` set are the same as without;
+  - a commit and tag made with `pre-commit`, `commit-msg`, `prepare-commit-msg` and
+    `post-commit` hooks installed, and `commit.gpgsign` and `tag.gpgSign` set, are the same
+    as without;
+  - a failed commit and a failed tag each leave HEAD, the tree and the tags as they were;
+  - a changelog path that is absolute, has `..` or goes through a symlink, a symlinked
+    member and an outer workspace are each refused with nothing written, in a dry run too;
+  - every wrapper-prefixed hook that `ops release-check` accepts works without cargo-edit,
+    and an unrecognised one is refused before any write;
   - the native set-version reproduces the `Cargo.toml` and root `Cargo.lock` changes of
     past bumps in ops, dbsec, valycheck, valypost and forge-testbed byte for byte, and
     works with cargo-edit absent and `RUSTC_WRAPPER` naming a missing program;
@@ -321,7 +371,8 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
 - `bump.yml`: the `install-tools` default becomes `ops` (it is `cargo-edit,cocogitto`
   today). An `engine: cog | ops` input defaults to `ops` so a consumer can fall back, until
   phase 6; with `cog`, the default tools stay `cargo-edit,cocogitto`. The Rust toolchain
-  is still installed: the native set-version and dbsec's hooks call cargo.
+  is still installed: the native set-version and dbsec's hooks call cargo. A repo whose
+  set-version hook ops does not recognise passes `install-tools: cargo-edit,ops`.
 - cargo-edit stays in the repos' and forge's `mise.toml`: `ops deps` uses its
   `cargo upgrade`.
 - The ops pin in forge's `mise.toml` (0.90.1) moves to a release with `ops bump`. So does
@@ -340,21 +391,26 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
 - The `ops init --rust --release` template comments stop saying cocogitto; the
   `cog.toml` keys and the check stay as they are.
 - `ops release-check` keeps its rules, and the push-hook rule becomes "no post-bump
-  hooks".
+  hooks". It shares the hook recogniser with `ops bump`, so the two cannot disagree on
+  which forms are native.
 - `docs/releasing.md`, `docs/foundation.md`, `docs/verified-bump/README.md` and forge's
   `docs/consuming.md` and `versioning.md` say `ops bump`. `cog get-version` in the docs
   becomes a `git describe` line; `ops bump --dry-run` prints the next version, not the
   current one.
 - `docs/releasing.md` says a breaking change on 0.x lands as a patch. Correct it: `feat!`
   is a minor.
+- In `docs/releasing.md`, leaving 0.x becomes `ops bump --version 1.0.0`, and the manual
+  release uses `ops bump` or `ops bump --version <x.y.z>`, with no `cargo install`. `ops bump`
+  never signs, so the steps say how to sign by hand before pushing: amend the commit with
+  `-S`, then move the tag to it.
 - CONTRIBUTING and the release docs say a developer no longer needs cog installed.
 
 ### Phase 6: retire cog
 
 - Once every caller of forge's bump has run through ops at least once, remove the `engine` input,
   `cog-bump.sh` and its test, and the cocogitto pin in forge's `mise.toml` and test-self's
-  tool list. test-self's
-  `setup-tools` fixture compares cocogitto pins, so it moves to another tool first.
+  tool list. test-self's `setup-tools` fixture compares cocogitto pins, so it moves to
+  another tool first.
 - The fixtures stay as regression tests, and the regeneration script is deleted.
 - dbsec keeps its own cocogitto pin for as long as its gate runs `cog check`.
 
@@ -365,13 +421,14 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
 | A changelog that differs from cog's by a byte, producing churn or a broken compare link in every repo's next release | Phase 0 goldens, plus phase 2's replays of real releases; forge-testbed first |
 | An unstated cog rule (commit walk, 0.x breaking, separator) guessed wrong | Every such rule is a phase 0 fixture before any code relies on it |
 | Section order depends on declaration order and on which type's commit is newest, which no cog doc states | Both are phase 0 fixtures; observed on 7.0.0 on 2026-12-27 |
-| The developer's git config (hooks, signing) changes the commit or the tag | Explicit `--no-verify`, `--no-gpg-sign` and `--no-sign`, with a test |
+| The developer's git config (hooks, signing) changes the commit or the tag | An empty `core.hooksPath`, `--no-gpg-sign` and `--no-sign`, with a test |
+| A changelog path, symlink or outer workspace steers a write out of the repository | Every target is checked before the first write, with tests |
 | Squash merges: a `!` only in the PR body never reaches the subject | Same as with cog today: the rule in `docs/releasing.md` stays; no new behaviour |
-| The native set-version differs from cargo-edit on a manifest shape no repo has yet | It handles only the exact hook on members that share one version; anything else runs the real command. Replays of past bumps are the test |
+| The native set-version differs from cargo-edit on a manifest shape no repo has yet | It handles only the recognised hook forms on members that share one version; anything else runs the real command. Replays of past bumps and the requirement fixtures are the test |
 | A failed hook leaves a half-written tree on the runner | Restore and exit 1, with a fixture; the runner is disposable either way |
 | Owning a SemVer and Conventional Commits parser | The scope is the table above and nothing more; the parser is small and fully fixture-tested |
 
-## Decided (2026-12-26, pre-release tags 2026-12-27)
+## Decided (2026-12-26, the last two 2026-12-27)
 
 - **Post-bump hooks** are refused. oxydraw, the only repo with any (`git push`), stays on
   cog until it moves to forge's bump and drops them.
@@ -381,6 +438,8 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
 - **A pre-release tag above the latest stable one** is refused (exit 2). ops does not copy
   cog, which bases the release on it and adds a changelog section for the pre-release. No
   consumer has such a tag today.
+- **`ops bump --version <x.y.z>`** is in scope from the start, so that leaving 0.x and the
+  emergency release do not need cog.
 
 ## Open questions
 
@@ -388,8 +447,6 @@ Done in forge, not ops; listed here so the ops side lands what forge needs.
    cocogitto), or add `[bump]` to `.ops.toml` later, read `cog.toml` as a fallback for
    one release and migrate with `ops init --rust --release`? This plan assumes
    `cog.toml` until it is decided.
-2. **Leaving 0.x.** Add `ops bump --version <x.y.z>` now, or when the first repo is ready
-   for 1.0.0?
-3. **Commit-message linting.** Is an ops check wanted as a follow-up? It would let dbsec
+2. **Commit-message linting.** Is an ops check wanted as a follow-up? It would let dbsec
    drop cog. A PR-title check may be worth more, since squash merges make the title the
    subject that counts.
