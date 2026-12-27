@@ -153,6 +153,8 @@ ops bump [--version <x.y.z>] [--dry-run] [--skip-ci] [--json] [--github-output] 
      `extensions-rust/foundation` are the model but cannot be used as they are: the first
      accepts any missing path, and the second creates missing directories. Hooks are the
      repo's own commands and are not checked.
+   - With any set-version hook, the members' requirements on each other are read here, and
+     a compound one is refused, whether ops makes the edit or cargo-edit does.
    - A set-version hook that ops cannot do natively needs `cargo-set-version` on PATH.
 2. **Latest tag.** Take `<tag_prefix><semver>` tags reachable from HEAD and pick the highest
    stable one by semver, not by date. With none, start from 0.0.0, so a first `feat` gives
@@ -322,7 +324,9 @@ read before editing, as AGENTS.md requires.
     pre-release, over a range of only `chore`, over one where nothing parses, and with HEAD on the tag;
   - `cargo set-version` over every requirement form listed in "Native set-version".
 - For each, run `cog bump --auto`, or `cog bump --version <its version>` for the `--version`
-  fixtures (and `--dry-run`, `--skip-ci`), and record the version, stdout, exit status, commit message, tag type and message, and the changelog bytes.
+  fixtures (and `--dry-run`, `--skip-ci`), and record the version, stdout, exit status,
+  every file the commit changed (manifests and `Cargo.lock` included) or, on a refusal, that
+  none did, commit message, tag type and message, and the changelog bytes.
 - Commit the recordings as golden files. A script regenerates them from a pinned
   `cog`, so upgrading cog before the switch is one diff to review.
 - A fixture that hits a row of "Deliberate differences" also gets a hand-written `ops`
