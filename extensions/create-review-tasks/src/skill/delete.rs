@@ -10,7 +10,7 @@ use ops_backlog::store::{LocatedTask, Store, same_task_id, task_id_key};
 use ops_extension::DataRegistry;
 
 use super::{SkillRequest, skill_targets};
-use crate::{RequestScheme, ReviewTargets, RunMode, TaskPlan, plan_at, report_tasks};
+use crate::{RequestScheme, ReviewTarget, ReviewTargets, RunMode, TaskPlan, plan_at, report_tasks};
 
 /// Delete the newest task set filed for the request's skill, when the same
 /// `request` would have created it.
@@ -97,33 +97,40 @@ fn no_match(request: &SkillRequest<'_>) -> anyhow::Error {
     )
 }
 
-/// The newest main task of the request's scheme and skill, wherever it is now.
-/// Either its text or a subtask title must name the skill, so that editing one
+/// The newest main task filed for the request's scheme and skill, wherever it is
+/// now. A subtask title is enough to recognize one, and so is its own title or
+/// label with a description that names the skill, so that editing one of them
 /// does not hide the request.
 fn newest_request<'a>(
     tasks: &'a [LocatedTask],
     request: &SkillRequest<'_>,
 ) -> Option<&'a LocatedTask> {
     let skill = request.skill.as_str();
-    let in_text = format!("`{skill}` skill");
-    let in_title = format!("Run skill {skill} against ");
-    let numbers: HashSet<u32> = tasks
+    let scheme = request.scheme();
+    let no_target = ReviewTarget { name: String::new(), path: String::new() };
+    let subtask_prefix = (scheme.subtask_title)(skill, &no_target);
+    let in_description = format!("`{skill}` skill");
+    let with_subtasks: HashSet<u32> = tasks
         .iter()
-        .filter(|task| task.doc.frontmatter.title.contains(&in_title))
+        .filter(|task| task.doc.frontmatter.title.starts_with(&subtask_prefix))
         .filter_map(|task| match task_id_key(&task.doc.frontmatter.id)? {
             (number, Some(_)) => Some(number),
             (_, None) => None,
         })
         .collect();
+    let is_described = |task: &LocatedTask| {
+        let frontmatter = &task.doc.frontmatter;
+        let is_request = request_title(&frontmatter.title, scheme).is_some()
+            || frontmatter.labels.iter().any(|label| scheme.main_labels.first() == Some(&&**label));
+        is_request && task.doc.body.description().is_some_and(|text| text.contains(&in_description))
+    };
     tasks
         .iter()
         .filter_map(|task| {
             let (number, None) = task_id_key(&task.doc.frontmatter.id)? else {
                 return None;
             };
-            request_title(&task.doc.frontmatter.title, request.scheme())?;
-            let names_skill = numbers.contains(&number) || task.doc.body.raw.contains(&in_text);
-            names_skill.then_some((number, task))
+            (with_subtasks.contains(&number) || is_described(task)).then_some((number, task))
         })
         .max_by_key(|(number, task)| (*number, task.location.is_live()))
         .map(|(_, task)| task)

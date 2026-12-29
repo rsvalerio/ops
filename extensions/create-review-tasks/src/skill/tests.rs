@@ -376,6 +376,11 @@ fn delete_never_falls_back_to_an_older_request() {
                 let content = content.replace("SKILL: Run skill simplify against", "mine:");
                 std::fs::write(tasks.join(newest_sub), content).expect("rename");
             }
+            "main renamed" => {
+                let content = std::fs::read_to_string(tasks.join(newest_main)).expect("main");
+                let content = content.replace("title: 'skill-request-2026-08-20-2'", "title: mine");
+                std::fs::write(tasks.join(newest_main), content).expect("rename");
+            }
             "partial" => std::fs::remove_file(tasks.join(newest_sub)).expect("remove"),
             _ => {
                 let completed = root.join(".backlog/completed");
@@ -385,7 +390,7 @@ fn delete_never_falls_back_to_an_older_request() {
             }
         }
     };
-    for case in ["renamed", "partial", "completed"] {
+    for case in ["renamed", "main renamed", "partial", "completed"] {
         let (_dir, root) = scratch_project();
         for _ in 0..2 {
             run(&root, &registry, &write_all(&name)).expect("create");
@@ -453,4 +458,21 @@ fn component_names_may_contain_commas() {
     let request = SkillRequest { only: &only, mode: RunMode::DryRun, ..write_all(&name) };
     let out = run(&root, &registry, &request).expect("run");
     assert!(out.contains("(3 subtasks)"), "got: {out}");
+}
+
+#[test]
+fn delete_ignores_other_requests_that_mention_the_skill_in_notes() {
+    let (_dir, root) = scratch_project();
+    let registry = review_registry();
+    let (simplify, other) = (skill("simplify"), skill("comment-cleanup"));
+    run(&root, &registry, &write_all(&simplify)).expect("create simplify");
+    run(&root, &registry, &write_all(&other)).expect("create other");
+    let path = root.join(".backlog/tasks/task-0002 - skill-request-2026-08-20-2.md");
+    let source = std::fs::read_to_string(&path).expect("main task");
+    let mut doc = ops_backlog::model::TaskDoc::parse(&source).expect("parse");
+    doc.body.append_notes("run the `simplify` skill first");
+    std::fs::write(&path, doc.render()).expect("add notes");
+
+    let out = delete(&root, &registry, &write_all(&simplify)).expect("delete");
+    assert!(out.starts_with("deleted TASK-0001 "), "got: {out}");
 }

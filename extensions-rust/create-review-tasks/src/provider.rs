@@ -42,9 +42,15 @@ impl DataProvider for RustReviewTargetsProvider {
                 targets.push((name.to_string(), ROOT_PACKAGE_PATH.to_string()));
             }
         }
-        // A `[workspace]` without members is a valid, empty project; the engine decides.
-        if manifest.workspace.is_none() && members.is_empty() && targets.is_empty() {
-            return Err(neither_reviewable_shape(&manifest, &root));
+        if members.is_empty() && targets.is_empty() {
+            match manifest.workspace_members() {
+                Some(patterns) if !patterns.is_empty() => {
+                    return Err(unmatched_members(patterns, &root));
+                }
+                // A `[workspace]` without members is a valid, empty project; the engine decides.
+                _ if manifest.workspace.is_some() => {}
+                _ => return Err(neither_reviewable_shape(&manifest, &root)),
+            }
         }
         targets.extend(
             members.iter().map(|member| (member_target_name(member, &root), member.clone())),
@@ -61,6 +67,15 @@ impl DataProvider for RustReviewTargetsProvider {
             "targets": targets,
         }))
     }
+}
+
+/// The typed error for declared members that resolve to nothing: a typo or an unreadable
+/// directory, not an empty project.
+fn unmatched_members(patterns: &[String], root: &std::path::Path) -> DataProviderError {
+    DataProviderError::computation_failed(format!(
+        "[workspace] members {patterns:?} of the manifest at {:?} match no readable crate",
+        root.display()
+    ))
 }
 
 /// The typed error for a manifest with neither reviewable shape.
@@ -354,6 +369,13 @@ mod tests {
         let (_dir, root) = scratch_workspace("", &[]);
         let value = provide(&root).expect("provide");
         assert_eq!(value["targets"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn member_patterns_that_match_nothing_are_an_error() {
+        let (_dir, root) = scratch_workspace("\"crates/*\"", &[]);
+        let err = provide(&root).expect_err("must not read as an empty workspace");
+        assert!(err.to_string().contains("crates/*"), "error must name the pattern, got: {err}");
     }
 
     /// An empty list would read as "nothing to review"; a missing manifest must be an error.
