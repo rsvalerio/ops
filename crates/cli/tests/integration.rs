@@ -986,7 +986,7 @@ fn cli_create_review_tasks_dry_run_reports_the_plan_without_writing() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "use `ops backlog create-skill-tasks --name=code-review-rust`",
+            "use `ops backlog create-skill-tasks --name=code-review-rust --dry-run`",
         ))
         .stdout(predicate::str::contains("deprecated").not())
         .stdout(predicate::str::contains("would create TASK-0001 review-request-"))
@@ -1022,6 +1022,9 @@ fn cli_create_review_tasks_writes_the_task_set() {
         .current_dir(dir.path())
         .assert()
         .success()
+        .stderr(predicate::str::contains(
+            "use `ops backlog create-skill-tasks --name=code-review-rust`",
+        ))
         .stdout(predicate::str::contains("created TASK-0001 review-request-"))
         .stdout(predicate::str::contains(
             "created TASK-0001.01 REVIEW: Run skill code-review-rust against demo",
