@@ -337,6 +337,38 @@ while [ ! -e "$4" ]; do :; done"#;
     assert_eq!(read_count(&ints), 1, "no SIGINT arrives late");
 }
 
+/// Block until `child` reports waiting for the merge lock, then check it stays
+/// blocked. Returns the rest of its stderr, to keep open until it exits.
+fn assert_waits_for_merge_lock(
+    child: &mut std::process::Child,
+    why: &str,
+) -> std::io::BufReader<std::process::ChildStderr> {
+    use std::io::BufRead as _;
+
+    let mut stderr = std::io::BufReader::new(child.stderr.take().expect("stderr"));
+    let mut seen = String::new();
+    while !seen.contains("waiting for code-review-merge") {
+        let read = stderr.read_line(&mut seen).expect("read stderr");
+        assert!(read > 0, "{why}; it exited without waiting, got: {seen}");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().expect("poll").is_none(), "{why}");
+    stderr
+}
+
+/// The child gets past the released lock and fails on the task that does not exist.
+fn assert_proceeds(
+    mut child: std::process::Child,
+    mut stderr: std::io::BufReader<std::process::ChildStderr>,
+) {
+    use std::io::Read as _;
+
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).expect("read stderr");
+    child.wait().expect("child exit");
+    assert!(rest.contains("task TASK-1 not found"), "got: {rest}");
+}
+
 /// A bookkeeping commit cannot land between a wave's verify and its merge.
 #[test]
 fn backlog_commit_waits_for_the_merge_lock() {
@@ -359,14 +391,11 @@ fn backlog_commit_waits_for_the_merge_lock() {
             .stderr(Stdio::piped()),
     )
     .expect("spawn commit");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(commit.try_wait().expect("poll").is_none(), "commit must wait for the merge lock");
+    let stderr = assert_waits_for_merge_lock(&mut commit, "commit must wait for the merge lock");
 
     signal(&holder, libc::SIGTERM);
     holder.wait().expect("holder exit");
-    let out = commit.wait_with_output().expect("commit exit");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("waiting for code-review-merge"), "got: {stderr}");
+    assert_proceeds(commit, stderr);
 }
 
 #[test]
@@ -436,17 +465,14 @@ fn a_merge_lock_held_in_one_repository_does_not_cover_another() {
             .stderr(Stdio::piped()),
     )
     .expect("spawn nested");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        nested.try_wait().expect("poll").is_none(),
-        "the commit in repository B must wait for B's merge lock"
+    let stderr = assert_waits_for_merge_lock(
+        &mut nested,
+        "the commit in repository B must wait for B's merge lock",
     );
 
     signal(&holder_b, libc::SIGTERM);
     holder_b.wait().expect("holder exit");
-    let out = nested.wait_with_output().expect("nested exit");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("waiting for code-review-merge"), "got: {stderr}");
+    assert_proceeds(nested, stderr);
 }
 
 /// An inherited `OPS_LOCKS_HELD` stops covering a background job once its
@@ -485,15 +511,12 @@ fn an_inherited_lock_does_not_cover_a_job_that_outlives_its_holder() {
             .stderr(Stdio::piped()),
     )
     .expect("spawn commit");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        commit.try_wait().expect("poll").is_none(),
-        "a stale inherited entry must not skip the merge lock"
+    let stderr = assert_waits_for_merge_lock(
+        &mut commit,
+        "a stale inherited entry must not skip the merge lock",
     );
 
     signal(&holder, libc::SIGTERM);
     holder.wait().expect("holder exit");
-    let out = commit.wait_with_output().expect("commit exit");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("waiting for code-review-merge"), "got: {stderr}");
+    assert_proceeds(commit, stderr);
 }
