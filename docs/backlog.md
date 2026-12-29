@@ -26,6 +26,7 @@ ops backlog wave list|members|overlap|create|claim|park|migrate [flags]
 ops backlog commit <taskId>... -m <msg>        # commit exactly these tasks' files
 ops backlog cleanup [flags]
 ops backlog create-review-tasks [--dry-run]
+ops backlog create-skill-tasks --name <skill> [--kind edit|review] [--component <name>...] [--delete] [--dry-run]
 ops backlog create-coderabbit-tasks [--crate <name>...] [--run [--fresh] [--use-credits]] [--dry-run]
 ```
 
@@ -33,7 +34,7 @@ No config and no setup are required. In a workspace with no `.ops.toml`,
 no `backlog.config.yml` and no `.backlog/` directory, the built-in defaults
 (see [Config](#config)) apply: every command that adds tasks (`task
 create`, `wave create`/`claim`/`park`/`migrate`, `create-review-tasks`,
-`create-coderabbit-tasks`) creates `<backlog_directory>/tasks/` on first
+`create-skill-tasks`, `create-coderabbit-tasks`) creates `<backlog_directory>/tasks/` on first
 use and prints `Created .backlog/tasks/` once; a local `--dry-run` creates
 nothing. Read-only commands (`task list`, `search`, `wave list`, …) on a
 missing tree see an empty backlog and exit 0, printing nothing; `task view
@@ -316,6 +317,52 @@ between leaves both names on one file, and a retry reports the leftover
 destination as a collision to resolve by hand. A late collision, or any
 other per-file failure, aborts the run with the earlier moves kept — there
 is no rollback. Git staging stays with the caller.
+
+### `create-skill-tasks`
+
+| Flag | Meaning |
+|------|---------|
+| `--name <skill>` | The skill to run, such as `simplify`, `/simplify` or `dev:code-review-rust`; letters, digits and `-_.:` only |
+| `--kind edit\|review` | What the skill does; default `review` for `code-review` and `code-review-*`, else `edit` |
+| `--component <name>` | Only these components (comma-separated or repeatable; `--crate` is an alias); default every component |
+| `--delete` | Delete the newest request created with the same options, instead of creating one |
+| `--dry-run` | Preview without writing or deleting |
+
+Files a main task plus one subtask per component, each telling an agent to run
+the skill over the component's **whole** content, not the current diff. The
+skill is not checked against the installed ones, so preview with `--dry-run`
+to catch a typo.
+
+- **`edit`** — the skill changes code. Subtasks run one at a time, stay inside
+  their component and leave the edits uncommitted unless the skill commits.
+  Titled `skill-request-<date>-<n>`.
+- **`review`** — the skill changes no code. Up to 4 subtasks run at once and
+  every finding becomes a Triage task linked to its subtask. Titled
+  `review-request-<date>-<n>`. `code-review-<stack>` skills file their own
+  findings; for any other skill the subtask spells the steps out. Pass
+  `--kind=review` for these: without it the findings are not filed.
+
+Components come from the detected stack:
+
+| Stack | Component |
+|-------|-----------|
+| Rust | workspace crate, plus the root package |
+| Go | module (`go.work` / `go.mod`), not package |
+| Node | workspace package |
+| Java | Maven module / Gradle subproject |
+| Python | uv workspace member |
+| Any other, or none found | the whole project, with a note on stderr |
+
+Components outside the project root are skipped, and names that repeat get
+their path appended.
+
+To undo a request, rerun the command that created it with `--delete`. It
+removes the main task and its subtasks without asking, but only while they are
+exactly as created: if one was edited, started or moved, or another task refers
+to it, the command names it and deletes nothing. The same options must match,
+`--component` included; with several matching requests, each run deletes the
+newest. A request filed by another `ops` version, or before the project's
+components changed, may not match.
 
 ### `create-coderabbit-tasks`
 

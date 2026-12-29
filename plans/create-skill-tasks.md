@@ -5,7 +5,8 @@
 Goal: file one task per component for any skill, on any stack, then retire the old command.
 
 ## 1. New command
-- `ops backlog create-skill-tasks --name <skill> [--kind edit|review] [--component <name>...] [--dry-run]`; `--crate` is an alias of `--component`.
+- `ops backlog create-skill-tasks --name <skill> [--kind edit|review] [--component <name>...] [--delete] [--dry-run]`; `--crate` is an alias of `--component`.
+- `--delete` removes the newest request created with the same options, only while its tasks are untouched.
 - Names: strip a leading `/`, then allow only letters, digits and `-_.:`. `ops` does not check that the skill exists.
 - Engine (`extensions/create-review-tasks/src/lib.rs`): add a skill override to `RequestOptions`; CodeRabbit tasks stay unchanged.
 - CLI wiring: `args.rs`, `backlog_cmd.rs`, `subcommands.rs`.
