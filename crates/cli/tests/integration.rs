@@ -1289,6 +1289,69 @@ fn cli_create_coderabbit_tasks_run_dry_run_calls_nothing() {
 
 #[test]
 #[cfg_attr(
+    not(feature = "stack-node"),
+    ignore = "node project_units is only registered by the node stack provider"
+)]
+fn cli_create_skill_tasks_files_one_task_per_node_package() {
+    let dir = temp_dir();
+    let write = |path: &str, content: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(path, content).expect("write manifest");
+    };
+    write("package.json", r#"{"name":"shop","workspaces":["packages/*"]}"#);
+    write("packages/api/package.json", r#"{"name":"@shop/api"}"#);
+    write("packages/web/package.json", r#"{"name":"@shop/web"}"#);
+
+    ops()
+        .args(["backlog", "create-skill-tasks", "--name=/simplify"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created .backlog/tasks/"))
+        .stdout(predicate::str::contains("created TASK-0001 skill-request-"))
+        .stdout(predicate::str::contains(
+            "SKILL: Run skill simplify against @shop/api (packages/api)",
+        ))
+        .stdout(predicate::str::contains(
+            "SKILL: Run skill simplify against @shop/web (packages/web)",
+        ));
+}
+
+#[test]
+fn cli_create_skill_tasks_falls_back_to_the_whole_project() {
+    let dir = temp_dir();
+    ops()
+        .args(["backlog", "create-skill-tasks", "--name=simplify"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(1 subtasks)"))
+        .stderr(predicate::str::contains("using the whole project as one component"));
+}
+
+#[test]
+fn cli_create_skill_tasks_delete_undoes_the_same_command() {
+    let dir = temp_dir();
+    let run = |extra: &[&str]| {
+        ops()
+            .args(["backlog", "create-skill-tasks", "--name=simplify"])
+            .args(extra)
+            .current_dir(dir.path())
+            .assert()
+    };
+    let tasks = dir.path().join(".backlog/tasks");
+
+    run(&["--delete"]).failure().stderr(predicate::str::contains("nothing was deleted"));
+    assert!(!tasks.exists(), "--delete must not create the tasks tree");
+
+    run(&[]).success();
+    run(&["--delete"]).success().stdout(predicate::str::contains("deleted TASK-0001 "));
+    assert_eq!(std::fs::read_dir(&tasks).expect("tasks dir").count(), 0);
+}
+
+#[test]
+#[cfg_attr(
     not(feature = "stack-rust"),
     ignore = "review_targets is only registered by the rust stack provider"
 )]

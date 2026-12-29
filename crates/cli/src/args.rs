@@ -610,6 +610,36 @@ pub enum BacklogAction {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
+    /// Create tasks that run any skill over the project: a main task plus one
+    /// subtask per component (crate, module, package), or one for the whole
+    /// project when it has no components.
+    CreateSkillTasks {
+        /// The skill to run, such as `simplify` or `dev:code-review-rust`.
+        /// Not checked against the installed skills.
+        #[arg(long, value_name = "SKILL")]
+        name: ops_create_review_tasks::SkillName,
+        /// `edit` changes code, one component at a time; `review` files
+        /// findings as Triage tasks. Defaults to `review` for `code-review`
+        /// and `code-review-*`, else `edit`.
+        #[arg(long, value_enum)]
+        kind: Option<SkillTaskKind>,
+        /// Only these components (comma-separated or repeatable).
+        #[arg(
+            long = "component",
+            visible_alias = "crate",
+            value_name = "NAME",
+            value_delimiter = ','
+        )]
+        components: Vec<String>,
+        /// Delete the newest request created with these same options, unless
+        /// its tasks were edited, started or referred to by another task.
+        #[arg(long)]
+        delete: bool,
+        /// Report the tasks that would be created or deleted, touching nothing
+        /// on disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
     /// Request a CodeRabbit review of each crate's whole content: a
     /// `coderabbit-review-request-<date>-<n>` main task plus one subtask per
     /// review target. With `--run`, review each crate now (throwaway orphan
@@ -634,6 +664,15 @@ pub enum BacklogAction {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
+}
+
+/// What a skill does with each component.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillTaskKind {
+    /// Changes code, one component at a time.
+    Edit,
+    /// Changes no code and files findings as Triage tasks.
+    Review,
 }
 
 /// `ops backlog wave …` subcommands. A wave is a parent task carrying the
@@ -1665,6 +1704,42 @@ mod tests {
             panic!("must parse as backlog create-review-tasks");
         };
         assert!(dry_run);
+    }
+
+    #[test]
+    fn parse_create_skill_tasks() {
+        let cli = Cli::parse_from([
+            "ops",
+            "backlog",
+            "create-skill-tasks",
+            "--name=/simplify",
+            "--kind=review",
+            "--component",
+            "web,api",
+            "--crate",
+            "core",
+            "--delete",
+            "--dry-run",
+        ]);
+        let Some(CoreSubcommand::Backlog {
+            action:
+                Some(BacklogAction::CreateSkillTasks { name, kind, components, delete, dry_run }),
+        }) = cli.subcommand
+        else {
+            panic!("must parse as backlog create-skill-tasks");
+        };
+        assert_eq!(name.as_str(), "simplify");
+        assert_eq!(kind, Some(SkillTaskKind::Review));
+        assert_eq!(components, ["web", "api", "core"]);
+        assert!(delete && dry_run);
+    }
+
+    #[test]
+    fn create_skill_tasks_requires_a_valid_name() {
+        for args in [&[][..], &["--name="][..], &["--name=a b"][..]] {
+            let argv = ["ops", "backlog", "create-skill-tasks"].iter().chain(args);
+            assert!(Cli::try_parse_from(argv).is_err(), "{args:?} must be rejected");
+        }
     }
 
     #[test]
