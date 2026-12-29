@@ -1,6 +1,6 @@
 # Plan: `ops backlog create-skill-tasks`, replacing `create-review-tasks`
 
-> **Status: draft, 2026-12-28.** Not approved. Nothing here is built.
+> **Status, 2026-12-29:** sections 1–3 shipped in #234; section 4 is done except removing the old command.
 
 Goal: file one task per component for any skill, on any stack, then retire the old command.
 
