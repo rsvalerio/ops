@@ -1,5 +1,5 @@
-//! Generic engine for `ops backlog create-review-tasks` and
-//! `create-skill-tasks`: queries the `review_targets`
+//! Generic engine for `ops backlog create-skill-tasks` and the deprecated
+//! `create-review-tasks`: queries the `review_targets`
 //! provider a stack-specific crate registers, allocates backlog ids and writes
 //! backlog.md task files.
 
@@ -315,8 +315,8 @@ pub fn fetch_review_targets(
     try_fetch_review_targets(registry, workspace_root)?
         .with_context(|| {
             format!(
-                "no {DATA_PROVIDER_NAME} provider registered — the detected stack has no \
-                 create-review-tasks extension compiled in"
+                "no {DATA_PROVIDER_NAME} provider registered — this command needs a Rust \
+                 project and an ops build with Rust support"
             )
         })
         .with_context(|| format!("collecting {DATA_PROVIDER_NAME}"))

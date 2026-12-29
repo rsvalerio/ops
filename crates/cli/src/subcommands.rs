@@ -98,8 +98,13 @@ pub fn run_deps(config: &Config, refresh: bool, check: bool) -> anyhow::Result<(
     ops_deps::run_deps(&registry, &deps_options(refresh, check))
 }
 
-/// Run `ops create-review-tasks`: generate review tasks for the current diff.
+/// Run the deprecated `ops backlog create-review-tasks`: name its replacement
+/// on stderr, then file one review task per target.
 pub fn run_create_review_tasks(config: &Config, dry_run: bool) -> anyhow::Result<()> {
+    ops_core::ui::note(
+        "`ops backlog create-review-tasks` is deprecated and will be removed; \
+         use `ops backlog create-skill-tasks --name=code-review-rust`",
+    );
     let (cwd, registry) = cli_data_context(config)?;
     let mode = if dry_run {
         ops_create_review_tasks::RunMode::DryRun

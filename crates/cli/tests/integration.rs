@@ -985,6 +985,10 @@ fn cli_create_review_tasks_dry_run_reports_the_plan_without_writing() {
         .current_dir(dir.path())
         .assert()
         .success()
+        .stderr(predicate::str::contains(
+            "use `ops backlog create-skill-tasks --name=code-review-rust`",
+        ))
+        .stdout(predicate::str::contains("deprecated").not())
         .stdout(predicate::str::contains("would create TASK-0001 review-request-"))
         .stdout(predicate::str::contains("(1 subtasks)"))
         .stdout(predicate::str::contains(
@@ -1037,6 +1041,16 @@ fn cli_create_review_tasks_writes_the_task_set() {
         written[1].starts_with("task-0001.01 - REVIEW-"),
         "subtask file must be named after the subtask, found: {written:?}"
     );
+}
+
+#[test]
+fn cli_backlog_help_lists_only_the_replacement_for_create_review_tasks() {
+    ops()
+        .args(["backlog", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("create-skill-tasks"))
+        .stdout(predicate::str::contains("create-review-tasks").not());
 }
 
 #[test]
