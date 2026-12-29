@@ -1,4 +1,5 @@
-//! Generic engine for `ops create-review-tasks`: queries the `review_targets`
+//! Generic engine for `ops backlog create-review-tasks` and
+//! `create-skill-tasks`: queries the `review_targets`
 //! provider a stack-specific crate registers, allocates backlog ids and writes
 //! backlog.md task files.
 
@@ -7,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 mod backlog;
+mod components;
+mod skill;
 
 use std::io::Write;
 use std::path::Path;
@@ -18,6 +21,11 @@ use ops_extension::{Context, DataProviderError, DataRegistry};
 use serde::Deserialize;
 
 use ops_backlog::clock::UtcStamp;
+
+pub use components::disambiguate_target_names;
+pub use skill::{
+    SkillKind, SkillName, SkillRequest, run_create_skill_tasks, run_delete_skill_tasks,
+};
 
 /// Name of the data provider stack-specific extensions register for this engine.
 pub const DATA_PROVIDER_NAME: &str = "review_targets";
@@ -228,10 +236,22 @@ fn run_create_tasks_at(
     request: &RequestOptions<'_>,
     stamp: &UtcStamp,
 ) -> anyhow::Result<()> {
-    let mode = request.mode;
     backlog::require_backlog_tasks_dir(workspace_root)?;
-    let targets = select_targets(fetch_review_targets(registry, workspace_root)?, request.only)?;
-    let scheme = request.scheme;
+    let targets = fetch_review_targets(registry, workspace_root)?;
+    file_task_set(targets, workspace_root, out, request, stamp)
+}
+
+/// Narrow validated `targets` to the request, then write or preview their
+/// task set and report it.
+fn file_task_set(
+    targets: ReviewTargets,
+    workspace_root: &Path,
+    out: &mut dyn Write,
+    request: &RequestOptions<'_>,
+    stamp: &UtcStamp,
+) -> anyhow::Result<()> {
+    let RequestOptions { mode, scheme, only } = *request;
+    let targets = select_targets(targets, only)?;
 
     let plan = match mode {
         // A dry run allocates like a real run, so it reports the ids the next run takes.
@@ -292,23 +312,39 @@ pub fn fetch_review_targets(
     registry: &DataRegistry,
     workspace_root: &Path,
 ) -> anyhow::Result<ReviewTargets> {
-    // The provider reads only the working directory, so an empty Config suffices.
-    let config = Arc::new(Config::empty());
-    let mut ctx = Context::new(config, workspace_root.to_path_buf());
-    let payload = registry
-        .provide(DATA_PROVIDER_NAME, &mut ctx)
-        .map_err(|err| match err {
-            DataProviderError::NotFound(name) => anyhow::anyhow!(
-                "no {name} provider registered — the detected stack has no \
+    try_fetch_review_targets(registry, workspace_root)?
+        .with_context(|| {
+            format!(
+                "no {DATA_PROVIDER_NAME} provider registered — the detected stack has no \
                  create-review-tasks extension compiled in"
-            ),
-            other => anyhow::Error::new(other),
+            )
         })
-        .with_context(|| format!("collecting {DATA_PROVIDER_NAME}"))?;
+        .with_context(|| format!("collecting {DATA_PROVIDER_NAME}"))
+}
+
+/// A provider context for `workspace_root`. The target providers read only the
+/// working directory, so an empty Config suffices.
+fn provider_context(workspace_root: &Path) -> Context {
+    Context::new(Arc::new(Config::empty()), workspace_root.to_path_buf())
+}
+
+/// [`fetch_review_targets`], with `None` when no provider is registered.
+fn try_fetch_review_targets(
+    registry: &DataRegistry,
+    workspace_root: &Path,
+) -> anyhow::Result<Option<ReviewTargets>> {
+    let payload = match registry.provide(DATA_PROVIDER_NAME, &mut provider_context(workspace_root))
+    {
+        Ok(payload) => payload,
+        Err(DataProviderError::NotFound(_)) => return Ok(None),
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!("collecting {DATA_PROVIDER_NAME}")));
+        }
+    };
     let targets: ReviewTargets = serde_json::from_value(payload)
         .with_context(|| format!("decoding {DATA_PROVIDER_NAME} payload"))?;
     validate(&targets).with_context(|| format!("validating {DATA_PROVIDER_NAME} payload"))?;
-    Ok(targets)
+    Ok(Some(targets))
 }
 
 /// Longest accepted `skill` or target `name`, in characters.
@@ -389,6 +425,17 @@ fn plan_task_set<'a>(
 ) -> anyhow::Result<TaskPlan<'a>> {
     let backlog::NextIds { number: main_number, sequence } =
         backlog::next_ids(workspace_root, scheme.stem, &stamp.date)?;
+    Ok(plan_at(targets, scheme, &stamp.date, main_number, sequence))
+}
+
+/// The task set for `targets` under already chosen ids.
+fn plan_at<'a>(
+    targets: &'a ReviewTargets,
+    scheme: &'a RequestScheme,
+    date: &str,
+    main_number: u32,
+    sequence: u32,
+) -> TaskPlan<'a> {
     let main_id = backlog::main_task_id(main_number);
     let subtasks = targets
         .targets
@@ -412,15 +459,44 @@ fn plan_task_set<'a>(
             }
         })
         .collect();
-    let plan = TaskPlan {
+    TaskPlan {
         main_number,
         main_description: (scheme.main_description)(&targets.skill, &main_id),
         main_id,
-        main_title: format!("{}-{}-{sequence}", scheme.stem, stamp.date),
+        main_title: format!("{}-{date}-{sequence}", scheme.stem),
         scheme,
         subtasks,
-    };
-    Ok(plan)
+    }
+}
+
+impl TaskPlan<'_> {
+    /// The main task's file.
+    fn main_file(&self) -> TaskFile<'_> {
+        TaskFile {
+            name: backlog::main_task_file_name(self.main_number, &self.main_title),
+            id: &self.main_id,
+            title: &self.main_title,
+            content: backlog::TaskContent {
+                subtask_of: None,
+                labels: self.scheme.main_labels,
+                description: &self.main_description,
+            },
+        }
+    }
+
+    /// Every subtask's file, in order.
+    fn subtask_files(&self) -> impl Iterator<Item = TaskFile<'_>> {
+        self.subtasks.iter().map(|subtask| TaskFile {
+            name: backlog::subtask_file_name(self.main_number, subtask.index, &subtask.title),
+            id: &subtask.id,
+            title: &subtask.title,
+            content: backlog::TaskContent {
+                subtask_of: Some((&self.main_id, subtask.index)),
+                labels: self.scheme.subtask_labels,
+                description: &subtask.description,
+            },
+        })
+    }
 }
 
 /// Allocate and write the whole task set under the backlog allocation lock
@@ -459,16 +535,7 @@ fn write_task_set(
     let tasks_dir = workspace_root.join(".backlog").join("tasks");
     let mut staged = StagedTasks::new();
 
-    let main = TaskFile {
-        name: backlog::main_task_file_name(plan.main_number, &plan.main_title),
-        id: &plan.main_id,
-        title: &plan.main_title,
-        content: backlog::TaskContent {
-            subtask_of: None,
-            labels: plan.scheme.main_labels,
-            description: &plan.main_description,
-        },
-    };
+    let main = plan.main_file();
     if !stage_task_file(&mut staged, &tasks_dir, &main, stamp)? {
         return Ok(false);
     }
@@ -487,17 +554,7 @@ fn write_task_set(
         );
         return Ok(false);
     }
-    for subtask in &plan.subtasks {
-        let file = TaskFile {
-            name: backlog::subtask_file_name(plan.main_number, subtask.index, &subtask.title),
-            id: &subtask.id,
-            title: &subtask.title,
-            content: backlog::TaskContent {
-                subtask_of: Some((&plan.main_id, subtask.index)),
-                labels: plan.scheme.subtask_labels,
-                description: &subtask.description,
-            },
-        };
+    for file in plan.subtask_files() {
         if !stage_task_file(&mut staged, &tasks_dir, &file, stamp)? {
             return Ok(false);
         }
@@ -516,6 +573,12 @@ struct TaskFile<'a> {
     content: backlog::TaskContent<'a>,
 }
 
+impl TaskFile<'_> {
+    fn render(&self, stamp: &UtcStamp) -> String {
+        backlog::render_task_file(self.id, self.title, stamp, &self.content)
+    }
+}
+
 /// Render and publish one task file no-clobber, tracking it in `staged` for
 /// rollback. `Ok(false)` means the name was taken. Errors name the path.
 fn stage_task_file(
@@ -525,8 +588,7 @@ fn stage_task_file(
     stamp: &UtcStamp,
 ) -> anyhow::Result<bool> {
     let path = tasks_dir.join(&file.name);
-    let rendered = backlog::render_task_file(file.id, file.title, stamp, &file.content);
-    match ops_backlog::cmd::atomic_write_noclobber(&path, &rendered) {
+    match ops_backlog::cmd::atomic_write_noclobber(&path, &file.render(stamp)) {
         Ok(()) => {
             staged.track(path);
             Ok(true)
@@ -585,6 +647,14 @@ fn report(out: &mut dyn Write, plan: &TaskPlan<'_>, mode: RunMode) -> anyhow::Re
         RunMode::Write => "created",
         RunMode::DryRun => "would create",
     };
+    report_tasks(out, plan, verb)?;
+    // Printed in both modes so the filter is usable as soon as the tasks exist.
+    writeln!(out, "list subtasks: ops backlog task list --parent {}", plan.main_id)?;
+    Ok(())
+}
+
+/// One line per task of `plan`, saying what happened to it.
+fn report_tasks(out: &mut dyn Write, plan: &TaskPlan<'_>, verb: &str) -> std::io::Result<()> {
     writeln!(
         out,
         "{verb} {} {} ({} subtasks)",
@@ -595,8 +665,6 @@ fn report(out: &mut dyn Write, plan: &TaskPlan<'_>, mode: RunMode) -> anyhow::Re
     for subtask in &plan.subtasks {
         writeln!(out, "{verb} {} {} ({})", subtask.id, subtask.title, subtask.path)?;
     }
-    // Printed in both modes so the filter is usable as soon as the tasks exist.
-    writeln!(out, "list subtasks: ops backlog task list --parent {}", plan.main_id)?;
     Ok(())
 }
 

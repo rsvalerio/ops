@@ -10,6 +10,7 @@ use ops_about_rust::{
     ROOT_MEMBER,
 };
 use ops_cargo_toml::{find_workspace_root_strict, CargoToml, CargoTomlProvider};
+use ops_create_review_tasks::disambiguate_target_names;
 use ops_extension::{Context, DataProvider, DataProviderError};
 
 /// Review skill the subtask titles reference.
@@ -92,26 +93,6 @@ fn member_target_name(member: &str, root: &std::path::Path) -> String {
         );
         format_unit_name(member)
     })
-}
-
-/// Make every target name unique by appending the member path to names that
-/// repeat.
-///
-/// The name is the subtask's only identity, and the display-name fallback keeps only the
-/// last path segment (`crates/parser` and `tools/parser` both become `Parser`).
-fn disambiguate_target_names(targets: &mut [(String, String)]) {
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut duplicates: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (name, _) in targets.iter() {
-        if !seen.insert(name.as_str()) {
-            duplicates.insert(name.clone());
-        }
-    }
-    for (name, path) in targets.iter_mut() {
-        if duplicates.contains(name.as_str()) {
-            *name = format!("{name} ({path})");
-        }
-    }
 }
 
 #[cfg(test)]
