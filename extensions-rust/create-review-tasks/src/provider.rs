@@ -2,7 +2,8 @@
 //!
 //! A Cargo workspace yields one target per resolved member and a single-package project its
 //! root package at `.`; a hybrid manifest yields both, since a root `[package]` is an implicit
-//! member. A manifest with neither shape is a typed error, never an empty list.
+//! member. A workspace with no members yields an empty list; a manifest with neither table is a
+//! typed error.
 
 use ops_about::cards::format_unit_name;
 use ops_about_rust::{
@@ -10,6 +11,7 @@ use ops_about_rust::{
     ROOT_MEMBER,
 };
 use ops_cargo_toml::{find_workspace_root_strict, CargoToml, CargoTomlProvider};
+use ops_create_review_tasks::disambiguate_target_names;
 use ops_extension::{Context, DataProvider, DataProviderError};
 
 /// Review skill the subtask titles reference.
@@ -41,7 +43,14 @@ impl DataProvider for RustReviewTargetsProvider {
             }
         }
         if members.is_empty() && targets.is_empty() {
-            return Err(neither_reviewable_shape(&manifest, &root));
+            match manifest.workspace_members() {
+                Some(patterns) if !patterns.is_empty() => {
+                    return Err(unmatched_members(patterns, &root));
+                }
+                // A `[workspace]` without members is a valid, empty project; the engine decides.
+                _ if manifest.workspace.is_some() => {}
+                _ => return Err(neither_reviewable_shape(&manifest, &root)),
+            }
         }
         targets.extend(
             members.iter().map(|member| (member_target_name(member, &root), member.clone())),
@@ -58,6 +67,15 @@ impl DataProvider for RustReviewTargetsProvider {
             "targets": targets,
         }))
     }
+}
+
+/// The typed error for declared members that resolve to nothing: a typo or an unreadable
+/// directory, not an empty project.
+fn unmatched_members(patterns: &[String], root: &std::path::Path) -> DataProviderError {
+    DataProviderError::computation_failed(format!(
+        "[workspace] members {patterns:?} of the manifest at {:?} match no readable crate",
+        root.display()
+    ))
 }
 
 /// The typed error for a manifest with neither reviewable shape.
@@ -92,26 +110,6 @@ fn member_target_name(member: &str, root: &std::path::Path) -> String {
         );
         format_unit_name(member)
     })
-}
-
-/// Make every target name unique by appending the member path to names that
-/// repeat.
-///
-/// The name is the subtask's only identity, and the display-name fallback keeps only the
-/// last path segment (`crates/parser` and `tools/parser` both become `Parser`).
-fn disambiguate_target_names(targets: &mut [(String, String)]) {
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut duplicates: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (name, _) in targets.iter() {
-        if !seen.insert(name.as_str()) {
-            duplicates.insert(name.clone());
-        }
-    }
-    for (name, path) in targets.iter_mut() {
-        if duplicates.contains(name.as_str()) {
-            *name = format!("{name} ({path})");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -364,6 +362,20 @@ mod tests {
             rendered.contains("[workspace]") && rendered.contains("[package]"),
             "error must name the missing tables, got: {rendered}"
         );
+    }
+
+    #[test]
+    fn workspace_without_members_yields_no_targets() {
+        let (_dir, root) = scratch_workspace("", &[]);
+        let value = provide(&root).expect("provide");
+        assert_eq!(value["targets"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn member_patterns_that_match_nothing_are_an_error() {
+        let (_dir, root) = scratch_workspace("\"crates/*\"", &[]);
+        let err = provide(&root).expect_err("must not read as an empty workspace");
+        assert!(err.to_string().contains("crates/*"), "error must name the pattern, got: {err}");
     }
 
     /// An empty list would read as "nothing to review"; a missing manifest must be an error.

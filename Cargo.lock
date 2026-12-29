@@ -1610,6 +1610,7 @@ name = "ops-create-review-tasks"
 version = "0.105.0"
 dependencies = [
  "anyhow",
+ "ops-about",
  "ops-backlog",
  "ops-core",
  "ops-extension",

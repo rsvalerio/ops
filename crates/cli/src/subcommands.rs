@@ -109,6 +109,43 @@ pub fn run_create_review_tasks(config: &Config, dry_run: bool) -> anyhow::Result
     ops_create_review_tasks::run_create_review_tasks(&registry, &cwd, &mut std::io::stdout(), mode)
 }
 
+/// The engine request for `ops backlog create-skill-tasks` arguments.
+pub fn skill_request<'a>(
+    skill: &'a ops_create_review_tasks::SkillName,
+    kind: Option<crate::args::SkillTaskKind>,
+    only: &'a [String],
+    dry_run: bool,
+) -> ops_create_review_tasks::SkillRequest<'a> {
+    use crate::args::SkillTaskKind;
+    use ops_create_review_tasks::{RunMode, SkillKind, SkillRequest};
+
+    SkillRequest {
+        skill,
+        kind: kind.map(|kind| match kind {
+            SkillTaskKind::Edit => SkillKind::Edit,
+            SkillTaskKind::Review => SkillKind::Review,
+        }),
+        only,
+        mode: if dry_run { RunMode::DryRun } else { RunMode::Write },
+    }
+}
+
+/// Run `ops backlog create-skill-tasks`: file one task per component, or with
+/// `delete` remove the set the same request created.
+pub fn run_skill_tasks(
+    config: &Config,
+    request: &ops_create_review_tasks::SkillRequest<'_>,
+    delete: bool,
+) -> anyhow::Result<()> {
+    let (cwd, registry) = cli_data_context(config)?;
+    let run = if delete {
+        ops_create_review_tasks::run_delete_skill_tasks
+    } else {
+        ops_create_review_tasks::run_create_skill_tasks
+    };
+    run(&registry, &cwd, &mut std::io::stdout(), request)
+}
+
 /// Run `ops backlog create-coderabbit-tasks` without `--run`: file a
 /// `coderabbit-review-request` task set for the selected review targets.
 pub fn run_create_coderabbit_request(

@@ -236,6 +236,7 @@ const fn unpreviewable_mutation(action: &BacklogAction) -> Option<&'static str> 
         BacklogAction::Search { .. }
         | BacklogAction::Cleanup { .. }
         | BacklogAction::CreateReviewTasks { .. }
+        | BacklogAction::CreateSkillTasks { .. }
         | BacklogAction::CreateCoderabbitTasks { .. } => None,
     }
 }
@@ -254,6 +255,7 @@ const fn bootstraps_tree(action: &BacklogAction) -> bool {
             | BacklogWaveAction::Members { .. }
             | BacklogWaveAction::Overlap { .. } => false,
         },
+        BacklogAction::CreateSkillTasks { delete, dry_run, .. } => !*delete && !*dry_run,
         BacklogAction::CreateReviewTasks { dry_run }
         | BacklogAction::CreateCoderabbitTasks { dry_run, .. } => !*dry_run,
         BacklogAction::Init { .. }
@@ -302,6 +304,10 @@ pub fn run_backlog(
     if let BacklogAction::CreateReviewTasks { dry_run } = action {
         return crate::subcommands::run_create_review_tasks(config, dry_run);
     }
+    if let BacklogAction::CreateSkillTasks { name, kind, components, delete, dry_run } = &action {
+        let request = crate::subcommands::skill_request(name, *kind, components, *dry_run);
+        return crate::subcommands::run_skill_tasks(config, &request, *delete);
+    }
     if let BacklogAction::CreateCoderabbitTasks { crates, run: false, dry_run, .. } = &action {
         return crate::subcommands::run_create_coderabbit_request(config, crates, *dry_run);
     }
@@ -330,6 +336,10 @@ fn run_with_store(
         }
         BacklogAction::CreateReviewTasks { dry_run } => {
             crate::subcommands::run_create_review_tasks(config, dry_run)
+        }
+        BacklogAction::CreateSkillTasks { name, kind, components, delete, dry_run } => {
+            let request = crate::subcommands::skill_request(&name, kind, &components, dry_run);
+            crate::subcommands::run_skill_tasks(config, &request, delete)
         }
         BacklogAction::CreateCoderabbitTasks { crates, run, fresh, use_credits, dry_run } => {
             if !run {
