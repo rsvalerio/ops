@@ -2,6 +2,32 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.106.0](https://github.com/rsvalerio/ops/compare/c2cb399e293821c08c838dbc440cc26fce3ea7c0..v0.106.0) - 2026-12-29
+#### 🚀 Features
+- (**backlog**) add create-skill-tasks command - ([b768940](https://github.com/rsvalerio/ops/commit/b76894076c4d1180c89283509e1dd7730d236865)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**create-review-tasks**) run any skill over each component - ([0ee79e3](https://github.com/rsvalerio/ops/commit/0ee79e329752963ca5d718a52dcd35058903e2b5)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**backlog**) recognize renamed requests and unmatched workspace members - ([e7a50e2](https://github.com/rsvalerio/ops/commit/e7a50e27b2d97f5148925e99d12b5566b2357391)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**backlog**) keep create-skill-tasks from targeting the wrong tasks or folders - ([8ee0ffa](https://github.com/rsvalerio/ops/commit/8ee0ffa83af369038e0031598cd5c81235015771)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**backlog**) document create-skill-tasks and --delete - ([d079b01](https://github.com/rsvalerio/ops/commit/d079b01ead0a9a6f5695fca7a3bde02ea1b5267b)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) add create-skill-tasks plan - ([4a32fc4](https://github.com/rsvalerio/ops/commit/4a32fc427e9a6e2c69e80cea51e4602cd2dbf9b4)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) check requirements up front and record trees in ops bump fixtures - ([9a1d254](https://github.com/rsvalerio/ops/commit/9a1d2549c102c2f0f0d3d1ef21c46a1cb957be48)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) list every ops bump refusal as a deliberate difference - ([7e9badb](https://github.com/rsvalerio/ops/commit/7e9badbd716075e95a6c764b68a4f7086d5232b6)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) refuse symlinks at any path component in ops bump - ([fee1ac5](https://github.com/rsvalerio/ops/commit/fee1ac5bc3467edfd130ee47ff29153436105ea0)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) tighten the ops bump version and path checks - ([404cf8e](https://github.com/rsvalerio/ops/commit/404cf8ebb1f71df2583b7220449ea2eefa088da7)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) add --version and close the review gaps in ops bump - ([c9baa74](https://github.com/rsvalerio/ops/commit/c9baa7478958bb447835907374205d5c555ed203)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) end the ops bump plan with one newline - ([29e57eb](https://github.com/rsvalerio/ops/commit/29e57eb04c7da475717bec8515e6be6e16a89dde)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) set the version natively in ops bump - ([2637c4f](https://github.com/rsvalerio/ops/commit/2637c4f861cb51c6dbf4e770c13fa43930077797)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) add the ops bump plan to replace cocogitto - ([b40f617](https://github.com/rsvalerio/ops/commit/b40f617c37ca64d45fd1268c558230fe7b7f1ea6)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🔧 Build System
+- (**create-review-tasks**) depend on ops-about for project units - ([0f6c360](https://github.com/rsvalerio/ops/commit/0f6c360a7e4e52ea63bce45da60664ca2788efaa)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) batch dependabot updates - ([c3bb181](https://github.com/rsvalerio/ops/commit/c3bb181bdbf7044ea5ce47a21e728823fb9298f2)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**deps**) bump tokio from 1.54.1 to 1.54.2 (#224) - ([7ed137d](https://github.com/rsvalerio/ops/commit/7ed137d1df1827ee09a2f9becce26739d5be92eb)) - dependabot[bot], dependabot[bot]
+- (**deps**) bump indexmap from 2.14.2 to 2.15.0 (#223) - ([c2cb399](https://github.com/rsvalerio/ops/commit/c2cb399e293821c08c838dbc440cc26fce3ea7c0)) - dependabot[bot], dependabot[bot]
+
+- - -
+
 ## [v0.105.0](https://github.com/rsvalerio/ops/compare/ae942b76057a6e279a3bb91d3be879e23b381c6b..v0.105.0) - 2026-12-13
 #### 🚀 Features
 - (**foundation**) service docker.yml runs forge's image-smoke - ([771c490](https://github.com/rsvalerio/ops/commit/771c49068c860da77ea087c3fdfae0d1e05749c2)) - [@rsvalerio](https://github.com/rsvalerio)
