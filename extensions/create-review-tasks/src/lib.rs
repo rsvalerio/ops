@@ -470,7 +470,6 @@ fn plan_at<'a>(
 }
 
 impl TaskPlan<'_> {
-    /// The main task's file.
     fn main_file(&self) -> TaskFile<'_> {
         TaskFile {
             name: backlog::main_task_file_name(self.main_number, &self.main_title),
@@ -484,7 +483,6 @@ impl TaskPlan<'_> {
         }
     }
 
-    /// Every subtask's file, in order.
     fn subtask_files(&self) -> impl Iterator<Item = TaskFile<'_>> {
         self.subtasks.iter().map(|subtask| TaskFile {
             name: backlog::subtask_file_name(self.main_number, subtask.index, &subtask.title),

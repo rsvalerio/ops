@@ -1,5 +1,6 @@
 //! `ops backlog create-skill-tasks --delete`: undo a request nobody has used.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -9,19 +10,21 @@ use ops_backlog::store::{LocatedTask, Store, same_task_id, task_id_key};
 use ops_extension::DataRegistry;
 
 use super::{SkillRequest, skill_targets};
-use crate::{
-    RequestScheme, ReviewTargets, RunMode, TaskPlan, plan_at, report_tasks, select_targets,
-};
+use crate::{RequestScheme, ReviewTargets, RunMode, TaskPlan, plan_at, report_tasks};
 
-/// Delete the newest task set that the same `request` would have created.
+/// Delete the newest task set filed for the request's skill, when the same
+/// `request` would have created it.
 ///
+/// An older set is never deleted in place of a newest one that does not match.
 /// Only an untouched set is deleted: every file must still hold the bytes
 /// `create` writes, and no other task may refer to it. So nothing is lost that
 /// running `create` again would not bring back.
 ///
 /// # Errors
 ///
-/// - No set matches the request's skill, kind and components.
+/// - No set was filed for the skill and kind, or the newest one has other
+///   components, was renamed, moved or is incomplete.
+/// - The tasks directory is outside `workspace_root`.
 /// - The set was edited or started, or another task refers to it.
 /// - The components or the backlog cannot be read, or a file not removed.
 pub fn run_delete_skill_tasks(
@@ -30,12 +33,17 @@ pub fn run_delete_skill_tasks(
     out: &mut dyn Write,
     request: &SkillRequest<'_>,
 ) -> anyhow::Result<()> {
-    let (targets, _) = skill_targets(registry, workspace_root, request.skill)?;
-    let targets = select_targets(targets, request.only)?;
+    let (targets, _) = skill_targets(registry, workspace_root, request)?;
     let backlog_root = workspace_root.join(".backlog");
     let tasks_dir = backlog_root.join("tasks");
     if !tasks_dir.is_dir() {
         return Err(no_match(request));
+    }
+    if !tasks_dir.canonicalize()?.starts_with(workspace_root.canonicalize()?) {
+        anyhow::bail!(
+            "{} is outside the project; --delete does not follow symlinks out of it",
+            tasks_dir.display()
+        );
     }
     let store = Store::open(&backlog_root)?;
     let _lock = match request.mode {
@@ -44,18 +52,24 @@ pub fn run_delete_skill_tasks(
     };
 
     let tasks = store.scan_all_tasks()?;
-    let (plan, stamp) = tasks
-        .iter()
-        .filter(|task| task.path.parent() == Some(tasks_dir.as_path()))
-        .filter_map(|main| matching_plan(main, &tasks, &targets, request.scheme()))
-        .max_by_key(|(plan, _)| plan.main_number)
-        .ok_or_else(|| no_match(request))?;
+    let newest = newest_request(&tasks, request).ok_or_else(|| no_match(request))?;
+    let (plan, stamp) =
+        matching_plan(newest, &tasks, &targets, request.scheme()).ok_or_else(|| {
+            let main = &newest.doc.frontmatter;
+            anyhow::anyhow!(
+                "the newest request for skill {} is {} {}, and it does not match these options: \
+                 it has other components, or its tasks were changed since — nothing was deleted",
+                request.skill.as_str(),
+                main.id,
+                main.title
+            )
+        })?;
     refuse_if_used(&plan, &stamp, &tasks, &tasks_dir)?;
 
     let verb = match request.mode {
         RunMode::DryRun => "would delete",
         RunMode::Write => {
-            remove_files(&plan, &tasks_dir)?;
+            remove_files(&plan, &stamp, &tasks_dir)?;
             "deleted"
         }
     };
@@ -76,11 +90,49 @@ pub fn run_delete_skill_tasks(
 
 fn no_match(request: &SkillRequest<'_>) -> anyhow::Error {
     anyhow::anyhow!(
-        "no {} for skill {} with these components; pass the same --name, --kind and --component \
-         it was created with — nothing was deleted",
+        "no {} for skill {}; pass the same --name and --kind it was created with — nothing was \
+         deleted",
         request.scheme().stem,
         request.skill.as_str()
     )
+}
+
+/// The newest main task of the request's scheme and skill, wherever it is now.
+/// Either its text or a subtask title must name the skill, so that editing one
+/// does not hide the request.
+fn newest_request<'a>(
+    tasks: &'a [LocatedTask],
+    request: &SkillRequest<'_>,
+) -> Option<&'a LocatedTask> {
+    let skill = request.skill.as_str();
+    let in_text = format!("`{skill}` skill");
+    let in_title = format!("Run skill {skill} against ");
+    let numbers: HashSet<u32> = tasks
+        .iter()
+        .filter(|task| task.doc.frontmatter.title.contains(&in_title))
+        .filter_map(|task| match task_id_key(&task.doc.frontmatter.id)? {
+            (number, Some(_)) => Some(number),
+            (_, None) => None,
+        })
+        .collect();
+    tasks
+        .iter()
+        .filter_map(|task| {
+            let (number, None) = task_id_key(&task.doc.frontmatter.id)? else {
+                return None;
+            };
+            request_title(&task.doc.frontmatter.title, request.scheme())?;
+            let names_skill = numbers.contains(&number) || task.doc.body.raw.contains(&in_text);
+            names_skill.then_some((number, task))
+        })
+        .max_by_key(|(number, task)| (*number, task.location.is_live()))
+        .map(|(_, task)| task)
+}
+
+/// The date and sequence of a `<stem>-<date>-<n>` title.
+fn request_title<'a>(title: &'a str, scheme: &RequestScheme) -> Option<(&'a str, u32)> {
+    let (date, sequence) = title.strip_prefix(scheme.stem)?.strip_prefix('-')?.rsplit_once('-')?;
+    Some((date, sequence.parse().ok()?))
 }
 
 /// The plan `main` was created from, when it is a `scheme` request whose
@@ -95,10 +147,9 @@ fn matching_plan<'a>(
     let (number, None) = task_id_key(&frontmatter.id)? else {
         return None;
     };
-    let (date, sequence) =
-        frontmatter.title.strip_prefix(scheme.stem)?.strip_prefix('-')?.rsplit_once('-')?;
+    let (date, sequence) = request_title(&frontmatter.title, scheme)?;
     let (created_date, minutes) = frontmatter.created_date.split_once(' ')?;
-    let plan = plan_at(targets, scheme, date, number, sequence.parse().ok()?);
+    let plan = plan_at(targets, scheme, date, number, sequence);
 
     let mut subtasks: Vec<(u32, &str)> = tasks
         .iter()
@@ -157,22 +208,30 @@ fn refuse_if_used(
     )
 }
 
-/// Remove every file of `plan`, the main task last so that an interrupted
-/// deletion leaves the request visible.
-fn remove_files(plan: &TaskPlan<'_>, tasks_dir: &Path) -> anyhow::Result<()> {
-    let paths: Vec<PathBuf> = plan
-        .subtask_files()
-        .chain(std::iter::once(plan.main_file()))
-        .map(|file| tasks_dir.join(file.name))
-        .collect();
-    for (removed, path) in paths.iter().enumerate() {
-        std::fs::remove_file(path).with_context(|| {
-            format!(
-                "deleting {} ({removed} of {} task files were already deleted)",
-                path.display(),
-                paths.len()
-            )
-        })?;
+/// Remove every file of `plan`, or none: on failure the ones already removed are
+/// written back, which [`refuse_if_used`] made exact. The main task goes last so
+/// that a killed run leaves the request visible.
+fn remove_files(plan: &TaskPlan<'_>, stamp: &UtcStamp, tasks_dir: &Path) -> anyhow::Result<()> {
+    let mut removed: Vec<(PathBuf, String)> = Vec::new();
+    for file in plan.subtask_files().chain(std::iter::once(plan.main_file())) {
+        let path = tasks_dir.join(&file.name);
+        if let Err(err) = std::fs::remove_file(&path) {
+            restore(&removed);
+            return Err(err).with_context(|| format!("deleting {}", path.display()));
+        }
+        removed.push((path, file.render(stamp)));
     }
     Ok(())
+}
+
+fn restore(removed: &[(PathBuf, String)]) {
+    for (path, content) in removed {
+        if let Err(err) = ops_backlog::cmd::atomic_write_noclobber(path, content) {
+            tracing::warn!(
+                path = ?path.display(),
+                error = %err,
+                "failed to restore a task file after a failed deletion"
+            );
+        }
+    }
 }

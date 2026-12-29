@@ -354,14 +354,17 @@ Components come from the detected stack:
 | Any other, or none found | the whole project, with a note on stderr |
 
 Components outside the project root are skipped, and names that repeat get
-their path appended.
+their path appended. A component whose directory is missing or a symlink out of
+the project is an error; run from the project root, or leave it out with
+`--component`.
 
 To undo a request, rerun the command that created it with `--delete`. It
 removes the main task and its subtasks without asking, but only while they are
 exactly as created: if one was edited, started or moved, or another task refers
 to it, the command names it and deletes nothing. The same options must match,
-`--component` included; with several matching requests, each run deletes the
-newest. A request filed by another `ops` version, or before the project's
+`--component` included. Only the newest request for that skill and kind is
+considered: when it does not match, nothing is deleted, not even an older one
+that would. A request filed by another `ops` version, or before the project's
 components changed, may not match.
 
 ### `create-coderabbit-tasks`

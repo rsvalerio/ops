@@ -18,7 +18,7 @@ const UNNAMED_PROJECT: &str = "project";
 /// The components of a project, and whether they had to be guessed.
 #[derive(Debug)]
 pub struct Components {
-    /// One entry per component; never empty unless `review_targets` was.
+    /// One entry per component; never empty.
     pub targets: Vec<ReviewTarget>,
     /// The stack reported no component, so `targets` is the whole project.
     pub whole_project: bool,
@@ -34,10 +34,10 @@ pub fn resolve_components(
     registry: &DataRegistry,
     workspace_root: &Path,
 ) -> anyhow::Result<Components> {
-    if let Some(review) = try_fetch_review_targets(registry, workspace_root)? {
-        return Ok(Components { targets: review.targets, whole_project: false });
-    }
-    let targets = unit_targets(&fetch_units(registry, workspace_root)?);
+    let targets = match try_fetch_review_targets(registry, workspace_root)? {
+        Some(review) => review.targets,
+        None => unit_targets(&fetch_units(registry, workspace_root)?),
+    };
     if targets.is_empty() {
         return Ok(Components {
             targets: vec![project_target(workspace_root)],
@@ -95,4 +95,33 @@ pub fn disambiguate_target_names(targets: &mut [(String, String)]) {
             *name = format!("{name} ({path})");
         }
     }
+}
+
+/// Fail unless every target is a directory inside the project. Providers build
+/// paths from manifest text, which can name a missing or symlinked-out folder,
+/// or be relative to a workspace root above `workspace_root`.
+///
+/// # Errors
+///
+/// `workspace_root` cannot be resolved, or a target is not such a directory.
+pub fn require_target_dirs(targets: &[ReviewTarget], workspace_root: &Path) -> anyhow::Result<()> {
+    let root = workspace_root
+        .canonicalize()
+        .with_context(|| format!("resolving {}", workspace_root.display()))?;
+    for ReviewTarget { name, path } in targets {
+        let resolved = root.join(path).canonicalize().ok().filter(|dir| dir.is_dir());
+        match resolved {
+            None => anyhow::bail!(
+                "component {name:?} has no directory at {path:?} under {}; run this from the \
+                 project root, or leave the component out with --component",
+                root.display()
+            ),
+            Some(dir) if !dir.starts_with(&root) => anyhow::bail!(
+                "component {name:?} at {path:?} resolves outside the project; leave it out with \
+                 --component"
+            ),
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }

@@ -2,7 +2,8 @@
 //!
 //! A Cargo workspace yields one target per resolved member and a single-package project its
 //! root package at `.`; a hybrid manifest yields both, since a root `[package]` is an implicit
-//! member. A manifest with neither shape is a typed error, never an empty list.
+//! member. A workspace with no members yields an empty list; a manifest with neither table is a
+//! typed error.
 
 use ops_about::cards::format_unit_name;
 use ops_about_rust::{
@@ -41,7 +42,8 @@ impl DataProvider for RustReviewTargetsProvider {
                 targets.push((name.to_string(), ROOT_PACKAGE_PATH.to_string()));
             }
         }
-        if members.is_empty() && targets.is_empty() {
+        // A `[workspace]` without members is a valid, empty project; the engine decides.
+        if manifest.workspace.is_none() && members.is_empty() && targets.is_empty() {
             return Err(neither_reviewable_shape(&manifest, &root));
         }
         targets.extend(
@@ -345,6 +347,13 @@ mod tests {
             rendered.contains("[workspace]") && rendered.contains("[package]"),
             "error must name the missing tables, got: {rendered}"
         );
+    }
+
+    #[test]
+    fn workspace_without_members_yields_no_targets() {
+        let (_dir, root) = scratch_workspace("", &[]);
+        let value = provide(&root).expect("provide");
+        assert_eq!(value["targets"], serde_json::json!([]));
     }
 
     /// An empty list would read as "nothing to review"; a missing manifest must be an error.

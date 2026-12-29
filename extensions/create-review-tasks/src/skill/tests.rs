@@ -42,11 +42,21 @@ fn units_registry(units: &[(&str, &str)]) -> DataRegistry {
     registry_with(PROJECT_UNITS_PROVIDER, serde_json::to_value(units).expect("units serialize"))
 }
 
-/// A project directory with a stable name and an empty backlog.
+/// A project with a stable name, an empty backlog and every fixture component.
 fn scratch_project() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("shop");
-    std::fs::create_dir_all(root.join(".backlog/tasks")).expect("tasks dir");
+    for path in [
+        ".backlog/tasks",
+        "crates/core",
+        "crates/cli",
+        "apps/web",
+        "packages/utils",
+        "tools/utils",
+        "a",
+    ] {
+        std::fs::create_dir_all(root.join(path)).expect("project dir");
+    }
     (dir, root)
 }
 
@@ -68,7 +78,6 @@ const fn write_all(skill: &SkillName) -> SkillRequest<'_> {
     SkillRequest { skill, kind: None, only: &[], mode: RunMode::Write }
 }
 
-/// Every task file as (name, content), sorted by name.
 fn task_files(root: &Path) -> Vec<(String, String)> {
     let mut files: Vec<(String, String)> = std::fs::read_dir(root.join(".backlog/tasks"))
         .expect("tasks dir")
@@ -165,7 +174,7 @@ fn other_review_skills_are_told_how_to_file_findings() {
     for needle in [
         "`ops backlog task create",
         "-s Triage",
-        "--parent TASK-0001.01",
+        "--parent TASK-0001.01 --plain",
         "Change no code",
         "`ops backlog task edit TASK-0001.01 -s Done",
     ] {
@@ -212,7 +221,11 @@ fn project_units_serve_stacks_without_review_targets() {
 
 #[test]
 fn whole_project_is_the_fallback_component() {
-    for registry in [DataRegistry::new(), units_registry(&[])] {
+    let empty_review = registry_with(
+        DATA_PROVIDER_NAME,
+        serde_json::json!({ "skill": "code-review-rust", "targets": [] }),
+    );
+    for registry in [DataRegistry::new(), units_registry(&[]), empty_review] {
         let (_dir, root) = scratch_project();
         let resolved = resolve_components(&registry, &root).expect("resolve");
         assert!(resolved.whole_project, "the guess must be reported");
@@ -309,13 +322,13 @@ fn delete_needs_the_parameters_used_to_create() {
 
     run(&root, &registry, &request).expect("create");
     let one = ["ops-cli".to_string()];
-    for mismatch in [
-        write_all(&other),
-        SkillRequest { kind: Some(SkillKind::Review), ..request },
-        SkillRequest { only: &one, ..request },
+    for (mismatch, why) in [
+        (write_all(&other), "pass the same --name"),
+        (SkillRequest { kind: Some(SkillKind::Review), ..request }, "pass the same --name"),
+        (SkillRequest { only: &one, ..request }, "other components"),
     ] {
         let err = delete(&root, &registry, &mismatch).expect_err("must not match");
-        assert!(err.to_string().contains("pass the same --name"), "got: {err:#}");
+        assert!(err.to_string().contains(why), "got: {err:#}");
     }
     assert_eq!(task_files(&root).len(), 3);
 }
@@ -346,4 +359,98 @@ fn delete_refuses_a_request_that_was_used() {
     let err = delete(&root, &registry, &write_all(&name)).expect_err("referenced");
     assert!(err.to_string().contains("TASK-0002 refers to it"), "got: {err:#}");
     assert_eq!(task_files(&root).len(), 4);
+}
+
+/// Undo must never fall through to an older request the user did not mean.
+#[test]
+fn delete_never_falls_back_to_an_older_request() {
+    let name = skill("simplify");
+    let registry = review_registry();
+    let newest_sub = "task-0002.01 - SKILL-Run-skill-simplify-against-ops-core.md";
+    let newest_main = "task-0002 - skill-request-2026-08-20-2.md";
+    let change = |root: &Path, case: &str| {
+        let tasks = root.join(".backlog/tasks");
+        match case {
+            "renamed" => {
+                let content = std::fs::read_to_string(tasks.join(newest_sub)).expect("subtask");
+                let content = content.replace("SKILL: Run skill simplify against", "mine:");
+                std::fs::write(tasks.join(newest_sub), content).expect("rename");
+            }
+            "partial" => std::fs::remove_file(tasks.join(newest_sub)).expect("remove"),
+            _ => {
+                let completed = root.join(".backlog/completed");
+                std::fs::create_dir_all(&completed).expect("completed dir");
+                std::fs::rename(tasks.join(newest_main), completed.join(newest_main))
+                    .expect("move");
+            }
+        }
+    };
+    for case in ["renamed", "partial", "completed"] {
+        let (_dir, root) = scratch_project();
+        for _ in 0..2 {
+            run(&root, &registry, &write_all(&name)).expect("create");
+        }
+        change(&root, case);
+        let before = task_files(&root);
+        let err = delete(&root, &registry, &write_all(&name)).expect_err(case);
+        assert!(err.to_string().contains("TASK-0002"), "{case}: got {err:#}");
+        assert_eq!(task_files(&root), before, "{case}: nothing may be deleted");
+    }
+}
+
+#[test]
+fn dry_run_needs_no_tasks_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let name = skill("simplify");
+    let request = SkillRequest { mode: RunMode::DryRun, ..write_all(&name) };
+    let out = run(dir.path(), &DataRegistry::new(), &request).expect("preview");
+    assert!(out.starts_with("would create TASK-0001 "), "got: {out}");
+    assert!(!dir.path().join(".backlog").exists(), "a preview must create nothing");
+}
+
+#[test]
+fn components_without_a_directory_are_rejected() {
+    let (_dir, root) = scratch_project();
+    let name = skill("simplify");
+    let registry = units_registry(&[("api", "api"), ("web", "apps/web")]);
+    let err = run(&root, &registry, &write_all(&name)).expect_err("api has no directory");
+    assert!(err.to_string().contains("run this from the project root"), "got: {err:#}");
+    assert_eq!(task_files(&root).len(), 0);
+
+    let only = ["web".to_string()];
+    let request = SkillRequest { only: &only, ..write_all(&name) };
+    run(&root, &registry, &request).expect("a component left out is not checked");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_out_of_the_project_are_not_followed() {
+    let (dir, root) = scratch_project();
+    let name = skill("simplify");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(outside.join("tasks")).expect("outside dir");
+    std::os::unix::fs::symlink(&outside, root.join("linked")).expect("symlink");
+    let err = run(&root, &units_registry(&[("linked", "linked")]), &write_all(&name))
+        .expect_err("component resolves outside");
+    assert!(err.to_string().contains("outside the project"), "got: {err:#}");
+
+    std::fs::remove_dir_all(root.join(".backlog")).expect("remove backlog");
+    std::os::unix::fs::symlink(&outside, root.join(".backlog")).expect("symlink");
+    let err = delete(&root, &review_registry(), &write_all(&name)).expect_err("external backlog");
+    assert!(err.to_string().contains("outside the project"), "got: {err:#}");
+}
+
+#[test]
+fn component_names_may_contain_commas() {
+    let (_dir, root) = scratch_project();
+    let name = skill("simplify");
+    let registry = units_registry(&[
+        ("Web, public", "apps/web"),
+        ("core", "crates/core"),
+        ("cli", "crates/cli"),
+    ]);
+    let only = ["Web, public".to_string(), "core,cli".to_string()];
+    let request = SkillRequest { only: &only, mode: RunMode::DryRun, ..write_all(&name) };
+    let out = run(&root, &registry, &request).expect("run");
+    assert!(out.contains("(3 subtasks)"), "got: {out}");
 }

@@ -9,10 +9,10 @@ use std::str::FromStr;
 use ops_backlog::clock::UtcStamp;
 use ops_extension::DataRegistry;
 
-use crate::components::{Components, resolve_components};
+use crate::components::{Components, require_target_dirs, resolve_components};
 use crate::{
-    MAX_CONCURRENT_REVIEWS, RequestOptions, RequestScheme, ReviewTargets, RunMode, SKILL_REVIEW,
-    SubtaskRef, backlog, file_task_set, validate,
+    MAX_CONCURRENT_REVIEWS, RequestOptions, RequestScheme, ReviewTarget, ReviewTargets, RunMode,
+    SKILL_REVIEW, SubtaskRef, backlog, file_task_set, select_targets, validate,
 };
 
 pub use delete::run_delete_skill_tasks;
@@ -93,7 +93,8 @@ pub struct SkillRequest<'a> {
     pub skill: &'a SkillName,
     /// `None` uses [`SkillName::default_kind`].
     pub kind: Option<SkillKind>,
-    /// Component names to keep; empty keeps every component.
+    /// Component names to keep, each one name or a comma-separated list;
+    /// empty keeps every component.
     pub only: &'a [String],
     /// Write the set, or only report it.
     pub mode: RunMode,
@@ -135,30 +136,49 @@ fn run_create_skill_tasks_at(
     request: &SkillRequest<'_>,
     stamp: &UtcStamp,
 ) -> anyhow::Result<()> {
-    backlog::require_backlog_tasks_dir(workspace_root)?;
-    let (targets, whole_project) = skill_targets(registry, workspace_root, request.skill)?;
+    // A preview needs no tasks tree: allocation reads a missing one as empty.
+    if request.mode == RunMode::Write {
+        backlog::require_backlog_tasks_dir(workspace_root)?;
+    }
+    let (targets, whole_project) = skill_targets(registry, workspace_root, request)?;
+    require_target_dirs(&targets.targets, workspace_root)?;
     if whole_project {
         ops_core::ui::note(
             "no workspace components found; using the whole project as one component (if you \
              expected more, check the root manifest)",
         );
     }
-    let options =
-        RequestOptions { mode: request.mode, scheme: request.scheme(), only: request.only };
+    // `targets` is already narrowed to `request.only`.
+    let options = RequestOptions { mode: request.mode, scheme: request.scheme(), only: &[] };
     file_task_set(targets, workspace_root, out, &options, stamp)
 }
 
-/// The validated components to run `skill` against, and whether they are the
+/// The validated components `request` covers, and whether they are the
 /// whole-project fallback.
 fn skill_targets(
     registry: &DataRegistry,
     workspace_root: &Path,
-    skill: &SkillName,
+    request: &SkillRequest<'_>,
 ) -> anyhow::Result<(ReviewTargets, bool)> {
     let Components { targets, whole_project } = resolve_components(registry, workspace_root)?;
-    let targets = ReviewTargets { skill: skill.as_str().to_string(), targets };
+    let targets = ReviewTargets { skill: request.skill.as_str().to_string(), targets };
     validate(&targets)?;
-    Ok((targets, whole_project))
+    let only = split_names(request.only, &targets.targets);
+    Ok((select_targets(targets, &only)?, whole_project))
+}
+
+/// Split comma-separated names, keeping whole any value that is itself a
+/// component name: Maven display names can contain commas.
+fn split_names(only: &[String], targets: &[ReviewTarget]) -> Vec<String> {
+    let mut names = Vec::new();
+    for value in only {
+        if targets.iter().any(|target| target.name == *value) {
+            names.push(value.clone());
+        } else {
+            names.extend(value.split(',').map(str::to_string));
+        }
+    }
+    names
 }
 
 /// A skill that changes code.
@@ -252,9 +272,8 @@ fn findings_steps(subtask: &SubtaskRef<'_>) -> String {
          - **Findings:** file each one with \
          `ops backlog task create \"<title>\" -d \"<where, what is wrong, why it matters>\" \
          -s Triage -l code-review --priority <critical|high|medium|low> \
-         --modified-file <path> --unless-exists \"{skill}:<file>:<item>:<problem>\" --plain`, \
-         then link it here with `ops backlog task edit <new-id> --parent {id} --plain`. Skip \
-         the link when create prints `Exists <id>`.\n\
+         --modified-file <path> --unless-exists \"{skill}:<file>:<item>:<problem>\" \
+         --parent {id} --plain`. `Exists <id>` means it was already filed.\n\
          - **Finish:** close this task with \
          `ops backlog task edit {id} -s Done --append-notes \"<findings filed, or none>\" \
          --plain`.\n\n\

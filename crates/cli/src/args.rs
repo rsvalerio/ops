@@ -624,12 +624,8 @@ pub enum BacklogAction {
         #[arg(long, value_enum)]
         kind: Option<SkillTaskKind>,
         /// Only these components (comma-separated or repeatable).
-        #[arg(
-            long = "component",
-            visible_alias = "crate",
-            value_name = "NAME",
-            value_delimiter = ','
-        )]
+        // Split by the engine, which knows the names that contain a comma.
+        #[arg(long = "component", visible_alias = "crate", value_name = "NAME")]
         components: Vec<String>,
         /// Delete the newest request created with these same options, unless
         /// its tasks were edited, started or referred to by another task.
@@ -1730,7 +1726,7 @@ mod tests {
         };
         assert_eq!(name.as_str(), "simplify");
         assert_eq!(kind, Some(SkillTaskKind::Review));
-        assert_eq!(components, ["web", "api", "core"]);
+        assert_eq!(components, ["web,api", "core"]);
         assert!(delete && dry_run);
     }
 
