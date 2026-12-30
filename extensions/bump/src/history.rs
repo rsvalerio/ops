@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use anyhow::Context as _;
 use ops_backlog::cmd::git;
 use semver::Version;
 
@@ -51,23 +52,72 @@ pub fn is_shallow(dir: &Path) -> anyhow::Result<bool> {
     Ok(git::run(dir, ["rev-parse", "--is-shallow-repository"])?.trim() == "true")
 }
 
+/// A stable release tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTag {
+    pub name: String,
+    pub version: Version,
+}
+
 /// The highest stable `<prefix><semver>` tag reachable from HEAD, by version and not by date.
 ///
 /// # Errors
 ///
 /// `git` cannot run, or HEAD does not resolve.
-pub fn latest_tag(dir: &Path, prefix: &str) -> anyhow::Result<Option<String>> {
-    let raw = git::run(
-        dir,
-        ["for-each-ref", "--merged=HEAD", "--format=%(refname:strip=2)", "refs/tags"],
-    )?;
-    Ok(raw
-        .lines()
-        .filter_map(|tag| Some((stable_version(tag.strip_prefix(prefix)?)?, tag)))
-        .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, tag)| tag.to_owned()))
+pub fn latest_tag(dir: &Path, prefix: &str) -> anyhow::Result<Option<ReleaseTag>> {
+    let raw = git::run(dir, ["for-each-ref", "--merged=HEAD", TAG_NAME, "refs/tags"])?;
+    Ok(versions(&raw, prefix)
+        .filter(|tag| tag.version.pre.is_empty() && tag.version.build.is_empty())
+        .max_by(|a, b| a.version.cmp(&b.version)))
 }
 
-fn stable_version(text: &str) -> Option<Version> {
-    Version::parse(text).ok().filter(|v| v.pre.is_empty() && v.build.is_empty())
+/// A pre-release tag above `version`, on any branch.
+///
+/// # Errors
+///
+/// `git` cannot run.
+pub fn prerelease_above(
+    dir: &Path,
+    prefix: &str,
+    version: &Version,
+) -> anyhow::Result<Option<String>> {
+    let raw = git::run(dir, ["for-each-ref", TAG_NAME, "refs/tags"])?;
+    Ok(versions(&raw, prefix)
+        .find(|tag| !tag.version.pre.is_empty() && tag.version > *version)
+        .map(|tag| tag.name))
+}
+
+/// The tag, on any branch, that keeps git from creating `name`: `name` itself, or one that is a
+/// directory of the other, as `release` is of `release/1.0.0`.
+///
+/// # Errors
+///
+/// `git` cannot run.
+pub fn tag_in_the_way(dir: &Path, name: &str) -> anyhow::Result<Option<String>> {
+    let is_under = |tag: &str, parent: &str| {
+        tag.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    Ok(git::run(dir, ["for-each-ref", TAG_NAME, "refs/tags"])?
+        .lines()
+        .find(|tag| is_under(tag, name) || is_under(name, tag))
+        .map(str::to_owned))
+}
+
+/// How many commits `range` selects, merge commits included.
+///
+/// # Errors
+///
+/// `git` cannot run, or `range` does not resolve.
+pub fn count_with_merges(dir: &Path, range: &str) -> anyhow::Result<usize> {
+    let raw = git::run(dir, ["rev-list", "--count", "--end-of-options", range, "--"])?;
+    raw.trim().parse().context("reading the number of commits")
+}
+
+const TAG_NAME: &str = "--format=%(refname:strip=2)";
+
+fn versions<'a>(tags: &'a str, prefix: &'a str) -> impl Iterator<Item = ReleaseTag> + 'a {
+    tags.lines().filter_map(move |name| {
+        let version = Version::parse(name.strip_prefix(prefix)?).ok()?;
+        Some(ReleaseTag { name: name.to_owned(), version })
+    })
 }

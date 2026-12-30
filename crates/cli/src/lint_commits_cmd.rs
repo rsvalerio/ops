@@ -6,9 +6,6 @@ use ops_bump::{LintOptions, LintOutcome, LintSource};
 
 use crate::args::LintCommitsArgs;
 
-/// A config that does not load; clap exits with the same code on bad arguments.
-const BAD_CONFIG: u8 = 2;
-
 /// A git or file failure, kept apart from 1, which means a refused message.
 const FAILED: u8 = 3;
 
@@ -21,7 +18,7 @@ pub fn run_lint_commits(args: LintCommitsArgs) -> ExitCode {
     // Not the early config: that one falls back to the defaults when a file is broken.
     let config = match ops_core::config::load_config_at(&cwd) {
         Ok(config) => config,
-        Err(err) => return fail(&err, BAD_CONFIG),
+        Err(err) => return fail(&err, crate::bump_cmd::config_failure_code(&err)),
     };
     let options = lint_options(args);
     let mut out = std::io::stdout().lock();

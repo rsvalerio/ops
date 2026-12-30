@@ -47,6 +47,7 @@ extern crate ops_tokei;
 mod about_cmd;
 mod args;
 mod backlog_cmd;
+mod bump_cmd;
 mod cargo_check_cmd;
 mod clippy_findings_cmd;
 mod config_cmd;
@@ -292,6 +293,7 @@ fn dispatch(
         Some(CoreSubcommand::LintCommits(args)) => {
             return Ok(lint_commits_cmd::run_lint_commits(args));
         }
+        Some(CoreSubcommand::Bump(args)) => return Ok(bump_cmd::run_bump(args, cli.dry_run)),
         Some(CoreSubcommand::Explain(args)) => {
             return run_cmd::run_explain(std::sync::Arc::clone(early_config), &args);
         }

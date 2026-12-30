@@ -84,6 +84,7 @@ pub fn builtin_category(name: &str) -> &'static str {
         | "doc-ids"
         | "lint-actions"
         | "lint-commits" => "Code Quality",
+        "bump" => "Release",
         "init" | "theme" | "extension" | "run-before-commit" | "run-before-push" => "Setup",
         _ => "Commands",
     }
@@ -449,6 +450,11 @@ mod tests {
         for name in &["init", "theme", "extension", "run-before-commit", "run-before-push"] {
             assert_eq!(builtin_category(name), "Setup", "failed for {name}");
         }
+    }
+
+    #[test]
+    fn builtin_category_bump() {
+        assert_eq!(builtin_category("bump"), "Release");
     }
 
     #[test]

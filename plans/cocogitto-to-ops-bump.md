@@ -1,6 +1,7 @@
 # Plan: `ops bump` and `ops lint-commits`, and no cocogitto
 
-> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245. Steps 2–7 are not started.
+> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245, and step 3's
+> `ops bump --dry-run` is built. The rest is not started.
 >
 > Drafted 2026-12-10 and rewritten 2026-12-30. The rewrite moves the config to `.ops.toml`,
 > parses with `git-conventional`, adds commit linting and the scaffold changes, and drops
@@ -55,7 +56,7 @@ until it moves to forge's bump.
   commits need not call for a bump.
 - `--json`: `outcome` (`released` or `nothing`), `tag`, `version`, `previous`, `base`, `bump`,
   `commits`, `skipped`. `base` is HEAD before the bump, which forge replays the commit onto.
-  `bump` is null with `--version`.
+  `bump` is null with `--version`. A dry run adds `"dry_run": true`.
 - `--github-output`: appends `bumped`, `tag`, `version` and `base` to `$GITHUB_OUTPUT`, the outputs
   `actions/cog-bump` sets today. With nothing to release it writes only `bumped=false`.
 - Exit codes: 0 released or nothing to release, 1 a hook failed, 2 refused, 3 git or a file
@@ -175,7 +176,7 @@ probed.
   - `version` in `[workspace.package]`, and in each member that does not inherit it;
   - `version` on a path dependency that names a member and already has one, keeping its operator
     and precision: going to 0.105.0, `0.104` becomes `0.105`, `=0.104.1` `=0.105.0` and `0.104.*`
-    `0.105.*`; `0` and `*` stay;
+    `0.105.*`. `*` stays, and so does `0` until 1.0.0 makes it `1`;
   - each member's entry in the root `Cargo.lock`, when there is one.
 
 Checked on 2026-12-27: a prototype of these edits replayed all 234 past bump commits of ops (143),
@@ -264,7 +265,7 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 1. `ops-bump` with `ops lint-commits`. Done in #245.
 2. forge `commits.yml` and `ops init --rust --commits`. A repo that switches first raises its ops
    pin to the release from step 1.
-3. `ops bump --dry-run`, then the full `ops bump`.
+3. `ops bump --dry-run` (done), then the full `ops bump`.
 4. forge's `bump.yml` picks the engine, and its ops pin moves. forge-testbed releases through it.
 5. `ops init`: `[bump]`, `--no-container`, `--apt-repository`, virtual workspaces.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.
