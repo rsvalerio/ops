@@ -2,6 +2,28 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.108.0](https://github.com/rsvalerio/ops/compare/f1a2a04781e278a447d282cabbbf54cf05b9318d..v0.108.0) - 2026-12-30
+#### 🚀 Features
+- (**cli**) let amend! commits through the commit-msg check - ([40066cc](https://github.com/rsvalerio/ops/commit/40066cc87667aa1ab6caf63405baa54471e4297f)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) let fixup! and squash! commits through the commit-msg check - ([811816f](https://github.com/rsvalerio/ops/commit/811816fc666054709c19fbc149e7eb08a77ff25a)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) add ops lint-commits - ([f20c973](https://github.com/rsvalerio/ops/commit/f20c9730595a2e5b8f2faeed29dd0155f594380a)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**cli**) read an amend! replacement message as git does - ([39dce2d](https://github.com/rsvalerio/ops/commit/39dce2d5cfd0ee64162723348a42f70516536690)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) check an amend! commit by its replacement message - ([d8f0274](https://github.com/rsvalerio/ops/commit/d8f02749a3fa81f2bb8c75b45cd1e94df67a6560)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) do not refuse a valid message under core.commentChar=auto - ([82caba5](https://github.com/rsvalerio/ops/commit/82caba51cd46edf527acbcaab3ad0a6b0e8ed165)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) tighten lint-commits on scope colons and message cleanup - ([8f49c2b](https://github.com/rsvalerio/ops/commit/8f49c2b792aa8f78a832c7c2ee71f2de58e312ed)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) close the review gaps in ops lint-commits - ([4350c25](https://github.com/rsvalerio/ops/commit/4350c25dd3855fef74ab6287dfce41c0c4be1612)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**plans**) choose the bump engine by cog.toml and fix the lint ranges - ([10f1573](https://github.com/rsvalerio/ops/commit/10f15738277c39eda74213e7124d234dd50481e6)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) close the review gaps in the ops bump plan - ([46bffaf](https://github.com/rsvalerio/ops/commit/46bffaf23673acced10f8fdd25189c43e3fbfdda)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**plans**) move the ops bump plan to .ops.toml and add commit linting - ([6bcdb51](https://github.com/rsvalerio/ops/commit/6bcdb51d7e34e528a017486737d0a44fbc98c222)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🧪 Testing
+- (**lock**) wait for the lock notice instead of a fixed delay - ([f1a2a04](https://github.com/rsvalerio/ops/commit/f1a2a04781e278a447d282cabbbf54cf05b9318d)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🔧 Build System
+- (**deps**) combine dependabot updates - ([62cf08f](https://github.com/rsvalerio/ops/commit/62cf08f48d036ab9c2ef0a769101816243bcb868)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.107.0](https://github.com/rsvalerio/ops/compare/9a0d18407f9ac8d892e4f24d6a93011dbd8ed5b2..v0.107.0) - 2026-12-30
 #### 🚀 Features
 - (**backlog**) deprecate create-review-tasks - ([9a0d184](https://github.com/rsvalerio/ops/commit/9a0d18407f9ac8d892e4f24d6a93011dbd8ed5b2)) - [@rsvalerio](https://github.com/rsvalerio)
