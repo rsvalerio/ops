@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.107.0](https://github.com/rsvalerio/ops/compare/9a0d18407f9ac8d892e4f24d6a93011dbd8ed5b2..v0.107.0) - 2026-12-30
+#### 🚀 Features
+- (**backlog**) deprecate create-review-tasks - ([9a0d184](https://github.com/rsvalerio/ops/commit/9a0d18407f9ac8d892e4f24d6a93011dbd8ed5b2)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**backlog**) keep --dry-run in the create-review-tasks replacement - ([24d6996](https://github.com/rsvalerio/ops/commit/24d6996c2e76e08cded0dd00d73404fff658f998)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- (**backlog**) document migration to create-skill-tasks - ([901f999](https://github.com/rsvalerio/ops/commit/901f999da91a0894f97f01286caeefeda5ea6115)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.106.0](https://github.com/rsvalerio/ops/compare/c2cb399e293821c08c838dbc440cc26fce3ea7c0..v0.106.0) - 2026-12-29
 #### 🚀 Features
 - (**backlog**) add create-skill-tasks command - ([b768940](https://github.com/rsvalerio/ops/commit/b76894076c4d1180c89283509e1dd7730d236865)) - [@rsvalerio](https://github.com/rsvalerio)
