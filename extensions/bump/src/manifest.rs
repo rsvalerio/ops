@@ -171,8 +171,7 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
         if matches!(segment, "" | ".") {
             continue;
         }
-        // Cargo takes braces and backslashes literally, and `globset` does not.
-        if segment == ".." || segment.contains("**") || segment.contains(['{', '\\']) {
+        if segment == ".." || segment.contains("**") {
             return Err(unsupported());
         }
         if !segment.contains(['*', '?', '[']) {
@@ -185,6 +184,10 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
             }
             dirs = existing;
             continue;
+        }
+        // Cargo takes braces and backslashes literally, and `globset` does not.
+        if segment.contains(['{', '\\']) {
+            return Err(unsupported());
         }
         let glob = GlobBuilder::new(segment).build().map_err(|_| unsupported())?.compile_matcher();
         let mut matched = Vec::new();

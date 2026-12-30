@@ -60,6 +60,9 @@ fn member_globs_match_what_cargo_matches() {
         ("groups/README.md", ""),
     ];
     assert_eq!(written(&files), ["Cargo.toml", "groups/a/client/Cargo.toml"]);
+    let braces = root("{x}/*");
+    let files = [("Cargo.toml", braces.as_str()), ("{x}/a/Cargo.toml", OWN)];
+    assert_eq!(written(&files), ["Cargo.toml", "{x}/a/Cargo.toml"]);
     let only_files = root("crates/*");
     assert_eq!(written(&[("Cargo.toml", &only_files), ("crates/README.md", "")]), ["Cargo.toml"]);
     let slash = root("crates/*/");
