@@ -85,7 +85,7 @@ Breaking changes normally trigger a **major** version bump (e.g. 1.x.x → 2.0.0
 
 **0.y.z caveat:** With `cog bump --auto`, Cocogitto [does not move a 0.y.z project to 1.0.0 automatically](https://docs.cocogitto.io/guide/bump.html), even if commits include breaking changes. When you are ready to leave **0.x**, bump explicitly, for example `cog bump --version 1.0.0`.
 
-Because of this, a breaking change on `0.x` lands as a **patch** release. The changelog still renders a `BREAKING` badge, but the version number gives no warning — so say what breaks, and how to fix it, in the PR description and in a note on the changelog entry. v0.36.1 is a worked example.
+On `0.x` cog ignores the breaking mark and the commit's type decides: `feat!` is a **minor** release, `fix!` a **patch**, and a breaking commit of any other type, such as `chore!`, releases nothing on its own. The changelog still renders a `BREAKING` badge, but the version number gives no warning — so say what breaks, and how to fix it, in the PR description and in a note on the changelog entry. v0.36.1 is a worked example.
 
 #### Squash merges drop your commit subjects
 
@@ -157,7 +157,7 @@ The workflow then publishes that commit itself. `.github/workflows/bump.yml` is 
 
 Bump commits carry `[skip ci]`, so they no longer re-trigger the CI + Bump cycle. `cog.toml` always defined `skip_ci`, but it applies only when `cog bump` is passed `--skip-ci`, which the old inline workflow never did.
 
-If there is nothing to release (no `feat` / `fix` / breaking commits since the last tag), `cog bump --auto` does not create a new version commit or tag.
+If there is nothing to release (no `feat` or `fix` commit since the last tag, nor, from 1.0, a breaking one), `cog bump --auto` does not create a new version commit or tag.
 
 > **Note:** The bump bot pushes directly to `main` via the bypass actor in the ruleset (RepositoryRole actor_id 1 with `bypass_mode: always`).
 
