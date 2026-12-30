@@ -261,6 +261,9 @@ fn an_amend_commit_is_checked_by_its_replacement_message() {
         ("amend! bad\n\nfeat: b\n", LintOutcome::Clean),
         ("amend! feat: a\n\nadd login\n", LintOutcome::Refused),
         ("amend! feat: a\n", LintOutcome::Refused),
+        ("amend! feat: add\nlogin\n\n\nfeat: b\n", LintOutcome::Clean),
+        ("amend! feat: a\n\n feat: b\n", LintOutcome::Refused),
+        ("amend! feat: a\n\nfixup! feat: b\n", LintOutcome::Refused),
     ] {
         assert_eq!(file(dir.path(), message), expected, "{message:?}");
     }

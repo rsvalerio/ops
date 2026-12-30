@@ -158,11 +158,12 @@ fn pending_message(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
     }
     let raw = String::from_utf8_lossy(&raw);
     let message = clean_message(&raw, &comment_string(dir, &raw)?);
-    // The body of an `amend!` commit replaces the message of the commit it names.
-    let message = match message.split_once('\n') {
-        Some((subject, body)) if subject.starts_with("amend! ") => body.trim_start().to_owned(),
-        _ => message,
-    };
+    // What follows the first paragraph of an `amend!` commit becomes the message of the commit
+    // it names, as it stands: no second autosquash, so no exemption for a `fixup!` in it.
+    if message.starts_with("amend! ") {
+        let replacement = message.split_once("\n\n").map_or("", |(_, rest)| rest);
+        return Ok(Some(replacement.trim_start_matches('\n').to_owned()));
+    }
     let autosquash = AUTOSQUASH.iter().any(|prefix| message.starts_with(prefix));
     Ok((!autosquash).then_some(message))
 }
