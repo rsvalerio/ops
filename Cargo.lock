@@ -850,6 +850,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-conventional"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7079e0e98895b810e042ef90b667d8d0a28c172fb3212e777b2d279ec2b29f25"
+dependencies = [
+ "unicase",
+ "winnow 1.0.4",
+]
+
+[[package]]
 name = "globset"
 version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1366,6 +1376,7 @@ dependencies = [
  "ops-about-rust",
  "ops-about-terraform",
  "ops-backlog",
+ "ops-bump",
  "ops-cargo-toml",
  "ops-cargo-update",
  "ops-config-checkers",
@@ -1514,6 +1525,21 @@ dependencies = [
  "ops-core",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ops-bump"
+version = "0.107.0"
+dependencies = [
+ "anyhow",
+ "git-conventional",
+ "ops-backlog",
+ "ops-core",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -3016,6 +3042,12 @@ name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

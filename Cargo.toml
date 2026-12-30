@@ -37,6 +37,7 @@ ops-metadata = { path = "extensions-rust/metadata" }
 ops-rust-loc = { path = "extensions-rust/loc" }
 ops-rust-foundation = { path = "extensions-rust/foundation" }
 ops-git = { path = "extensions/git" }
+ops-bump = { path = "extensions/bump" }
 ops-tfplan = { path = "extensions-terraform/plan" }
 ops-about-terraform = { path = "extensions-terraform/about" }
 ops-hook-common = { path = "extensions/hook-common" }
@@ -71,6 +72,8 @@ tokei = "15.0"
 # through it so its byte cap is enforced on the bytes actually read.
 encoding_rs_io = "0.1"
 toml = "1"
+git-conventional = "1.1"
+semver = "1"
 toml_edit = "0.25"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

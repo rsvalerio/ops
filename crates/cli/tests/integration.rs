@@ -39,6 +39,28 @@ fn cli_config_check_refuses_a_version_that_names_no_release() {
     });
 }
 
+/// The exit codes tell a refused message from a broken config and from a git failure.
+#[test]
+fn cli_lint_commits_exit_codes() {
+    with_ops_toml("[bump.types]\ndoc = \"Docs\"\n", |dir| {
+        let lint = |args: &[&str]| ops().current_dir(dir).arg("lint-commits").args(args).assert();
+        lint(&["--message", "doc: x"]).code(0);
+        lint(&["--message", "--json"]).code(2);
+        lint(&["--message=-x"]).code(1).stdout(predicate::str::contains("no type: -x"));
+        lint(&["--message", "feat: x", "HEAD"]).code(2);
+        lint(&["HEAD"]).code(3);
+        lint(&["--file", "missing"]).code(3);
+    });
+    with_ops_toml("[bump]\nnot_a_key = 1\n", |dir| {
+        ops()
+            .current_dir(dir)
+            .args(["lint-commits", "--message", "feat: x"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("not_a_key"));
+    });
+}
+
 fn with_ops_toml(content: &str, f: impl FnOnce(&Path)) {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(".ops.toml"), content).expect("write .ops.toml");

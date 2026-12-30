@@ -41,7 +41,7 @@ pub(super) fn builtin_commands() -> IndexMap<CommandId, CommandSpec> {
         CommandSpec::Exec(read_only(builtin_exec("lint-actions", &[]))),
     );
     map.insert(CommandId::from("msrv"), CommandSpec::Exec(builtin_exec("msrv", &[])));
-    for reader in ["foundation", "release-check", "doc-ids", "check-workspaces"] {
+    for reader in ["foundation", "release-check", "doc-ids", "check-workspaces", "lint-commits"] {
         map.insert(
             CommandId::from(reader),
             CommandSpec::Exec(read_only(builtin_exec(reader, &[]))),
@@ -142,6 +142,7 @@ mod tests {
             ("check-yaml", false),
             ("sec", true),
             ("lint-actions", false),
+            ("lint-commits", false),
             ("msrv", true),
             ("foundation", false),
             ("release-check", false),

@@ -60,6 +60,7 @@ pub const fn unpreviewable_builtin(sub: &CoreSubcommand) -> Option<&'static str>
         | CoreSubcommand::DocIds
         | CoreSubcommand::CheckWorkspaces
         | CoreSubcommand::LintActions { .. }
+        | CoreSubcommand::LintCommits(_)
         | CoreSubcommand::External(_) => None,
     }
 }
@@ -129,6 +130,7 @@ mod tests {
             (&["doc-ids"], false),
             (&["check-workspaces"], false),
             (&["lint-actions"], false),
+            (&["lint-commits"], false),
             (&["build"], false),
         ]
     }

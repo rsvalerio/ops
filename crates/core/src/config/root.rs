@@ -5,8 +5,8 @@
 
 use super::commands::CommandSpec;
 use super::sections::{
-    AboutConfig, BacklogSection, CargoSection, DataConfig, ExtensionConfig, FoundationSection,
-    LintActionsSection, OutputConfig,
+    AboutConfig, BacklogSection, BumpSection, CargoSection, DataConfig, ExtensionConfig,
+    FoundationSection, LintActionsSection, OutputConfig,
 };
 use super::theme_types::ThemeConfig;
 use indexmap::IndexMap;
@@ -48,6 +48,9 @@ pub struct Config {
     /// `[lint_actions]` — the allow-list for `ops lint-actions`.
     #[serde(default, skip_serializing_if = "LintActionsSection::is_default")]
     pub lint_actions: LintActionsSection,
+    /// `[bump]` — commit types and release tags.
+    #[serde(default, skip_serializing_if = "BumpSection::is_default")]
+    pub bump: BumpSection,
     /// `[cargo]` switches for the cargo commands ops runs.
     #[serde(default, skip_serializing_if = "CargoSection::is_default")]
     pub cargo: CargoSection,
@@ -111,6 +114,7 @@ impl Config {
             backlog: BacklogSection::default(),
             foundation: FoundationSection::default(),
             lint_actions: LintActionsSection::default(),
+            bump: BumpSection::default(),
             cargo: CargoSection::default(),
             stack: None,
             provenance: CommandProvenance::default(),
