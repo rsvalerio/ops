@@ -141,7 +141,7 @@ fn write_text(out: &mut dyn Write, checked: usize, findings: &[Finding]) -> std:
 }
 
 /// Subjects of commits `git rebase --autosquash` folds away before they are shared.
-const AUTOSQUASH: [&str; 2] = ["fixup! ", "squash! "];
+const AUTOSQUASH: [&str; 3] = ["fixup! ", "squash! ", "amend! "];
 
 /// The message in `path` without what git strips from it, or `None` when there is nothing to
 /// check: during a merge, which a range check skips too, and for an autosquash commit, which a
