@@ -163,7 +163,8 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
     }
     let mut dirs = vec![PathBuf::new()];
     let is_file = |dir: &PathBuf| {
-        std::fs::symlink_metadata(root.join(dir)).is_ok_and(|entry| entry.is_file())
+        // Asks what a symlink points to, as cargo does, but opens nothing behind it.
+        std::fs::metadata(root.join(dir)).is_ok_and(|entry| entry.is_file())
     };
     for segment in pattern.split('/') {
         // Only a directory matches what comes before a slash, a trailing one included.
@@ -212,7 +213,7 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
         )));
     }
     // Like cargo, a glob passes over files, such as a `.DS_Store`, but they do count as a match. A
-    // symlink stays, to be refused.
+    // symlinked directory stays, to be refused.
     dirs.retain(|dir| !is_file(dir));
     Ok(dirs)
 }

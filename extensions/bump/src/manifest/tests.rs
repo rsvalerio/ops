@@ -158,6 +158,16 @@ fn a_shared_version_no_crate_inherits_is_not_compared() {
 
 #[cfg(unix)]
 #[test]
+fn a_symlinked_file_beside_the_crates_is_passed_over() {
+    let dir =
+        workspace(&[("Cargo.toml", SHARED), ("README.md", ""), ("crates/a/Cargo.toml", INHERITED)]);
+    let link = dir.path().join("crates/README.md");
+    std::os::unix::fs::symlink("../README.md", link).expect("symlink");
+    assert_eq!(files_to_write(dir.path()).expect("files").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_glob_does_not_look_behind_a_symlink() {
     let outside = workspace(&[("a/x", "")]);
     let dir = workspace(&[("Cargo.toml", SHARED)]);

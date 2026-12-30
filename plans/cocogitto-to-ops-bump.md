@@ -1,6 +1,7 @@
 # Plan: `ops bump` and `ops lint-commits`, and no cocogitto
 
-> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245. Steps 2–7 are not started.
+> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245, and step 3's
+> `ops bump --dry-run` is built. The rest is not started.
 >
 > Drafted 2026-12-10 and rewritten 2026-12-30. The rewrite moves the config to `.ops.toml`,
 > parses with `git-conventional`, adds commit linting and the scaffold changes, and drops

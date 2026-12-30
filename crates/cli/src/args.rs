@@ -1139,6 +1139,7 @@ const fn stack_specific_commands() -> &'static [(&'static str, Stack)] {
         ("feature-matrix", Stack::Rust),
         ("doc-ids", Stack::Rust),
         ("check-workspaces", Stack::Rust),
+        ("bump", Stack::Rust),
     ]
 }
 

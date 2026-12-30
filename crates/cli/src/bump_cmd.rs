@@ -41,8 +41,13 @@ pub fn config_failure_code(err: &anyhow::Error) -> u8 {
     let unreadable = err
         .chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        // How the loader reports a symlink, a directory and a file that is not UTF-8.
-        .any(|io| !matches!(io.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData));
+        // How the loader reports a symlink, a file that is not UTF-8 and a directory.
+        .any(|io| {
+            !matches!(
+                io.kind(),
+                ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::IsADirectory
+            )
+        });
     if unreadable {
         FAILED
     } else {
@@ -65,6 +70,7 @@ mod tests {
             (ErrorKind::PermissionDenied, FAILED),
             (ErrorKind::InvalidInput, REFUSED),
             (ErrorKind::InvalidData, REFUSED),
+            (ErrorKind::IsADirectory, REFUSED),
         ] {
             let err = anyhow::Error::new(std::io::Error::from(kind)).context("loading");
             assert_eq!(config_failure_code(&err), code, "{kind:?}");
