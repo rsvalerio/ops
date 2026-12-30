@@ -474,7 +474,8 @@ pub struct LintCommitsArgs {
     #[arg(long, conflicts_with_all = ["file", "message"])]
     pub from_latest_tag: bool,
     /// Check a message file, for a `commit-msg` hook. Comment lines are
-    /// ignored, and any message passes while a merge is in progress.
+    /// ignored. `fixup!` and `squash!` commits pass, and so does any message
+    /// while a merge is in progress.
     #[arg(long, value_name = "PATH", conflicts_with = "message")]
     pub file: Option<PathBuf>,
     /// Check one message, such as a pull request's title.

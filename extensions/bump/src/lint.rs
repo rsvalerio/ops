@@ -134,8 +134,12 @@ fn write_text(out: &mut dyn Write, checked: usize, findings: &[Finding]) -> std:
     }
 }
 
-/// The message in `path` without what git strips from it, or `None` during a merge: a range
-/// check skips the merge commit too.
+/// Subjects of commits `git rebase --autosquash` folds away before they are shared.
+const AUTOSQUASH: [&str; 2] = ["fixup! ", "squash! "];
+
+/// The message in `path` without what git strips from it, or `None` when there is nothing to
+/// check: during a merge, which a range check skips too, and for an autosquash commit, which a
+/// range check still refuses.
 fn pending_message(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
     // `--git-path` finds the linked worktree's own MERGE_HEAD.
     let merge_head = git::run(dir, ["rev-parse", "--git-path", "MERGE_HEAD"])?;
@@ -145,7 +149,9 @@ fn pending_message(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
     }
     let path = dir.join(path);
     let raw = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(Some(strip_comments(&String::from_utf8_lossy(&raw), &comment_string(dir)?)))
+    let message = strip_comments(&String::from_utf8_lossy(&raw), &comment_string(dir)?);
+    let autosquash = AUTOSQUASH.iter().any(|prefix| message.starts_with(prefix));
+    Ok((!autosquash).then_some(message))
 }
 
 /// The string that starts a comment line in a message file, `#` unless configured.

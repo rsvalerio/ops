@@ -33,7 +33,8 @@ until it moves to forge's bump.
 - `ops lint-commits --file <path>`: a message file, for a `commit-msg` hook. Git's comment lines
   are ignored. It passes any message while `MERGE_HEAD` exists, because the range check skips
   merge commits too. A `Merge …` subject on an ordinary commit fails in both. Amending a merge has
-  no `MERGE_HEAD`, so it needs a conventional subject or `--no-verify`.
+  no `MERGE_HEAD`, so it needs a conventional subject or `--no-verify`. `fixup!` and `squash!`
+  commits pass here only: the range check refuses any that were not squashed.
 - `ops lint-commits --message "feat(cli): add login"`: one message, for a pull request's title.
   Unlike cog, it needs no git identity.
 - `--json`: hash, subject and reason per bad commit.

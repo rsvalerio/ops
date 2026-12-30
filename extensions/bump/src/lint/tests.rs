@@ -197,6 +197,19 @@ fn a_message_file_passes_only_while_a_merge_is_in_progress() {
 }
 
 #[test]
+fn autosquash_commits_pass_in_a_message_file_only() {
+    let dir = repo();
+    for subject in ["fixup! feat: a", "squash! feat: a"] {
+        assert_eq!(file(dir.path(), &format!("{subject}\n")), LintOutcome::Clean, "{subject}");
+        let message = LintSource::Message(subject.to_owned());
+        assert_eq!(text(dir.path(), message).0, LintOutcome::Refused, "{subject}");
+        commit(dir.path(), subject);
+        assert_eq!(text(dir.path(), range("HEAD")).0, LintOutcome::Refused, "{subject}");
+    }
+    assert_eq!(file(dir.path(), "fixup!\n"), LintOutcome::Refused);
+}
+
+#[test]
 fn a_missing_message_file_is_an_error() {
     let dir = repo();
     let err = lint(dir.path(), LintSource::File("nope".into()), false).expect_err("no file");
