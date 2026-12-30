@@ -179,16 +179,13 @@ fn comment_string(dir: &Path, raw: &str) -> anyhow::Result<String> {
 }
 
 /// The character git picked under `core.commentChar = auto`: it is not recorded anywhere, but
-/// git's own comments come last in the file, above only the diff.
+/// git's own comments come last in the file, above only the diff. A wrong guess drops lines and
+/// may pass a bad message, which the range check still refuses; it does not block a good one.
 fn auto_comment(raw: &str) -> String {
     const CANDIDATES: &str = "#;@!$%^&|:";
     raw.lines()
         .find_map(|line| line.strip_suffix(SCISSORS))
-        .or_else(|| {
-            // Git leaves `#` only when a line of the message starts with it.
-            raw.lines().find(|line| line.starts_with('#'))?;
-            raw.lines().rfind(|line| !line.trim().is_empty())
-        })
+        .or_else(|| raw.lines().rfind(|line| !line.trim().is_empty()))
         .and_then(|line| line.chars().next())
         .filter(|first| CANDIDATES.contains(*first))
         .unwrap_or('#')
