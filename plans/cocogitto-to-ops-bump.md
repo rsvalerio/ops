@@ -94,7 +94,8 @@ docs = "📚 Documentation"
 ### Version
 
 - The range is `<latest tag>..HEAD`: all of it, not first-parent. A commit with more than one
-  parent does not count towards the version (the changelog has its own rule, below). The latest tag is the highest stable `<tag_prefix><semver>` reachable from HEAD, by semver and not
+  parent does not count towards the version (the changelog has its own rule, below).
+- The latest tag is the highest stable `<tag_prefix><semver>` reachable from HEAD, by semver and not
   by date. With none, the range is the whole history and the base is 0.0.0.
 - From 1.0: a breaking change is major, `feat` minor, `fix` patch. The highest wins.
 - **On 0.x the breaking mark is ignored** and the type decides: `feat!` is minor, `fix!` patch,
@@ -148,7 +149,8 @@ section.
 - **Sections:** grouped by title, in the order of the default types above, custom types first. A
   section two types share takes the order of the type of its newest commit, as in cog. Types set
   to `false` are left out, except their breaking commits.
-- **Commits:** a message starting with `Merge` is left out, and so is one that does not parse. A
+- **Commits:** a message starting with `Merge` is left out, and so is one that does not parse or
+  whose type is not allowed, such as `wave12: …`, breaking or not. A
   merge commit with a conventional subject, such as `chore: Merge pull request #21 …` in v0.37.0,
   is listed even though it does not count towards the version. This is cog's rule.
 - **Lines:** scoped commits first, sorted by scope, then the others:
@@ -197,7 +199,7 @@ them from the manifests is new, so the replay runs again.
 ## The scaffold
 
 - `ops init --rust --release` writes `[bump]` in `.ops.toml` instead of `cog.toml`, plus what it
-  writes today.
+  writes today. It never deletes a `cog.toml`: it says that deleting it is what switches the repo.
 - `ops init --rust --service --no-container`: the systemd unit, `packaging/deb/package.yml`, the env
   file and the CI deb job, with no Dockerfile, `docker.yml` or `publish-ghcr.yml`. It also leaves
   `./publish-ghcr` out of `publish-jobs` in `dist-workspace.toml`; with it there, the generated
@@ -207,18 +209,22 @@ them from the manifests is new, so the replay runs again.
 - `ops init --rust --commits`: the wrapper around forge's `commits.yml`, `.githooks/commit-msg`,
   `.githooks/pre-commit` (gitleaks), `.githooks/pre-push`, and the `hooks`, `commits` and
   `secrets` commands.
-  - `hooks` points `core.hooksPath` at `.githooks`, and git then stops reading `.git/hooks`, where
-    `ops run-before-commit install` and `ops run-before-push install` write. So each of the three
-    ends by running the hook of the same name in `.git/hooks`, when there is one; for `pre-push`
-    that is all it does. `hooks` refuses when `.git/hooks` has any other active hook.
+  - `hooks` points `core.hooksPath` at `.githooks`, and git then stops reading its own hooks
+    directory, where `ops run-before-commit install` and `ops run-before-push install` write. So
+    each of the three ends by running the hook of the same name there, when there is one; for
+    `pre-push` that is all it does. `hooks` refuses when that directory has any other active hook.
+  - That directory is `hooks` under `git rev-parse --git-common-dir`, for the forwarding and the
+    refusal alike. In a linked worktree `.git` is a file, so `.git/hooks` finds nothing, and
+    `--git-path hooks` would answer `.githooks` once `core.hooksPath` is set.
   - The wrapper triggers on `pull_request` with `types: [opened, synchronize, reopened, edited]`.
     `edited` is not a default, and without it a title changed after the check is never checked.
 - A virtual workspace works: the release and service code reads only the root `[package]` today. It
   must find the binary's member and put `[package.metadata.dist] dist = true` there.
-- `--check` and `ops release-check` check `[bump]` when there is one, and then flag a leftover
-  `cog.toml` and a `cargo set-version` in `pre_hooks`. A repo with only `cog.toml` keeps today's
-  checks until step 7, so raising its ops pin before it migrates does not fail `ops qa`. Neither
-  asks for container files in a repo scaffolded without them.
+- `--check` and `ops release-check` follow the file that picks the engine (see forge, below). With
+  a `cog.toml`, they keep today's checks of it until step 7, whether or not there is a `[bump]`, so
+  neither a newer ops pin nor lint types fail `ops qa`. Without one, they check `[bump]` and flag a
+  `cargo set-version` in `pre_hooks`. From step 7 a `cog.toml` is flagged as a leftover. Neither
+  command asks for container files in a repo scaffolded without them.
 - The generated files stay the repo's to edit. Two edits a service may need:
   - the unit starts the binary with no arguments, so a binary with a subcommand adds it to
     `ExecStart=`. It must answer `/healthz`, which the CI deb job polls;
@@ -232,14 +238,19 @@ them from the manifests is new, so the replay runs again.
 
 - **`commits.yml`**, new and reusable: the secret scan, `ops lint-commits` on the range, and the
   pull request's title. Inputs `secrets` and `title` turn parts off. A repo opts in by calling it.
-  It checks out the full history and takes the range from the event, never from `origin/main`:
+  It checks out the full history and takes the range from the event:
   - on a pull request, `<base.sha>..<head.sha>`, whatever branch it targets. The default checkout
     is a shallow merge commit, which has neither end;
   - on a push, `<before>..<after>`, because `origin/main..HEAD` is empty on main;
-  - on the push that creates the branch, `before` is all zeros, so it checks the whole history of
-    `<after>`.
-- **`bump.yml`** runs `ops bump --skip-ci --github-output` when `.ops.toml` has `[bump]`, and cog
-  otherwise. The choice comes before the tools are installed, since the ops path needs neither
+  - on a push that creates a branch, `before` is all zeros, so it checks the commits that are not on
+    the default branch, `origin/<default>..<after>`. A branch made at the tip of main has none, and
+    passes. Only the push that creates the default branch itself checks the whole history;
+  - on a push that deletes a branch, `after` is all zeros and there is nothing to check, so the job
+    is skipped.
+- **`bump.yml`** runs cog while the repo has a `cog.toml`, and `ops bump --skip-ci --github-output`
+  when it has none and `.ops.toml` has `[bump]`. With neither, it fails, as today. So a repo on cog
+  can add `[bump.types]` for `ops lint-commits` without switching how it releases, and deleting
+  `cog.toml` is the switch. The choice comes before the tools are installed, since the ops path needs neither
   cocogitto nor cargo-edit, and before the step that requires a `cog.toml`. Signing the commit,
   creating the tag and dispatching `release.yml` stay as they are.
 - forge's ops pin (0.103.0 today) moves to a release that has `ops bump`, and so does the pin of any
@@ -258,8 +269,8 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.
    dbsec's changelog moves from cog's `default` template to this format, its gate from `cog check`
    to `ops lint-commits --from-latest-tag`, and its other two hooks to `pre_hooks`.
-7. forge deletes `actions/cog-bump` and its cocogitto pin, and ops its `cog.toml` checks. `docs/releasing.md`,
-   `docs/foundation.md` and forge's docs stop naming cog.
+7. forge deletes `actions/cog-bump` and its cocogitto pin, and ops its `cog.toml` checks.
+   `docs/releasing.md`, `docs/foundation.md` and forge's docs stop naming cog.
 
 ## Tests
 
@@ -270,7 +281,10 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 - **Changelog:** sections of ops's own `CHANGELOG.md` rendered again from their commits and compared
   byte for byte. A release where the two parsers disagree is a named exception.
 - **Linting:** `doc` allowed through `[bump.types]`, a merge in progress, and an ordinary commit
-  titled `Merge …`. forge's test-self covers the three event ranges.
+  titled `Merge …`. forge's test-self covers every event range above, a new branch at the
+  tip of main and a deleted branch included.
+- **Scaffolded hooks:** forwarding and refusal, from the main checkout and from a linked worktree.
+- **Engine choice:** `cog.toml` alone, `[bump]` alone, both, and neither.
 - **Setting the version:** the replay of past bump commits, plus every requirement form above.
 - **A developer's machine:** the commit and tag are the same with git hooks installed and
   `commit.gpgsign` and `tag.gpgSign` set.
