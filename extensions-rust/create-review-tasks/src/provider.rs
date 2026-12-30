@@ -86,7 +86,7 @@ fn neither_reviewable_shape(manifest: &CargoToml, root: &std::path::Path) -> Dat
     );
     DataProviderError::computation_failed(format!(
         "manifest at {:?} declares no [workspace] members and no [package].name; \
-         create-review-tasks needs at least one review target",
+         at least one review target is needed",
         root.display()
     ))
 }

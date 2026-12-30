@@ -602,9 +602,9 @@ pub enum BacklogAction {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
-    /// Create a code-review request: a `review-request-<date>-<n>` main
-    /// task plus one `REVIEW: Run skill code-review-<stack> against
-    /// <crate>` subtask per workspace review target.
+    /// Deprecated: use `create-skill-tasks --name=code-review-rust`, which
+    /// files the same tasks.
+    #[command(hide = true)]
     CreateReviewTasks {
         /// Report the tasks that would be created, touching nothing on disk.
         #[arg(long = "dry-run")]
