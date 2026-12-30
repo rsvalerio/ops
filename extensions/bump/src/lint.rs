@@ -184,7 +184,11 @@ fn auto_comment(raw: &str) -> String {
     const CANDIDATES: &str = "#;@!$%^&|:";
     raw.lines()
         .find_map(|line| line.strip_suffix(SCISSORS))
-        .or_else(|| raw.lines().rfind(|line| !line.trim().is_empty()))
+        .or_else(|| {
+            // Git leaves `#` only when a line of the message starts with it.
+            raw.lines().find(|line| line.starts_with('#'))?;
+            raw.lines().rfind(|line| !line.trim().is_empty())
+        })
         .and_then(|line| line.chars().next())
         .filter(|first| CANDIDATES.contains(*first))
         .unwrap_or('#')
@@ -198,7 +202,8 @@ fn clean_message(raw: &str, comment: &str) -> String {
         .lines()
         .take_while(|line| line.strip_prefix(comment) != Some(SCISSORS))
         .filter(|line| !line.starts_with(comment))
-        .map(str::trim_end)
+        // Git's idea of whitespace: a no-break space stays.
+        .map(|line| line.trim_end_matches([' ', '\t', '\r']))
         .skip_while(|line| line.is_empty())
         .collect();
     kept.join("\n")

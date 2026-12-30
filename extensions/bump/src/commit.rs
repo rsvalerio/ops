@@ -59,7 +59,8 @@ pub fn check(message: &str, config: &BumpSection) -> Result<(), Problem> {
     let parsed = Commit::parse(subject).map_err(|_| subject_problem(subject))?;
     // The parser takes any whitespace after the colon, or none; the spec wants a space.
     let head = subject.strip_suffix(parsed.description()).unwrap_or(subject);
-    if !head.trim_start_matches(|c| c != ':').starts_with(": ") {
+    // The separator is the last colon of `head`, because a scope can hold colons too.
+    if !head.strip_prefix(head.trim_end()).is_some_and(|gap| gap.starts_with(' ')) {
         return Err(Problem::NoSpace);
     }
     let kind = parsed.type_();
@@ -107,6 +108,7 @@ mod tests {
             "feat: add login",
             "feat(cli): add login",
             "feat:  add login: twice",
+            "fix(api:v2): handle response",
             "feat(cli)!: add login\n",
             "revert: feat: add login",
             "fix: a\n\nbody\n\nBREAKING CHANGE: b\nRefs: #1\n",
@@ -141,6 +143,7 @@ mod tests {
             ("feat:\n\nthe body is not a summary", "empty summary"),
             ("feat:add login", "no space after the colon"),
             ("feat:\tadd login", "no space after the colon"),
+            ("fix(api: v2):handle response", "no space after the colon"),
             ("feat: add login\n\nRefs:", "footer without a value"),
             ("feat(): add login", "invalid scope"),
             ("feat(a(b)): add login", "invalid scope"),

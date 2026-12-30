@@ -193,6 +193,7 @@ fn an_automatic_comment_character_is_read_off_the_file() {
         ("feat: a\n# hint\n", LintOutcome::Clean),
         ("feat: a\n\n#1 is real\n; hint\n", LintOutcome::Clean),
         ("#1 is the subject\n\nfeat: a\n; hint\n", LintOutcome::Refused),
+        ("; is the subject\n\nfeat: a\n\n; detail\n", LintOutcome::Refused),
         (verbose.as_str(), LintOutcome::Clean),
     ] {
         assert_eq!(file(dir.path(), message), expected, "{message:?}");
@@ -203,6 +204,8 @@ fn an_automatic_comment_character_is_read_off_the_file() {
 fn a_separator_line_of_spaces_counts_as_blank() {
     let dir = repo();
     assert_eq!(file(dir.path(), "feat: a\n  \nbody\n"), LintOutcome::Clean);
+    // Git keeps a line holding a no-break space.
+    assert_eq!(file(dir.path(), "feat: a\n\u{a0}\nbody\n"), LintOutcome::Refused);
 }
 
 #[test]
