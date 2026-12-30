@@ -243,7 +243,7 @@ fn a_message_file_passes_only_while_a_merge_is_in_progress() {
 #[test]
 fn autosquash_commits_pass_in_a_message_file_only() {
     let dir = repo();
-    for subject in ["fixup! feat: a", "squash! feat: a", "amend! feat: a"] {
+    for subject in ["fixup! feat: a", "squash! feat: a"] {
         assert_eq!(file(dir.path(), &format!("{subject}\n")), LintOutcome::Clean, "{subject}");
         let message = LintSource::Message(subject.to_owned());
         assert_eq!(text(dir.path(), message).0, LintOutcome::Refused, "{subject}");
@@ -251,6 +251,21 @@ fn autosquash_commits_pass_in_a_message_file_only() {
         assert_eq!(text(dir.path(), range("HEAD")).0, LintOutcome::Refused, "{subject}");
     }
     assert_eq!(file(dir.path(), "fixup!\n"), LintOutcome::Refused);
+}
+
+#[test]
+fn an_amend_commit_is_checked_by_its_replacement_message() {
+    let dir = repo();
+    for (message, expected) in [
+        ("amend! feat: a\n\nfeat: b\n\nbody\n", LintOutcome::Clean),
+        ("amend! bad\n\nfeat: b\n", LintOutcome::Clean),
+        ("amend! feat: a\n\nadd login\n", LintOutcome::Refused),
+        ("amend! feat: a\n", LintOutcome::Refused),
+    ] {
+        assert_eq!(file(dir.path(), message), expected, "{message:?}");
+    }
+    commit(dir.path(), "amend! feat: a\n\nfeat: b");
+    assert_eq!(text(dir.path(), range("HEAD")).0, LintOutcome::Refused);
 }
 
 #[test]

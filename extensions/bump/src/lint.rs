@@ -141,7 +141,7 @@ fn write_text(out: &mut dyn Write, checked: usize, findings: &[Finding]) -> std:
 }
 
 /// Subjects of commits `git rebase --autosquash` folds away before they are shared.
-const AUTOSQUASH: [&str; 3] = ["fixup! ", "squash! ", "amend! "];
+const AUTOSQUASH: [&str; 2] = ["fixup! ", "squash! "];
 
 /// The message in `path` without what git strips from it, or `None` when there is nothing to
 /// check: during a merge, which a range check skips too, and for an autosquash commit, which a
@@ -158,6 +158,11 @@ fn pending_message(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
     }
     let raw = String::from_utf8_lossy(&raw);
     let message = clean_message(&raw, &comment_string(dir, &raw)?);
+    // The body of an `amend!` commit replaces the message of the commit it names.
+    let message = match message.split_once('\n') {
+        Some((subject, body)) if subject.starts_with("amend! ") => body.trim_start().to_owned(),
+        _ => message,
+    };
     let autosquash = AUTOSQUASH.iter().any(|prefix| message.starts_with(prefix));
     Ok((!autosquash).then_some(message))
 }
