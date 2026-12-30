@@ -45,7 +45,8 @@ fn cli_lint_commits_exit_codes() {
     with_ops_toml("[bump.types]\ndoc = \"Docs\"\n", |dir| {
         let lint = |args: &[&str]| ops().current_dir(dir).arg("lint-commits").args(args).assert();
         lint(&["--message", "doc: x"]).code(0);
-        lint(&["--message", "-x"]).code(1).stdout(predicate::str::contains("no type: -x"));
+        lint(&["--message", "--json"]).code(2);
+        lint(&["--message=-x"]).code(1).stdout(predicate::str::contains("no type: -x"));
         lint(&["--message", "feat: x", "HEAD"]).code(2);
         lint(&["HEAD"]).code(3);
         lint(&["--file", "missing"]).code(3);

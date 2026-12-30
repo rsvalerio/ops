@@ -1,7 +1,6 @@
 //! Conventional commits as ops reads them: `ops lint-commits`.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod commit;
 mod history;

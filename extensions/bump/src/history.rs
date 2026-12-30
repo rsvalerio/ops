@@ -42,6 +42,15 @@ pub fn commits(dir: &Path, range: &str) -> anyhow::Result<Vec<RawCommit>> {
         .collect())
 }
 
+/// Whether the clone was cut off at some depth.
+///
+/// # Errors
+///
+/// `git` cannot run, or `dir` is not in a repository.
+pub fn is_shallow(dir: &Path) -> anyhow::Result<bool> {
+    Ok(git::run(dir, ["rev-parse", "--is-shallow-repository"])?.trim() == "true")
+}
+
 /// The highest stable `<prefix><semver>` tag reachable from HEAD, by version and not by date.
 ///
 /// # Errors

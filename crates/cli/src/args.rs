@@ -479,7 +479,7 @@ pub struct LintCommitsArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "message")]
     pub file: Option<PathBuf>,
     /// Check one message, such as a pull request's title.
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
     /// Print the refused messages as a JSON array of hash, subject and reason.
     #[arg(long)]

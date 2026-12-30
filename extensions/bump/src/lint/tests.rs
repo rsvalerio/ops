@@ -15,6 +15,8 @@ fn repo() -> TempDir {
     git(dir.path(), &["init", "-q", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "t"]);
     git(dir.path(), &["config", "user.email", "t@example.com"]);
+    // The code under test reads the developer's global config too; the repository's wins.
+    git(dir.path(), &["config", "core.commentChar", "#"]);
     dir
 }
 
@@ -176,6 +178,43 @@ fn a_configured_comment_character_is_honoured() {
     git(dir.path(), &["config", "core.commentChar", ";"]);
     assert_eq!(file(dir.path(), "; hint\nfeat: a\n"), LintOutcome::Clean);
     assert_eq!(file(dir.path(), "# text\nfeat: a\n"), LintOutcome::Refused);
+    // The two spellings are one setting: the last one set wins.
+    git(dir.path(), &["config", "core.commentString", "//"]);
+    assert_eq!(file(dir.path(), "// hint\nfeat: a\n"), LintOutcome::Clean);
+}
+
+#[test]
+fn an_automatic_comment_character_is_read_off_the_file() {
+    let dir = repo();
+    git(dir.path(), &["config", "core.commentChar", "auto"]);
+    let verbose = format!("feat: a\n\n#1 is real\n;{SCISSORS}\n; Do not modify\ndiff --git\n");
+    for (message, expected) in [
+        ("feat: a\n", LintOutcome::Clean),
+        ("feat: a\n# hint\n", LintOutcome::Clean),
+        ("feat: a\n\n#1 is real\n; hint\n", LintOutcome::Clean),
+        ("#1 is the subject\n\nfeat: a\n; hint\n", LintOutcome::Refused),
+        (verbose.as_str(), LintOutcome::Clean),
+    ] {
+        assert_eq!(file(dir.path(), message), expected, "{message:?}");
+    }
+}
+
+#[test]
+fn a_separator_line_of_spaces_counts_as_blank() {
+    let dir = repo();
+    assert_eq!(file(dir.path(), "feat: a\n  \nbody\n"), LintOutcome::Clean);
+}
+
+#[test]
+fn from_latest_tag_refuses_a_shallow_clone() {
+    let dir = repo();
+    commit(dir.path(), "bad");
+    commit(dir.path(), "feat: tip");
+    let url = format!("file://{}", dir.path().display());
+    let clone = canonical_tempdir().expect("tempdir");
+    git(clone.path(), &["clone", "-q", "--depth=1", &url, "."]);
+    let err = lint(clone.path(), LintSource::FromLatestTag, false).expect_err("shallow");
+    assert!(format!("{err:#}").contains("shallow"), "{err:#}");
 }
 
 #[test]
@@ -193,6 +232,7 @@ fn a_message_file_passes_only_while_a_merge_is_in_progress() {
     git(dir.path(), &["worktree", "add", "-q", "-b", "wt", linked_arg]);
     git(&linked, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
     assert_eq!(file(&linked, "Merge branch 'side'\n"), LintOutcome::Clean);
+    assert!(lint(&linked, LintSource::File("missing".into()), false).is_err());
     assert_eq!(file(dir.path(), "Merge branch 'side'\n"), LintOutcome::Refused);
 }
 

@@ -18,10 +18,14 @@ pub enum Problem {
     UnknownType(String),
     /// The parentheses after the type do not hold a scope.
     InvalidScope,
+    /// The summary follows the colon directly, or after some other whitespace.
+    NoSpace,
     /// Nothing follows the colon.
     EmptySummary,
     /// The body starts on the line right after the subject.
     NoBlankLine,
+    /// A footer has no value, which the parser refuses.
+    EmptyFooter,
 }
 
 impl fmt::Display for Problem {
@@ -30,8 +34,10 @@ impl fmt::Display for Problem {
             Self::NoType => f.write_str("no type"),
             Self::UnknownType(name) => write!(f, "unknown type \"{name}\""),
             Self::InvalidScope => f.write_str("invalid scope"),
+            Self::NoSpace => f.write_str("no space after the colon"),
             Self::EmptySummary => f.write_str("empty summary"),
             Self::NoBlankLine => f.write_str("no blank line after the subject"),
+            Self::EmptyFooter => f.write_str("footer without a value"),
         }
     }
 }
@@ -51,12 +57,23 @@ pub fn check(message: &str, config: &BumpSection) -> Result<(), Problem> {
     // after the colon and takes the body for the summary.
     let subject = subject(message);
     let parsed = Commit::parse(subject).map_err(|_| subject_problem(subject))?;
+    // The parser takes any whitespace after the colon, or none; the spec wants a space.
+    let head = subject.strip_suffix(parsed.description()).unwrap_or(subject);
+    if !head.trim_start_matches(|c| c != ':').starts_with(": ") {
+        return Err(Problem::NoSpace);
+    }
     let kind = parsed.type_();
     let name = kind.as_str();
     if !DEFAULT_TYPES.contains(&name) && !config.types.contains_key(name) {
         return Err(Problem::UnknownType(name.to_owned()));
     }
-    Commit::parse(message).map(|_| ()).map_err(|_| Problem::NoBlankLine)
+    Commit::parse(message).map(|_| ()).map_err(|_| {
+        if message.lines().nth(1).is_some_and(|line| !line.is_empty()) {
+            Problem::NoBlankLine
+        } else {
+            Problem::EmptyFooter
+        }
+    })
 }
 
 /// Why `subject` does not parse. Read off the text, because the parser reports every
@@ -89,6 +106,7 @@ mod tests {
         for message in [
             "feat: add login",
             "feat(cli): add login",
+            "feat:  add login: twice",
             "feat(cli)!: add login\n",
             "revert: feat: add login",
             "fix: a\n\nbody\n\nBREAKING CHANGE: b\nRefs: #1\n",
@@ -121,6 +139,9 @@ mod tests {
             ("feat: ", "empty summary"),
             ("feat(cli)!:", "empty summary"),
             ("feat:\n\nthe body is not a summary", "empty summary"),
+            ("feat:add login", "no space after the colon"),
+            ("feat:\tadd login", "no space after the colon"),
+            ("feat: add login\n\nRefs:", "footer without a value"),
             ("feat(): add login", "invalid scope"),
             ("feat(a(b)): add login", "invalid scope"),
             ("add login (cli): x", "no type"),

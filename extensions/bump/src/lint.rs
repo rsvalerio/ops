@@ -10,7 +10,7 @@ use ops_core::ui::sanitise_to_string;
 use serde::Serialize;
 
 use crate::commit::{check, subject};
-use crate::history::{RawCommit, commits, latest_tag};
+use crate::history::{RawCommit, commits, is_shallow, latest_tag};
 
 /// What a run with no arguments checks.
 const DEFAULT_RANGE: &str = "origin/main..HEAD";
@@ -63,7 +63,8 @@ struct Finding {
 ///
 /// # Errors
 ///
-/// A `git` command fails, a range does not resolve, or the message file cannot be read.
+/// A `git` command fails, a range does not resolve, the latest tag is wanted in a shallow clone,
+/// or the message file cannot be read.
 pub fn run_lint_commits(
     dir: &Path,
     config: &BumpSection,
@@ -75,6 +76,11 @@ pub fn run_lint_commits(
             lint_range(dir, config, range.as_deref().unwrap_or(DEFAULT_RANGE))?
         }
         LintSource::FromLatestTag => {
+            anyhow::ensure!(
+                !is_shallow(dir)?,
+                "a shallow clone hides tags and commits from --from-latest-tag; fetch the full \
+                 history (`git fetch --unshallow --tags`)"
+            );
             let range = latest_tag(dir, config.tag_prefix())?
                 .map_or_else(|| "HEAD".to_owned(), |tag| format!("refs/tags/{tag}..HEAD"));
             lint_range(dir, config, &range)?
@@ -141,40 +147,59 @@ const AUTOSQUASH: [&str; 2] = ["fixup! ", "squash! "];
 /// check: during a merge, which a range check skips too, and for an autosquash commit, which a
 /// range check still refuses.
 fn pending_message(dir: &Path, path: &Path) -> anyhow::Result<Option<String>> {
+    // Read first, so a wrong path fails during a merge too.
+    let path = dir.join(path);
+    let raw = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     // `--git-path` finds the linked worktree's own MERGE_HEAD.
     let merge_head = git::run(dir, ["rev-parse", "--git-path", "MERGE_HEAD"])?;
     let merge_head = dir.join(merge_head.trim_end_matches(['\n', '\r']));
     if merge_head.try_exists().with_context(|| format!("reading {}", merge_head.display()))? {
         return Ok(None);
     }
-    let path = dir.join(path);
-    let raw = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let message = strip_comments(&String::from_utf8_lossy(&raw), &comment_string(dir)?);
+    let raw = String::from_utf8_lossy(&raw);
+    let message = clean_message(&raw, &comment_string(dir, &raw)?);
     let autosquash = AUTOSQUASH.iter().any(|prefix| message.starts_with(prefix));
     Ok((!autosquash).then_some(message))
 }
 
-/// The string that starts a comment line in a message file, `#` unless configured.
-fn comment_string(dir: &Path) -> anyhow::Result<String> {
-    // Git treats the two keys as one; `core.commentString` is the newer spelling.
-    for key in ["core.commentString", "core.commentChar"] {
-        let value = git::run(dir, ["config", "--default", "", "--get", key])?;
-        let value = value.trim_end_matches(['\n', '\r']);
-        // Under `auto` git starts from `#` and changes it only when the message uses it.
-        if !value.is_empty() && value != "auto" {
-            return Ok(value.to_owned());
-        }
-    }
-    Ok("#".to_owned())
+/// The string that starts a comment line in the message file `raw`, `#` unless configured.
+fn comment_string(dir: &Path, raw: &str) -> anyhow::Result<String> {
+    let config = git::run(dir, ["config", "--list", "-z"])?;
+    // Git treats the two keys as one, and the last value wins.
+    let value = git::nul_records(&config)
+        .iter()
+        .filter_map(|record| record.split_once('\n'))
+        .rfind(|(key, _)| matches!(*key, "core.commentchar" | "core.commentstring"))
+        .map(|(_, value)| value.to_owned());
+    Ok(match value {
+        Some(value) if value == "auto" => auto_comment(raw),
+        Some(value) if !value.is_empty() => value,
+        _ => "#".to_owned(),
+    })
 }
 
-/// Drop comment lines, the diff below the scissors line, and leading blank lines.
-fn strip_comments(raw: &str, comment: &str) -> String {
+/// The character git picked under `core.commentChar = auto`: it is not recorded anywhere, but
+/// git's own comments come last in the file, above only the diff.
+fn auto_comment(raw: &str) -> String {
+    const CANDIDATES: &str = "#;@!$%^&|:";
+    raw.lines()
+        .find_map(|line| line.strip_suffix(SCISSORS))
+        .or_else(|| raw.lines().rfind(|line| !line.trim().is_empty()))
+        .and_then(|line| line.chars().next())
+        .filter(|first| CANDIDATES.contains(*first))
+        .unwrap_or('#')
+        .to_string()
+}
+
+/// Clean up as git does after the editor: drop comment lines, the diff below the scissors line,
+/// leading blank lines and trailing whitespace.
+fn clean_message(raw: &str, comment: &str) -> String {
     let kept: Vec<&str> = raw
         .lines()
         .take_while(|line| line.strip_prefix(comment) != Some(SCISSORS))
         .filter(|line| !line.starts_with(comment))
-        .skip_while(|line| line.trim().is_empty())
+        .map(str::trim_end)
+        .skip_while(|line| line.is_empty())
         .collect();
     kept.join("\n")
 }
