@@ -162,8 +162,17 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
         return Err(unsupported());
     }
     let mut dirs = vec![PathBuf::new()];
-    for segment in pattern.split('/').filter(|segment| !matches!(*segment, "" | ".")) {
-        if segment == ".." || segment.contains("**") {
+    let is_file = |dir: &PathBuf| {
+        std::fs::symlink_metadata(root.join(dir)).is_ok_and(|entry| entry.is_file())
+    };
+    for segment in pattern.split('/') {
+        // Only a directory matches what comes before a slash, a trailing one included.
+        dirs.retain(|dir| !is_file(dir));
+        if matches!(segment, "" | ".") {
+            continue;
+        }
+        // Cargo takes braces and backslashes literally, and `globset` does not.
+        if segment == ".." || segment.contains("**") || segment.contains(['{', '\\']) {
             return Err(unsupported());
         }
         if !segment.contains(['*', '?', '[']) {
@@ -201,9 +210,7 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
     }
     // Like cargo, a glob passes over files, such as a `.DS_Store`, but they do count as a match. A
     // symlink stays, to be refused.
-    dirs.retain(|dir| {
-        !std::fs::symlink_metadata(root.join(dir)).is_ok_and(|entry| entry.is_file())
-    });
+    dirs.retain(|dir| !is_file(dir));
     Ok(dirs)
 }
 

@@ -57,10 +57,13 @@ fn member_globs_match_what_cargo_matches() {
         ("Cargo.toml", inner.as_str()),
         ("groups/a/client/Cargo.toml", OWN),
         ("groups/b/README.md", ""),
+        ("groups/README.md", ""),
     ];
     assert_eq!(written(&files), ["Cargo.toml", "groups/a/client/Cargo.toml"]);
     let only_files = root("crates/*");
     assert_eq!(written(&[("Cargo.toml", &only_files), ("crates/README.md", "")]), ["Cargo.toml"]);
+    let slash = root("crates/*/");
+    assert_refused(&[("Cargo.toml", &slash), ("crates/README.md", "")], "matches nothing");
 }
 
 #[test]
@@ -136,6 +139,7 @@ fn shapes_a_bump_does_not_handle_are_refused() {
         ("../x", "does not support"),
         ("/x/*", "does not support"),
         ("crates/**", "does not support"),
+        ("crates/{a,b}*", "does not support"),
     ] {
         let root = format!("[workspace]\nmembers = [{members:?}]\n");
         assert_refused(&[("Cargo.toml", &root)], reason);
