@@ -25,7 +25,6 @@ ops backlog search [query] [flags]
 ops backlog wave list|members|overlap|create|claim|park|migrate [flags]
 ops backlog commit <taskId>... -m <msg>        # commit exactly these tasks' files
 ops backlog cleanup [flags]
-ops backlog create-review-tasks [--dry-run]
 ops backlog create-skill-tasks --name <skill> [--kind edit|review] [--component <name>...] [--delete] [--dry-run]
 ops backlog create-coderabbit-tasks [--crate <name>...] [--run [--fresh] [--use-credits]] [--dry-run]
 ```
@@ -33,8 +32,8 @@ ops backlog create-coderabbit-tasks [--crate <name>...] [--run [--fresh] [--use-
 No config and no setup are required. In a workspace with no `.ops.toml`,
 no `backlog.config.yml` and no `.backlog/` directory, the built-in defaults
 (see [Config](#config)) apply: every command that adds tasks (`task
-create`, `wave create`/`claim`/`park`/`migrate`, `create-review-tasks`,
-`create-skill-tasks`, `create-coderabbit-tasks`) creates `<backlog_directory>/tasks/` on first
+create`, `wave create`/`claim`/`park`/`migrate`, `create-skill-tasks`,
+`create-coderabbit-tasks`) creates `<backlog_directory>/tasks/` on first
 use and prints `Created .backlog/tasks/` once; a local `--dry-run` creates
 nothing. Read-only commands (`task list`, `search`, `wave list`, …) on a
 missing tree see an empty backlog and exit 0, printing nothing; `task view
@@ -367,6 +366,23 @@ considered: when it does not match, nothing is deleted, not even an older one
 that would. A request filed by another `ops` version, or before the project's
 components changed, may not match.
 
+#### Migrating from create-review-tasks
+
+`create-review-tasks` is deprecated: it still works, but is hidden from
+`--help`, prints its replacement on stderr and will be removed in a later
+release. Replace it in scripts and aliases:
+
+| Before | After |
+|--------|-------|
+| `ops backlog create-review-tasks` | `ops backlog create-skill-tasks --name=code-review-rust` |
+| `ops backlog create-review-tasks --dry-run` | `ops backlog create-skill-tasks --name=code-review-rust --dry-run` |
+
+On a Rust project both file the same tasks. Existing `review-request-*` tasks
+need no change, and numbering continues from them. One difference: where the
+old command fails because the project has no Rust review targets, the new one
+uses the stack's own components or the whole project, so pick the skill that
+fits the stack.
+
 ### `create-coderabbit-tasks`
 
 | Flag | Meaning |
@@ -381,8 +397,8 @@ CodeRabbit CLI only reviews changes (`--dir` narrows a review to the changes
 inside a folder), so each crate is made to look new: a throwaway worktree of
 `HEAD` switched to an orphan branch `cr-full-<crate>` whose only commit is
 empty, leaving every file untracked. Review targets come from the same
-`review_targets` provider as `create-review-tasks` (Cargo workspace members
-for Rust).
+`review_targets` provider `create-skill-tasks` tries first (Cargo workspace
+members for Rust).
 
 Without `--run` it files a `coderabbit-review-request-<date>-<n>` main task
 plus one `REVIEW: Run CodeRabbit full review against <crate>` subtask per
