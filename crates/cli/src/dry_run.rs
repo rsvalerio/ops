@@ -61,6 +61,7 @@ pub const fn unpreviewable_builtin(sub: &CoreSubcommand) -> Option<&'static str>
         | CoreSubcommand::CheckWorkspaces
         | CoreSubcommand::LintActions { .. }
         | CoreSubcommand::LintCommits(_)
+        | CoreSubcommand::Bump(_)
         | CoreSubcommand::External(_) => None,
     }
 }
@@ -131,6 +132,7 @@ mod tests {
             (&["check-workspaces"], false),
             (&["lint-actions"], false),
             (&["lint-commits"], false),
+            (&["bump"], false),
             (&["build"], false),
         ]
     }

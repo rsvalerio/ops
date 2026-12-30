@@ -200,7 +200,9 @@ changes, not when a directory appears.
 
 ```toml
 [bump]
-tag_prefix = "v"   # default; what `--from-latest-tag` expects before the version
+tag_prefix = "v"   # default; what a release tag has before the version
+branches = ["main"]          # default; globs of the branches `ops bump` releases from
+changelog = "CHANGELOG.md"   # default; `ops bump` refuses one that git does not track
 
 [bump.types]
 doc = "📚 Documentation"   # a changelog title

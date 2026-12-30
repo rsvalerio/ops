@@ -136,6 +136,8 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
     }
     if let Some(bump) = bump {
         copy_optional_field(&mut base.bump.tag_prefix, Some(&bump.tag_prefix));
+        copy_optional_field(&mut base.bump.branches, Some(&bump.branches));
+        copy_optional_field(&mut base.bump.changelog, Some(&bump.changelog));
         merge_indexmap(&mut base.bump.types, Some(bump.types));
     }
     if let Some(cargo) = cargo.as_ref() {

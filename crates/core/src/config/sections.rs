@@ -127,13 +127,19 @@ impl LintActionsSection {
     }
 }
 
-/// `[bump]`: how `ops lint-commits` reads commits and release tags.
+/// `[bump]`: how `ops lint-commits` and `ops bump` read commits and release tags.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BumpSection {
     /// What precedes the version in a release tag; see [`BumpSection::tag_prefix`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_prefix: Option<String>,
+    /// Globs of the branches `ops bump` releases from; see [`BumpSection::branches`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<Vec<String>>,
+    /// The changelog's path; see [`BumpSection::changelog`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<String>,
     /// Commit types on top of the default ones, or new changelog titles for those.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub types: IndexMap<String, BumpType>,
@@ -141,13 +147,27 @@ pub struct BumpSection {
 
 impl BumpSection {
     pub(crate) fn is_default(&self) -> bool {
-        self.tag_prefix.is_none() && self.types.is_empty()
+        *self == Self::default()
     }
 
     /// The configured tag prefix, `v` when unset.
     #[must_use]
     pub fn tag_prefix(&self) -> &str {
         self.tag_prefix.as_deref().unwrap_or("v")
+    }
+
+    /// The globs of the branches to release from, `main` alone when unset.
+    #[must_use]
+    pub fn branches(&self) -> Vec<&str> {
+        self.branches
+            .as_ref()
+            .map_or_else(|| vec!["main"], |globs| globs.iter().map(String::as_str).collect())
+    }
+
+    /// The changelog's path from the repository's root, `CHANGELOG.md` when unset.
+    #[must_use]
+    pub fn changelog(&self) -> &str {
+        self.changelog.as_deref().unwrap_or("CHANGELOG.md")
     }
 }
 

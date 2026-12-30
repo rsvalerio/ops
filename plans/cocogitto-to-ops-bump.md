@@ -54,7 +54,7 @@ until it moves to forge's bump.
   commits need not call for a bump.
 - `--json`: `outcome` (`released` or `nothing`), `tag`, `version`, `previous`, `base`, `bump`,
   `commits`, `skipped`. `base` is HEAD before the bump, which forge replays the commit onto.
-  `bump` is null with `--version`.
+  `bump` is null with `--version`. A dry run adds `"dry_run": true`.
 - `--github-output`: appends `bumped`, `tag`, `version` and `base` to `$GITHUB_OUTPUT`, the outputs
   `actions/cog-bump` sets today. With nothing to release it writes only `bumped=false`.
 - Exit codes: 0 released or nothing to release, 1 a hook failed, 2 refused, 3 git or a file
@@ -264,7 +264,7 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 1. `ops-bump` with `ops lint-commits`.
 2. forge `commits.yml` and `ops init --rust --commits`. A repo that switches first raises its ops
    pin to the release from step 1.
-3. `ops bump --dry-run`, then the full `ops bump`.
+3. `ops bump --dry-run` (done), then the full `ops bump`.
 4. forge's `bump.yml` picks the engine, and its ops pin moves. forge-testbed releases through it.
 5. `ops init`: `[bump]`, `--no-container`, `--apt-repository`, virtual workspaces.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.

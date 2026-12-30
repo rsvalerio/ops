@@ -82,7 +82,7 @@ pub fn run_lint_commits(
                  history (`git fetch --unshallow --tags`)"
             );
             let range = latest_tag(dir, config.tag_prefix())?
-                .map_or_else(|| "HEAD".to_owned(), |tag| format!("refs/tags/{tag}..HEAD"));
+                .map_or_else(|| "HEAD".to_owned(), |tag| format!("refs/tags/{}..HEAD", tag.name));
             lint_range(dir, config, &range)?
         }
         LintSource::File(path) => {

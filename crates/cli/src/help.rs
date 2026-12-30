@@ -84,6 +84,7 @@ pub fn builtin_category(name: &str) -> &'static str {
         | "doc-ids"
         | "lint-actions"
         | "lint-commits" => "Code Quality",
+        "bump" => "Release",
         "init" | "theme" | "extension" | "run-before-commit" | "run-before-push" => "Setup",
         _ => "Commands",
     }

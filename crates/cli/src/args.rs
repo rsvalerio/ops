@@ -415,6 +415,14 @@ pub enum CoreSubcommand {
     /// read fails, such as a range that does not resolve.
     #[command(name = "lint-commits")]
     LintCommits(LintCommitsArgs),
+    /// Preview the release the commits since the latest tag call for.
+    ///
+    /// Only `--dry-run` works for now. It writes nothing, and prints the next
+    /// tag or `nothing to release`: `feat` makes a minor release, `fix` a
+    /// patch and, from 1.0, a breaking change a major one. Exits 2 when a bump
+    /// would be refused, such as on another branch or with uncommitted
+    /// changes, and 3 when git or a file read fails.
+    Bump(BumpArgs),
     /// Show a command's resolved execution plan without running anything.
     ///
     /// Resolves each command exactly as `ops <cmd>...` would and prints the
@@ -483,6 +491,18 @@ pub struct LintCommitsArgs {
     #[arg(long, value_name = "TEXT")]
     pub message: Option<String>,
     /// Print the refused messages as a JSON array of hash, subject and reason.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments of `ops bump`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct BumpArgs {
+    /// Release this version, a plain `x.y.z` above the latest tag, whatever
+    /// the commits call for.
+    #[arg(long, value_name = "X.Y.Z")]
+    pub version: Option<String>,
+    /// Print the outcome as a JSON object.
     #[arg(long)]
     pub json: bool,
 }

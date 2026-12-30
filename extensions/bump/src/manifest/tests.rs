@@ -1,0 +1,126 @@
+use super::*;
+use ops_core::test_utils::canonical_tempdir;
+use tempfile::TempDir;
+
+fn workspace(files: &[(&str, &str)]) -> TempDir {
+    let dir = canonical_tempdir().expect("tempdir");
+    for (name, content) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(path, content).expect("write");
+    }
+    dir
+}
+
+fn written(files: &[(&str, &str)]) -> Vec<String> {
+    let dir = workspace(files);
+    let written = files_to_write(dir.path()).expect("files");
+    written.iter().map(|file| file.to_string_lossy().replace('\\', "/")).collect()
+}
+
+#[track_caller]
+fn assert_refused(files: &[(&str, &str)], reason: &str) {
+    match files_to_write(workspace(files).path()) {
+        Err(BumpError::Refused(message)) => {
+            assert!(message.contains(reason), "{message:?} does not mention {reason:?}");
+        }
+        other => panic!("expected a refusal about {reason:?}, got {other:?}"),
+    }
+}
+
+const OWN: &str = "[package]\nname = \"x\"\nversion = \"0.4.0\"\n";
+const INHERITED: &str = "[package]\nname = \"x\"\nversion.workspace = true\n";
+const SHARED: &str =
+    "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nversion = \"0.4.0\"\n";
+
+#[test]
+fn a_shared_version_is_written_once_and_an_own_one_per_crate() {
+    assert_eq!(written(&[("Cargo.toml", OWN), ("Cargo.lock", "")]), ["Cargo.lock", "Cargo.toml"]);
+    let files = [
+        ("Cargo.toml", SHARED),
+        ("crates/a/Cargo.toml", INHERITED),
+        ("crates/b/Cargo.toml", OWN),
+        ("crates/notes/README.md", ""),
+        ("fuzz/Cargo.toml", "not a manifest"),
+    ];
+    assert_eq!(written(&files), ["Cargo.toml", "crates/b/Cargo.toml"]);
+}
+
+#[test]
+fn path_dependencies_are_members_unless_excluded() {
+    let root = "[workspace]\nmembers = [\"a\"]\nexclude = [\"out\"]\n\
+                [workspace.dependencies]\nd = { path = \"d\" }\n";
+    let a = format!(
+        "{OWN}[dependencies]\nd.workspace = true\n[target.'cfg(unix)'.dev-dependencies]\n\
+         b = {{ path = \"../b\", version = \"0.4\" }}\nout = {{ path = \"../out\" }}\n\
+         far = {{ path = \"../../far\" }}\n"
+    );
+    let files = [
+        ("Cargo.toml", root),
+        ("a/Cargo.toml", a.as_str()),
+        ("b/Cargo.toml", OWN),
+        ("d/Cargo.toml", OWN),
+        ("out/Cargo.toml", "[package]\nname = \"out\"\nversion = \"9.0.0\"\n"),
+    ];
+    assert_eq!(written(&files), ["a/Cargo.toml", "b/Cargo.toml", "d/Cargo.toml"]);
+}
+
+#[test]
+fn a_versioned_requirement_on_a_member_puts_its_manifest_on_the_list() {
+    let root = format!("{SHARED}[workspace.dependencies]\na = {{ path = \"crates/a\" }}\n");
+    let b = format!("{INHERITED}[dependencies]\na = {{ path = \"../a\", version = \"=0.4.0\" }}\n");
+    let files = [
+        ("Cargo.toml", root.as_str()),
+        ("crates/a/Cargo.toml", INHERITED),
+        ("crates/b/Cargo.toml", &b),
+    ];
+    assert_eq!(written(&files), ["Cargo.toml", "crates/b/Cargo.toml"]);
+}
+
+#[test]
+fn a_requirement_a_new_version_does_not_fit_in_is_refused() {
+    for (requirement, fits) in [
+        ("0.4", true),
+        ("=0.4.0", true),
+        ("0.4.*", true),
+        ("0", true),
+        ("*", true),
+        (">=0.4", true),
+        (">=0.4, <0.6", false),
+        ("<0.5", false),
+        ("nonsense", false),
+    ] {
+        let file = Path::new("Cargo.toml");
+        assert_eq!(check_requirement(file, "a", requirement).is_ok(), fits, "{requirement}");
+    }
+}
+
+#[test]
+fn shapes_a_bump_does_not_handle_are_refused() {
+    let other = "[package]\nname = \"x\"\nversion = \"0.5.0\"\n";
+    let bare = "[package]\nname = \"x\"\n";
+    assert_refused(&[], "no Cargo.toml");
+    assert_refused(&[("Cargo.toml", "[")], "does not parse");
+    assert_refused(&[("Cargo.toml", "[workspace]\n")], "no crates");
+    assert_refused(&[("Cargo.toml", bare)], "has no version");
+    assert_refused(&[("Cargo.toml", SHARED), ("crates/a/Cargo.toml", other)], "do not share");
+    for (members, reason) in [
+        ("missing", "has no Cargo.toml"),
+        ("../x", "does not support"),
+        ("/x/*", "does not support"),
+        ("crates/**", "does not support"),
+    ] {
+        let root = format!("[workspace]\nmembers = [{members:?}]\n");
+        assert_refused(&[("Cargo.toml", &root)], reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_member_is_refused() {
+    let dir = workspace(&[("Cargo.toml", SHARED), ("real/Cargo.toml", INHERITED)]);
+    std::fs::create_dir(dir.path().join("crates")).expect("dir");
+    std::os::unix::fs::symlink("../real", dir.path().join("crates/a")).expect("symlink");
+    let err = files_to_write(dir.path()).expect_err("refused");
+    assert!(err.to_string().contains("goes through a symlink"), "{err}");
+}

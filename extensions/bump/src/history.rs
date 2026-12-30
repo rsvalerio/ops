@@ -51,23 +51,55 @@ pub fn is_shallow(dir: &Path) -> anyhow::Result<bool> {
     Ok(git::run(dir, ["rev-parse", "--is-shallow-repository"])?.trim() == "true")
 }
 
+/// A stable release tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTag {
+    pub name: String,
+    pub version: Version,
+}
+
 /// The highest stable `<prefix><semver>` tag reachable from HEAD, by version and not by date.
 ///
 /// # Errors
 ///
 /// `git` cannot run, or HEAD does not resolve.
-pub fn latest_tag(dir: &Path, prefix: &str) -> anyhow::Result<Option<String>> {
-    let raw = git::run(
-        dir,
-        ["for-each-ref", "--merged=HEAD", "--format=%(refname:strip=2)", "refs/tags"],
-    )?;
-    Ok(raw
-        .lines()
-        .filter_map(|tag| Some((stable_version(tag.strip_prefix(prefix)?)?, tag)))
-        .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, tag)| tag.to_owned()))
+pub fn latest_tag(dir: &Path, prefix: &str) -> anyhow::Result<Option<ReleaseTag>> {
+    let raw = git::run(dir, ["for-each-ref", "--merged=HEAD", TAG_NAME, "refs/tags"])?;
+    Ok(versions(&raw, prefix)
+        .filter(|tag| tag.version.pre.is_empty() && tag.version.build.is_empty())
+        .max_by(|a, b| a.version.cmp(&b.version)))
 }
 
-fn stable_version(text: &str) -> Option<Version> {
-    Version::parse(text).ok().filter(|v| v.pre.is_empty() && v.build.is_empty())
+/// A pre-release tag above `version`, on any branch.
+///
+/// # Errors
+///
+/// `git` cannot run.
+pub fn prerelease_above(
+    dir: &Path,
+    prefix: &str,
+    version: &Version,
+) -> anyhow::Result<Option<String>> {
+    let raw = git::run(dir, ["for-each-ref", TAG_NAME, "refs/tags"])?;
+    Ok(versions(&raw, prefix)
+        .find(|tag| !tag.version.pre.is_empty() && tag.version > *version)
+        .map(|tag| tag.name))
+}
+
+/// Whether the repository has the tag `name`, on any branch.
+///
+/// # Errors
+///
+/// `git` cannot run.
+pub fn tag_exists(dir: &Path, name: &str) -> anyhow::Result<bool> {
+    Ok(git::run(dir, ["for-each-ref", TAG_NAME, "refs/tags"])?.lines().any(|tag| tag == name))
+}
+
+const TAG_NAME: &str = "--format=%(refname:strip=2)";
+
+fn versions<'a>(tags: &'a str, prefix: &'a str) -> impl Iterator<Item = ReleaseTag> + 'a {
+    tags.lines().filter_map(move |name| {
+        let version = Version::parse(name.strip_prefix(prefix)?).ok()?;
+        Some(ReleaseTag { name: name.to_owned(), version })
+    })
 }

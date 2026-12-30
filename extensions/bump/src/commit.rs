@@ -47,12 +47,28 @@ pub fn subject(message: &str) -> &str {
     message.lines().next().unwrap_or_default().trim_end()
 }
 
+/// What an accepted message says about its commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    pub kind: String,
+    pub breaking: bool,
+}
+
 /// Check `message` against the conventional commit format and the allowed types.
 ///
 /// # Errors
 ///
 /// The first [`Problem`] found.
 pub fn check(message: &str, config: &BumpSection) -> Result<(), Problem> {
+    parse(message, config).map(|_| ())
+}
+
+/// Read `message`, which [`check`] must accept.
+///
+/// # Errors
+///
+/// As [`check`].
+pub fn parse(message: &str, config: &BumpSection) -> Result<Parsed, Problem> {
     // The subject is parsed on its own first: in a whole message the parser skips newlines
     // after the colon and takes the body for the summary.
     let subject = subject(message);
@@ -68,13 +84,14 @@ pub fn check(message: &str, config: &BumpSection) -> Result<(), Problem> {
     if !DEFAULT_TYPES.contains(&name) && !config.types.contains_key(name) {
         return Err(Problem::UnknownType(name.to_owned()));
     }
-    Commit::parse(message).map(|_| ()).map_err(|_| {
+    let whole = Commit::parse(message).map_err(|_| {
         if message.lines().nth(1).is_some_and(|line| !line.is_empty()) {
             Problem::NoBlankLine
         } else {
             Problem::EmptyFooter
         }
-    })
+    })?;
+    Ok(Parsed { kind: name.to_owned(), breaking: whole.breaking() })
 }
 
 /// Why `subject` does not parse. Read off the text, because the parser reports every
