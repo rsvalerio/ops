@@ -74,16 +74,6 @@ fn cli_bump_exit_codes() {
     });
 }
 
-/// A directory in the config's place cannot be read, whoever runs the test.
-#[test]
-fn cli_an_unreadable_config_is_a_failure_and_not_a_refusal() {
-    let dir = temp_dir();
-    std::fs::create_dir(dir.path().join(".ops.toml")).expect("create dir");
-    for args in [&["bump", "--dry-run"][..], &["lint-commits", "--message", "feat: x"]] {
-        ops().current_dir(dir.path()).args(args).assert().code(3);
-    }
-}
-
 fn with_ops_toml(content: &str, f: impl FnOnce(&Path)) {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join(".ops.toml"), content).expect("write .ops.toml");

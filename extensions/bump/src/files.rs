@@ -23,7 +23,8 @@ pub fn metadata(root: &Path, relative: &Path) -> Result<Option<Metadata>, BumpEr
         return Err(BumpError::refused(format!("{shown} is outside the repository")));
     }
     let mut path = root.to_path_buf();
-    let mut last = None;
+    let mut last =
+        std::fs::metadata(root).map(Some).with_context(|| format!("reading {}", root.display()))?;
     for component in without_dots(relative).components() {
         path.push(component);
         last = match std::fs::symlink_metadata(&path) {

@@ -167,9 +167,14 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
             return Err(unsupported());
         }
         if !segment.contains(['*', '?', '[']) {
-            for dir in &mut dirs {
-                dir.push(segment);
+            let mut existing = Vec::new();
+            for dir in dirs {
+                let dir = dir.join(segment);
+                if files::metadata(root, &dir)?.is_some() {
+                    existing.push(dir);
+                }
             }
+            dirs = existing;
             continue;
         }
         let glob = GlobBuilder::new(segment).build().map_err(|_| unsupported())?.compile_matcher();
@@ -181,12 +186,9 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
             let parent = root.join(dir);
             let reading = || format!("reading {}", parent.display());
             for entry in std::fs::read_dir(&parent).with_context(reading)? {
-                let entry = entry.with_context(reading)?;
-                // Like cargo, a glob passes over files, such as a `.DS_Store`. A symlink stays, to
-                // be refused.
-                let is_file = entry.file_type().with_context(reading)?.is_file();
-                if !is_file && glob.is_match(entry.file_name()) {
-                    matched.push(dir.join(entry.file_name()));
+                let name = entry.with_context(reading)?.file_name();
+                if glob.is_match(&name) {
+                    matched.push(dir.join(name));
                 }
             }
         }
@@ -197,6 +199,11 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
             "the workspace member {pattern:?} matches nothing"
         )));
     }
+    // Like cargo, a glob passes over files, such as a `.DS_Store`, but they do count as a match. A
+    // symlink stays, to be refused.
+    dirs.retain(|dir| {
+        !std::fs::symlink_metadata(root.join(dir)).is_ok_and(|entry| entry.is_file())
+    });
     Ok(dirs)
 }
 

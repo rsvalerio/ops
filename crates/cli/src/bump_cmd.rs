@@ -1,5 +1,6 @@
 //! `ops bump`: argument mapping and exit codes; the work is in `ops-bump`.
 
+use std::io::ErrorKind;
 use std::process::ExitCode;
 
 use ops_bump::{BumpError, BumpOptions};
@@ -37,7 +38,12 @@ pub fn run_bump(args: BumpArgs, dry_run: bool) -> ExitCode {
 
 /// The code for a config that does not load: a file that cannot be read is no refusal.
 pub fn config_failure_code(err: &anyhow::Error) -> u8 {
-    if err.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some()) {
+    let unreadable = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        // How the loader reports a symlink, a directory and a file that is not UTF-8.
+        .any(|io| !matches!(io.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData));
+    if unreadable {
         FAILED
     } else {
         REFUSED
@@ -47,4 +53,22 @@ pub fn config_failure_code(err: &anyhow::Error) -> u8 {
 fn fail(message: &str, code: u8) -> ExitCode {
     ops_core::ui::error(message);
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_config_that_cannot_be_read_is_a_failure() {
+        for (kind, code) in [
+            (ErrorKind::PermissionDenied, FAILED),
+            (ErrorKind::InvalidInput, REFUSED),
+            (ErrorKind::InvalidData, REFUSED),
+        ] {
+            let err = anyhow::Error::new(std::io::Error::from(kind)).context("loading");
+            assert_eq!(config_failure_code(&err), code, "{kind:?}");
+        }
+        assert_eq!(config_failure_code(&anyhow::anyhow!("unknown field")), REFUSED);
+    }
 }

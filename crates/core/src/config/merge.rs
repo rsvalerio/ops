@@ -385,6 +385,22 @@ mod tests {
         }
     }
 
+    /// A later layer replaces the branch list, and leaves alone what it does not name.
+    #[test]
+    fn merge_config_bump_branches_and_changelog() {
+        let mut base = Config::default();
+        assert_eq!(base.bump.branches(), ["main"]);
+        assert_eq!(base.bump.changelog(), "CHANGELOG.md");
+        for layer in [
+            "[bump]\nbranches = [\"a\", \"b\"]\nchangelog = \"docs/LOG.md\"\n",
+            "[bump]\nbranches = [\"release/*\"]\n",
+        ] {
+            merge_config(&mut base, toml::from_str(layer).expect("parse layer"));
+        }
+        assert_eq!(base.bump.branches(), ["release/*"]);
+        assert_eq!(base.bump.changelog(), "docs/LOG.md");
+    }
+
     #[test]
     fn merge_config_commands_overlay() {
         use super::super::{CommandSpec, ExecCommandSpec};

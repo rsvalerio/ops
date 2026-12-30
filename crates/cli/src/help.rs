@@ -453,6 +453,11 @@ mod tests {
     }
 
     #[test]
+    fn builtin_category_bump() {
+        assert_eq!(builtin_category("bump"), "Release");
+    }
+
+    #[test]
     fn builtin_category_unknown_returns_commands() {
         assert_eq!(builtin_category("build"), "Commands");
         assert_eq!(builtin_category("verify"), "Commands");
