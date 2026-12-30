@@ -28,15 +28,17 @@ until it moves to forge's bump.
 ### `ops lint-commits`
 
 - `ops lint-commits`: every commit in `origin/main..HEAD`, merge commits skipped.
-- `ops lint-commits <from>..<to>`: an explicit range.
+- `ops lint-commits <from>..<to>`: an explicit range. A single revision means its whole history.
 - `ops lint-commits --from-latest-tag`: what dbsec's release gate runs `cog check` for today.
 - `ops lint-commits --file <path>`: a message file, for a `commit-msg` hook. Git's comment lines
-  are ignored, and a message starting with `Merge` passes.
+  are ignored. It passes any message while `MERGE_HEAD` exists, because the range check skips
+  merge commits too. A `Merge …` subject on an ordinary commit fails in both. Amending a merge has
+  no `MERGE_HEAD`, so it needs a conventional subject or `--no-verify`.
 - `ops lint-commits --message "feat(cli): add login"`: one message, for a pull request's title.
   Unlike cog, it needs no git identity.
 - `--json`: hash, subject and reason per bad commit.
 - Exit 1 names the reason: `no type`, `unknown type "feature"`, `empty summary`. Exit 2 is a bad
-  config or bad arguments, and 3 a git failure, such as a range that does not resolve.
+  config or bad arguments, and 3 a git or file failure, such as a range that does not resolve.
 
 ### `ops bump`
 
@@ -54,8 +56,8 @@ until it moves to forge's bump.
   `bump` is null with `--version`.
 - `--github-output`: appends `bumped`, `tag`, `version` and `base` to `$GITHUB_OUTPUT`, the outputs
   `actions/cog-bump` sets today. With nothing to release it writes only `bumped=false`.
-- Exit codes: 0 released or nothing to release, 1 a hook failed, 2 refused, 3 git failed. A
-  failure never reads as a quiet day.
+- Exit codes: 0 released or nothing to release, 1 a hook failed, 2 refused, 3 git or a file
+  write failed. A failure never reads as a quiet day.
 
 ## Config
 
@@ -71,15 +73,17 @@ pre_hooks = []              # default; run after the version is set
 changelog = "CHANGELOG.md"  # default
 authors = { "Rodrigo Valeri" = "rsvalerio" }
 
-# Adds to or retitles the default types. `false` keeps a type out of the changelog.
+# Adds to or retitles the default types, for `ops bump` and `ops lint-commits` alike.
+# `false` keeps a type out of the changelog; it is still allowed.
 [bump.types]
 doc = "📚 Documentation"
 docs = "📚 Documentation"
 ```
 
 - The default types are cog's: `feat`, `fix`, `perf`, `revert`, `docs`, `test`, `build`, `ci`,
-  `refactor`, `chore`, `style`. They are also the types `ops lint-commits` allows, and it works
-  without a `[bump]` table.
+  `refactor`, `chore`, `style`. The allowed types are these plus the keys of `[bump.types]`: one
+  list, which both commands read, so a `doc` commit in ops passes lint and reaches the changelog.
+  Without a `[bump]` table, `ops lint-commits` allows the default types.
 - An unknown key is an error, as everywhere in `.ops.toml`. `ops config check` learns the table
   (`crates/core/src/config/history.rs`).
 - `ops bump` never reads `cog.toml`. There are no post-bump hooks, pre-releases, monorepo tags or
@@ -89,8 +93,8 @@ docs = "📚 Documentation"
 
 ### Version
 
-- The range is `<latest tag>..HEAD`: all of it, not first-parent, without merge commits. The
-  latest tag is the highest stable `<tag_prefix><semver>` reachable from HEAD, by semver and not
+- The range is `<latest tag>..HEAD`: all of it, not first-parent. A commit with more than one
+  parent does not count towards the version (the changelog has its own rule, below). The latest tag is the highest stable `<tag_prefix><semver>` reachable from HEAD, by semver and not
   by date. With none, the range is the whole history and the base is 0.0.0.
 - From 1.0: a breaking change is major, `feat` minor, `fix` patch. The highest wins.
 - **On 0.x the breaking mark is ignored** and the type decides: `feat!` is minor, `fix!` patch,
@@ -105,7 +109,9 @@ docs = "📚 Documentation"
 All exit 2, and all checked before the first write, in a dry run too:
 
 - a branch that matches none of `branches`; a detached HEAD matches none;
-- a modified tracked file. Untracked files are left alone and never committed;
+- a modified tracked file. Other untracked files are left alone and never committed;
+- a file ops would write that exists but is untracked or ignored, such as a local `CHANGELOG.md`:
+  writing it would lose its contents, and the release would go out without it;
 - a tag that already exists anywhere in the repository, or a pre-release tag above the latest
   stable one;
 - a `--version` with a prefix, a pre-release or a build part, not above the latest tag, or with
@@ -122,11 +128,14 @@ All exit 2, and all checked before the first write, in a dry run too:
 2. The changelog section, then the version in the manifests.
 3. `pre_hooks`, in order, through `sh -c`, with `{{version}}`, `{{latest}}`, `{{version_tag}}` and
    `{{latest_tag}}` substituted, and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` empty. Any other
-   `{{…}}` is a config error. A failing hook restores tracked files, removes the files the bump
-   created, and exits 1.
+   `{{…}}` is a config error. A failing hook exits 1.
 4. A commit and a lightweight tag, through the `git` CLI with an empty `core.hooksPath` and no
-   signing, so a developer's git hooks and config change neither. If either fails, the branch and
-   the tree go back to where they were, and it exits 3.
+   signing, so a developer's git hooks and config change neither. The commit holds what ops and the
+   hooks changed or created, and no file that was untracked before. A failure exits 3.
+
+**Any failure after the first write undoes the bump**, a failed write of the second manifest
+included: tracked files are restored, files the bump created are removed, and the branch and tags
+go back to where they were. `atomic_write` protects one file at a time, so the undo covers the set.
 
 ### Changelog
 
@@ -139,6 +148,9 @@ section.
 - **Sections:** grouped by title, in the order of the default types above, custom types first. A
   section two types share takes the order of the type of its newest commit, as in cog. Types set
   to `false` are left out, except their breaking commits.
+- **Commits:** a message starting with `Merge` is left out, and so is one that does not parse. A
+  merge commit with a conventional subject, such as `chore: Merge pull request #21 …` in v0.37.0,
+  is listed even though it does not count towards the version. This is cog's rule.
 - **Lines:** scoped commits first, sorted by scope, then the others:
   `- (**<scope>**) <summary> - ([<short>](https://github.com/<owner>/<repository>/commit/<full>)) - <author>`.
   The author is a link when `authors` maps the name, and the bare name otherwise. Each
@@ -187,17 +199,26 @@ them from the manifests is new, so the replay runs again.
 - `ops init --rust --release` writes `[bump]` in `.ops.toml` instead of `cog.toml`, plus what it
   writes today.
 - `ops init --rust --service --no-container`: the systemd unit, `packaging/deb/package.yml`, the env
-  file and the CI deb job, with no Dockerfile, `docker.yml` or `publish-ghcr`. Today `--service`
-  always writes the container files.
+  file and the CI deb job, with no Dockerfile, `docker.yml` or `publish-ghcr.yml`. It also leaves
+  `./publish-ghcr` out of `publish-jobs` in `dist-workspace.toml`; with it there, the generated
+  `release.yml` calls a workflow that does not exist. Today `--service` always writes them all.
 - `--apt-repository <owner>/<name>`: the `publish-deb-dist.yml` wrapper passes `apt-repository` and
   `owner`. forge has both inputs; they default to rsvalerio's pool.
 - `ops init --rust --commits`: the wrapper around forge's `commits.yml`, `.githooks/commit-msg`,
-  `.githooks/pre-commit` (gitleaks), and the `hooks`, `commits` and `secrets` commands.
+  `.githooks/pre-commit` (gitleaks), `.githooks/pre-push`, and the `hooks`, `commits` and
+  `secrets` commands.
+  - `hooks` points `core.hooksPath` at `.githooks`, and git then stops reading `.git/hooks`, where
+    `ops run-before-commit install` and `ops run-before-push install` write. So each of the three
+    ends by running the hook of the same name in `.git/hooks`, when there is one; for `pre-push`
+    that is all it does. `hooks` refuses when `.git/hooks` has any other active hook.
+  - The wrapper triggers on `pull_request` with `types: [opened, synchronize, reopened, edited]`.
+    `edited` is not a default, and without it a title changed after the check is never checked.
 - A virtual workspace works: the release and service code reads only the root `[package]` today. It
   must find the binary's member and put `[package.metadata.dist] dist = true` there.
-- `--check` and `ops release-check` check `[bump]`, flag a leftover `cog.toml` and a
-  `cargo set-version` in `pre_hooks`, and do not ask for container files in a repo scaffolded
-  without them.
+- `--check` and `ops release-check` check `[bump]` when there is one, and then flag a leftover
+  `cog.toml` and a `cargo set-version` in `pre_hooks`. A repo with only `cog.toml` keeps today's
+  checks until step 7, so raising its ops pin before it migrates does not fail `ops qa`. Neither
+  asks for container files in a repo scaffolded without them.
 - The generated files stay the repo's to edit. Two edits a service may need:
   - the unit starts the binary with no arguments, so a binary with a subcommand adds it to
     `ExecStart=`. It must answer `/healthz`, which the CI deb job polls;
@@ -211,8 +232,12 @@ them from the manifests is new, so the replay runs again.
 
 - **`commits.yml`**, new and reusable: the secret scan, `ops lint-commits` on the range, and the
   pull request's title. Inputs `secrets` and `title` turn parts off. A repo opts in by calling it.
-  On a push to main it checks the push's own range (`before..after` from the event), because
-  `origin/main..HEAD` is empty there.
+  It checks out the full history and takes the range from the event, never from `origin/main`:
+  - on a pull request, `<base.sha>..<head.sha>`, whatever branch it targets. The default checkout
+    is a shallow merge commit, which has neither end;
+  - on a push, `<before>..<after>`, because `origin/main..HEAD` is empty on main;
+  - on the push that creates the branch, `before` is all zeros, so it checks the whole history of
+    `<after>`.
 - **`bump.yml`** runs `ops bump --skip-ci --github-output` when `.ops.toml` has `[bump]`, and cog
   otherwise. The choice comes before the tools are installed, since the ops path needs neither
   cocogitto nor cargo-edit, and before the step that requires a `cog.toml`. Signing the commit,
@@ -233,16 +258,19 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.
    dbsec's changelog moves from cog's `default` template to this format, its gate from `cog check`
    to `ops lint-commits --from-latest-tag`, and its other two hooks to `pre_hooks`.
-7. forge deletes `actions/cog-bump` and its cocogitto pin. `docs/releasing.md`,
+7. forge deletes `actions/cog-bump` and its cocogitto pin, and ops its `cog.toml` checks. `docs/releasing.md`,
    `docs/foundation.md` and forge's docs stop naming cog.
 
 ## Tests
 
 - **Version, refusals and hooks:** throwaway repos through `git_fixture`
   (`crates/core/src/test_utils.rs`), one per rule above, with hand-written expectations. A refusal
-  leaves every file, HEAD and the tags as they were. forge's `cog-bump.test.sh` cases are ported.
+  or a failure at any later step, each write included, leaves every file, HEAD and the tags as they
+  were. forge's `cog-bump.test.sh` cases are ported.
 - **Changelog:** sections of ops's own `CHANGELOG.md` rendered again from their commits and compared
   byte for byte. A release where the two parsers disagree is a named exception.
+- **Linting:** `doc` allowed through `[bump.types]`, a merge in progress, and an ordinary commit
+  titled `Merge …`. forge's test-self covers the three event ranges.
 - **Setting the version:** the replay of past bump commits, plus every requirement form above.
 - **A developer's machine:** the commit and tag are the same with git hooks installed and
   `commit.gpgsign` and `tag.gpgSign` set.
