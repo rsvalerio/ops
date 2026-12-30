@@ -1,9 +1,10 @@
 # Plan: `ops bump` and `ops lint-commits`, and no cocogitto
 
-> **Status: draft, 2026-12-10, rewritten 2026-12-30.** Not approved. Nothing here is built.
-> The rewrite moves the config to `.ops.toml`, parses with `git-conventional`, adds commit
-> linting and the scaffold changes, and drops byte-for-byte compatibility with cog as the goal.
-> The facts about cog below were checked against 7.0.0's source and binary.
+> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245. Steps 2–7 are not started.
+>
+> Drafted 2026-12-10 and rewritten 2026-12-30. The rewrite moves the config to `.ops.toml`,
+> parses with `git-conventional`, adds commit linting and the scaffold changes, and drops
+> byte-for-byte compatibility with cog as the goal. The facts about cog below were checked against 7.0.0's source and binary.
 
 ## Context
 
@@ -100,8 +101,7 @@ docs = "📚 Documentation"
   by date. With none, the range is the whole history and the base is 0.0.0.
 - From 1.0: a breaking change is major, `feat` minor, `fix` patch. The highest wins.
 - **On 0.x the breaking mark is ignored** and the type decides: `feat!` is minor, `fix!` patch,
-  and `chore!` releases nothing. This is what cog does. `docs/releasing.md` says a breaking
-  change on 0.x lands as a patch, which is wrong for `feat!`; it gets corrected.
+  and `chore!` releases nothing. This is what cog does.
 - No other type releases. Commits that do not parse, or whose type is not allowed, are skipped
   and counted.
 - HEAD on the latest tag is nothing to release. cog releases the tagged commits again.
@@ -261,7 +261,7 @@ them from the manifests is new, so the replay runs again.
 
 Each ops step ends with `ops verify` and `ops qa` green, and a release.
 
-1. `ops-bump` with `ops lint-commits`.
+1. `ops-bump` with `ops lint-commits`. Done in #245.
 2. forge `commits.yml` and `ops init --rust --commits`. A repo that switches first raises its ops
    pin to the release from step 1.
 3. `ops bump --dry-run`, then the full `ops bump`.
