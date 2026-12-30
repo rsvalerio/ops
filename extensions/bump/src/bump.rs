@@ -1,5 +1,6 @@
 //! `ops bump --dry-run`: the release the commits since the latest tag call for.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,9 @@ use serde::Serialize;
 
 use crate::commit::parse;
 use crate::error::BumpError;
-use crate::history::{commits, is_shallow, latest_tag, prerelease_above, tag_exists};
+use crate::history::{
+    commits, count_with_merges, is_shallow, latest_tag, prerelease_above, tag_in_the_way,
+};
 use crate::version::{Level, level, next};
 use crate::{files, manifest};
 
@@ -82,18 +85,20 @@ fn plan(dir: &Path, config: &BumpSection, wanted: Option<&str>) -> Result<Report
 
     let (version, bump) = match wanted {
         Some(version) => {
-            check_wanted(&version, &base_version, commits.len())?;
+            check_wanted(&version, &base_version, count_with_merges(&root, &range)?)?;
             (Some(version), None)
         }
         None => (called_for.map(|level| next(&base_version, level)), called_for),
     };
     let tag = version.as_ref().map(|version| format!("{prefix}{version}"));
     if let Some(tag) = &tag
-        && tag_exists(&root, tag)?
+        && let Some(other) = tag_in_the_way(&root, tag)?
     {
-        return Err(BumpError::refused(format!(
-            "the tag {tag} already exists, on a commit that is not in this branch"
-        )));
+        return Err(BumpError::refused(if other == *tag {
+            format!("the tag {tag} already exists, on a commit that is not in this branch")
+        } else {
+            format!("git cannot create the tag {tag} beside the tag {other}")
+        }));
     }
     Ok(Report {
         outcome: if tag.is_some() { "released" } else { "nothing" },
@@ -125,18 +130,36 @@ fn check_repository(dir: &Path, config: &BumpSection) -> Result<PathBuf, BumpErr
         ));
     }
     check_branch(&root, &config.branches())?;
-    let modified = git::run(&root, ["status", "--porcelain", "-z", "--untracked-files=no"])?;
-    if let Some(entry) = git::nul_records(&modified).first() {
-        return Err(BumpError::refused(format!(
-            "{} has uncommitted changes",
-            entry.get(3..).unwrap_or(entry)
-        )));
-    }
+    check_tag_prefix(&root, config.tag_prefix())?;
+    files::check_clean(&root)?;
     check_origin(&root)?;
     let mut written = manifest::files_to_write(&root)?;
-    written.insert(PathBuf::from(config.changelog()));
+    let changelog = PathBuf::from(config.changelog());
+    // Whatever its directory or, for a file system that ignores it, its case.
+    let is_cargos = |name: &OsStr| {
+        ["Cargo.toml", "Cargo.lock"].iter().any(|cargo| name.eq_ignore_ascii_case(cargo))
+    };
+    if changelog.file_name().is_some_and(is_cargos) {
+        return Err(BumpError::refused(format!(
+            "[bump] changelog is {}, which belongs to cargo",
+            changelog.display()
+        )));
+    }
+    written.insert(changelog);
     files::check_writable(&root, &written)?;
     Ok(root)
+}
+
+/// Any version makes as good a tag name as another, so one stands for all.
+fn check_tag_prefix(root: &Path, prefix: &str) -> Result<(), BumpError> {
+    let name = format!("refs/tags/{prefix}0.0.0");
+    // `git tag` takes a leading dash for an option.
+    if prefix.starts_with('-') || git::run(root, ["check-ref-format", &name]).is_err() {
+        return Err(BumpError::refused(format!(
+            "[bump] tag_prefix {prefix:?} does not make a valid tag name"
+        )));
+    }
+    Ok(())
 }
 
 fn check_branch(root: &Path, globs: &[&str]) -> Result<(), BumpError> {
@@ -179,22 +202,30 @@ fn check_origin(root: &Path) -> Result<(), BumpError> {
 /// `owner` and `repository` from `https://host/owner/repository.git` or
 /// `git@host:owner/repository.git`.
 fn owner_and_repository(url: &str) -> Option<(&str, &str)> {
-    let path = match url.split_once("://") {
-        Some(("https" | "http" | "ssh" | "git", rest)) => rest.split_once('/')?.1,
+    let (host, path) = match url.split_once("://") {
+        Some(("https" | "http" | "ssh" | "git", rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            (host.split(':').next()?, path)
+        }
         Some(_) => return None,
         None => {
             let (host, path) = url.split_once(':')?;
             // `./a:b` is a path and `C:/a/b` a drive.
-            if host.contains('/') || host.len() < 2 {
+            if host.contains('/') || (host.len() == 1 && path.starts_with(['/', '\\'])) {
                 return None;
             }
-            path.trim_start_matches('/')
+            (host, path.trim_start_matches('/'))
         }
     };
     let path = path.trim_end_matches('/');
     let (owner, repository) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
-    let named = !owner.is_empty() && !repository.is_empty() && !repository.contains('/');
-    named.then_some((owner, repository))
+    // Leaves out a further path segment, a query and a fragment.
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (!host.is_empty() && is_name(owner) && is_name(repository)).then_some((owner, repository))
 }
 
 fn plain_version(text: &str) -> Result<Version, BumpError> {

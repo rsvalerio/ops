@@ -233,6 +233,7 @@ mod tests {
             tools("ops", &["lint-actions"])
         );
         assert_eq!(tools("ops", &["lint-commits"]), ["git"]);
+        assert_eq!(tools("ops", &["bump", "--dry-run"]), ["git"]);
         assert_eq!(tools("ops", &["msrv"]), ["rustup"]);
         assert_eq!(tools("ops", &["semver"]), ["cargo", "cargo-semver-checks"]);
         assert_eq!(tools("ops", &["feature-matrix"]), ["cargo", "cargo-hack"]);

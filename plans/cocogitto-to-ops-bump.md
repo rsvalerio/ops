@@ -175,7 +175,7 @@ probed.
   - `version` in `[workspace.package]`, and in each member that does not inherit it;
   - `version` on a path dependency that names a member and already has one, keeping its operator
     and precision: going to 0.105.0, `0.104` becomes `0.105`, `=0.104.1` `=0.105.0` and `0.104.*`
-    `0.105.*`; `0` and `*` stay;
+    `0.105.*`. `*` stays, and so does `0` until 1.0.0 makes it `1`;
   - each member's entry in the root `Cargo.lock`, when there is one.
 
 Checked on 2026-12-27: a prototype of these edits replayed all 234 past bump commits of ops (143),

@@ -197,12 +197,17 @@ fn a_file_the_bump_would_write_must_be_tracked() {
 }
 
 #[test]
-fn a_changelog_outside_the_repository_is_refused() {
+fn a_changelog_outside_the_repository_or_in_cargos_files_is_refused() {
     let dir = repo();
     for path in ["../CHANGELOG.md", "/tmp/CHANGELOG.md", "docs/../../x"] {
         let config = config(&format!("changelog = {path:?}"));
         let result = preview(dir.path(), &config, &BumpOptions::default());
         assert_refused(result, "is outside the repository");
+    }
+    for path in ["Cargo.toml", "./Cargo.lock", "crates/a/cargo.toml"] {
+        let config = config(&format!("changelog = {path:?}"));
+        let result = preview(dir.path(), &config, &BumpOptions::default());
+        assert_refused(result, "belongs to cargo");
     }
     let result = preview(dir.path(), &config("changelog = \"\""), &BumpOptions::default());
     assert_refused(result, "is not a file");
@@ -249,6 +254,71 @@ fn a_subdirectory_and_a_shallow_clone_are_refused() {
 }
 
 #[test]
+fn a_tag_git_cannot_create_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    let options = BumpOptions::default();
+    for prefix in ["bad tag ", "-", "a..", "/"] {
+        let config = config(&format!("tag_prefix = {prefix:?}"));
+        assert_refused(preview(root, &config, &options), "does not make a valid tag name");
+    }
+    commit(root, "feat: a");
+    git(root, &["tag", "release"]);
+    let nested = config("tag_prefix = \"release/\"");
+    assert_refused(preview(root, &nested, &options), "beside the tag release");
+    git(root, &["tag", "v0.1.0/notes"]);
+    assert_refuses(root, "beside the tag v0.1.0/notes");
+}
+
+#[test]
+fn an_explicit_version_can_release_a_lone_merge() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-q", "-c", "side"]);
+    commit(root, "fix: side");
+    git(root, &["tag", "v0.1.0"]);
+    git(root, &["switch", "-q", "main"]);
+    git(root, &["merge", "-q", "--no-ff", "-m", "Merge side", "side"]);
+    assert_eq!(text(root), "nothing to release\n");
+    let asked = preview(root, &BumpSection::default(), &version("0.2.0"));
+    assert_eq!(asked.expect("preview"), "v0.2.0 (0 commits, 0 skipped)\n");
+}
+
+#[test]
+fn files_git_does_not_check_are_refused() {
+    let dir = repo();
+    let root = dir.path();
+    for (set, unset) in
+        [("--skip-worktree", "--no-skip-worktree"), ("--assume-unchanged", "--no-assume-unchanged")]
+    {
+        git(root, &["update-index", set, "Cargo.toml"]);
+        assert_refuses(root, "git does not check Cargo.toml");
+        git(root, &["update-index", unset, "Cargo.toml"]);
+    }
+    assert_eq!(text(root), "nothing to release\n");
+}
+
+/// A stale index entry makes a plain `git status` ask the monitor and rewrite the index.
+#[cfg(unix)]
+#[test]
+fn a_preview_runs_no_monitor_hook_and_leaves_the_index_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = repo();
+    let root = dir.path();
+    let hook = root.join("monitor");
+    write(root, "monitor", "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\n");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    git(root, &["config", "core.fsmonitor", hook.to_str().expect("utf-8")]);
+    let manifest = std::fs::File::options().write(true).open(root.join("Cargo.toml"));
+    manifest.expect("open").set_modified(std::time::UNIX_EPOCH).expect("set mtime");
+    let index = || std::fs::read(root.join(".git/index")).expect("index");
+    let before = index();
+    assert_eq!(text(root), "nothing to release\n");
+    assert!(index() == before, "the index was rewritten");
+    assert!(!root.join("ran").exists(), "the monitor hook ran");
+}
+
+#[test]
 fn origin_must_name_an_owner_and_a_repository() {
     let dir = repo();
     git(dir.path(), &["remote", "set-url", "origin", "/srv/secret"]);
@@ -261,10 +331,23 @@ fn origin_must_name_an_owner_and_a_repository() {
         "https://token@github.com/o/r.git/",
         "ssh://git@github.com:22/o/r.git",
         "git@github.com:o/r.git",
+        "h:o/r.git",
     ] {
         assert_eq!(owner_and_repository(url), Some(("o", "r")), "{url}");
     }
-    for url in ["https://github.com/o", "file:///srv/o/r", "C:/o/r", "./a:b/c", "git@h:a/b/c", ""] {
+    for url in [
+        "https://github.com/o",
+        "https:///o/r.git",
+        "https://token@/o/r",
+        "https://github.com/o/r?x=1",
+        "https://github.com/o/r#x",
+        "file:///srv/o/r",
+        "C:/o/r",
+        "C:\\o\\r",
+        "./a:b/c",
+        "git@h:a/b/c",
+        "",
+    ] {
         assert_eq!(owner_and_repository(url), None, "{url}");
     }
 }

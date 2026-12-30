@@ -24,7 +24,7 @@ pub fn run_bump(args: BumpArgs, dry_run: bool) -> ExitCode {
     // Not the early config: that one falls back to the defaults when a file is broken.
     let config = match ops_core::config::load_config_at(&cwd) {
         Ok(config) => config,
-        Err(err) => return fail(&format!("{err:#}"), REFUSED),
+        Err(err) => return fail(&format!("{err:#}"), config_failure_code(&err)),
     };
     let options = BumpOptions { version: args.version, json: args.json };
     let mut out = std::io::stdout().lock();
@@ -32,6 +32,15 @@ pub fn run_bump(args: BumpArgs, dry_run: bool) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err @ BumpError::Refused(_)) => fail(&err.to_string(), REFUSED),
         Err(err @ BumpError::Failed(_)) => fail(&err.to_string(), FAILED),
+    }
+}
+
+/// The code for a config that does not load: a file that cannot be read is no refusal.
+pub fn config_failure_code(err: &anyhow::Error) -> u8 {
+    if err.chain().any(|cause| cause.downcast_ref::<std::io::Error>().is_some()) {
+        FAILED
+    } else {
+        REFUSED
     }
 }
 

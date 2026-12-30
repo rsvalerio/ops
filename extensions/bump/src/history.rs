@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use anyhow::Context as _;
 use ops_backlog::cmd::git;
 use semver::Version;
 
@@ -86,13 +87,30 @@ pub fn prerelease_above(
         .map(|tag| tag.name))
 }
 
-/// Whether the repository has the tag `name`, on any branch.
+/// The tag, on any branch, that keeps git from creating `name`: `name` itself, or one that is a
+/// directory of the other, as `release` is of `release/1.0.0`.
 ///
 /// # Errors
 ///
 /// `git` cannot run.
-pub fn tag_exists(dir: &Path, name: &str) -> anyhow::Result<bool> {
-    Ok(git::run(dir, ["for-each-ref", TAG_NAME, "refs/tags"])?.lines().any(|tag| tag == name))
+pub fn tag_in_the_way(dir: &Path, name: &str) -> anyhow::Result<Option<String>> {
+    let is_under = |tag: &str, parent: &str| {
+        tag.strip_prefix(parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    Ok(git::run(dir, ["for-each-ref", TAG_NAME, "refs/tags"])?
+        .lines()
+        .find(|tag| is_under(tag, name) || is_under(name, tag))
+        .map(str::to_owned))
+}
+
+/// How many commits `range` selects, merge commits included.
+///
+/// # Errors
+///
+/// `git` cannot run, or `range` does not resolve.
+pub fn count_with_merges(dir: &Path, range: &str) -> anyhow::Result<usize> {
+    let raw = git::run(dir, ["rev-list", "--count", "--end-of-options", range, "--"])?;
+    raw.trim().parse().context("reading the number of commits")
 }
 
 const TAG_NAME: &str = "--format=%(refname:strip=2)";

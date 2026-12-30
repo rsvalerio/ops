@@ -38,19 +38,23 @@ pub fn files_to_write(root: &Path) -> Result<BTreeSet<PathBuf>, BumpError> {
         .get("workspace")
         .and_then(|workspace| workspace.get("package")?.get("version"))
         .and_then(Value::as_str);
-    if let Some(version) = shared {
+    if shared.is_some() {
         written.insert(PathBuf::from(MANIFEST));
-        versions.push((PathBuf::from(MANIFEST), parse_version(Path::new(MANIFEST), version)?));
     }
     for (dir, manifest) in &members {
         let file = dir.join(MANIFEST);
         let version = manifest.get("package").and_then(|package| package.get("version"));
-        match version {
-            Some(Value::String(version)) => {
+        match (version, shared) {
+            (Some(Value::String(version)), _) => {
                 versions.push((file.clone(), parse_version(&file, version)?));
                 written.insert(file);
             }
-            Some(inherited) if inherits(inherited) && shared.is_some() => {}
+            // The shared version counts only once a crate inherits it.
+            (Some(inherited), Some(shared)) if inherits(inherited) => {
+                let top = PathBuf::from(MANIFEST);
+                let version = parse_version(&top, shared)?;
+                versions.push((top, version));
+            }
             _ => {
                 return Err(BumpError::refused(format!("{} has no version", file.display())));
             }
@@ -171,22 +175,28 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, BumpError> {
         let glob = GlobBuilder::new(segment).build().map_err(|_| unsupported())?.compile_matcher();
         let mut matched = Vec::new();
         for dir in &dirs {
-            let parent = root.join(dir);
-            if !parent.is_dir() {
+            if !files::metadata(root, dir)?.is_some_and(|meta| meta.is_dir()) {
                 continue;
             }
+            let parent = root.join(dir);
             let reading = || format!("reading {}", parent.display());
             for entry in std::fs::read_dir(&parent).with_context(reading)? {
-                let name = entry.with_context(reading)?.file_name();
-                if glob.is_match(&name) {
-                    matched.push(dir.join(name));
+                let entry = entry.with_context(reading)?;
+                // Like cargo, a glob passes over files, such as a `.DS_Store`. A symlink stays, to
+                // be refused.
+                let is_file = entry.file_type().with_context(reading)?.is_file();
+                if !is_file && glob.is_match(entry.file_name()) {
+                    matched.push(dir.join(entry.file_name()));
                 }
             }
         }
         dirs = matched;
     }
-    // Like cargo, a glob passes over what has no manifest.
-    dirs.retain(|dir| root.join(dir).join(MANIFEST).is_file());
+    if dirs.is_empty() {
+        return Err(BumpError::refused(format!(
+            "the workspace member {pattern:?} matches nothing"
+        )));
+    }
     Ok(dirs)
 }
 
@@ -206,7 +216,8 @@ fn parse_version(file: &Path, version: &str) -> Result<Version, BumpError> {
     })
 }
 
-/// Refuse a requirement that a new version cannot simply be written into.
+/// Refuse a requirement that a new version cannot simply be written into, at the precision it
+/// has: going to 1.0.0, `0.4` becomes `1.0` and `0` becomes `1`.
 fn check_requirement(file: &Path, name: &str, requirement: &str) -> Result<(), BumpError> {
     let single = VersionReq::parse(requirement).is_ok_and(|parsed| match &*parsed.comparators {
         [] => true,

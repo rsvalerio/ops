@@ -40,7 +40,7 @@ fn a_shared_version_is_written_once_and_an_own_one_per_crate() {
         ("Cargo.toml", SHARED),
         ("crates/a/Cargo.toml", INHERITED),
         ("crates/b/Cargo.toml", OWN),
-        ("crates/notes/README.md", ""),
+        ("crates/README.md", ""),
         ("fuzz/Cargo.toml", "not a manifest"),
     ];
     assert_eq!(written(&files), ["Cargo.toml", "crates/b/Cargo.toml"]);
@@ -102,8 +102,18 @@ fn shapes_a_bump_does_not_handle_are_refused() {
     assert_refused(&[], "no Cargo.toml");
     assert_refused(&[("Cargo.toml", "[")], "does not parse");
     assert_refused(&[("Cargo.toml", "[workspace]\n")], "no crates");
+    let empty = "[workspace.package]\nversion = \"0.4.0\"\n";
+    assert_refused(&[("Cargo.toml", empty)], "no crates");
+    assert_refused(&[("Cargo.toml", SHARED), ("crates/x", "")], "matches nothing");
+    let stray = [("Cargo.toml", SHARED), ("crates/a/Cargo.toml", INHERITED), ("crates/b/x", "")];
+    assert_refused(&stray, "names crates/b, which has no Cargo.toml");
     assert_refused(&[("Cargo.toml", bare)], "has no version");
-    assert_refused(&[("Cargo.toml", SHARED), ("crates/a/Cargo.toml", other)], "do not share");
+    let split = [
+        ("Cargo.toml", SHARED),
+        ("crates/a/Cargo.toml", INHERITED),
+        ("crates/b/Cargo.toml", other),
+    ];
+    assert_refused(&split, "do not share");
     for (members, reason) in [
         ("missing", "has no Cargo.toml"),
         ("../x", "does not support"),
@@ -113,6 +123,23 @@ fn shapes_a_bump_does_not_handle_are_refused() {
         let root = format!("[workspace]\nmembers = [{members:?}]\n");
         assert_refused(&[("Cargo.toml", &root)], reason);
     }
+}
+
+#[test]
+fn a_shared_version_no_crate_inherits_is_not_compared() {
+    let own = "[package]\nname = \"x\"\nversion = \"0.9.0\"\n";
+    let files = [("Cargo.toml", SHARED), ("crates/a/Cargo.toml", own)];
+    assert_eq!(written(&files), ["Cargo.toml", "crates/a/Cargo.toml"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_glob_does_not_look_behind_a_symlink() {
+    let outside = workspace(&[("a/x", "")]);
+    let dir = workspace(&[("Cargo.toml", SHARED)]);
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("crates")).expect("symlink");
+    let err = files_to_write(dir.path()).expect_err("refused");
+    assert!(err.to_string().contains("crates goes through a symlink"), "{err}");
 }
 
 #[cfg(unix)]
