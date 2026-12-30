@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.109.0](https://github.com/rsvalerio/ops/compare/25b7caba619530df5a128c2beec62876729de8a0..v0.109.0) - 2026-12-30
+#### 🚀 Features
+- (**cli**) add ops bump --dry-run - ([25b7cab](https://github.com/rsvalerio/ops/commit/25b7caba619530df5a128c2beec62876729de8a0)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**cli**) show ops bump only in Rust projects and pass over symlinked files - ([76b6302](https://github.com/rsvalerio/ops/commit/76b6302226e6855e8f9b46a2ca2c2df60f1a0f3c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) take braces in a plain member path literally in ops bump --dry-run - ([f786357](https://github.com/rsvalerio/ops/commit/f78635799ad778543d9da46fb64aa2aa938fe93e)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) skip files in the middle of a member glob in ops bump --dry-run - ([16734ce](https://github.com/rsvalerio/ops/commit/16734ce24313550aa8052242e01095e3e6131462)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) match cargo's member globs in ops bump --dry-run - ([8f21dac](https://github.com/rsvalerio/ops/commit/8f21dac54df8343f5b294a89ac2af4fa1a934521)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) close the review gaps in ops bump --dry-run - ([2ce752c](https://github.com/rsvalerio/ops/commit/2ce752c2648437394c0ca1884e759d6cf7fffec2)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- record ops lint-commits as shipped and correct the 0.x breaking rule - ([4e9aa00](https://github.com/rsvalerio/ops/commit/4e9aa0026ab29bffdbb8e6314fa02b025aa304ce)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.108.0](https://github.com/rsvalerio/ops/compare/f1a2a04781e278a447d282cabbbf54cf05b9318d..v0.108.0) - 2026-12-30
 #### 🚀 Features
 - (**cli**) let amend! commits through the commit-msg check - ([40066cc](https://github.com/rsvalerio/ops/commit/40066cc87667aa1ab6caf63405baa54471e4297f)) - [@rsvalerio](https://github.com/rsvalerio)
