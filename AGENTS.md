@@ -93,6 +93,7 @@ vulnerabilities as described in [SECURITY.md](SECURITY.md).
 - `crates/cli/src/lock_cmd.rs`: `ops lock` — named `flock` locks under the common git dir, shared by all worktrees.
 - `extensions-rust/foundation/`: the Rust foundation templates and the `ops init --rust` scaffold and drift check — see `docs/foundation.md`.
 - `extensions/create-coderabbit-tasks/`: `ops backlog create-coderabbit-tasks` — whole-crate CodeRabbit reviews in throwaway orphan worktrees, findings filed as Triage tasks — see `docs/backlog.md`.
+- `extensions/bump/`: `ops lint-commits` — conventional-commit parsing and the allowed types from `[bump]`.
 - `extensions/`: generic extensions.
 - `extensions-<stack>/`: Each stack have its own code folder, e.g. extensions-java.
 

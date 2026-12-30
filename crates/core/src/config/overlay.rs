@@ -7,7 +7,9 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use super::commands::CommandSpec;
-use super::sections::{BacklogSection, CargoSection, FoundationSection, LintActionsSection};
+use super::sections::{
+    BacklogSection, BumpSection, CargoSection, FoundationSection, LintActionsSection,
+};
 use super::theme_types::ThemeConfig;
 
 /// Overlay configuration; only explicitly-set values overwrite the base.
@@ -37,6 +39,9 @@ pub struct ConfigOverlay {
     /// The allow-list accumulates across layers.
     #[serde(default)]
     pub lint_actions: Option<LintActionsSection>,
+    /// Types merge per key; a later layer never drops an earlier one.
+    #[serde(default)]
+    pub bump: Option<BumpSection>,
     /// All-`Option` like `backlog`.
     #[serde(default)]
     pub cargo: Option<CargoSection>,

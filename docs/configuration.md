@@ -193,6 +193,23 @@ manifests are root members or fixtures. ops only searches when you run those
 two commands, never on an ordinary run: the plan changes when `.ops.toml`
 changes, not when a directory appears.
 
+## Commit types and release tags
+
+`ops lint-commits` allows `feat`, `fix`, `perf`, `revert`, `docs`, `test`, `build`, `ci`,
+`refactor`, `chore` and `style`. `[bump.types]` adds to them:
+
+```toml
+[bump]
+tag_prefix = "v"   # default; what `--from-latest-tag` expects before the version
+
+[bump.types]
+doc = "📚 Documentation"   # a changelog title
+wip = false                # allowed, but kept out of the changelog
+```
+
+Types are case-sensitive. The titles are for the changelog `ops bump` will write;
+`ops lint-commits` reads only the names.
+
 ## Cloning existing commands
 
 To define a command as a variant of an existing one — typically a stack default — without copying (and going stale on) its whole spec, use `clone`:

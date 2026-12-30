@@ -35,6 +35,7 @@ ops-create-review-tasks = { workspace = true }
 ops-create-coderabbit-tasks = { workspace = true }
 ops-create-review-tasks-rust = { workspace = true, optional = true }
 ops-git = { workspace = true }
+ops-bump = { workspace = true }
 ops-tfplan = { workspace = true, optional = true }
 ops-about-terraform = { workspace = true, optional = true }
 ops-about-rust = { workspace = true, optional = true }

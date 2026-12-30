@@ -85,6 +85,7 @@ impl FromStr for OpsVersion {
 /// Every config field by the release that first accepted it, newest first.
 /// `commands` entries are keyed by shape (`exec`, `composite`, `clone`).
 const HISTORY: &[(OpsVersion, &[&str])] = &[
+    (OpsVersion::new(0, 108, 0), &["bump", "bump.tag_prefix", "bump.types"]),
     (OpsVersion::new(0, 92, 0), &["cargo.lint_exemptions"]),
     (OpsVersion::new(0, 91, 0), &["exec.after", "exec.wrap", "clone.after", "clone.wrap"]),
     (OpsVersion::new(0, 88, 0), &["cargo.workspaces"]),
@@ -392,7 +393,7 @@ fn walk(table: &toml::Table, row: &str, path: &str, ctx: &mut WalkCtx<'_>) {
             }
             "theme.report" => walk(nested, "report", &child_path, ctx),
             "output" | "data" | "extensions" | "about" | "backlog" | "foundation"
-            | "lint_actions" | "cargo" => walk(nested, &child_row, &child_path, ctx),
+            | "lint_actions" | "bump" | "cargo" => walk(nested, &child_row, &child_path, ctx),
             _ => {}
         }
     }
@@ -424,8 +425,8 @@ mod tests {
     use super::super::commands::{CloneCommandSpec, CompositeCommandSpec, ExecCommandSpec};
     use super::super::extend::ExtendEntry;
     use super::super::sections::{
-        AboutConfig, BacklogSection, CargoSection, DataConfig, ExtensionConfig, FoundationSection,
-        LintActionsSection, OutputConfig,
+        AboutConfig, BacklogSection, BumpSection, CargoSection, DataConfig, ExtensionConfig,
+        FoundationSection, LintActionsSection, OutputConfig,
     };
     use super::super::strategy::Strategy;
     use super::super::theme_types::{ReportTheme, ThemeConfig};
@@ -491,6 +492,7 @@ mod tests {
         assert_listed::<BacklogSection>("backlog");
         assert_listed::<FoundationSection>("foundation");
         assert_listed::<LintActionsSection>("lint_actions");
+        assert_listed::<BumpSection>("bump");
         assert_listed::<CargoSection>("cargo");
         assert_listed::<ExecCommandSpec>("exec");
         assert_listed::<CompositeCommandSpec>("composite");

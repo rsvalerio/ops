@@ -106,6 +106,7 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
         backlog,
         foundation,
         lint_actions,
+        bump,
         cargo,
         stack,
     } = overlay;
@@ -132,6 +133,10 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
         if !base.lint_actions.allow.contains(&prefix) {
             base.lint_actions.allow.push(prefix);
         }
+    }
+    if let Some(bump) = bump {
+        copy_optional_field(&mut base.bump.tag_prefix, Some(&bump.tag_prefix));
+        merge_indexmap(&mut base.bump.types, Some(bump.types));
     }
     if let Some(cargo) = cargo.as_ref() {
         copy_optional_field(&mut base.cargo.locked, Some(&cargo.locked));
@@ -356,6 +361,26 @@ mod tests {
             merge_config(&mut base, layer);
         }
         assert_eq!(base.lint_actions.allow, ["a/", "b/", "c/"]);
+    }
+
+    /// `[bump.types]` merges per key, and only a title or `false` is a value.
+    #[test]
+    fn merge_config_bump_types_merge_per_key() {
+        use super::super::BumpType;
+        let mut base = Config::default();
+        assert_eq!(base.bump.tag_prefix(), "v");
+        for layer in [
+            "[bump]\ntag_prefix = \"\"\n[bump.types]\ndoc = \"Docs\"\nwip = \"WIP\"\n",
+            "[bump.types]\nwip = false\n",
+        ] {
+            merge_config(&mut base, toml::from_str(layer).expect("parse layer"));
+        }
+        assert_eq!(base.bump.tag_prefix(), "");
+        assert_eq!(base.bump.types.get("doc"), Some(&BumpType::Titled("Docs".to_owned())));
+        assert_eq!(base.bump.types.get("wip"), Some(&BumpType::Hidden));
+        for bad in ["[bump.types]\nwip = true\n", "[bump.types]\nwip = 1\n", "[bump]\nx = 1\n"] {
+            assert!(toml::from_str::<ConfigOverlay>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

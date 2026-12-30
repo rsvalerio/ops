@@ -60,6 +60,7 @@ mod init_cmd;
 #[cfg(feature = "stack-rust")]
 mod init_rust_cmd;
 mod lint_actions_cmd;
+mod lint_commits_cmd;
 mod lock_cmd;
 mod msrv_cmd;
 mod new_command_cmd;
@@ -288,6 +289,9 @@ fn dispatch(
             | CoreSubcommand::CheckWorkspaces
             | CoreSubcommand::LintActions { .. }),
         ) => return run_check(sub, early_config, cli.dry_run),
+        Some(CoreSubcommand::LintCommits(args)) => {
+            return Ok(lint_commits_cmd::run_lint_commits(args));
+        }
         Some(CoreSubcommand::Explain(args)) => {
             return run_cmd::run_explain(std::sync::Arc::clone(early_config), &args);
         }

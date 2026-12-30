@@ -82,7 +82,8 @@ pub fn builtin_category(name: &str) -> &'static str {
         | "semver"
         | "feature-matrix"
         | "doc-ids"
-        | "lint-actions" => "Code Quality",
+        | "lint-actions"
+        | "lint-commits" => "Code Quality",
         "init" | "theme" | "extension" | "run-before-commit" | "run-before-push" => "Setup",
         _ => "Commands",
     }

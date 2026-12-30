@@ -201,6 +201,7 @@ impl TestConfigBuilder {
             backlog: crate::config::BacklogSection::default(),
             foundation: crate::config::FoundationSection::default(),
             lint_actions: crate::config::LintActionsSection::default(),
+            bump: crate::config::BumpSection::default(),
             cargo: crate::config::CargoSection::default(),
             stack: None,
             provenance: crate::config::CommandProvenance::default(),
@@ -309,6 +310,7 @@ impl ConfigOverlayBuilder {
             backlog: None,
             foundation: None,
             lint_actions: None,
+            bump: None,
             cargo: None,
             stack: None,
         }

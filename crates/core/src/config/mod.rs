@@ -51,8 +51,8 @@ pub use overlay::{
 };
 pub use root::{CloneOrigin, CommandProvenance, Config, MAX_COMPOSITE_DEPTH};
 pub use sections::{
-    AboutConfig, BacklogSection, CargoSection, DataConfig, ExtensionConfig, FoundationSection,
-    LintActionsSection, OutputConfig,
+    AboutConfig, BacklogSection, BumpSection, BumpType, CargoSection, DataConfig, ExtensionConfig,
+    FoundationSection, LintActionsSection, OutputConfig,
 };
 pub use strategy::{
     substitute as substitute_matrix_refs, Matrix, MatrixCell, MatrixEntry, MatrixExpandError,

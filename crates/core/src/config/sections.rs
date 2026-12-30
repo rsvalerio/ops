@@ -127,6 +127,68 @@ impl LintActionsSection {
     }
 }
 
+/// `[bump]`: how `ops lint-commits` reads commits and release tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BumpSection {
+    /// What precedes the version in a release tag; see [`BumpSection::tag_prefix`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_prefix: Option<String>,
+    /// Commit types on top of the default ones, or new changelog titles for those.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub types: IndexMap<String, BumpType>,
+}
+
+impl BumpSection {
+    pub(crate) fn is_default(&self) -> bool {
+        self.tag_prefix.is_none() && self.types.is_empty()
+    }
+
+    /// The configured tag prefix, `v` when unset.
+    #[must_use]
+    pub fn tag_prefix(&self) -> &str {
+        self.tag_prefix.as_deref().unwrap_or("v")
+    }
+}
+
+/// A `[bump.types]` value.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "BumpTypeValue", into = "BumpTypeValue")]
+pub enum BumpType {
+    /// The changelog section the type's commits go under.
+    Titled(String),
+    /// `false`: allowed, but left out of the changelog.
+    Hidden,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, expecting = "expected a changelog title or `false`")]
+enum BumpTypeValue {
+    Title(String),
+    Listed(bool),
+}
+
+impl TryFrom<BumpTypeValue> for BumpType {
+    type Error = &'static str;
+
+    fn try_from(value: BumpTypeValue) -> Result<Self, Self::Error> {
+        match value {
+            BumpTypeValue::Title(title) => Ok(Self::Titled(title)),
+            BumpTypeValue::Listed(false) => Ok(Self::Hidden),
+            BumpTypeValue::Listed(true) => Err("expected a changelog title or `false`, not `true`"),
+        }
+    }
+}
+
+impl From<BumpType> for BumpTypeValue {
+    fn from(value: BumpType) -> Self {
+        match value {
+            BumpType::Titled(title) => Self::Title(title),
+            BumpType::Hidden => Self::Listed(false),
+        }
+    }
+}
+
 /// `[backlog]` settings; every leaf is `Option` so unset keys fall back to the defaults.
 ///
 /// [`BacklogSection::sane_defaults`] mirrors `ops-backlog`'s `BacklogConfig::default()`; a CLI

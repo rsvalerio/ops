@@ -406,6 +406,15 @@ pub enum CoreSubcommand {
         #[arg(long = "allow", value_name = "PREFIX")]
         allow: Vec<String>,
     },
+    /// Check commit messages: conventional format and an allowed type.
+    ///
+    /// The allowed types are feat, fix, perf, revert, docs, test, build, ci,
+    /// refactor, chore and style, plus the keys of `[bump.types]` in
+    /// `.ops.toml`. Merge commits are skipped. Exits 1 when a message is
+    /// refused, 2 on a bad config or bad arguments, and 3 when git or a file
+    /// read fails, such as a range that does not resolve.
+    #[command(name = "lint-commits")]
+    LintCommits(LintCommitsArgs),
     /// Show a command's resolved execution plan without running anything.
     ///
     /// Resolves each command exactly as `ops <cmd>...` would and prints the
@@ -452,6 +461,28 @@ pub enum ConfigAction {
         #[arg(long = "as", value_name = "VERSION")]
         target: Option<ops_core::config::OpsVersion>,
     },
+}
+
+/// Arguments of `ops lint-commits`: at most one source of messages.
+#[derive(clap::Args, Debug, Clone)]
+pub struct LintCommitsArgs {
+    /// Commits to check, as `<from>..<to>`; a single revision means its whole
+    /// history [default: origin/main..HEAD].
+    #[arg(value_name = "RANGE", conflicts_with_all = ["from_latest_tag", "file", "message"])]
+    pub range: Option<String>,
+    /// Check the commits since the latest stable release tag.
+    #[arg(long, conflicts_with_all = ["file", "message"])]
+    pub from_latest_tag: bool,
+    /// Check a message file, for a `commit-msg` hook. Comment lines are
+    /// ignored, and any message passes while a merge is in progress.
+    #[arg(long, value_name = "PATH", conflicts_with = "message")]
+    pub file: Option<PathBuf>,
+    /// Check one message, such as a pull request's title.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub message: Option<String>,
+    /// Print the refused messages as a JSON array of hash, subject and reason.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments of `ops explain`.
