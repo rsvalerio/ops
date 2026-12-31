@@ -193,3 +193,23 @@ fn a_toml_the_merge_cannot_take_is_an_error() {
     assert!(merge("cargo = 1\n", false, Scope::Foundation).is_err());
     assert!(merge("not toml [", false, Scope::Foundation).is_err());
 }
+
+#[test]
+fn force_turns_a_composite_or_a_clone_into_a_command_that_loads() {
+    use ops_core::config::CommandSpec;
+    for before in [
+        "[commands.release-lint]\ncommands = [\"a\"]\nparallel = true\nfail_fast = false\nalias = [\"rl\"]\n",
+        "[commands.release-lint]\nclone = \"clippy\"\nargs = [\"--release\"]\nalias = [\"rl\"]\n",
+        "[commands]\nrelease-lint = { clone = \"clippy\", alias = [\"rl\"] }\n",
+    ] {
+        let (text, written) = merge(before, true, Scope::Foundation).expect("merge");
+        let outcome = |w: &&Written| w.target.ends_with("release-lint");
+        assert_eq!(written.iter().find(outcome).expect("written").outcome, Outcome::Replaced);
+        let doc: toml::Table = toml::from_str(&text).expect("parses");
+        let spec: CommandSpec =
+            doc["commands"]["release-lint"].clone().try_into().expect("loads as a command");
+        assert!(matches!(&spec, CommandSpec::Exec(exec) if exec.program == "cargo"), "{text}");
+        assert_eq!(spec.aliases(), ["rl"], "{text}");
+        assert!(check_text(&text, Scope::Foundation).is_empty(), "{text}");
+    }
+}

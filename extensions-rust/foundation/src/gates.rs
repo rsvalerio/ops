@@ -295,6 +295,16 @@ fn merge_command(
         }
         return Ok(Outcome::Replaced);
     }
+    // The spec is a single program, and a composite's or a clone's keys do not load beside it.
+    if ["commands", "clone"].iter().any(|key| table.contains_key(key)) {
+        let names = ["aliases", "alias"].map(|key| (key, table.remove(key)));
+        table.clear();
+        for (key, item) in names {
+            if let Some(item) = item {
+                table.insert(key, item);
+            }
+        }
+    }
     let rendered: toml_edit::DocumentMut =
         toml::to_string(spec).context("rendering a gates command")?.parse()?;
     for (key, item) in rendered.iter() {
