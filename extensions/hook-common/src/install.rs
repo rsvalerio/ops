@@ -893,7 +893,6 @@ mod tests {
         assert!(err.to_string().contains("not a .git directory"), "unexpected: {err}");
     }
 
-    /// A `.git` directory without `HEAD` is refused: the name alone is not enough.
     #[test]
     fn a_linked_worktree_installs_into_the_hooks_dir_git_reads() {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
@@ -919,6 +918,7 @@ mod tests {
         assert_eq!(path, git.join("hooks/pre-commit"));
     }
 
+    /// A `.git` directory without `HEAD` is refused: the name alone is not enough.
     #[test]
     fn install_hook_rejects_bogus_dot_git_without_head() {
         let cfg = commit_config();

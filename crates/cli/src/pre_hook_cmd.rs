@@ -52,6 +52,14 @@ pub fn run_before_push_install(config: &ops_core::config::Config) -> anyhow::Res
 mod tests {
     use super::*;
     use crate::CwdGuard;
+    use ops_core::test_utils::EnvGuard;
+
+    /// Enter `dir` without the developer's git config, whose `core.hooksPath` stops an install.
+    fn enter(dir: &std::path::Path) -> ([EnvGuard; 2], CwdGuard) {
+        let cwd = CwdGuard::new(dir).expect("CwdGuard");
+        let env = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].map(|k| EnvGuard::set(k, "/dev/null"));
+        (env, cwd)
+    }
 
     fn setup_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -63,7 +71,7 @@ mod tests {
 
     fn install_creates_hook_and_config(ops: &HookOps, hook_filename: &str) {
         let dir = setup_repo();
-        let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
+        let _guard = enter(dir.path());
 
         let selected = vec!["verify".to_string()];
         let mut buf = Vec::new();
@@ -89,7 +97,7 @@ mod tests {
 
     fn install_with_empty_selection_skips_config(ops: &HookOps, hook_filename: &str) {
         let dir = setup_repo();
-        let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
+        let _guard = enter(dir.path());
 
         let mut buf = Vec::new();
         let config = ops_core::config::Config::default();
@@ -111,7 +119,7 @@ mod tests {
 
     fn install_no_git_dir_errors(ops: &HookOps) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
+        let _guard = enter(dir.path());
 
         let mut buf = Vec::new();
         let config = ops_core::config::Config::default();
@@ -126,15 +134,17 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn commit_install_creates_hook_and_config() {
         install_creates_hook_and_config(&COMMIT_OPS, "pre-commit");
         install_creates_hook_and_config(&COMMIT_OPS, "commit-msg");
     }
 
     #[test]
+    #[serial_test::serial]
     fn install_asks_nothing_where_the_command_is_configured() {
         let dir = setup_repo();
-        let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
+        let _guard = enter(dir.path());
         let mut config = ops_core::config::Config::default();
         let spec = ops_core::test_utils::exec_spec("true", &[]);
         config
@@ -152,10 +162,11 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn install_is_refused_where_git_would_ignore_the_hook() {
         let dir = tempfile::tempdir().expect("tempdir");
         ops_backlog::cmd::git::run(dir.path(), ["init", "-q"]).expect("git init");
-        let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
+        let _guard = enter(dir.path());
         for (ops, path) in [(&COMMIT_OPS, ".githooks"), (&PUSH_OPS, "")] {
             ops_backlog::cmd::git::run(dir.path(), ["config", "core.hooksPath", path])
                 .expect("git config");
@@ -172,26 +183,31 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn push_install_creates_hook_and_config() {
         install_creates_hook_and_config(&PUSH_OPS, "pre-push");
     }
 
     #[test]
+    #[serial_test::serial]
     fn commit_install_with_empty_selection_skips_config() {
         install_with_empty_selection_skips_config(&COMMIT_OPS, "pre-commit");
     }
 
     #[test]
+    #[serial_test::serial]
     fn push_install_with_empty_selection_skips_config() {
         install_with_empty_selection_skips_config(&PUSH_OPS, "pre-push");
     }
 
     #[test]
+    #[serial_test::serial]
     fn commit_install_no_git_dir_errors() {
         install_no_git_dir_errors(&COMMIT_OPS);
     }
 
     #[test]
+    #[serial_test::serial]
     fn push_install_no_git_dir_errors() {
         install_no_git_dir_errors(&PUSH_OPS);
     }

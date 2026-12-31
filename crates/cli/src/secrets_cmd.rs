@@ -14,8 +14,9 @@ const GITLEAKS: &str = "gitleaks";
 /// How to install gitleaks, as `ops explain --json` reports it.
 pub const GITLEAKS_INSTALL: &str = "`mise use gitleaks` or `brew install gitleaks`";
 
-/// `HEAD`, because gitleaks scans every local branch by default, stashes included.
-const HISTORY_ARGS: &[&str] = &["--log-opts=HEAD"];
+/// `HEAD`, because gitleaks scans every local branch by default, stashes included. `remerge`
+/// (git 2.35) shows what a merge commit changed beyond merging, which `git log -p` leaves out.
+const HISTORY_ARGS: &[&str] = &["--log-opts=--diff-merges=remerge HEAD"];
 const STAGED_ARGS: &[&str] = &["--pre-commit", "--staged"];
 
 fn gitleaks_args(staged: bool) -> Vec<&'static str> {
@@ -35,7 +36,12 @@ fn gitleaks_args(staged: bool) -> Vec<&'static str> {
 /// `cwd` is not in a git work tree, the clone is shallow, or gitleaks could not be spawned.
 pub fn run_secrets(cwd: &Path, staged: bool, dry_run: bool) -> anyhow::Result<ExitCode> {
     let args = gitleaks_args(staged);
-    let line = format!("{GITLEAKS} {}", args.join(" "));
+    let line = ops_core::subprocess::shell_join(
+        &std::iter::once(GITLEAKS)
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    );
     let mut out = std::io::stdout().lock();
     if dry_run {
         writeln!(out, "{line}")?;
@@ -71,8 +77,10 @@ pub fn run_secrets(cwd: &Path, staged: bool, dry_run: bool) -> anyhow::Result<Ex
     }
 }
 
+/// Whether `HEAD` has a commit; an orphan branch has none, whatever other branches hold.
 fn has_commits(root: &Path) -> anyhow::Result<bool> {
-    Ok(!git::run(root, ["rev-list", "--all", "--max-count=1"])?.trim().is_empty())
+    let args = ["status", "--porcelain=v2", "--branch", "--untracked-files=no"];
+    Ok(!git::run(root, args)?.lines().any(|line| line == "# branch.oid (initial)"))
 }
 
 /// A shallow clone would pass on the few commits it has.
@@ -108,6 +116,8 @@ mod tests {
             assert_eq!(args.first(), Some(&"git"));
             assert!(args.contains(&"--redact"), "{args:?}");
             assert_eq!(args.contains(&"--staged"), staged, "{args:?}");
+            let merges = args.iter().any(|arg| arg.contains("--diff-merges=remerge"));
+            assert_eq!(merges, !staged, "{args:?}");
         }
     }
 
@@ -131,6 +141,11 @@ mod tests {
     fn a_repository_without_commits_passes() {
         let dir = tempfile::tempdir().expect("tempdir");
         git_in(dir.path(), &["init", "-q"]);
+        assert_eq!(run_secrets(dir.path(), false, false).expect("run"), ExitCode::SUCCESS);
+
+        git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+        assert!(has_commits(dir.path()).expect("git status"));
+        git_in(dir.path(), &["checkout", "-q", "--orphan", "fresh"]);
         assert_eq!(run_secrets(dir.path(), false, false).expect("run"), ExitCode::SUCCESS);
     }
 
