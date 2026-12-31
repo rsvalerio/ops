@@ -1,7 +1,9 @@
 # Plan: `ops bump` and `ops lint-commits`, and no cocogitto
 
-> **Status, 2026-12-31:** steps 1 (`ops lint-commits`, #245) and 3 (`ops bump`; its dry run in
-> #246) are built. Steps 4–7 are not started.
+> **Status, 2026-12-31:** steps 1 to 4 are done: `ops lint-commits` (#245), forge's `commits.yml`
+> (forge v0.12.0), `ops bump` (#246, #248) and forge's engine choice (forge v0.13.0), through which
+> forge-testbed releases. Step 5 is on its branch. Step 6 starts with valysec, ops, valypost and
+> valycheck; dbsec follows.
 >
 > Drafted 2026-12-10 and rewritten 2026-12-30. The rewrite moves the config to `.ops.toml`,
 > parses with `git-conventional`, adds commit linting and the scaffold changes, and drops
@@ -204,22 +206,15 @@ them from the manifests is new, so the replay runs again.
 
 - `ops init --rust --release` writes `[bump]` in `.ops.toml` instead of `cog.toml`, plus what it
   writes today. It never deletes a `cog.toml`: it says that deleting it is what switches the repo.
-- `ops init --rust --service --no-container`: the systemd unit, `packaging/deb/package.yml`, the env
-  file and the CI deb job, with no Dockerfile, `docker.yml` or `publish-ghcr.yml`. It also leaves
-  `./publish-ghcr` out of `publish-jobs` in `dist-workspace.toml`; with it there, the generated
-  `release.yml` calls a workflow that does not exist. Today `--service` always writes them all.
+- `ops init --rust --service`: the systemd unit, `packaging/deb/package.yml`, the env file and the CI
+  deb job. `--container` adds the image: Dockerfile, `.dockerignore`, `docker.yml`,
+  `publish-ghcr.yml`, and `./publish-ghcr` in `publish-jobs`. Both are opt-in, so neither writes a
+  file the other flag has to exclude. Before this, `--service` always wrote them all.
 - `--apt-repository <owner>/<name>`: the `publish-deb-dist.yml` wrapper passes `apt-repository` and
   `owner`. forge has both inputs; they default to rsvalerio's pool.
-- `ops init --rust --commits`: the wrapper around forge's `commits.yml`, `.githooks/commit-msg`,
-  `.githooks/pre-commit` (gitleaks), `.githooks/pre-push`, and the `hooks`, `commits` and
-  `secrets` commands.
-  - `hooks` points `core.hooksPath` at `.githooks`, and git then stops reading its own hooks
-    directory, where `ops run-before-commit install` and `ops run-before-push install` write. So
-    each of the three ends by running the hook of the same name there, when there is one; for
-    `pre-push` that is all it does. `hooks` refuses when that directory has any other active hook.
-  - That directory is `hooks` under `git rev-parse --git-common-dir`, for the forwarding and the
-    refusal alike. In a linked worktree `.git` is a file, so `.git/hooks` finds nothing, and
-    `--git-path hooks` would answer `.githooks` once `core.hooksPath` is set.
+- `ops init --rust --commits`: the wrapper around forge's `commits.yml`. The git hooks and the
+  commands first planned here came with #251 instead, as ops defaults: `ops secrets`,
+  `ops run-before-commit install` and its `commit-msg` hook.
   - The wrapper triggers on `pull_request` with `types: [opened, synchronize, reopened, edited]`.
     `edited` is not a default, and without it a title changed after the check is never checked.
 - A virtual workspace works: the release and service code reads only the root `[package]` today. It
@@ -269,7 +264,7 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
    pin to the release from step 1.
 3. `ops bump --dry-run`, then the full `ops bump`. Done.
 4. forge's `bump.yml` picks the engine, and its ops pin moves. forge-testbed releases through it.
-5. `ops init`: `[bump]`, `--no-container`, `--apt-repository`, virtual workspaces.
+5. `ops init`: `[bump]`, `--container`, `--apt-repository`, `--commits`, virtual workspaces.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.
    dbsec's changelog moves from cog's `default` template to this format, its gate from `cog check`
    to `ops lint-commits --from-latest-tag`, and its other two hooks to `pre_hooks`.

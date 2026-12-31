@@ -7,7 +7,7 @@ use anyhow::Context;
 
 use crate::{append_block, Outcome, Written};
 
-const GITIGNORE: &str = ".gitignore";
+pub const GITIGNORE: &str = ".gitignore";
 
 /// The entries a Rust repo ignores.
 pub const GITIGNORE_TEMPLATE: &str = include_str!("../templates/gitignore");
@@ -42,11 +42,9 @@ fn merge(text: &str) -> Option<String> {
 /// If `.gitignore` cannot be read or written.
 pub fn scaffold(root: &Path) -> anyhow::Result<Written> {
     let path = root.join(GITIGNORE);
-    let (text, existed) = match std::fs::read_to_string(&path) {
-        Ok(text) => (text, true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
-        Err(e) => return Err(e).context("reading .gitignore"),
-    };
+    let current = crate::read_inside(root, GITIGNORE)?;
+    let existed = current.is_some();
+    let text = current.unwrap_or_default();
     let outcome = match merge(&text) {
         None => Outcome::Kept,
         Some(merged) => {

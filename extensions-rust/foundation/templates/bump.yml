@@ -1,7 +1,7 @@
 name: Bump
 
 # Written by `ops init --rust --release`. A thin wrapper: the job lives in
-# rsvalerio/forge, which runs `cog bump --auto`, publishes the bump commit and
+# rsvalerio/forge, which runs `ops bump`, publishes the bump commit and
 # tag through the GitHub API so they land Verified, and dispatches release.yml.
 # See https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#bump
 

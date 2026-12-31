@@ -11,6 +11,8 @@ const CI: &str =
     "name: CI\non:\n  push:\n    branches: [main]\n\npermissions:\n  contents: read\n\n\
 jobs:\n  rust:\n    uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1\n";
 
+const WITH_IMAGE: ServiceOptions = ServiceOptions { port: 3001, container: true };
+
 fn project(manifest: &str) -> tempfile::TempDir {
     let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
     std::fs::write(dir.path().join(crate::MANIFEST), manifest).expect("manifest");
@@ -34,12 +36,12 @@ fn read(dir: &tempfile::TempDir, rel: &str) -> String {
 
 fn scaffolded() -> tempfile::TempDir {
     let dir = project(PACKAGE);
-    scaffold_service(dir.path(), false, ServiceOptions { port: 3001 }).expect("scaffold");
+    scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
     dir
 }
 
 fn drift(dir: &tempfile::TempDir) -> Vec<Drift> {
-    collect(dir.path()).expect("collect")
+    collect(dir.path(), true).expect("collect")
 }
 
 fn at<'a>(drift: &'a [Drift], location: &str) -> Vec<&'a str> {
@@ -50,7 +52,8 @@ fn at<'a>(drift: &'a [Drift], location: &str) -> Vec<&'a str> {
 fn the_dockerfile_template_builds_with_the_mise_rust_pin_from_digests() {
     let dir = project(PACKAGE);
     let mut out = Vec::new();
-    check_dockerfile(dir.path(), DOCKERFILE_TEMPLATE, &mut out);
+    let pin = mise_rust_pin(dir.path()).expect("mise.toml");
+    check_dockerfile(pin.as_deref(), DOCKERFILE_TEMPLATE, &mut out);
     assert!(out.is_empty(), "{out:?}");
     assert!(GHCR_WORKFLOW.template.contains(&format!("uses: {}@v1", GHCR_WORKFLOW.calls)));
 }
@@ -58,8 +61,7 @@ fn the_dockerfile_template_builds_with_the_mise_rust_pin_from_digests() {
 #[test]
 fn scaffold_writes_every_file_then_the_check_is_clean() {
     let dir = project(PACKAGE);
-    let written =
-        scaffold_service(dir.path(), false, ServiceOptions { port: 3001 }).expect("scaffold");
+    let written = scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
     let outcome =
         |target: &str| written.iter().find(|w| w.target == target).map(|w| w.outcome.clone());
     for target in [
@@ -86,8 +88,8 @@ fn scaffold_writes_every_file_then_the_check_is_clean() {
     crate::scaffold(dir.path(), false).expect("foundation");
     // What `dist generate --mode=ci` leaves behind.
     std::fs::write(dir.path().join(crate::RELEASE_YML), "name: Release\n").expect("release.yml");
-    let report =
-        check_with_service(dir.path(), &IndexMap::new(), &[], None).expect("check_with_service");
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None, true)
+        .expect("check_with_service");
     assert!(report.drift.is_empty(), "{:?}", report.drift);
 }
 
@@ -108,12 +110,12 @@ fn the_release_gate_checks_the_service_config() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(args, ["init", "--rust", "--service", "--check"]);
-    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None).expect("check");
+    assert_eq!(args, ["init", "--rust", "--service", "--container", "--check"]);
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None, true).expect("check");
     assert!(report.drift.is_empty(), "{:?}", report.drift);
 
     std::fs::remove_file(dir.path().join(DOCKERFILE)).expect("rm Dockerfile");
-    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None).expect("check");
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None, true).expect("check");
     let locations: Vec<&str> = report.drift.iter().map(|d| d.location.as_str()).collect();
     assert_eq!(locations, [DOCKERFILE], "{:?}", report.drift);
 }
@@ -122,7 +124,7 @@ fn the_release_gate_checks_the_service_config() {
 fn a_second_scaffold_keeps_everything() {
     let dir = scaffolded();
     let ci = read(&dir, CI_WORKFLOW);
-    let written = scaffold_service(dir.path(), false, ServiceOptions::default()).expect("again");
+    let written = scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("again");
     let changed: Vec<_> = written.iter().filter(|w| w.outcome != Outcome::Kept).collect();
     assert!(changed.is_empty(), "{changed:?}");
     assert_eq!(read(&dir, CI_WORKFLOW), ci);
@@ -174,9 +176,9 @@ fn a_single_bin_target_names_the_service() {
     let dir = project(
         "[package]\nname = \"web\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"webd\"\npath = \"src/main.rs\"\n",
     );
-    scaffold_service(dir.path(), false, ServiceOptions::default()).expect("scaffold");
+    scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
     assert!(dir.path().join("packaging/deb/webd.service").is_file());
-    assert!(read(&dir, DOCKERFILE).contains("WEBD_LISTEN=0.0.0.0:8080"));
+    assert!(read(&dir, DOCKERFILE).contains("WEBD_LISTEN=0.0.0.0:3001"));
     let spec = read(&dir, SPEC);
     assert!(spec.contains("description: \"webd service\"\n"), "{spec}");
     assert!(spec.contains("# maintainer: "), "{spec}");
@@ -187,7 +189,7 @@ fn a_single_bin_target_names_the_service() {
 #[test]
 fn a_name_no_deb_can_carry_is_refused_before_anything_is_written() {
     let dir = project("[package]\nname = \"Web_App\"\nversion = \"0.1.0\"\n");
-    let err = scaffold_service(dir.path(), false, ServiceOptions::default()).expect_err("name");
+    let err = scaffold_service(dir.path(), false, WITH_IMAGE, None).expect_err("name");
     assert!(format!("{err:#}").contains("lowercase letters, digits and hyphens"), "{err:#}");
     assert!(!dir.path().join(DOCKERFILE).exists());
     assert!(!dir.path().join(DIST).exists());
@@ -197,7 +199,7 @@ fn a_name_no_deb_can_carry_is_refused_before_anything_is_written() {
 fn a_ci_yml_the_job_cannot_be_appended_to_is_refused_before_anything_is_written() {
     let dir = project(PACKAGE);
     put(&dir, CI_WORKFLOW, &format!("{CI}\nenv:\n  X: y\n"));
-    let err = scaffold_service(dir.path(), false, ServiceOptions::default()).expect_err("ci");
+    let err = scaffold_service(dir.path(), false, WITH_IMAGE, None).expect_err("ci");
     assert!(format!("{err:#}").contains("add the job by hand"), "{err:#}");
     assert!(!dir.path().join(DOCKERFILE).exists());
 }
@@ -254,7 +256,7 @@ fn the_check_reports_a_dockerfile_without_the_binary_arg() {
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(messages[0].contains("`ARG BINARY=source` before the first FROM"), "{}", messages[0]);
     assert!(messages[0].contains("compiles the service again"), "{}", messages[0]);
-    assert!(messages[0].contains("--rust --service --force"), "{}", messages[0]);
+    assert!(messages[0].contains("--rust --service --container --force"), "{}", messages[0]);
 }
 
 #[test]
@@ -317,7 +319,7 @@ fn the_check_reports_missing_files_and_a_ghcr_wrapper_that_does_not_call_forge()
     let ghcr = at(&drift, GHCR_WORKFLOW.path);
     assert_eq!(ghcr.len(), 1, "{drift:?}");
     assert!(ghcr[0].contains("does not call forge's"), "{}", ghcr[0]);
-    assert!(ghcr[0].contains("--rust --service --force"), "{}", ghcr[0]);
+    assert!(ghcr[0].contains("--rust --service --container --force"), "{}", ghcr[0]);
     assert!(at(&drift, GHCR_BINARY_LOCATION).is_empty(), "{drift:?}");
     assert_eq!(at(&drift, DOCKERIGNORE).len(), 1, "{drift:?}");
 }
@@ -378,7 +380,7 @@ fn service_waivers_are_only_unused_to_the_service_check() {
     assert!(gate.unused_waivers.is_empty(), "{:?}", gate.unused_waivers);
     let release = check_release(dir.path(), &waivers).expect("release");
     assert!(release.unused_waivers.is_empty(), "{:?}", release.unused_waivers);
-    let service = check_with_service(dir.path(), &waivers, &[], None).expect("service");
+    let service = check_with_service(dir.path(), &waivers, &[], None, true).expect("service");
     assert_eq!(service.unused_waivers.len(), 3, "{:?}", service.unused_waivers);
 }
 
@@ -391,4 +393,140 @@ fn image_references_split_into_tag_and_name() {
     assert!(!is_rust_image("rustlang/other:1"));
     assert_eq!(ghcr_image("https://github.com/Acme/App.git"), Some("ghcr.io/acme/app".into()));
     assert_eq!(ghcr_image("https://gitlab.com/acme/app"), None);
+}
+
+#[test]
+fn without_the_container_flag_a_service_ships_no_image() {
+    let dir = project(PACKAGE);
+    let options = ServiceOptions { container: false, ..WITH_IMAGE };
+    scaffold_service(dir.path(), false, options, None).expect("scaffold");
+    for rel in [DOCKERFILE, DOCKERIGNORE, DOCKER_WORKFLOW, GHCR_WORKFLOW.path] {
+        assert!(!dir.path().join(rel).exists(), "{rel}");
+    }
+    assert!(!read(&dir, DIST).contains(&format!("\"{GHCR_PUBLISH_JOB}\"")));
+    crate::scaffold(dir.path(), false).expect("foundation");
+    std::fs::write(dir.path().join(crate::RELEASE_YML), "name: Release\n").expect("release.yml");
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None, false).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+
+    // Asking for the image later adds it and widens the gate.
+    scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
+    let report = check_with_service(dir.path(), &IndexMap::new(), &[], None, true).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+}
+
+#[test]
+fn a_gate_without_the_container_flag_fails_where_the_release_publishes_an_image() {
+    let dir = scaffolded();
+    let drift = collect(dir.path(), false).expect("collect");
+    let messages = at(&drift, gates::ARGS_LOCATION);
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains("--rust --service --container"), "{messages:?}");
+    assert_eq!(drift.len(), 1, "{drift:?}");
+}
+
+#[test]
+fn a_virtual_workspaces_service_is_its_one_binary() {
+    let dir = project("[workspace]\nmembers = [\"crates/*\"]\n");
+    let member = |name: &str| {
+        put(
+            &dir,
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        );
+        put(&dir, &format!("crates/{name}/src/main.rs"), "fn main() {}\n");
+    };
+    assert!(scaffold_service(dir.path(), false, WITH_IMAGE, None).is_err(), "no binary");
+    member("web-app");
+    scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
+    assert!(dir.path().join("packaging/deb/web-app.service").is_file());
+
+    member("web-cli");
+    let err = scaffold_service(dir.path(), false, WITH_IMAGE, None).expect_err("two binaries");
+    let text = format!("{err:#}");
+    assert!(text.contains("crates/web-app/Cargo.toml, crates/web-cli/Cargo.toml"), "{text}");
+}
+
+#[test]
+fn an_image_that_lost_its_publish_job_still_needs_the_container_flag() {
+    let dir = scaffolded();
+    let dist = read(&dir, DIST).replace(", \"./publish-ghcr\"", "");
+    assert!(!dist.contains("\"./publish-ghcr\""), "{dist}");
+    put(&dir, DIST, &dist);
+    let drift = collect(dir.path(), false).expect("collect");
+    assert_eq!(at(&drift, gates::ARGS_LOCATION).len(), 1, "{drift:?}");
+}
+
+#[test]
+fn a_forced_service_scaffold_does_not_drop_the_image() {
+    let dir = scaffolded();
+    let dist = read(&dir, DIST);
+    let options = ServiceOptions { container: false, ..WITH_IMAGE };
+    let err = scaffold_service(dir.path(), true, options, None).expect_err("refused");
+    assert!(format!("{err:#}").contains("--container"), "{err:#}");
+    assert_eq!(read(&dir, DIST), dist);
+    scaffold_service(dir.path(), true, WITH_IMAGE, None).expect("scaffold --force");
+}
+
+#[test]
+fn a_members_binary_is_built_by_package_and_the_roots_by_name_alone() {
+    let build = |dir: &tempfile::TempDir, flags: &str| {
+        for rel in [CI_WORKFLOW, DOCKERFILE, DOCKER_WORKFLOW] {
+            let text = read(dir, rel);
+            assert!(
+                text.contains(&format!("cargo build --profile dist --locked {flags}")),
+                "{rel}: {text}"
+            );
+        }
+    };
+    build(&scaffolded(), "--bin web-app");
+    let dir = project("[workspace]\nmembers = [\"crates/web\"]\n");
+    put(&dir, "crates/web/Cargo.toml", "[package]\nname = \"web\"\nversion = \"0.1.0\"\n");
+    put(&dir, "crates/web/src/bin/webd.rs", "fn main() {}\n");
+    scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
+    build(&dir, "--package web --bin webd");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_image_wrapper_outside_the_repo_is_not_read() {
+    let dir = project(PACKAGE);
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::write(outside.path().join("w.yml"), GHCR_WORKFLOW.template).expect("write");
+    std::os::unix::fs::symlink(outside.path().join("w.yml"), dir.path().join(GHCR_WORKFLOW.path))
+        .expect("symlink");
+    let err = collect(dir.path(), false).expect_err("refused");
+    assert!(format!("{err:#}").contains("outside the repo"), "{err:#}");
+}
+
+#[test]
+fn a_spec_for_another_binary_than_the_released_one_is_drift() {
+    let dir = scaffolded();
+    put(&dir, "src/main.rs", "");
+    let manifest = read(&dir, crate::MANIFEST).replace("\"web-app\"", "\"web-next\"");
+    put(&dir, crate::MANIFEST, &manifest);
+    let found = drift(&dir);
+    let messages = at(&found, "packaging/deb/package.yml:app");
+    assert_eq!(messages.len(), 1, "{found:?}");
+    assert!(messages[0].contains("`web-app`") && messages[0].contains("`web-next`"));
+    put(&dir, SPEC, &read(&dir, SPEC).replace("app: web-app", "app: \"web-next\" # the binary"));
+    let none: [&str; 0] = [];
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app"), none);
+
+    // A second binary is in the archive too, so the spec may package it.
+    put(&dir, "src/bin/web-worker.rs", "");
+    put(&dir, SPEC, &read(&dir, SPEC).replace("\"web-next\"", "web-worker"));
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app"), none);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_ci_yml_outside_the_repo_is_not_read() {
+    let dir = project(PACKAGE);
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::rename(dir.path().join(CI_WORKFLOW), outside.path().join("ci.yml")).expect("move");
+    std::os::unix::fs::symlink(outside.path().join("ci.yml"), dir.path().join(CI_WORKFLOW))
+        .expect("symlink");
+    let err = plan_service(dir.path(), false, WITH_IMAGE).expect_err("refused");
+    assert!(format!("{err:#}").contains("outside the repo"), "{err:#}");
 }

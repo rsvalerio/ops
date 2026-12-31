@@ -1,0 +1,23 @@
+# Written by `ops init --rust --commits`. A thin wrapper: the job lives in
+# rsvalerio/forge, which scans for secrets and checks the pull request's title and
+# commits with `ops lint-commits`. See
+# https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md
+name: Commits
+
+on:
+  push:
+    branches: [main]
+  # `edited` is not a default type: without it a title changed after the check
+  # is never checked.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  commits:
+    uses: rsvalerio/forge/.github/workflows/commits.yml@v1
+    with:
+      # The ops and gitleaks that mise.toml pins, as in ci.yml.
+      tool-pins: repo

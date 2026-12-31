@@ -25,7 +25,7 @@
           shared-key: deb
       # The profile release.yml (dist) builds with.
       - name: Build the release binary
-        run: cargo build --profile dist --locked --bin __APP__
+        run: cargo build --profile dist --locked __SELECT__--bin __APP__
       - name: Build the .deb
         id: deb
         uses: rsvalerio/forge/actions/deb-from-dist@v1

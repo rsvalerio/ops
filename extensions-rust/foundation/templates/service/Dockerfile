@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
-# Written by `ops init --rust --service`. Base images are pinned by digest; bump
-# the tag and digest together. `ops init --rust --service --check` holds the Rust
+# Written by `ops init --rust --service --container`. Base images are pinned by digest; bump
+# the tag and digest together. `ops init --rust --service --container --check` holds the Rust
 # tag to mise.toml's rust pin, every FROM to a digest and the BINARY switch below;
 # the rest of this file is yours.
 
@@ -17,7 +17,7 @@ COPY . .
 # the same step.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --profile dist --locked --bin __APP__ \
+    cargo build --profile dist --locked __SELECT__--bin __APP__ \
     && cp target/dist/__APP__ /usr/local/bin/__APP__
 
 FROM builder AS binary-source

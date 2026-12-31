@@ -1,6 +1,6 @@
 # A superset of the builtin `ops foundation` that also checks the release config,
 # so qa runs it in its place. A repo scaffolded with `ops init --rust --service`
-# passes `--service` in place of `--release`.
+# passes `--service` in place of `--release`, with `--container` if it ships an image.
 [commands.foundation-release]
 program = "ops"
 args = ["init", "--rust", "--release", "--check"]

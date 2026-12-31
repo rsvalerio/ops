@@ -1,6 +1,6 @@
 name: Publish image
 
-# Written by `ops init --rust --service`. A custom publish job called by dist's
+# Written by `ops init --rust --service --container`. A custom publish job called by dist's
 # release.yml; the body lives in forge. GHCR creates the package private: make
 # it public once after the first release. See
 # https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#publish-ghcr

@@ -62,7 +62,7 @@ fn every_release_template_parses_and_each_workflow_calls_forge() {
 
 #[test]
 fn the_dist_template_grants_every_known_publish_wrapper_its_permissions() {
-    let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
+    let dist = template_value(RELEASE_FILES[0].template).expect("dist template");
     let permissions = get_value(&dist, &["dist", "github-custom-job-permissions"])
         .expect("[dist.github-custom-job-permissions]");
     for job in ["publish-homebrew", "publish-deb-dist", "publish-ghcr"] {
@@ -76,7 +76,7 @@ fn the_dist_template_grants_every_known_publish_wrapper_its_permissions() {
 
 #[test]
 fn the_cog_template_satisfies_its_own_hook_rules() {
-    let cog = template_value(RELEASE_FILES[0].template).expect("cog template");
+    let cog = template_value(COG_BASELINE.template).expect("cog template");
     let mut out = Vec::new();
     check_set_version_hook(&cog, &mut out);
     check_push_hooks(&cog, &mut out);
@@ -86,14 +86,13 @@ fn the_cog_template_satisfies_its_own_hook_rules() {
 #[test]
 fn scaffold_then_check_is_clean() {
     let dir = project(PACKAGE);
-    let written = scaffold_release(dir.path(), false).expect("scaffold");
+    let written = scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     let targets: Vec<(&str, &Outcome)> =
         written.iter().map(|w| (w.target.as_str(), &w.outcome)).collect();
     assert_eq!(
         targets,
         vec![
-            ("cog.toml", &Outcome::Created),
             ("dist-workspace.toml", &Outcome::Created),
             (".github/workflows/bump.yml", &Outcome::Created),
             (".github/workflows/publish-deb-dist.yml", &Outcome::Created),
@@ -102,6 +101,7 @@ fn scaffold_then_check_is_clean() {
             (".ops.toml:lint_actions.allow", &Outcome::Created),
             (".ops.toml:commands.foundation-release", &Outcome::Added),
             (".ops.toml:extend.qa.commands", &Outcome::Added),
+            (".ops.toml:bump", &Outcome::Added),
         ]
     );
     let mut drift = collect(dir.path(), true).expect("check");
@@ -131,14 +131,14 @@ fn the_forge_allow_entry_is_merged_into_an_existing_ops_toml() {
     let existing =
         "# keep me\n[output]\ntheme = \"compact\"\n\n[lint_actions]\nallow = [\"my-org/\"]\n";
     put(&dir, OPS_TOML, existing);
-    let written = scaffold_release(dir.path(), true).expect("scaffold --force");
+    let written = scaffold_release(dir.path(), true, None).expect("scaffold --force");
     let allow = written.iter().find(|w| w.target == LINT_ALLOW_LOCATION).expect("allow entry");
     assert_eq!(allow.outcome, Outcome::Added);
     let text = read(&dir, OPS_TOML);
     assert!(text.starts_with("# keep me\n[output]\ntheme = \"compact\"\n"), "{text}");
     assert!(text.contains("allow = [\"my-org/\", \"rsvalerio/forge/\"]"), "{text}");
 
-    let again = scaffold_release(dir.path(), true).expect("scaffold --force again");
+    let again = scaffold_release(dir.path(), true, None).expect("scaffold --force again");
     assert!(again.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{again:?}");
     assert_eq!(read(&dir, OPS_TOML), text, "no duplicate entry");
 }
@@ -147,7 +147,7 @@ fn the_forge_allow_entry_is_merged_into_an_existing_ops_toml() {
 fn an_entry_that_already_exempts_forge_is_left_alone() {
     let dir = project(PACKAGE);
     put(&dir, OPS_TOML, "[lint_actions]\nallow = [\"rsvalerio\"]\n");
-    let written = scaffold_release(dir.path(), false).expect("scaffold");
+    let written = scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     assert!(written.iter().all(|w| w.target != LINT_ALLOW_LOCATION), "{written:?}");
     assert!(read(&dir, OPS_TOML).starts_with("[lint_actions]\nallow = [\"rsvalerio\"]\n"));
@@ -159,8 +159,8 @@ fn an_ops_toml_the_merge_cannot_handle_fails_before_any_write() {
     {
         let dir = project(PACKAGE);
         put(&dir, OPS_TOML, bad);
-        let err = scaffold_release(dir.path(), false).expect_err(bad);
-        assert!(!dir.path().join(COG).exists(), "{bad}: {err:#}");
+        let err = scaffold_release(dir.path(), false, None).expect_err(bad);
+        assert!(!dir.path().join(DIST).exists(), "{bad}: {err:#}");
         assert_eq!(read(&dir, OPS_TOML), bad);
         assert_eq!(read(&dir, MANIFEST), PACKAGE);
     }
@@ -169,21 +169,26 @@ fn an_ops_toml_the_merge_cannot_handle_fails_before_any_write() {
 #[test]
 fn a_second_scaffold_keeps_everything_and_force_replaces_it() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
-    put(&dir, COG, "tag_prefix = \"release-\"\n");
+    put(&dir, DIST, "[dist]\n");
     let manifest = read(&dir, MANIFEST).replace("lto = \"thin\"", "lto = \"fat\"");
     put(&dir, MANIFEST, &manifest);
 
-    let kept = scaffold_release(dir.path(), false).expect("scaffold");
+    let kept = scaffold_release(dir.path(), false, None).expect("scaffold");
 
     generated(&dir);
     assert!(kept.iter().all(|w| w.outcome == Outcome::Kept), "{kept:?}");
-    assert_eq!(read(&dir, COG), "tag_prefix = \"release-\"\n");
+    assert_eq!(read(&dir, DIST), "[dist]\n");
 
-    let forced = scaffold_release(dir.path(), true).expect("scaffold --force");
-    assert!(forced.iter().all(|w| w.outcome == Outcome::Replaced), "{forced:?}");
-    assert_eq!(read(&dir, COG), RELEASE_FILES[0].template);
+    let forced = scaffold_release(dir.path(), true, None).expect("scaffold --force");
+    let kept: Vec<&str> = forced
+        .iter()
+        .filter(|w| w.outcome != Outcome::Replaced)
+        .map(|w| w.target.as_str())
+        .collect();
+    assert_eq!(kept, [BUMP_LOCATION], "[bump] is the repo's own: {forced:?}");
+    assert_eq!(read(&dir, DIST), RELEASE_FILES[0].template);
     let manifest = read(&dir, MANIFEST);
     assert_eq!(manifest.matches("[profile.dist]").count(), 1, "{manifest}");
     assert!(manifest.contains("lto = \"thin\""), "{manifest}");
@@ -194,9 +199,9 @@ fn a_second_scaffold_keeps_everything_and_force_replaces_it() {
 #[test]
 fn check_reports_baseline_drift_and_missing_files() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
-    put(&dir, COG, &read(&dir, COG).replace("tag_prefix = \"v\"", "tag_prefix = \"rel-\""));
+    put(&dir, COG, &COG_BASELINE.template.replace("tag_prefix = \"v\"", "tag_prefix = \"rel-\""));
     let dist = read(&dir, DIST)
         .replace("\"aarch64-unknown-linux-gnu\", ", "")
         .replace("installers = [\"shell\"]", "installers = [\"shell\", \"homebrew\"]")
@@ -226,7 +231,7 @@ fn check_reports_baseline_drift_and_missing_files() {
 #[test]
 fn the_deb_wrapper_and_its_publish_job_carry_forges_name() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     assert!(dir.path().join(".github/workflows/publish-deb-dist.yml").is_file());
     assert!(!dir.path().join(".github/workflows/publish-deb.yml").exists());
@@ -243,7 +248,7 @@ fn the_deb_wrapper_and_its_publish_job_carry_forges_name() {
 #[test]
 fn a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     let (new, old) = (WORKFLOWS[1].path, ".github/workflows/publish-deb.yml");
     std::fs::rename(dir.path().join(new), dir.path().join(old)).expect("rename");
@@ -268,7 +273,7 @@ fn a_wrapper_under_its_old_name_is_drift_that_says_to_rename_it() {
 #[test]
 fn a_commented_out_forge_call_does_not_count() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     let bump = read(&dir, WORKFLOWS[0].path)
         .replace("    uses: rsvalerio/forge", "    # uses: rsvalerio/forge");
@@ -280,9 +285,9 @@ fn a_commented_out_forge_call_does_not_count() {
 #[test]
 fn template_mode_requires_a_set_version_hook() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
-    put(&dir, COG, &read(&dir, COG).replace("\"cargo set-version {{version}}\",", ""));
+    put(&dir, COG, &COG_BASELINE.template.replace("\"cargo set-version {{version}}\",", ""));
     let drift = collect(dir.path(), true).expect("check");
     let messages = at(&drift, "cog.toml:pre_bump_hooks");
     assert_eq!(messages.len(), 1, "{drift:?}");
@@ -304,6 +309,133 @@ fn a_missing_dist_profile_fails_and_names_the_fix() {
         at(&drift, "Cargo.toml:profile.dist.inherits"),
         vec!["expected \"release\", found \"dev\""]
     );
+}
+
+#[test]
+fn ops_bump_is_the_engine_only_where_there_is_no_cog_toml() {
+    let dir = project(PACKAGE);
+    scaffold_release(dir.path(), false, None).expect("scaffold");
+    generated(&dir);
+    assert!(!dir.path().join(COG).exists());
+    let drift = collect(dir.path(), true).expect("check");
+    assert!(drift.is_empty(), "{drift:?}");
+
+    let ops = read(&dir, OPS_TOML);
+    put(&dir, OPS_TOML, &ops.replace("[bump]\n", ""));
+    let drift = collect(dir.path(), true).expect("check");
+    assert_eq!(at(&drift, BUMP_LOCATION).len(), 1, "{drift:?}");
+    assert_eq!(drift.len(), 1, "{drift:?}");
+
+    // cocogitto's own rules apply, with or without a [bump].
+    for ops in [ops.replace("[bump]\n", ""), ops] {
+        put(&dir, OPS_TOML, &ops);
+        put(&dir, COG, COG_BASELINE.template);
+        let drift = collect(dir.path(), true).expect("check");
+        assert!(drift.is_empty(), "{drift:?}");
+        put(&dir, COG, "pre_bump_hooks = []\n");
+        let drift = collect(dir.path(), true).expect("check");
+        assert_eq!(at(&drift, "cog.toml:pre_bump_hooks").len(), 1, "{drift:?}");
+    }
+}
+
+#[test]
+fn a_set_version_hook_carried_over_from_cog_is_drift_in_bump() {
+    let dir = project(PACKAGE);
+    assert!(!has_release_config(dir.path()));
+    put(
+        &dir,
+        OPS_TOML,
+        "[bump]\npre_hooks = [\"cargo set-version {{version}}\", \"cargo xtask docs\"]\n",
+    );
+    assert!(has_release_config(dir.path()));
+    let drift = rules(&dir);
+    assert_eq!(at(&drift, ".ops.toml:bump.pre_hooks").len(), 1, "{drift:?}");
+    assert_eq!(drift.len(), 1, "{drift:?}");
+    put(&dir, COG, "");
+    assert!(rules(&dir).is_empty(), "cog releases the repo: {:?}", rules(&dir));
+}
+
+#[test]
+fn a_bump_table_the_repo_wrote_is_kept() {
+    let dir = project(PACKAGE);
+    let ops = "[bump]\ntag_prefix = \"rel-\"\n";
+    put(&dir, OPS_TOML, ops);
+    let written = scaffold_release(dir.path(), true, None).expect("scaffold --force");
+    let bump = written.iter().find(|w| w.target == BUMP_LOCATION).expect("bump");
+    assert_eq!(bump.outcome, Outcome::Kept);
+    assert!(read(&dir, OPS_TOML).starts_with(ops));
+}
+
+/// A virtual workspace of `(member, manifest lines, has a binary)`.
+fn virtual_workspace(members: &[(&str, &str, bool)]) -> tempfile::TempDir {
+    let dir = project(
+        "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\npublish = false\n\
+         description = \"Shared\"\n",
+    );
+    for (name, lines, binary) in members {
+        put(
+            &dir,
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{lines}"),
+        );
+        put(&dir, &format!("crates/{name}/src/{}.rs", if *binary { "main" } else { "lib" }), "");
+    }
+    dir
+}
+
+const INHERITS: &str = "publish.workspace = true\ndescription.workspace = true\n";
+
+#[test]
+fn in_a_virtual_workspace_the_member_with_the_binary_is_the_one_released() {
+    let dir = virtual_workspace(&[("core", INHERITS, false), ("app", INHERITS, true)]);
+    let location = "crates/app/Cargo.toml:package.metadata.dist.dist";
+    put(&dir, DIST, "[dist]\n");
+    assert_eq!(at(&rules(&dir), location).len(), 1, "{:?}", rules(&dir));
+
+    let written = scaffold_release(dir.path(), false, None).expect("scaffold");
+    assert!(
+        written.iter().any(|w| w.target == location && w.outcome == Outcome::Added),
+        "{written:?}"
+    );
+    let app = read(&dir, "crates/app/Cargo.toml");
+    assert!(app.ends_with("[package.metadata.dist]\ndist = true\n"), "{app}");
+    assert!(read(&dir, MANIFEST).contains("[profile.dist]"));
+    assert!(!read(&dir, MANIFEST).contains("metadata"));
+    let deb = read(&dir, WORKFLOWS[1].path);
+    assert!(deb.contains("      description: \"Shared\"\n"), "inherited: {deb}");
+    let none: [&str; 0] = [];
+    assert_eq!(at(&rules(&dir), location), none);
+}
+
+#[test]
+fn several_unreleased_binaries_are_drift_that_names_them_and_one_opt_in_settles_it() {
+    let dir = virtual_workspace(&[("app", INHERITS, true), ("tool", INHERITS, true)]);
+    put(&dir, DIST, "[dist]\n");
+    let drift = rules(&dir);
+    let messages = at(&drift, "Cargo.toml:package.metadata.dist.dist");
+    assert_eq!(messages.len(), 1, "{drift:?}");
+    assert!(messages[0].contains("crates/app/Cargo.toml, crates/tool/Cargo.toml"), "{messages:?}");
+
+    let opted = format!("{INHERITS}\n[package.metadata.dist]\ndist = true\n");
+    let dir = virtual_workspace(&[("app", &opted, true), ("tool", INHERITS, true)]);
+    put(&dir, DIST, "[dist]\n");
+    let none: [&str; 0] = [];
+    assert_eq!(at(&rules(&dir), "Cargo.toml:package.metadata.dist.dist"), none);
+}
+
+#[test]
+fn an_apt_repository_and_its_owner_are_passed_to_forge() {
+    let apt: AptRepository = "valycorp/apt".parse().expect("valid");
+    let dir = project(PACKAGE);
+    scaffold_release(dir.path(), false, Some(&apt)).expect("scaffold");
+    let deb = read(&dir, WORKFLOWS[1].path);
+    assert!(
+        deb.contains("      apt-repository: \"valycorp/apt\"\n      owner: \"valycorp\"\n"),
+        "{deb}"
+    );
+    for bad in ["", "apt", "/apt", "valycorp/", "a/b/c", "a/..", "a b/c", "a/b\nc"] {
+        assert!(bad.parse::<AptRepository>().is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -377,14 +509,14 @@ fn a_cargo_dist_version_that_differs_from_the_mise_pin_fails() {
 fn the_scaffold_pins_cargo_dist_in_mise_at_the_dist_version() {
     let dir = project(PACKAGE);
     put(&dir, MISE, "# keep me\n[tools]\ncargo-deny = \"0.22.0\"\n");
-    let written = scaffold_release(dir.path(), false).expect("scaffold");
+    let written = scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     let pin = written
         .iter()
         .find(|w| w.target == "mise.toml:tools.github:axodotdev/cargo-dist")
         .expect("pin target");
     assert_eq!(pin.outcome, Outcome::Added);
-    let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
+    let dist = template_value(RELEASE_FILES[0].template).expect("dist template");
     let want = get_value(&dist, &["dist", "cargo-dist-version"]).and_then(Value::as_str);
     let mise = read(&dir, MISE);
     assert!(mise.starts_with("# keep me\n[tools]\ncargo-deny = \"0.22.0\"\n"), "{mise}");
@@ -392,7 +524,7 @@ fn the_scaffold_pins_cargo_dist_in_mise_at_the_dist_version() {
     assert_eq!(mise["tools"]["github:axodotdev/cargo-dist"].as_str(), want);
     assert!(rules(&dir).is_empty(), "{:?}", rules(&dir));
 
-    let again = scaffold_release(dir.path(), true).expect("scaffold --force");
+    let again = scaffold_release(dir.path(), true, None).expect("scaffold --force");
     let pin = again.iter().find(|w| w.target.starts_with("mise.toml:")).expect("pin target");
     assert_eq!(pin.outcome, Outcome::Kept, "an existing pin is never rewritten");
 }
@@ -425,7 +557,7 @@ fn an_unpublished_root_package_needs_dist_metadata() {
         assert_eq!(messages.len(), 1, "{publish}: {drift:?}");
         assert!(messages[0].contains("dist = true"), "{messages:?}");
 
-        let written = scaffold_release(dir.path(), false).expect("scaffold");
+        let written = scaffold_release(dir.path(), false, None).expect("scaffold");
 
         generated(&dir);
         assert!(written
@@ -445,7 +577,7 @@ fn an_inherited_publish_false_counts_and_an_existing_metadata_table_is_extended(
     let dir = released();
     put(&dir, MANIFEST, manifest);
     assert_eq!(at(&rules(&dir), "Cargo.toml:package.metadata.dist.dist").len(), 1);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     let text = read(&dir, MANIFEST);
     assert_eq!(text.matches("[package.metadata.dist]").count(), 1, "{text}");
@@ -488,10 +620,18 @@ fn release_locations_are_scoped_for_unused_waivers() {
         ".cargo/config.toml",
         "Cargo.toml:profile.dist",
         "Cargo.toml:package.metadata.dist.dist",
+        "crates/app/Cargo.toml:package.metadata.dist.dist",
+        ".ops.toml:bump.pre_hooks",
     ] {
         assert!(is_release_location(key), "{key}");
     }
-    for key in ["Cargo.toml", "Cargo.toml:workspace.lints", "clippy.toml", "Cargo.toml:profile"] {
+    for key in [
+        "Cargo.toml",
+        "Cargo.toml:workspace.lints",
+        "clippy.toml",
+        "Cargo.toml:profile",
+        "crates/app/Cargo.toml:lints",
+    ] {
         assert!(!is_release_location(key), "{key}");
     }
 }
@@ -546,7 +686,7 @@ fn publish_deb_gets_the_package_metadata_quoted() {
                     description = \"Says \\\"hi\\\"\\nand: more\"\nauthors = [\"Ann <ann@x.io>\"]\n\
                     repository = \"https://github.com/o/app\"\n";
     let dir = project(manifest);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     generated(&dir);
     let deb = read(&dir, WORKFLOWS[1].path);
     assert!(deb.contains("      description: \"Says \\\"hi\\\"and: more\"\n"), "{deb}");
@@ -555,7 +695,7 @@ fn publish_deb_gets_the_package_metadata_quoted() {
     assert!(!deb.contains("ops:package-metadata"), "{deb}");
 
     let bare = project(PACKAGE);
-    scaffold_release(bare.path(), false).expect("scaffold");
+    scaffold_release(bare.path(), false, None).expect("scaffold");
     let deb = read(&bare, WORKFLOWS[1].path);
     assert!(!deb.contains("description:") && !deb.contains("ops:package-metadata"), "{deb}");
 }
@@ -567,7 +707,7 @@ fn a_symlinked_workflows_dir_is_refused() {
     std::fs::create_dir(dir.path().join(".github")).expect(".github");
     std::os::unix::fs::symlink(outside.path(), dir.path().join(".github/workflows"))
         .expect("symlink");
-    let err = scaffold_release(dir.path(), false).expect_err("refused");
+    let err = scaffold_release(dir.path(), false, None).expect_err("refused");
     assert!(format!("{err:#}").contains("symlink"), "{err:#}");
 }
 
@@ -610,7 +750,7 @@ fn a_rustc_wrapper_in_cargo_config_fails_the_release_rules() {
 #[test]
 fn allow_dirty_ci_and_missing_generated_files_are_drift() {
     let dir = project(PACKAGE);
-    scaffold_release(dir.path(), false).expect("scaffold");
+    scaffold_release(dir.path(), false, None).expect("scaffold");
     let drift = collect(dir.path(), true).expect("check");
     assert_eq!(
         at(&drift, dist_cli::RELEASE_YML),
@@ -650,7 +790,7 @@ fn allow_dirty_ci_and_missing_generated_files_are_drift() {
 
 #[test]
 fn the_dist_template_points_at_the_build_setup_file() {
-    let dist = template_value(RELEASE_FILES[1].template).expect("dist template");
+    let dist = template_value(RELEASE_FILES[0].template).expect("dist template");
     let setup = get_value(&dist, &["dist", "github-build-setup"]).and_then(Value::as_str);
     assert_eq!(setup, Some("../dist-build-setup.yml"));
     assert_eq!(
@@ -659,4 +799,71 @@ fn the_dist_template_points_at_the_build_setup_file() {
     );
     assert!(BUILD_SETUP.path.ends_with("dist-build-setup.yml"));
     assert!(get_value(&dist, &["dist", "allow-dirty"]).is_none());
+}
+
+#[test]
+fn forges_bump_without_an_engine_is_drift_to_the_static_check_too() {
+    let dir = released();
+    std::fs::remove_file(dir.path().join(COG)).expect("rm cog.toml");
+    assert!(rules(&dir).is_empty(), "a repo that bumps its own way: {:?}", rules(&dir));
+    put(&dir, WORKFLOWS[0].path, WORKFLOWS[0].template);
+    assert_eq!(at(&rules(&dir), BUMP_LOCATION).len(), 1, "{:?}", rules(&dir));
+}
+
+#[test]
+fn a_bump_that_is_not_a_table_is_drift_and_stops_the_scaffold() {
+    let dir = project(PACKAGE);
+    put(&dir, OPS_TOML, "bump = false\n");
+    let drift = collect(dir.path(), false).expect("check");
+    assert_eq!(at(&drift, BUMP_LOCATION), vec![INVALID_BUMP]);
+    let err = scaffold_release(dir.path(), true, None).expect_err("refused");
+    assert!(format!("{err:#}").contains(INVALID_BUMP), "{err:#}");
+    assert!(!dir.path().join(DIST).exists());
+}
+
+#[test]
+fn inline_package_metadata_takes_the_dist_key() {
+    for metadata in ["{ custom = true }", "{ dist = { formula = \"app\" } }"] {
+        let dir = project(&format!("{PACKAGE}publish = false\nmetadata = {metadata}\n"));
+        scaffold_release(dir.path(), false, None).expect("scaffold");
+        let manifest: toml::Table = toml::from_str(&read(&dir, MANIFEST)).expect("still parses");
+        assert_eq!(manifest["package"]["metadata"]["dist"]["dist"].as_bool(), Some(true));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_that_resolves_outside_the_repo_is_not_read() {
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::write(outside.path().join("x"), "[bump]\n").expect("write");
+    for rel in [OPS_TOML, DIST, COG] {
+        let dir = project(PACKAGE);
+        std::os::unix::fs::symlink(outside.path().join("x"), dir.path().join(rel))
+            .expect("symlink");
+        assert!(has_release_config(dir.path()), "{rel}: not skipped as nothing to check");
+        let err = collect(dir.path(), false).expect_err(rel);
+        assert!(format!("{err:#}").contains("outside the repo"), "{rel}: {err:#}");
+    }
+}
+
+/// Every config the crate reads goes through the guard, the root manifest included.
+#[cfg(unix)]
+#[test]
+fn the_foundation_reads_nothing_outside_the_repo() {
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    for rel in [MANIFEST, OPS_TOML, MISE, "clippy.toml", ".gitignore", ".github/workflows/ci.yml"] {
+        let dir = project(PACKAGE);
+        crate::scaffold(dir.path(), false).expect("scaffold");
+        let path = dir.path().join(rel);
+        let target = outside.path().join("x");
+        std::fs::rename(&path, &target).expect("move");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        let result = if rel == ".gitignore" {
+            crate::scaffold(dir.path(), false).map(drop)
+        } else {
+            crate::check_with_release(dir.path(), &IndexMap::new(), &[], None).map(drop)
+        };
+        let err = result.expect_err(rel);
+        assert!(format!("{err:#}").contains("outside the repo"), "{rel}: {err:#}");
+    }
 }

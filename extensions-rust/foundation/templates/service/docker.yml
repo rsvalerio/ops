@@ -1,6 +1,6 @@
 name: Docker
 
-# Written by `ops init --rust --service`. Builds the image the way the release
+# Written by `ops init --rust --service --container`. Builds the image the way the release
 # does (BINARY=dist) and checks it serves /healthz; nothing is pushed.
 # A change that touches only the backlog runs no job.
 on:
@@ -43,7 +43,7 @@ jobs:
       # The dist profile, put where the Dockerfile's binary-dist stage reads it.
       - name: Build the release binary
         run: |
-          cargo build --profile dist --locked --bin __APP__
+          cargo build --profile dist --locked __SELECT__--bin __APP__
           mkdir -p dist-bin
           cp target/dist/__APP__ dist-bin/__APP__
       # forge's image-smoke builds the image and waits for its HEALTHCHECK and
