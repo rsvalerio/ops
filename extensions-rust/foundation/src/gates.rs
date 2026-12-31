@@ -291,22 +291,51 @@ fn read(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-/// Report a `[cargo] locked` that is set to anything but `true`; unset, ops locks by itself.
+/// Report a `[cargo] locked` that is set to anything but `true`, in `.ops.toml` or the `.ops.d`
+/// fragment that overrides it; unset, ops locks by itself.
 ///
 /// # Errors
 ///
-/// If `.ops.toml` exists but cannot be read.
+/// If the file that sets it cannot be read.
 pub fn check_locked(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
-    let Ok(actual) = toml::from_str::<toml::Table>(&read(&root.join(OPS_TOML))?) else {
+    // A config that does not load is already drift of the pin check.
+    let Ok(fields) = ops_core::config::fields_used(root) else {
         return Ok(());
     };
-    match actual.get("cargo").and_then(|c| c.get("locked")) {
+    let Some(used) = fields.iter().find(|used| used.field == "cargo.locked") else {
+        return Ok(());
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&read(&root.join(&used.file))?) else {
+        return Ok(());
+    };
+    match table.get("cargo").and_then(|c| c.get("locked")) {
         None | Some(Value::Boolean(true)) => {}
-        Some(other) => {
-            out.push(Drift::new(LOCKED_LOCATION, format!("expected true or unset, found {other}")));
-        }
+        Some(other) => out.push(Drift::new(
+            LOCKED_LOCATION,
+            format!("expected true or unset, found {other} in {}", used.file),
+        )),
     }
     Ok(())
+}
+
+/// Set a `[cargo] locked` that `.ops.toml` turns off to `true`; `None` when there is none.
+///
+/// # Errors
+///
+/// If `.ops.toml` does not parse, or cannot be read or written.
+pub fn repair_locked(root: &Path) -> anyhow::Result<Option<Written>> {
+    let path = root.join(OPS_TOML);
+    let mut doc: toml_edit::DocumentMut = read(&path)?.parse().context("parsing .ops.toml")?;
+    let locked = doc
+        .get_mut("cargo")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|cargo| cargo.get_mut("locked"));
+    let Some(locked) = locked.filter(|item| item.as_bool() != Some(true)) else {
+        return Ok(None);
+    };
+    *locked = toml_edit::value(true);
+    ops_core::config::write_ops_toml(&path, &doc)?;
+    Ok(Some(Written { target: LOCKED_LOCATION.to_owned(), outcome: Outcome::Replaced }))
 }
 
 /// Report each gate `scope` selects that `.ops.toml` lacks or declares differently.

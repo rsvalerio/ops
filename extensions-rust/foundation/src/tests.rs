@@ -407,8 +407,8 @@ fn ops_own_mise_toml_matches_the_template() {
     let actual = Value::Table(toml::from_str(&text).expect("ops's mise.toml parses"));
     let mut expected = mise_template();
     let mut drift = Vec::new();
-    // The ops pin is a floor, so this repo may run a newer release than the template names.
-    check_ops_pin(&mut expected, &actual, &mut drift);
+    // This repo can only pin a release after the build that raises the floor to it.
+    check_ops_pin(&mut expected, &actual, &mut Vec::new());
     compare::compare(&expected, Some(&actual), "mise.toml", Rule::Exact, &mut drift);
     assert!(drift.is_empty(), "{drift:?}");
 }
@@ -480,12 +480,10 @@ fn check_with_ops_pin(pin: &str) -> Vec<Drift> {
 fn the_ops_pin_is_a_floor_so_the_running_ops_passes_unwaived() {
     for pin in [
         format!("\"{}\"", env!("CARGO_PKG_VERSION")),
-        "\"0.102.0\"".to_owned(),
-        "\"0.102.1\"".to_owned(),
         "\"1.0.0\"".to_owned(),
         // The config check and the floor check both accept a leading `v`.
         "\"v1.0.0\"".to_owned(),
-        "{ version = \"0.103.0\" }".to_owned(),
+        "{ version = \"1.0.0\" }".to_owned(),
     ] {
         let drift = check_with_ops_pin(&pin);
         assert!(drift.is_empty(), "{pin}: {drift:?}");
@@ -543,7 +541,17 @@ fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
 }
 
 #[test]
+fn the_floor_moves_to_the_release_that_made_the_gates_defaults() {
+    let v = |text: &str| text.parse::<OpsVersion>().expect("version");
+    assert_eq!(ops_floor(v("0.102.0"), v("0.109.0")), v("0.102.0"));
+    assert_eq!(ops_floor(v("0.102.0"), v("0.110.0")), v("0.110.0"));
+    assert_eq!(ops_floor(v("0.112.0"), v("0.113.0")), v("0.112.0"));
+}
+
+#[test]
 fn an_ops_pin_below_the_floor_or_unversioned_is_drift() {
+    let template = mise_template()["tools"]["ops"].as_str().expect("floor").parse().expect("floor");
+    let floor = ops_floor(template, env!("CARGO_PKG_VERSION").parse().expect("running version"));
     for pin in [
         "\"0.101.9\"",
         "\"0.77.0\"",
@@ -559,8 +567,8 @@ fn an_ops_pin_below_the_floor_or_unversioned_is_drift() {
             vec![Drift::new(
                 "mise.toml:tools.ops",
                 format!(
-                    "expected \"0.102.0\" or later, found {pin}: an older ops cannot run the \
-                     gates `ops init --rust` scaffolds"
+                    "expected \"{floor}\" or later, found {pin}: an older ops does not run every \
+                     gate of the foundation"
                 )
             )],
             "{pin}"

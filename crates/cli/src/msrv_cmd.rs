@@ -67,6 +67,8 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
     let manifest = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     let Some(declared) = declared_rust_version(&manifest)? else {
+        #[cfg(feature = "stack-rust")]
+        refuse_member_rust_version(root, &manifest)?;
         return Ok(None);
     };
     let (clippy_file, configured) = clippy_msrv(root)?;
@@ -81,6 +83,30 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
              gates the same floor as the build"
         ),
     }
+}
+
+/// A `rust-version` only a member declares would go unchecked, so it is no pass.
+#[cfg(feature = "stack-rust")]
+fn refuse_member_rust_version(root: &Path, manifest: &str) -> anyhow::Result<()> {
+    let manifest = ops_cargo_toml::CargoToml::parse(manifest).context("parsing Cargo.toml")?;
+    for member in ops_about_rust::resolved_workspace_members(&manifest, root) {
+        if !ops_about_rust::member_path_is_workspace_safe_or_warn(&member, "msrv") {
+            continue;
+        }
+        let path = root.join(&member).join("Cargo.toml");
+        // Cargo reports a member it cannot read.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(version) = declared_rust_version(&text)? {
+            bail!(
+                "{member}/Cargo.toml declares rust-version {version:?}, but the root Cargo.toml \
+                 declares none; set it in [workspace.package] and inherit it with \
+                 `rust-version.workspace = true`"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `rust-version` from `[workspace.package]`, else from `[package]`.
@@ -187,6 +213,19 @@ mod tests {
         let dir = root("[package]\nname = \"x\"\n", None);
         assert_eq!(checked_msrv(dir.path()).unwrap(), None);
         assert_eq!(run_msrv(dir.path(), true, false).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[cfg(feature = "stack-rust")]
+    #[test]
+    fn a_rust_version_only_a_member_declares_is_an_error() {
+        let dir = root("[workspace]\nmembers = [\"a\"]\n", None);
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let member = dir.path().join("a/Cargo.toml");
+        std::fs::write(&member, "[package]\nname = \"a\"\n").unwrap();
+        assert_eq!(checked_msrv(dir.path()).unwrap(), None);
+        std::fs::write(&member, "[package]\nname = \"a\"\nrust-version = \"1.85\"\n").unwrap();
+        let err = checked_msrv(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("a/Cargo.toml") && err.contains("[workspace.package]"), "{err}");
     }
 
     #[test]

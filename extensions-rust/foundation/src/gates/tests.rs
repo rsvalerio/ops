@@ -20,12 +20,37 @@ fn only_a_locked_that_is_not_true_is_drift() {
         ("[cargo]\nworkspaces = [\".\"]\n", 0),
         ("[cargo]\nlocked = false\n", 1),
     ] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
         std::fs::write(dir.path().join(OPS_TOML), text).expect("write");
         let mut drift = Vec::new();
         check_locked(dir.path(), &mut drift).expect("check");
         assert_eq!(locations(&drift), vec![LOCKED_LOCATION; expected], "{text}");
     }
+}
+
+#[test]
+fn a_fragment_that_turns_locking_off_is_drift() {
+    let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(OPS_TOML), "[cargo]\nlocked = true\n").expect("write");
+    std::fs::create_dir(dir.path().join(".ops.d")).expect("mkdir");
+    std::fs::write(dir.path().join(".ops.d/a.toml"), "[cargo]\nlocked = false\n").expect("write");
+    let mut drift = Vec::new();
+    check_locked(dir.path(), &mut drift).expect("check");
+    assert_eq!(locations(&drift), [LOCKED_LOCATION]);
+    assert!(drift[0].message.contains(".ops.d"), "{drift:?}");
+}
+
+#[test]
+fn a_forced_scaffold_turns_locking_back_on_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(OPS_TOML);
+    std::fs::write(&path, "# why\n[cargo]\nlocked = false\nworkspaces = [\"fuzz\"]\n")
+        .expect("write");
+    let written = repair_locked(dir.path()).expect("repair").expect("something to repair");
+    assert_eq!(written.target, LOCKED_LOCATION);
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(text, "# why\n[cargo]\nlocked = true\nworkspaces = [\"fuzz\"]\n");
+    assert!(repair_locked(dir.path()).expect("repair").is_none(), "nothing left to repair");
 }
 
 #[test]

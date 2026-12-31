@@ -43,7 +43,8 @@ pub struct OpsVersion {
 }
 
 impl OpsVersion {
-    const fn new(major: u64, minor: u64, patch: u64) -> Self {
+    #[must_use]
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
         Self { major, minor, patch }
     }
 }

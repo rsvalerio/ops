@@ -167,11 +167,13 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     // After `[extend]`, so an extended stack-default composite loses
     // `test-doc` in its materialized copy rather than being re-copied.
     super::doctests::apply(&mut config, workspace_root);
+    super::skip::ensure_steps_left(&config).context("applying [skip] sections")?;
 
     // After `[extend]`, so an extended stack default is locked
     // in its materialized copy rather than re-copied from the default.
     super::locked::apply(&mut config, workspace_root);
 
+    config.yield_default_aliases();
     config.validate()?;
 
     debug!(command_count = config.commands.len(), "config loaded");

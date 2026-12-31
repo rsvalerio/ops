@@ -37,6 +37,10 @@ fn help_without(help: &str, step: &str) -> String {
         if let Some(before) = before.strip_suffix(", ") {
             return format!("{before}{after}");
         }
+        // The whole of what `[extend]` added.
+        if let Some(before) = before.strip_suffix("; then ").filter(|_| after.is_empty()) {
+            return before.to_owned();
+        }
     }
     format!("{help}; skips {step}")
 }
@@ -45,7 +49,7 @@ fn help_without(help: &str, step: &str) -> String {
 ///
 /// # Errors
 ///
-/// A reason is blank, a step is not in the composite, or no step is left.
+/// A reason is blank, or a step is not in the composite.
 fn drop_steps(
     target: &str,
     composite: &mut CompositeCommandSpec,
@@ -66,10 +70,24 @@ fn drop_steps(
             *help = help_without(help, step);
         }
     }
-    anyhow::ensure!(
-        !composite.commands.is_empty(),
-        "[skip.{target}]: every step is skipped, so '{target}' would check nothing"
-    );
+    Ok(())
+}
+
+/// Refuse a composite that a skip left without steps. Runs after `doctests`, which can drop the
+/// last one.
+///
+/// # Errors
+///
+/// A `[skip.<target>]` composite has no step left.
+pub(super) fn ensure_steps_left(config: &Config) -> anyhow::Result<()> {
+    for target in config.skip.keys() {
+        if let Some(CommandSpec::Composite(composite)) = config.commands.get(target) {
+            anyhow::ensure!(
+                !composite.commands.is_empty(),
+                "[skip.{target}]: no step is left, so '{target}' would check nothing"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -175,14 +193,52 @@ mod tests {
             ("[skip.qa]\nrelease-lnt = \"x\"\n", "has no such step"),
             ("[skip.nope]\na = \"x\"\n", "no command named 'nope'"),
             ("[skip.clippy]\na = \"x\"\n", "is not a composite"),
-            (
-                "[commands.one]\ncommands = [\"a\"]\n\n[skip.one]\na = \"x\"\n",
-                "every step is skipped",
-            ),
         ] {
             let err = apply(&mut config(toml), dir.path()).unwrap_err().to_string();
             assert!(err.contains(expected), "{toml}: {err}");
             assert!(err.starts_with("[skip."), "{err}");
+        }
+    }
+
+    /// Canonical, because the loader refuses a path through a symlink such as macOS's `/var`.
+    fn loadable_workspace() -> tempfile::TempDir {
+        let dir = crate::test_utils::canonical_tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_composite_left_without_steps_fails_the_load() {
+        let dir = loadable_workspace();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let Some(CommandSpec::Composite(qa)) =
+            crate::stack::Stack::Rust.default_commands_ref().get("qa")
+        else {
+            panic!("the rust stack has a qa composite");
+        };
+        // `doctests` drops `test-doc` from a crate with no library.
+        let steps = qa.commands.iter().filter(|step| *step != "test-doc");
+        let skips: Vec<String> = steps.map(|step| format!("{step} = \"x\"")).collect();
+        for toml in [
+            "[commands.one]\ncommands = [\"a\"]\n\n[skip.one]\na = \"x\"\n".to_owned(),
+            format!("[skip.qa]\n{}\n", skips.join("\n")),
+        ] {
+            std::fs::write(dir.path().join(".ops.toml"), &toml).unwrap();
+            let err = super::super::load_config_at(dir.path()).expect_err(&toml);
+            assert!(format!("{err:#}").contains("no step is left"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_materialized_default_yields_its_alias_to_the_repos_own_command() {
+        let dir = loadable_workspace();
+        for own in ["[commands.verify-check]", "[commands.mine]\naliases = [\"verify-check\"]"] {
+            let toml =
+                format!("{own}\nprogram = \"true\"\n\n[skip.verify]\nlint-actions = \"x\"\n");
+            std::fs::write(dir.path().join(".ops.toml"), &toml).unwrap();
+            let config = super::super::load_config_at(dir.path()).expect(&toml);
+            assert!(composite(&config, "verify").aliases.is_empty(), "{toml}");
         }
     }
 
@@ -193,7 +249,8 @@ mod tests {
             ("Run doc-ids, doc in parallel", "doc", "Run doc-ids in parallel"),
             ("Run a, then b, c", "b", "Run a, then c"),
             ("Full gate", "sec", "Full gate; skips sec"),
-            ("Run a; then b", "b", "Run a; then b; skips b"),
+            ("Run a; then b", "b", "Run a"),
+            ("Run a; then b, c", "b", "Run a; then c"),
         ] {
             assert_eq!(help_without(help, step), expected, "{help} minus {step}");
         }

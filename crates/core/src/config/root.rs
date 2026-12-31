@@ -125,6 +125,28 @@ impl Config {
         }
     }
 
+    /// Drop from each materialized stack default the aliases that the config's own commands use as
+    /// a name or an alias. They already win at dispatch, but [`Config::validate`] would refuse
+    /// the pair once the default sits beside them.
+    pub(super) fn yield_default_aliases(&mut self) {
+        let defaults = &self.provenance.extended_stack_defaults;
+        let taken: std::collections::HashSet<String> = self
+            .commands
+            .iter()
+            .filter(|(name, _)| !defaults.contains(name))
+            .flat_map(|(name, spec)| std::iter::once(name).chain(spec.aliases()))
+            .cloned()
+            .collect();
+        for name in defaults {
+            let aliases = match self.commands.get_mut(name) {
+                Some(CommandSpec::Exec(e)) => &mut e.aliases,
+                Some(CommandSpec::Composite(c)) => &mut c.aliases,
+                Some(CommandSpec::Clone(_)) | None => continue,
+            };
+            aliases.retain(|alias| !taken.contains(alias));
+        }
+    }
+
     /// Validate all command specs; run by the loader on every invocation.
     ///
     /// Composite reference, cycle and depth checks are not run here: they need
