@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.112.0](https://github.com/rsvalerio/ops/compare/28482e075000741300e0d881fd175ad7317bc4d7..v0.112.0) - 2026-12-31
+#### 🚀 Features
+- ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**cli**) add ops secrets, a commit-msg hook and the gate composite - ([28482e0](https://github.com/rsvalerio/ops/commit/28482e075000741300e0d881fd175ad7317bc4d7)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**cli**) fail ops secrets where git cannot list the history - ([bed9c38](https://github.com/rsvalerio/ops/commit/bed9c382c402cca02777c52ed38171603f6ca4e6)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) scan what a merge commit adds for secrets - ([c87012e](https://github.com/rsvalerio/ops/commit/c87012eb2ae57235d283c71a1cec547f35271baa)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) check both hooks before installing either - ([d02c31a](https://github.com/rsvalerio/ops/commit/d02c31aac8ce5b1358c96107ed15293f47db3aaa)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) install hooks only where git reads them - ([2a53c75](https://github.com/rsvalerio/ops/commit/2a53c75bea09c6083c85c4b0827fb706ae9a969e)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🧪 Testing
+- (**cli**) run the ops secrets tests on a git without remerge diffs - ([cb44375](https://github.com/rsvalerio/ops/commit/cb44375147b44c6b1e0e6b9d1471b0c6a4d7c19f)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.111.0](https://github.com/rsvalerio/ops/compare/fb0c91ad680c09eccc8231f9e56a9e3652b8f596..v0.111.0) - 2026-12-31
 #### 🚀 Features
 - ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**config**) close the gaps in the new Rust defaults - ([7b53bfe](https://github.com/rsvalerio/ops/commit/7b53bfe49a97e3147cdf59a2746bd577db99d59c)) - [@rsvalerio](https://github.com/rsvalerio)
