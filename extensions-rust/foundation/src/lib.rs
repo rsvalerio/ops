@@ -26,10 +26,10 @@ pub use gates::GATES_TEMPLATE;
 pub use gitignore::GITIGNORE_TEMPLATE;
 pub use release::dist_cli::{self, Generated, RELEASE_YML};
 pub use release::{
-    has_release_config, releases_with_cog, scaffold_release, AptRepository, Workflow, BUILD_SETUP,
-    PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
+    has_release_config, plan_release, releases_with_cog, scaffold_release, AptRepository, Workflow,
+    BUILD_SETUP, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
 };
-pub use service::{scaffold_service, ServiceOptions, DEFAULT_PORT, GHCR_WORKFLOW};
+pub use service::{plan_service, scaffold_service, ServiceOptions, DEFAULT_PORT, GHCR_WORKFLOW};
 
 /// A foundation config file written verbatim at a fixed repo-relative path.
 #[derive(Debug, Clone, Copy)]
@@ -293,12 +293,28 @@ fn ensure_real_dir(dir: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Read `rel`, or `None` when it does not exist.
+///
+/// # Errors
+///
+/// If it resolves outside the repo or cannot be read.
+fn read_inside(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
+    let canonical_root =
+        root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
+    ensure_inside(root, &canonical_root, rel)?;
+    match std::fs::read_to_string(root.join(rel)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {rel}")),
+    }
+}
+
 /// Refuse a path resolving outside `canonical_root`, as through a symlinked member.
 fn ensure_inside(root: &Path, canonical_root: &Path, rel: &str) -> anyhow::Result<()> {
     match root.join(rel).canonicalize() {
         Ok(resolved) if resolved.starts_with(canonical_root) => Ok(()),
         Ok(resolved) => anyhow::bail!(
-            "{rel} resolves to {}, outside the repo; refusing to write through it",
+            "{rel} resolves to {}, outside the repo; refusing to follow it",
             resolved.display()
         ),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),

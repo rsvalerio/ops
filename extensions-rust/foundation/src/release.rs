@@ -12,8 +12,8 @@ use crate::compare::{self, Drift, Rule};
 pub mod dist_cli;
 use crate::package::{self, Package, Shipped};
 use crate::{
-    append_block, ensure_inside, gates, get_path, parse_failure, split_location, template_value,
-    write_file, ConfigFile, Outcome, Written, MANIFEST, MISE,
+    append_block, ensure_inside, gates, get_path, parse_failure, read_inside, split_location,
+    template_value, write_file, ConfigFile, Outcome, Written, MANIFEST, MISE,
 };
 
 const COG: &str = "cog.toml";
@@ -315,11 +315,7 @@ fn sets_version(hook: &str) -> bool {
 
 fn bumped_by_forge(root: &Path) -> anyhow::Result<bool> {
     let [bump, _] = &WORKFLOWS;
-    match std::fs::read_to_string(root.join(bump.path)) {
-        Ok(text) => Ok(calls_workflow(&text, bump.calls)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("reading {}", bump.path)),
-    }
+    Ok(read_inside(root, bump.path)?.is_some_and(|text| calls_workflow(&text, bump.calls)))
 }
 
 /// The hook cocogitto needs, carried over to a bump that has set the version already.
@@ -479,7 +475,7 @@ fn check_dist_metadata(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> 
                 members.join(", ")
             ),
         )),
-        Shipped::One(_) | Shipped::Nothing | Shipped::Unclear { .. } => {}
+        Shipped::One(_) | Shipped::Nothing | Shipped::Unresolved(_) | Shipped::Unclear { .. } => {}
     }
     Ok(())
 }
@@ -619,9 +615,7 @@ pub fn scaffold_release_for(
     // Planned first, so a `.ops.toml` the merge cannot handle writes nothing.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
     gates::plan(root, scope)?;
-    if matches!(bump_table(root)?, Bump::Invalid) {
-        anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}");
-    }
+    plan_release(root)?;
     let service = scope != gates::Scope::Release;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
@@ -654,6 +648,19 @@ pub fn scaffold_release_for(
     written.extend(gates::scaffold(root, force, scope)?);
     written.push(scaffold_bump(root)?);
     Ok(written)
+}
+
+/// What stops the release scaffold, checked before it or the foundation's writes a file.
+///
+/// # Errors
+///
+/// If a manifest cannot be read, or `bump` in `.ops.toml` is not a table.
+pub fn plan_release(root: &Path) -> anyhow::Result<()> {
+    package::shipped(root)?;
+    if matches!(bump_table(root)?, Bump::Invalid) {
+        anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}");
+    }
+    Ok(())
 }
 
 /// Add `[bump]` to `.ops.toml`. Beside a `cog.toml` it changes no release yet.

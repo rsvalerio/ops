@@ -234,7 +234,9 @@ The root package, or in a virtual workspace the member with a binary. With sever
 dist would release: published, or with `[package.metadata.dist] dist = true`. The scaffold sets
 that key in the member's own `Cargo.toml` and takes the `.deb`'s description, author and homepage
 from it. When every member with a binary sets `publish = false`, the check reports
-`Cargo.toml:package.metadata.dist.dist` and names them, since only you know which to ship.
+`Cargo.toml:package.metadata.dist.dist` and names them, since only you know which to ship. ops expands only `<dir>/*` member globs: with any other, it
+cannot tell what dist releases, so the check skips this rule and `--service` asks you to list the
+members one by one.
 
 ### Another apt repository
 

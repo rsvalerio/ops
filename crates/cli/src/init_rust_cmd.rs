@@ -127,6 +127,11 @@ fn scaffold_to(
     extras: Extras<'_>,
     w: &mut dyn Write,
 ) -> anyhow::Result<ExitCode> {
+    match scope {
+        Scope::Foundation => {}
+        Scope::Release(_) => ops_rust_foundation::plan_release(root)?,
+        Scope::Service(options, _) => ops_rust_foundation::plan_service(root, force, options)?,
+    }
     let mut written = ops_rust_foundation::scaffold(root, force)?;
     match scope {
         Scope::Foundation => {}
@@ -544,6 +549,23 @@ mod tests {
         assert!(text.contains("note     cog.toml: cocogitto still releases this repo"), "{text}");
         let cog = std::fs::read_to_string(dir.path().join("cog.toml")).expect("cog.toml");
         assert_eq!(cog, "tag_prefix = \"v\"\n");
+    }
+
+    #[test]
+    fn a_refused_service_scaffold_leaves_ci_yml_alone() {
+        let dir = rust_project();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        let image = ServiceOptions { container: true, ..ServiceOptions::default() };
+        output(|w| run_scaffold_to(dir.path(), false, Scope::Service(image, NO_DIST), w).map(drop));
+        let ci = dir.path().join(".github/workflows/ci.yml");
+        let before = std::fs::read_to_string(&ci).expect("ci.yml");
+        let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
+        assert!(run_scaffold_to(dir.path(), true, scope, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&ci).expect("ci.yml"), before);
     }
 
     #[test]

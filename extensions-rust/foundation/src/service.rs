@@ -12,7 +12,9 @@ use crate::compare::Drift;
 use crate::gates::Scope;
 use crate::package::{self, Package, Shipped};
 use crate::release::{self, AptRepository, Workflow};
-use crate::{gates, split_location, waiver_covers, write_file, Outcome, Written, MISE};
+use crate::{
+    gates, read_inside, split_location, waiver_covers, write_file, Outcome, Written, MISE,
+};
 
 const FLAGS: &str = "--rust --service";
 const SCAFFOLD_HINT: &str = "`ops init --rust --service` writes it";
@@ -179,11 +181,37 @@ impl Identity {
     }
 }
 
-/// The root's one `[[bin]]` or package name; it names the `.deb`, user and unit.
+fn plan(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<Identity> {
+    let package = service_package(root)?;
+    let id = Identity::read(root, &package, options)?;
+    anyhow::ensure!(
+        !force || options.container || !ships_image(root)?,
+        "the repo ships an image, and --force without --container would stop publishing it; add \
+         --container, or delete {} and its publish-jobs entry first",
+        GHCR_WORKFLOW.path
+    );
+    Ok(id)
+}
+
+/// What stops the service scaffold, checked before it or the foundation's writes a file.
+///
+/// # Errors
+///
+/// If no one binary is the service, its name fits no `.deb`, or `force` would drop the image.
+pub fn plan_service(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<()> {
+    release::plan_release(root)?;
+    plan(root, force, options).map(drop)
+}
+
 fn service_package(root: &Path) -> anyhow::Result<Package> {
     match package::shipped(root)? {
         Shipped::One(package) => Ok(*package),
         Shipped::Nothing => anyhow::bail!("--service needs a package with a binary"),
+        Shipped::Unresolved(members) => anyhow::bail!(
+            "--service cannot find the service: these workspace members have no Cargo.toml at \
+             their path (only <dir>/* globs are expanded), so list them one by one: {}",
+            members.join(", ")
+        ),
         Shipped::Unclear { members, .. } => anyhow::bail!(
             "--service cannot tell which binary is the service; set [package.metadata.dist] \
              dist = true on its package and dist = false on any other dist would release: {}",
@@ -192,6 +220,7 @@ fn service_package(root: &Path) -> anyhow::Result<Package> {
     }
 }
 
+/// The service's binary; it also names the `.deb`, user and unit.
 fn binary_name(root: &Path, package: &Package) -> anyhow::Result<String> {
     let name = package.service_binary(root)?;
     let valid = name.len() >= 2
@@ -237,14 +266,7 @@ pub fn scaffold_service(
     options: ServiceOptions,
     apt: Option<&AptRepository>,
 ) -> anyhow::Result<Vec<Written>> {
-    let package = service_package(root)?;
-    let id = Identity::read(root, &package, options)?;
-    anyhow::ensure!(
-        !force || options.container || !ships_image(root)?,
-        "the repo ships an image, and --force without --container would stop publishing it; add \
-         --container, or delete {} and its publish-jobs entry first",
-        GHCR_WORKFLOW.path
-    );
+    let id = plan(root, force, options)?;
     let deb_job = plan_deb_job(root, &id)?;
     let scope = if options.container { Scope::Container } else { Scope::Service };
     let mut written = release::scaffold_release_for(root, force, scope, apt)?;
@@ -361,11 +383,11 @@ pub fn collect(root: &Path, container: bool) -> anyhow::Result<Vec<Drift>> {
             ),
         ));
     }
-    match read_optional(root, SPEC)? {
+    match read_inside(root, SPEC)? {
         Some(text) => check_spec(&text, &mut out),
         None => out.push(Drift::new(SPEC, format!("missing; {SCAFFOLD_HINT}"))),
     }
-    if let Some(text) = read_optional(root, PUBLISH_DEB)? {
+    if let Some(text) = read_inside(root, PUBLISH_DEB)? {
         if !passes(&text, "spec", SPEC) {
             out.push(Drift::new(
                 SPEC_LOCATION,
@@ -381,23 +403,15 @@ pub fn collect(root: &Path, container: bool) -> anyhow::Result<Vec<Drift>> {
     Ok(out)
 }
 
-fn read_optional(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
-    match std::fs::read_to_string(root.join(rel)) {
-        Ok(t) => Ok(Some(t)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {rel}")),
-    }
-}
-
 /// Whether the release publishes an image, or has the workflow to and lost the job.
 fn ships_image(root: &Path) -> anyhow::Result<bool> {
-    let wrapper = read_optional(root, GHCR_WORKFLOW.path)?
+    let wrapper = read_inside(root, GHCR_WORKFLOW.path)?
         .is_some_and(|text| release::calls_workflow(&text, GHCR_WORKFLOW.calls));
     Ok(wrapper || publishes_image(root)? == Some(true))
 }
 
 fn check_container(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
-    match read_optional(root, DOCKERFILE)? {
+    match read_inside(root, DOCKERFILE)? {
         Some(text) => check_dockerfile(root, &text, out),
         None => out.push(Drift::new(DOCKERFILE, format!("missing; {CONTAINER_HINT}"))),
     }
@@ -407,7 +421,7 @@ fn check_container(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
         }
     }
     release::check_workflow(root, &GHCR_WORKFLOW, CONTAINER_FLAGS, out)?;
-    if let Some(text) = read_optional(root, GHCR_WORKFLOW.path)? {
+    if let Some(text) = read_inside(root, GHCR_WORKFLOW.path)? {
         if release::calls_workflow(&text, GHCR_WORKFLOW.calls) && !passes(&text, "binary", "dist") {
             out.push(Drift::new(
                 GHCR_BINARY_LOCATION,
@@ -623,7 +637,7 @@ fn passes(text: &str, key: &str, value: &str) -> bool {
 
 /// The CI deb job: deb-from-dist builds from the spec, deb-service-smoke tests it.
 fn check_deb_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
-    let Some(text) = read_optional(root, CI_WORKFLOW)? else {
+    let Some(text) = read_inside(root, CI_WORKFLOW)? else {
         out.push(Drift::new(
             DEB_JOB_LOCATION,
             format!("missing with {CI_WORKFLOW}; `ops init {FLAGS}` adds it"),

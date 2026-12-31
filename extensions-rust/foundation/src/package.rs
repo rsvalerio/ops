@@ -1,13 +1,12 @@
 //! The package a release ships: the root's, or in a virtual workspace the member with the binary.
 
-use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Context;
 use toml::Value;
 
 use crate::release::get_value;
-use crate::{ensure_inside, member_manifest, workspace_members, MANIFEST};
+use crate::{member_manifest, read_inside, workspace_members, MANIFEST};
 
 /// A package's manifest, with the root's `[workspace]` for the fields it inherits.
 #[derive(Debug, Clone)]
@@ -105,6 +104,9 @@ pub enum Shipped {
     One(Box<Package>),
     /// No member has a binary.
     Nothing,
+    /// Members with no manifest at their path, such as a glob only cargo expands, so any
+    /// answer could be wrong.
+    Unresolved(Vec<String>),
     /// Members with a binary, none or several of them released.
     Unclear {
         members: Vec<String>,
@@ -116,7 +118,7 @@ impl Shipped {
     pub const fn package(&self) -> Option<&Package> {
         match self {
             Self::One(package) => Some(package),
-            Self::Nothing | Self::Unclear { .. } => None,
+            Self::Nothing | Self::Unresolved(_) | Self::Unclear { .. } => None,
         }
     }
 }
@@ -140,7 +142,8 @@ fn discovered_binaries(dir: &Path) -> Vec<String> {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.join("main.rs").is_file() || path.extension().is_some_and(|ext| ext == "rs")
+            path.join("main.rs").is_file()
+                || (path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
         })
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
         .collect();
@@ -154,7 +157,8 @@ fn has_binary(root: &Path, member: &str, manifest: &Value) -> bool {
     declared || src.join("main.rs").is_file() || src.join("bin").is_dir()
 }
 
-/// Find the package `root` ships. A root `[package]` is always it.
+/// Find the package `root` ships. A root `[package]` is it, unless it sets `dist = false` and
+/// dist releases a member.
 ///
 /// # Errors
 ///
@@ -166,19 +170,28 @@ pub fn shipped(root: &Path) -> anyhow::Result<Shipped> {
     })?;
     let top = parse(MANIFEST.to_owned(), text)?;
     if top.manifest.get("package").is_some() {
+        if top.dist_setting() == Some(false) && top.manifest.get("workspace").is_some() {
+            match shipped_member(root, &top)? {
+                Shipped::One(member) if member.released() => return Ok(Shipped::One(member)),
+                several @ (Shipped::Unclear { released: true, .. } | Shipped::Unresolved(_)) => {
+                    return Ok(several);
+                }
+                _ => {}
+            }
+        }
         return Ok(Shipped::One(Box::new(top)));
     }
-    let canonical_root =
-        root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
+    shipped_member(root, &top)
+}
+
+fn shipped_member(root: &Path, top: &Package) -> anyhow::Result<Shipped> {
     let mut binaries = Vec::new();
+    let mut unresolved = Vec::new();
     for member in workspace_members(root, &top.text, false)? {
         let path = member_manifest(&member);
-        ensure_inside(root, &canonical_root, &path)?;
-        let text = match std::fs::read_to_string(root.join(&path)) {
-            Ok(text) => text,
-            // A glob only cargo expands, or a member not created yet.
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+        let Some(text) = read_inside(root, &path)? else {
+            unresolved.push(member);
+            continue;
         };
         let mut package = parse(path, text)?;
         if let (Some(table), Some(workspace)) =
@@ -189,6 +202,9 @@ pub fn shipped(root: &Path) -> anyhow::Result<Shipped> {
         if has_binary(root, &member, &package.manifest) {
             binaries.push(package);
         }
+    }
+    if !unresolved.is_empty() {
+        return Ok(Shipped::Unresolved(unresolved));
     }
     let released: Vec<&Package> = binaries.iter().filter(|p| p.released()).collect();
     let one = match (released.as_slice(), binaries.as_slice()) {

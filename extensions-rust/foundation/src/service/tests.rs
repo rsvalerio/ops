@@ -485,3 +485,15 @@ fn a_members_binary_is_built_by_package_and_the_roots_by_name_alone() {
     scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
     build(&dir, "--package web --bin webd");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_image_wrapper_outside_the_repo_is_not_read() {
+    let dir = project(PACKAGE);
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::write(outside.path().join("w.yml"), GHCR_WORKFLOW.template).expect("write");
+    std::os::unix::fs::symlink(outside.path().join("w.yml"), dir.path().join(GHCR_WORKFLOW.path))
+        .expect("symlink");
+    let err = collect(dir.path(), false).expect_err("refused");
+    assert!(format!("{err:#}").contains("outside the repo"), "{err:#}");
+}

@@ -38,10 +38,11 @@ fn a_binary_is_declared_or_found_where_cargo_finds_it() {
 
 #[test]
 fn the_service_binary_is_the_target_cargo_builds() {
-    let cases: [(&str, &[&str], Option<&str>); 6] = [
+    let cases: [(&str, &[&str], Option<&str>); 7] = [
         ("", &["src/main.rs"], Some("app")),
         ("", &["src/bin/appd.rs"], Some("appd")),
         ("", &["src/bin/appd/main.rs"], Some("appd")),
+        ("", &["src/bin/appd.rs", "src/bin/fixtures.rs/data.txt"], Some("appd")),
         ("", &["src/main.rs", "src/bin/tool.rs"], Some("app")),
         ("", &["src/bin/one.rs", "src/bin/two.rs"], None),
         ("[[bin]]\nname = \"appd\"\npath = \"src/main.rs\"\n", &["src/main.rs"], Some("appd")),
@@ -60,7 +61,7 @@ fn the_service_binary_is_the_target_cargo_builds() {
 
 #[cfg(unix)]
 #[test]
-fn a_member_manifest_outside_the_repo_is_refused_and_a_missing_one_skipped() {
+fn a_member_manifest_outside_the_repo_is_refused_and_a_missing_one_is_unresolved() {
     let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
     let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
     std::fs::write(outside.path().join(MANIFEST), "[package]\nname = \"x\"\n").expect("write");
@@ -69,7 +70,7 @@ fn a_member_manifest_outside_the_repo_is_refused_and_a_missing_one_skipped() {
         std::fs::write(dir.path().join(MANIFEST), text).expect("write");
     };
     root("\"crates/app-*\"");
-    assert!(matches!(shipped(dir.path()).expect("skipped"), Shipped::Nothing));
+    assert!(matches!(shipped(dir.path()).expect("read"), Shipped::Unresolved(_)));
 
     std::fs::create_dir_all(dir.path().join("crates/app")).expect("mkdir");
     std::os::unix::fs::symlink(
@@ -80,4 +81,20 @@ fn a_member_manifest_outside_the_repo_is_refused_and_a_missing_one_skipped() {
     root("\"crates/app\"");
     let err = shipped(dir.path()).expect_err("refused");
     assert!(format!("{err:#}").contains("outside the repo"), "{err:#}");
+}
+
+#[test]
+fn a_root_that_opts_out_gives_way_only_to_a_released_member() {
+    for (member, expected) in [("", "crates/app/Cargo.toml"), ("publish = false\n", MANIFEST)] {
+        let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("crates/app/src")).expect("mkdir");
+        std::fs::write(dir.path().join("crates/app/src/main.rs"), "").expect("write");
+        let member = format!("[package]\nname = \"app\"\n{member}");
+        std::fs::write(dir.path().join("crates/app/Cargo.toml"), member).expect("write");
+        let root = "[workspace]\nmembers = [\"crates/app\"]\n\n[package]\nname = \"top\"\n\
+                    metadata.dist.dist = false\n";
+        std::fs::write(dir.path().join(MANIFEST), root).expect("write");
+        let shipped = shipped(dir.path()).expect("read");
+        assert_eq!(shipped.package().map(|p| p.path.as_str()), Some(expected));
+    }
 }
