@@ -325,24 +325,24 @@ pub fn check_locked(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
 ///
 /// If a config file does not parse, or cannot be read or written.
 pub fn repair_locked(root: &Path) -> anyhow::Result<Option<Written>> {
-    let mut repaired = false;
-    if let Some(used) =
-        ops_core::config::fields_used(root)?.into_iter().find(|used| used.field == "cargo.locked")
-    {
-        let path = root.join(&used.file);
-        let mut doc: toml_edit::DocumentMut =
-            read(&path)?.parse().with_context(|| format!("parsing {}", used.file))?;
-        let locked = doc
-            .get_mut("cargo")
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|cargo| cargo.get_mut("locked"));
-        if let Some(locked) = locked.filter(|item| item.as_bool() != Some(true)) {
-            *locked = toml_edit::value(true);
-            ops_core::config::write_ops_toml(&path, &doc)?;
-            repaired = true;
-        }
-    }
-    Ok(repaired.then(|| Written { target: LOCKED_LOCATION.to_owned(), outcome: Outcome::Replaced }))
+    let fields = ops_core::config::fields_used(root)?;
+    let Some(used) = fields.into_iter().find(|used| used.field == "cargo.locked") else {
+        return Ok(None);
+    };
+    let path = root.join(&used.file);
+    let mut doc: toml_edit::DocumentMut =
+        read(&path)?.parse().with_context(|| format!("parsing {}", used.file))?;
+    let locked = doc
+        .get_mut("cargo")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|cargo| cargo.get_mut("locked"));
+    let Some(locked) = locked.filter(|item| item.as_bool() != Some(true)) else {
+        return Ok(None);
+    };
+    *locked = toml_edit::value(true);
+    ops_core::config::write_ops_toml(&path, &doc)?;
+    let target = format!("{}:cargo.locked", used.file);
+    Ok(Some(Written { target, outcome: Outcome::Replaced }))
 }
 
 /// Report each gate `scope` selects that `.ops.toml` lacks or declares differently.

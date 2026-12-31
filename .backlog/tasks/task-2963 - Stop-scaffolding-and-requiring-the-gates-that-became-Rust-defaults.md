@@ -4,7 +4,7 @@ title: 'Stop scaffolding and requiring the gates that became Rust defaults'
 status: In Progress
 assignee: []
 created_date: '2026-12-31 09:14'
-updated_date: '2026-12-31 09:42'
+updated_date: '2026-12-31 10:08'
 labels:
   - ops-defaults
   - foundation
@@ -39,5 +39,7 @@ After the release that carries this: raise the ops floor in templates/mise.toml,
 Scaffold and check done. Left for after the 0.110.0 release: the ops floor in templates/mise.toml (a test requires the floor to be released), the ops pin of this repo (0.104.1), and its own .ops.toml, whose qa names the three gates a second time beside qax.
 
 The floor now moves by itself: ops_floor asks for 0.110.0 once the running ops is that release. Still to do after it: this repo's ops pin and its .ops.toml.
+
+0.110.0 went out without these changes: the release they wait for is 0.111.0.
 
 <!-- SECTION:NOTES:END -->

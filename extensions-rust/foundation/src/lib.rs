@@ -227,6 +227,8 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     for member in &manifest.members {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
+    // First, so a config that does not parse fails before anything is written.
+    let locked = if force { gates::repair_locked(root)? } else { None };
     let lint_allow = ci::plan_lint_allow(root)?;
     let mut written = Vec::new();
     for file in &FILES {
@@ -241,9 +243,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         }
     }
     written.extend(ci::scaffold(root, force, lint_allow)?);
-    if force {
-        written.extend(gates::repair_locked(root)?);
-    }
+    written.extend(locked);
     written.push(gitignore::scaffold(root)?);
     Ok(written)
 }
@@ -563,7 +563,7 @@ fn parse_failure(text: &str, err: &toml::de::Error) -> String {
 }
 
 /// The release whose Rust defaults have the gates the scaffold no longer writes.
-const DEFAULT_GATES_SINCE: OpsVersion = OpsVersion::new(0, 110, 0);
+const DEFAULT_GATES_SINCE: OpsVersion = OpsVersion::new(0, 111, 0);
 
 /// The oldest pin that runs every gate: `template`'s, or [`DEFAULT_GATES_SINCE`] once `running`
 /// is that release. A development build before it cannot ask for a version nobody can install.

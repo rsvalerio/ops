@@ -535,6 +535,17 @@ fn a_broken_mise_location_is_drift_not_a_silent_pass() {
 }
 
 #[test]
+fn a_forced_scaffold_writes_nothing_over_a_config_that_does_not_parse() {
+    let dir = workspace();
+    scaffold(dir.path(), false).expect("scaffold");
+    std::fs::write(dir.path().join("deny.toml"), "# mine\n").expect("write");
+    std::fs::create_dir(dir.path().join(".ops.d")).expect("mkdir");
+    std::fs::write(dir.path().join(".ops.d/a.toml"), "not = = toml").expect("write");
+    scaffold(dir.path(), true).expect_err("the fragment does not parse");
+    assert_eq!(read(&dir, "deny.toml"), "# mine\n");
+}
+
+#[test]
 fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
     let dir = workspace();
     scaffold(dir.path(), false).expect("scaffold");
@@ -547,8 +558,8 @@ fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
 #[test]
 fn the_floor_moves_to_the_release_that_made_the_gates_defaults() {
     let v = |text: &str| text.parse::<OpsVersion>().expect("version");
-    assert_eq!(ops_floor(v("0.102.0"), v("0.109.0")), v("0.102.0"));
-    assert_eq!(ops_floor(v("0.102.0"), v("0.110.0")), v("0.110.0"));
+    assert_eq!(ops_floor(v("0.102.0"), v("0.110.0")), v("0.102.0"));
+    assert_eq!(ops_floor(v("0.102.0"), v("0.111.0")), v("0.111.0"));
     assert_eq!(ops_floor(v("0.112.0"), v("0.113.0")), v("0.112.0"));
 }
 

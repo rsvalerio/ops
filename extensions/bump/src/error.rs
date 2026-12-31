@@ -2,12 +2,14 @@
 
 use std::fmt;
 
-/// A refusal is the repository's to fix; a failure is git's or the file system's.
+/// A refusal comes before the first write; after a hook's or another failure the bump is undone.
 #[derive(Debug)]
 pub enum BumpError {
     /// The config, the arguments or the repository's state do not allow a release.
     Refused(String),
-    /// `git` or a file read failed.
+    /// A `pre_hooks` command failed.
+    Hook(String),
+    /// `git`, or reading or writing a file, failed.
     Failed(anyhow::Error),
 }
 
@@ -20,7 +22,7 @@ impl BumpError {
 impl fmt::Display for BumpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(reason) => f.write_str(reason),
+            Self::Refused(reason) | Self::Hook(reason) => f.write_str(reason),
             Self::Failed(err) => write!(f, "{err:#}"),
         }
     }

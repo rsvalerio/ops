@@ -140,6 +140,15 @@ pub struct BumpSection {
     /// The changelog's path; see [`BumpSection::changelog`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
+    /// What `ops bump --skip-ci` adds to the commit message; see [`BumpSection::skip_ci`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_ci: Option<String>,
+    /// Shell commands `ops bump` runs between writing the version and committing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_hooks: Option<Vec<String>>,
+    /// GitHub logins by the name git has for the author, for the changelog's links.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub authors: IndexMap<String, String>,
     /// Commit types on top of the default ones, or new changelog titles for those.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub types: IndexMap<String, BumpType>,
@@ -168,6 +177,18 @@ impl BumpSection {
     #[must_use]
     pub fn changelog(&self) -> &str {
         self.changelog.as_deref().unwrap_or("CHANGELOG.md")
+    }
+
+    /// The configured marker, `[skip ci]` when unset.
+    #[must_use]
+    pub fn skip_ci(&self) -> &str {
+        self.skip_ci.as_deref().unwrap_or("[skip ci]")
+    }
+
+    /// The configured hooks, none when unset.
+    #[must_use]
+    pub fn pre_hooks(&self) -> &[String] {
+        self.pre_hooks.as_deref().unwrap_or_default()
     }
 }
 

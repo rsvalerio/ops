@@ -88,8 +88,8 @@ passes in a repo that has none.
 compiles something no other gate does: `#[cfg(not(debug_assertions))]` arms, the
 default feature set without dev-dependency features, and the workspace on its
 `rust-version`. `msrv-install` is the builtin `ops msrv --install`: it may
-download a toolchain, and passes when `Cargo.toml` declares no `rust-version`. A
-repo that cannot take one skips it with a reason, see [Skipping steps of a
+download a toolchain, passes when no `rust-version` is declared, and fails when only a
+workspace member declares one. A repo that cannot take one skips it with a reason, see [Skipping steps of a
 default](configuration.md#skipping-steps-of-a-default).
 
 **`test-doc` is not in `verify`:** doctests run in `qa` and `qa-next`, so nothing

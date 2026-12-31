@@ -1,7 +1,7 @@
 # Plan: `ops bump` and `ops lint-commits`, and no cocogitto
 
-> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245, and step 3's
-> `ops bump --dry-run` is built. The rest is not started.
+> **Status, 2026-12-31:** steps 1 (`ops lint-commits`, #245) and 3 (`ops bump`; its dry run in
+> #246) are built. Steps 4–7 are not started.
 >
 > Drafted 2026-12-10 and rewritten 2026-12-30. The rewrite moves the config to `.ops.toml`,
 > parses with `git-conventional`, adds commit linting and the scaffold changes, and drops
@@ -101,8 +101,9 @@ docs = "📚 Documentation"
 - The latest tag is the highest stable `<tag_prefix><semver>` reachable from HEAD, by semver and not
   by date. With none, the range is the whole history and the base is 0.0.0.
 - From 1.0: a breaking change is major, `feat` minor, `fix` patch. The highest wins.
-- **On 0.x the breaking mark is ignored** and the type decides: `feat!` is minor, `fix!` patch,
-  and `chore!` releases nothing. This is what cog does.
+- **On 0.x a breaking change of any type is minor**, as forge's bump does since forge #57: Cargo
+  takes 0.2.3 to 0.2.4 as compatible. Without a release tag the mark is ignored. cog alone always
+  ignores it on 0.x.
 - No other type releases. Commits that do not parse, or whose type is not allowed, are skipped
   and counted.
 - HEAD on the latest tag is nothing to release. cog releases the tagged commits again.
@@ -112,6 +113,7 @@ docs = "📚 Documentation"
 All exit 2, and all checked before the first write, in a dry run too:
 
 - a branch that matches none of `branches`; a detached HEAD matches none;
+- a merge, cherry-pick, revert or rebase in progress;
 - a modified tracked file. Other untracked files are left alone and never committed;
 - a file ops would write that exists but is untracked or ignored, such as a local `CHANGELOG.md`:
   writing it would lose its contents, and the release would go out without it;
@@ -122,7 +124,7 @@ All exit 2, and all checked before the first write, in a dry run too:
 - a file ops would write that is outside the repository, or that has a symlink at any component
   below its root, wherever that points (AGENTS.md). The check creates nothing;
 - a workspace whose members do not share one version, or whose requirements on each other are
-  compound (`>=0.104, <0.106`);
+  compound (`>=0.104, <0.106`), or whose crates are above the version to release;
 - an `origin` that names no owner and repository.
 
 ### Order of a bump
@@ -265,7 +267,7 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 1. `ops-bump` with `ops lint-commits`. Done in #245.
 2. forge `commits.yml` and `ops init --rust --commits`. A repo that switches first raises its ops
    pin to the release from step 1.
-3. `ops bump --dry-run` (done), then the full `ops bump`.
+3. `ops bump --dry-run`, then the full `ops bump`. Done.
 4. forge's `bump.yml` picks the engine, and its ops pin moves. forge-testbed releases through it.
 5. `ops init`: `[bump]`, `--no-container`, `--apt-repository`, virtual workspaces.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.
@@ -308,5 +310,5 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
   - the config is `[bump]` in `.ops.toml`, not `cog.toml`;
   - `git-conventional` is the parser, not cog's;
   - commit linting is in scope, opt-in through forge, so dbsec can drop cog too;
-  - the version rule stays the earlier plan's, 0.x included;
   - a service can ship as a `.deb` without a container.
+- 2026-12-31: a breaking change on 0.x is minor, which replaces the earlier plan's rule.

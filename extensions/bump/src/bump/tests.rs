@@ -1,4 +1,7 @@
 use super::*;
+
+mod release;
+
 use ops_core::test_utils::{canonical_tempdir, git_fixture};
 use tempfile::TempDir;
 
@@ -25,7 +28,7 @@ fn repo() -> TempDir {
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "commit.gpgsign", "false"]);
     git(root, &["remote", "add", "origin", "https://github.com/o/r.git"]);
-    write(root, "Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+    write(root, "Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.0.0\"\n");
     git(root, &["add", "."]);
     commit(root, "chore: start");
     dir
@@ -35,10 +38,14 @@ fn config(toml: &str) -> BumpSection {
     toml::from_str(toml).expect("bump section")
 }
 
-fn preview(dir: &Path, config: &BumpSection, options: &BumpOptions) -> Result<String, BumpError> {
+fn bump(dir: &Path, config: &BumpSection, options: &BumpOptions) -> Result<String, BumpError> {
     let mut out = Vec::new();
-    preview_bump(dir, config, options, &mut out)?;
+    run_bump(dir, config, options, &mut out)?;
     Ok(String::from_utf8(out).expect("utf-8"))
+}
+
+fn preview(dir: &Path, config: &BumpSection, options: &BumpOptions) -> Result<String, BumpError> {
+    bump(dir, config, &BumpOptions { dry_run: true, ..options.clone() })
 }
 
 fn text(dir: &Path) -> String {
@@ -46,7 +53,7 @@ fn text(dir: &Path) -> String {
 }
 
 fn version(version: &str) -> BumpOptions {
-    BumpOptions { version: Some(version.to_owned()), json: false }
+    BumpOptions { version: Some(version.to_owned()), ..BumpOptions::default() }
 }
 
 #[track_caller]
@@ -92,12 +99,20 @@ fn the_range_starts_at_the_highest_reachable_stable_tag() {
 }
 
 #[test]
-fn a_breaking_change_is_major_from_1_0() {
+fn a_breaking_change_is_minor_on_0_x_and_major_from_1_0() {
     let dir = repo();
     let root = dir.path();
-    git(root, &["tag", "v0.4.0"]);
     commit(root, "chore!: drop a");
+    assert_eq!(text(root), "nothing to release\n", "a first release breaks nothing");
+    git(root, &["tag", "v0.4.0"]);
     assert_eq!(text(root), "nothing to release\n");
+    for breaking in ["chore!: b", "fix(api)!: b", "fix: b\n\nBREAKING CHANGE: c"] {
+        commit(root, breaking);
+        assert_eq!(text(root), "v0.5.0 (minor, 1 commit, 0 skipped)\n", "{breaking}");
+        git(root, &["reset", "-q", "--hard", "v0.4.0"]);
+    }
+    commit(root, "fix: a\n\nfix!: is only quoted here");
+    assert_eq!(text(root), "v0.4.1 (patch, 1 commit, 0 skipped)\n");
     git(root, &["tag", "v1.0.0"]);
     commit(root, "refactor: b\n\nBREAKING CHANGE: c");
     assert_eq!(text(root), "v2.0.0 (major, 1 commit, 0 skipped)\n");
@@ -178,6 +193,23 @@ fn a_modified_tracked_file_is_refused_and_an_untracked_one_is_not() {
     assert_eq!(text(root), "nothing to release\n");
     write(root, "Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
     assert_refuses(root, "Cargo.toml has uncommitted changes");
+}
+
+/// Resolved to what HEAD has, a merge leaves `git status` empty.
+#[test]
+fn a_pending_operation_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-q", "-c", "side"]);
+    commit(root, "fix: side");
+    git(root, &["switch", "-q", "main"]);
+    commit(root, "feat: a");
+    git(root, &["merge", "-q", "--no-ff", "--no-commit", "-s", "ours", "side"]);
+    assert_refuses(root, "a merge is in progress");
+    git(root, &["merge", "--abort"]);
+    assert_eq!(text(root), "v0.1.0 (minor, 2 commits, 0 skipped)\n");
+    write(root, ".git/CHERRY_PICK_HEAD", "");
+    assert_refuses(root, "a cherry-pick is in progress");
 }
 
 #[test]
