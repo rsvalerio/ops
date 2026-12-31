@@ -8,7 +8,7 @@ ops is the single source for the config every Rust repo starts from:
 | `deny.toml` | The cargo-deny baseline: advisory DB, permissive license allow list, bans, sources |
 | `rustfmt.toml` | Stable rustfmt settings (`max_width = 100`, `use_small_heuristics = "Max"`) |
 | `.config/nextest.toml` | `leak-timeout = "2s"` and a `ci` profile that writes a JUnit report |
-| `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (pinned to the ops that scaffolds the file; the check takes 0.111.0 or later, the first release with every gate as a default), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
+| `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (pinned to the ops that scaffolds the file; the check takes 0.111.0 or later, the first release with every gate as a default), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy, gitleaks and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
 | `Cargo.toml` | The lint policy: `[workspace.lints]` (or `[lints]` for a single package), plus `[lints] workspace = true` in every member |
 | `.github/workflows/ci.yml` | A wrapper around forge's `rust-ci.yml`: push and pull_request on `main` (ignoring `.backlog/**`), read-only permissions, a concurrency group that cancels superseded PR runs, and one `rust` job that runs `ops verify` and `ops qa` |
 | `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge, and the [release gate](#house-gates-in-opstoml) under `--release` or `--service` |

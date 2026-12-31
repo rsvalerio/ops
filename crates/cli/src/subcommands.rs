@@ -357,7 +357,7 @@ fn preview_hook_action(
     match action {
         HookAction::Install => {
             ops_core::ui::note(format!(
-                "dry-run: `ops {hook_name} install` would install the git hook and add a \
+                "dry-run: `ops {hook_name} install` would install the git hooks and add a \
                  `{hook_name}` command to .ops.toml; nothing was written"
             ));
             Ok(ExitCode::SUCCESS)

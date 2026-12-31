@@ -1,9 +1,10 @@
 ---
 id: TASK-2966
 title: 'Add a default gate composite: verify, qa, secrets, lint-commits'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-31 09:14'
+updated_date: '2026-12-31 09:34'
 labels:
   - ops-defaults
   - foundation
@@ -22,6 +23,13 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops gate runs the four steps and stops at the first failure
-- [ ] #2 The docs say what CI needs before it can run gate
+- [x] #1 ops gate runs the four steps and stops at the first failure
+- [x] #2 The docs say what CI needs before it can run gate
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Order is lint-commits, secrets, verify, qa: cheapest first. docs/command-mappings.md says CI needs fetch-depth: 0.
+<!-- SECTION:NOTES:END -->

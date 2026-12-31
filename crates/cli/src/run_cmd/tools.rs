@@ -114,6 +114,10 @@ fn cargo_plugin(args: &[String]) -> Option<Tool> {
 fn ops_subcommand_tools(sub: &str) -> Vec<Tool> {
     match sub {
         "sec" => vec![Tool::required("trivy", Some(crate::sec_cmd::TRIVY_INSTALL))],
+        "secrets" => vec![
+            Tool::required("git", None),
+            Tool::required("gitleaks", Some(crate::secrets_cmd::GITLEAKS_INSTALL)),
+        ],
         "bump" | "lint-commits" => vec![Tool::required("git", None)],
         // `rustup run <rust-version> cargo check …`.
         "msrv" => vec![
@@ -238,6 +242,7 @@ mod tests {
             tools("ops", &["lint-actions"])
         );
         assert_eq!(tools("ops", &["lint-commits"]), ["git"]);
+        assert_eq!(tools("ops", &["secrets"]), ["git", "gitleaks"]);
         assert_eq!(tools("ops", &["bump", "--dry-run"]), ["git"]);
         assert_eq!(tools("ops", &["msrv"]), ["rustup", "cargo"]);
         assert_eq!(tools("ops", &["semver"]), ["cargo", "cargo-semver-checks"]);

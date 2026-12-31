@@ -34,13 +34,48 @@ ops_extension::impl_extension! {
 /// because GUI git clients run hooks with a truncated PATH, and the bypass
 /// is honoured before that probe since its diagnostic advertises it.
 /// `--changed-only` arms the [`has_staged_files`] preflight so an empty
-/// index skips the checks.
+/// index skips the checks. The secret scan comes first and needs no `.ops.toml`.
 const HOOK_SCRIPT: &str = ops_hook_common::hook_script! {
     name: "run-before-commit",
     hook_filename: "pre-commit",
     skip_env_var: "SKIP_OPS_RUN_BEFORE_COMMIT",
-    tail: "exec ops run-before-commit --changed-only\n",
+    tail:
+        "ops secrets --staged || exit 1\n",
+        "exec ops run-before-commit --changed-only\n",
 };
+
+/// The shell script installed as `.git/hooks/commit-msg`, under the same bypass.
+const MESSAGE_HOOK_SCRIPT: &str = ops_hook_common::hook_script! {
+    name: "run-before-commit",
+    hook_filename: "commit-msg",
+    skip_env_var: "SKIP_OPS_RUN_BEFORE_COMMIT",
+    tail: "exec ops lint-commits --file \"$1\"\n",
+};
+
+/// The `commit-msg` half of the install.
+const MESSAGE_HOOK_CONFIG: ops_hook_common::HookConfig = ops_hook_common::HookConfig::new(
+    NAME,
+    "commit-msg",
+    MESSAGE_HOOK_SCRIPT,
+    SKIP_ENV_VAR,
+    &["ops lint-commits"],
+    "",
+);
+
+/// Install the `pre-commit` and `commit-msg` hooks, returning the `pre-commit` path.
+///
+/// # Errors
+///
+/// As [`install_hook`], for either hook.
+pub fn install_hooks(
+    git_dir: &std::path::Path,
+    w: &mut dyn std::io::Write,
+) -> anyhow::Result<std::path::PathBuf> {
+    ops_hook_common::check_hook(&MESSAGE_HOOK_CONFIG, git_dir)?;
+    let installed = install_hook(git_dir, w)?;
+    ops_hook_common::install_hook(&MESSAGE_HOOK_CONFIG, git_dir, w)?;
+    Ok(installed)
+}
 
 /// Environment variable that skips the run-before-commit check.
 ///
@@ -100,6 +135,69 @@ mod tests {
     #[test]
     fn hook_script_contains_ops_run_before_commit() {
         assert!(HOOK_SCRIPT.contains("ops run-before-commit"));
+    }
+
+    #[test]
+    fn install_writes_both_hooks_and_upgrades_an_older_pre_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let older = "#!/bin/sh\nexec ops run-before-commit --changed-only\n";
+        std::fs::write(git_dir.join("hooks/pre-commit"), older).unwrap();
+
+        install_hooks(&git_dir, &mut Vec::new()).expect("install");
+        let hook = |name: &str| std::fs::read_to_string(git_dir.join("hooks").join(name)).unwrap();
+        assert_eq!(hook("pre-commit"), HOOK_SCRIPT);
+        assert_eq!(hook("commit-msg"), MESSAGE_HOOK_SCRIPT);
+    }
+
+    #[test]
+    fn a_foreign_commit_msg_hook_stops_the_install_before_anything_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("hooks/commit-msg"), "#!/bin/sh\nmy-check\n").unwrap();
+        let err = install_hooks(&git_dir, &mut Vec::new()).expect_err("foreign").to_string();
+        assert!(err.contains("commit-msg hook already exists"), "{err}");
+        assert!(!git_dir.join("hooks/pre-commit").exists());
+    }
+
+    /// Runs both scripts with a stand-in `ops` that logs its arguments and fails on `fail_on`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_failing_check_stops_the_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ops = dir.path().join("ops");
+        let log = dir.path().join("log");
+        let stub = "#!/bin/sh\necho \"$*\" >>\"$OPS_LOG\"\n[ \"$1\" != \"$FAIL_ON\" ]\n";
+        std::fs::write(&ops, stub).unwrap();
+        std::fs::set_permissions(&ops, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let run = |script: &str, fail_on: &str| {
+            let _ = std::fs::remove_file(&log);
+            let path = dir.path().join("hook");
+            std::fs::write(&path, script).unwrap();
+            let status = ops_core::subprocess::status_locked(
+                std::process::Command::new("/bin/sh")
+                    .arg(&path)
+                    .arg("MSG")
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                    .env("OPS_LOG", &log)
+                    .env("FAIL_ON", fail_on)
+                    .env_remove(SKIP_ENV_VAR),
+            )
+            .unwrap();
+            (status.success(), std::fs::read_to_string(&log).unwrap())
+        };
+        let checks = "secrets --staged\nrun-before-commit --changed-only\n";
+        assert_eq!(run(HOOK_SCRIPT, "none"), (true, checks.to_owned()));
+        assert_eq!(run(HOOK_SCRIPT, "secrets"), (false, "secrets --staged\n".to_owned()));
+        let message = "lint-commits --file MSG\n".to_owned();
+        assert_eq!(run(MESSAGE_HOOK_SCRIPT, "none"), (true, message.clone()));
+        assert_eq!(run(MESSAGE_HOOK_SCRIPT, "lint-commits"), (false, message));
     }
 
     /// The script must not depend on bash being installed.

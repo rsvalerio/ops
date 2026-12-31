@@ -34,6 +34,7 @@ Below, **exec** lines are `program` plus `args` from config. **Composite** comma
 | `verify` (`verify-check`) | composite: `fmt-check`, `trailing-whitespace-check`, `end-of-file-fixer-check`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids`, `lint-actions` (parallel, fail-fast); fixes nothing in place |
 | `verify-fix` | composite: `fmt`, `trailing-whitespace`, `end-of-file-fixer`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids`, `lint-actions` (staged parallel, fail-fast); rewrites files in place |
 | `qa` | composite: `release-check`, `deps`, `test`, `test-doc`, `sec`, `release-lint`, `default-features`, `msrv-install` (sequential, fail-fast) |
+| `gate` | composite: `lint-commits`, `secrets`, `verify`, `qa` (sequential, fail-fast) |
 | `qa-next` (`qax`) | composite: `release-check`, `deps`, `next`, `test-doc`, `sec`, `release-lint`, `default-features`, `msrv-install` (sequential, fail-fast) |
 
 **`verify` only checks, in every stack:** each rewriter in `verify-fix` is
@@ -91,6 +92,10 @@ default feature set without dev-dependency features, and the workspace on its
 download a toolchain, passes when no `rust-version` is declared, and fails when only a
 workspace member declares one. A repo that cannot take one skips it with a reason, see [Skipping steps of a
 default](configuration.md#skipping-steps-of-a-default).
+
+**`gate` is everything there is to check:** `lint-commits` and `secrets` need the
+full history and an `origin/main`, so they are not in `qa`, which forge's rust-ci
+runs on a shallow checkout. A CI job that runs `ops gate` needs `fetch-depth: 0`.
 
 **`test-doc` is not in `verify`:** doctests run in `qa` and `qa-next`, so nothing
 in `verify` compiles doc-comment code — `build --all-targets` and `clippy` skip

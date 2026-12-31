@@ -406,6 +406,17 @@ pub enum CoreSubcommand {
         #[arg(long = "allow", value_name = "PREFIX")]
         allow: Vec<String>,
     },
+    /// Scan the git history for secrets with gitleaks.
+    ///
+    /// Reads every commit reachable from `HEAD`, so a secret that a later
+    /// commit removed is still found, and refuses a shallow clone.
+    /// `.gitleaks.toml` and `.gitleaksignore` at the repository root hold
+    /// what is not a secret.
+    Secrets {
+        /// Scan only what is staged, for a pre-commit hook.
+        #[arg(long)]
+        staged: bool,
+    },
     /// Check commit messages: conventional format and an allowed type.
     ///
     /// The allowed types are feat, fix, perf, revert, docs, test, build, ci,
@@ -1121,7 +1132,7 @@ pub enum ExtensionAction {
 /// Run-before-commit hook management subcommands.
 #[derive(clap::Subcommand, Debug, Clone, Copy)]
 pub enum RunBeforeCommitAction {
-    /// Install the git pre-commit hook and add a default command to `.ops.toml`.
+    /// Install the git pre-commit and commit-msg hooks and add a default command to `.ops.toml`.
     Install,
 }
 

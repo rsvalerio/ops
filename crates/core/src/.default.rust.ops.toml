@@ -143,6 +143,15 @@ fail_fast = true
 help = "Run release-check, deps, test, test-doc, sec, release-lint, default-features, msrv-install"
 category = "Code Quality"
 
+# Everything there is to check, cheapest first. The first two need the full history and an
+# `origin/main`, so they are not in `qa`, which CI runs on a shallow checkout.
+[commands.gate]
+commands = ["lint-commits", "secrets", "verify", "qa"]
+parallel = false
+fail_fast = true
+help = "Run lint-commits, secrets, verify, qa"
+category = "Code Quality"
+
 [commands.qa-next]
 aliases = ["qax"]
 commands = ["release-check", "deps", "next", "test-doc", "sec", "release-lint", "default-features", "msrv-install"]

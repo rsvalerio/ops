@@ -75,6 +75,7 @@ pub fn builtin_category(name: &str) -> &'static str {
         | "trailing-whitespace"
         | "end-of-file-fixer"
         | "sec"
+        | "secrets"
         | "clippy-findings"
         | "msrv"
         | "foundation"

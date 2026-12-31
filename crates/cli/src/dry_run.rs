@@ -51,6 +51,7 @@ pub const fn unpreviewable_builtin(sub: &CoreSubcommand) -> Option<&'static str>
         | CoreSubcommand::RunBeforeCommit { .. }
         | CoreSubcommand::RunBeforePush { .. }
         | CoreSubcommand::Sec { .. }
+        | CoreSubcommand::Secrets { .. }
         | CoreSubcommand::ClippyFindings(_)
         | CoreSubcommand::Msrv { .. }
         | CoreSubcommand::Foundation
@@ -122,6 +123,7 @@ mod tests {
             (&["run-before-commit"], false),
             (&["run-before-push"], false),
             (&["sec"], false),
+            (&["secrets", "--staged"], false),
             (&["clippy-findings"], false),
             (&["msrv"], false),
             (&["foundation"], false),

@@ -47,7 +47,9 @@ pub(super) fn builtin_commands() -> IndexMap<CommandId, CommandSpec> {
         "Install the rust-version toolchain if missing, then build the workspace on it".to_string(),
     );
     map.insert(CommandId::from("msrv-install"), CommandSpec::Exec(msrv_install));
-    for reader in ["foundation", "release-check", "doc-ids", "check-workspaces", "lint-commits"] {
+    for reader in
+        ["foundation", "release-check", "doc-ids", "check-workspaces", "lint-commits", "secrets"]
+    {
         map.insert(
             CommandId::from(reader),
             CommandSpec::Exec(read_only(builtin_exec(reader, &[]))),
@@ -159,6 +161,7 @@ mod tests {
             ("sec", true),
             ("lint-actions", false),
             ("lint-commits", false),
+            ("secrets", false),
             ("msrv", true),
             ("msrv-install", true),
             ("foundation", false),

@@ -14,6 +14,7 @@ cargo-deny = "0.22.3"
 cargo-machete = "0.10.1"
 cargo-edit = "0.13.14"
 trivy = "0.77.0"
+gitleaks = "8.30.1"
 "aqua:taiki-e/cargo-llvm-cov" = "0.9.4"
 # `dist plan` in the foundation-release gate, at dist-workspace.toml's cargo-dist-version.
 "github:axodotdev/cargo-dist" = "0.34.0"

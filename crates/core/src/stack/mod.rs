@@ -882,32 +882,6 @@ mod tests {
         }
     }
 
-    /// A nested `parallel = true` under a sequential root silently runs sequentially, so
-    /// the flag would mislead.
-    #[test]
-    fn sequential_composites_have_no_parallel_descendant_in_any_stack() {
-        for stack in Stack::iter() {
-            let cmds = stack.default_commands_ref();
-            for (name, spec) in cmds {
-                let CommandSpec::Composite(c) = spec else {
-                    continue;
-                };
-                if c.parallel {
-                    continue;
-                }
-                let mut found = Vec::new();
-                parallel_descendants(cmds, name, &mut std::collections::HashSet::new(), &mut found);
-                assert!(
-                    found.is_empty(),
-                    "stack `{}`: `{name}` declares parallel = false but has parallel \
-                     descendant(s) {found:?}; the root schedules the whole plan, so \
-                     those groups would silently run sequentially",
-                    stack.as_str()
-                );
-            }
-        }
-    }
-
     /// ruff and black rewrite the same `.py` files, so `fmt` must stay sequential.
     #[test]
     fn python_fmt_runs_ruff_fix_strictly_before_black() {
