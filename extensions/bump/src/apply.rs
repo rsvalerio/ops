@@ -142,7 +142,9 @@ impl Release {
                 Err(err) if err.kind() != ErrorKind::NotFound => {
                     return Err(err).with_context(|| format!("removing {}", file.display()));
                 }
-                _ => self.remove_new_parents(file, before),
+                Ok(()) => self.remove_new_parents(file, before),
+                // Gone already, or listed twice where the file system ignores case.
+                Err(_) => {}
             }
         }
         let tags = tags(root)?;
