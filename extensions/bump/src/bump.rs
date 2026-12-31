@@ -1,6 +1,7 @@
 //! `ops bump`: the release the commits since the latest tag call for.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -71,9 +72,11 @@ pub fn run_bump(
         return Err(BumpError::refused("--github-output has nothing to report in a dry run"));
     }
     let (report, release) = plan(dir, config, options)?;
+    // Opened before the release, so that one it cannot be reported in is not made.
+    let mut github_output = options.github_output.as_deref().map(open_github_output).transpose()?;
     let mut finish = || -> anyhow::Result<()> {
         write_report(&report, options.json, out).context("writing the report")?;
-        options.github_output.as_ref().map_or(Ok(()), |path| write_github_output(&report, path))
+        github_output.as_mut().map_or(Ok(()), |file| write_github_output(&report, file))
     };
     match release {
         Some(release) if !options.dry_run => release.make(finish),
@@ -250,6 +253,7 @@ fn check_repository(dir: &Path, config: &BumpSection) -> Result<Checked, BumpErr
     let branch = check_branch(&root, &config.branches())?;
     check_tag_prefix(&root, config.tag_prefix())?;
     files::check_clean(&root)?;
+    check_nothing_pending(&root)?;
     let repository = check_origin(&root)?;
     let workspace = manifest::read(&root)?;
     let changelog = Path::new(config.changelog());
@@ -275,6 +279,26 @@ fn check_repository(dir: &Path, config: &BumpSection) -> Result<Checked, BumpErr
         )));
     }
     Ok(Checked { root, branch, repository, workspace, changelog })
+}
+
+/// A merge or cherry-pick can wait for its commit with no file changed, and the release's own
+/// commit would end it.
+fn check_nothing_pending(root: &Path) -> Result<(), BumpError> {
+    for (name, operation) in [
+        ("MERGE_HEAD", "a merge"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+        ("sequencer", "a cherry-pick or revert of several commits"),
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+    ] {
+        let path = git::run(root, ["rev-parse", "--git-path", name])?;
+        let path = root.join(path.trim_end_matches(['\r', '\n']));
+        if path.try_exists().with_context(|| format!("reading {}", path.display()))? {
+            return Err(BumpError::refused(format!("{operation} is in progress; finish it first")));
+        }
+    }
+    Ok(())
 }
 
 /// Any version makes as good a tag name as another, so one stands for all.
@@ -394,19 +418,22 @@ fn write_report(report: &Report, json: bool, out: &mut dyn Write) -> anyhow::Res
 }
 
 /// Append the step outputs forge's bump workflow reads.
-fn write_github_output(report: &Report, path: &Path) -> anyhow::Result<()> {
+fn write_github_output(report: &Report, file: &mut File) -> anyhow::Result<()> {
     let text = match (&report.tag, &report.version) {
         (Some(tag), Some(version)) => {
             format!("bumped=true\ntag={tag}\nversion={version}\nbase={}\n", report.base)
         }
         _ => "bumped=false\n".to_owned(),
     };
-    std::fs::OpenOptions::new()
+    file.write_all(text.as_bytes()).context("writing the step outputs")
+}
+
+fn open_github_output(path: &Path) -> anyhow::Result<File> {
+    File::options()
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .with_context(|| format!("writing {}", path.display()))
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 #[cfg(test)]

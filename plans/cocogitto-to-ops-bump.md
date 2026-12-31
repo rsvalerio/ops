@@ -113,6 +113,7 @@ docs = "📚 Documentation"
 All exit 2, and all checked before the first write, in a dry run too:
 
 - a branch that matches none of `branches`; a detached HEAD matches none;
+- a merge, cherry-pick, revert or rebase in progress;
 - a modified tracked file. Other untracked files are left alone and never committed;
 - a file ops would write that exists but is untracked or ignored, such as a local `CHANGELOG.md`:
   writing it would lose its contents, and the release would go out without it;

@@ -142,7 +142,7 @@ impl Release {
                 Err(err) if err.kind() != ErrorKind::NotFound => {
                     return Err(err).with_context(|| format!("removing {}", file.display()));
                 }
-                _ => {}
+                _ => self.remove_new_parents(file, before),
             }
         }
         let tags = tags(root)?;
@@ -156,16 +156,36 @@ impl Release {
     }
 }
 
+impl Release {
+    /// Remove the directories that held only `file` and were made for it. One that stays is no
+    /// reason to call the undo failed.
+    fn remove_new_parents(&self, file: &Path, before: &Snapshot) {
+        for dir in file.ancestors().skip(1).filter(|dir| !dir.as_os_str().is_empty()) {
+            let was_there = dir.ancestors().any(|dir| before.untracked_dirs.contains(dir));
+            if was_there || std::fs::remove_dir(self.root.join(dir)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// What git does not bring back by itself.
 struct Snapshot {
     untracked: BTreeSet<PathBuf>,
+    /// The topmost directories without a tracked file, empty ones included.
+    untracked_dirs: BTreeSet<PathBuf>,
     /// Object ids by full ref name.
     tags: BTreeMap<String, String>,
 }
 
 impl Snapshot {
     fn take(root: &Path) -> anyhow::Result<Self> {
-        Ok(Self { untracked: untracked(root)?, tags: tags(root)? })
+        let raw = run(root, &["ls-files", "-z", "--others", "--directory"])?;
+        let untracked_dirs = git::nul_records(&raw)
+            .into_iter()
+            .filter_map(|path| path.strip_suffix('/').map(PathBuf::from))
+            .collect();
+        Ok(Self { untracked: untracked(root)?, untracked_dirs, tags: tags(root)? })
     }
 }
 

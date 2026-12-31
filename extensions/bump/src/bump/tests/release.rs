@@ -27,6 +27,8 @@ fn files(root: &Path, dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
         let path = entry.expect("entry").path();
         if path.is_dir() {
             if path.file_name() != Some(OsStr::new(".git")) {
+                let name = path.strip_prefix(root).expect("below the root").to_owned();
+                found.insert(name, b"a directory".to_vec());
                 files(root, &path, found);
             }
         } else {
@@ -36,7 +38,7 @@ fn files(root: &Path, dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
     }
 }
 
-/// Everything a bump may touch: HEAD, the refs, the index and the files.
+/// Everything a bump may touch: HEAD, the refs, the index, the files and the directories.
 fn state(root: &Path) -> (String, String, String, BTreeMap<PathBuf, Vec<u8>>) {
     let mut found = BTreeMap::new();
     files(root, root, &mut found);
@@ -165,7 +167,7 @@ fn a_rustc_wrapper_does_not_reach_the_hooks() {
 
 #[test]
 fn a_failing_hook_undoes_everything_it_and_the_bump_did() {
-    let undone = "touch new made/by-hook 2>/dev/null; mkdir -p made && touch made/by-hook;";
+    let undone = "mkdir -p made/deep && touch new made/deep/by-hook empty/new;";
     for (hook, reason) in [
         ("exit 7", "exit 7"),
         ("rm Cargo.toml src/lib.rs; git add -A; exit 1", "failed"),
@@ -176,6 +178,7 @@ fn a_failing_hook_undoes_everything_it_and_the_bump_did() {
         let dir = releasable();
         let root = dir.path();
         write(root, "mine.txt", "mine");
+        std::fs::create_dir(root.join("empty")).expect("dir");
         let before = state(root);
         let config = with_hook(&format!("{undone} {hook}"));
         match bump(root, &config, &BumpOptions::default()) {
@@ -248,7 +251,9 @@ fn a_release_that_cannot_be_reported_is_undone() {
     assert!(matches!(result, Err(BumpError::Failed(_))), "{result:?}");
     assert_eq!(state(root), before);
     let options = BumpOptions { github_output: Some(root.join("src")), ..options };
-    bump(root, &BumpSection::default(), &options).expect_err("a directory");
+    let mut out = Vec::new();
+    run_bump(root, &BumpSection::default(), &options, &mut out).expect_err("a directory");
+    assert!(out.is_empty(), "a release was reported");
     assert_eq!(state(root), before);
 }
 
@@ -260,7 +265,7 @@ fn github_output_tells_a_release_from_a_quiet_day_and_from_a_failure() {
     let path = outputs.path().join("out");
     let options = BumpOptions { github_output: Some(path.clone()), ..BumpOptions::default() };
     bump(root, &with_hook("exit 1"), &options).expect_err("a failing hook");
-    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "");
     assert_refused(preview(root, &BumpSection::default(), &options), "dry run");
 
     std::fs::write(&path, "earlier=1\n").expect("write");

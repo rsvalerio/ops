@@ -195,6 +195,23 @@ fn a_modified_tracked_file_is_refused_and_an_untracked_one_is_not() {
     assert_refuses(root, "Cargo.toml has uncommitted changes");
 }
 
+/// Resolved to what HEAD has, a merge leaves `git status` empty.
+#[test]
+fn a_pending_operation_is_refused() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, &["switch", "-q", "-c", "side"]);
+    commit(root, "fix: side");
+    git(root, &["switch", "-q", "main"]);
+    commit(root, "feat: a");
+    git(root, &["merge", "-q", "--no-ff", "--no-commit", "-s", "ours", "side"]);
+    assert_refuses(root, "a merge is in progress");
+    git(root, &["merge", "--abort"]);
+    assert_eq!(text(root), "v0.1.0 (minor, 2 commits, 0 skipped)\n");
+    write(root, ".git/CHERRY_PICK_HEAD", "");
+    assert_refuses(root, "a cherry-pick is in progress");
+}
+
 #[test]
 fn a_file_the_bump_would_write_must_be_tracked() {
     let dir = repo();
