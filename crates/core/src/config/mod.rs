@@ -66,7 +66,7 @@ pub use workspaces::WORKSPACE_COMMANDS;
 pub(crate) use loader::resolve_global_config_path;
 pub use loader::{
     config_or_default, load_config, load_config_at, load_config_or_default,
-    load_config_or_default_at, read_capped_toml_file, read_config_file,
+    load_config_or_default_at, ops_toml_max_bytes, read_capped_toml_file, read_config_file,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use loader::{

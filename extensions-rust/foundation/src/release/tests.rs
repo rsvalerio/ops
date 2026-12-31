@@ -875,3 +875,16 @@ fn ops_toml_is_read_under_its_own_size_limit() {
     let err = collect(dir.path(), false).expect_err("over the limit ops loads it with");
     assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
 }
+
+#[test]
+fn a_scaffold_that_would_grow_ops_toml_past_the_limit_writes_nothing() {
+    let dir = project(PACKAGE);
+    let room = usize::try_from(ops_core::config::ops_toml_max_bytes()).expect("cap") - 64;
+    let text = format!("# {}\n", "x".repeat(room));
+    put(&dir, OPS_TOML, &text);
+    let err = plan_release_scaffold(dir.path()).expect_err("too large");
+    assert!(format!("{err:#}").contains("past the"), "{err:#}");
+    assert!(scaffold_release(dir.path(), false, None).is_err());
+    assert_eq!(std::fs::read_to_string(dir.path().join(OPS_TOML)).expect("read"), text);
+    assert!(!dir.path().join(DIST).exists());
+}

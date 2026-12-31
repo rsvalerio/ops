@@ -23,6 +23,8 @@ const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_KEY: &str = "package.metadata.dist.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
 const SCAFFOLD_FLAGS: &str = "--rust --release";
+/// At most what the `[lint_actions]` entry adds to `.ops.toml`, its header included.
+const LINT_ALLOW_ROOM: usize = 128;
 const BUMP_LOCATION: &str = ".ops.toml:bump";
 const DIST_MISE_KEY: &str = "github:axodotdev/cargo-dist";
 const OPS_TOML: &str = ".ops.toml";
@@ -650,12 +652,22 @@ pub fn scaffold_release_for(
 ///
 /// If a manifest cannot be read, or `.ops.toml` cannot take the scaffold's entries.
 pub fn plan_release(root: &Path, scope: gates::Scope) -> anyhow::Result<()> {
-    plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
-    gates::plan(root, scope)?;
-    package::shipped(root)?;
-    if matches!(bump_table(root)?, Bump::Invalid) {
-        anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}");
+    let mut size = gates::plan(root, scope)?.len();
+    if plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?.is_some() {
+        size = size.saturating_add(LINT_ALLOW_ROOM);
     }
+    package::shipped(root)?;
+    match bump_table(root)? {
+        Bump::Invalid => anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}"),
+        Bump::Missing => size = size.saturating_add(BUMP_BLOCK.len()).saturating_add(1),
+        Bump::Table(_) | Bump::Unknown => {}
+    }
+    let cap = ops_core::config::ops_toml_max_bytes();
+    anyhow::ensure!(
+        u64::try_from(size)? <= cap,
+        "the scaffold would grow {OPS_TOML} past the {cap} bytes ops reads; move some of it to \
+         .ops.d/"
+    );
     Ok(())
 }
 

@@ -189,7 +189,8 @@ To release by hand instead, start from a clean, up-to-date `main`, and see what 
 - `ops bump` does not sign, and `main` requires signed commits, so the amend signs with your own key and the tag moves to the signed commit.
 - The push needs the ruleset's bypass, since `main` otherwise takes changes only through a PR.
 - The tag alone starts no release. `--ref "$tag"` builds the tagged commit, where `--ref main` would take in whatever merged since.
-- If a step after `ops bump` fails, the commit and tag are still local: finish the remaining steps by hand, or drop both with `git tag -d <tag> && git reset --hard origin/main`.
+- If the signing, the tag or the push fails, nothing was released. Fix the cause and finish the remaining steps, or start over: `git tag -d <tag> && git fetch origin && git reset --hard origin/main`.
+- If the dispatch fails, the release commit and tag are on GitHub, so do not bump again: run the last line once more.
 
 ## Supported Platforms
 

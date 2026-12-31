@@ -636,10 +636,13 @@ fn check_spec_app(root: &Path, text: &str, out: &mut Vec<Drift>) -> anyhow::Resu
     let Some(package) = shipped.package() else {
         return Ok(());
     };
-    let mut binaries = package.binaries(root)?;
+    let binaries = package.binaries(root)?;
     if binaries.is_empty() {
-        // The name the scaffold would give the spec.
-        binaries.extend(package.str_field("name").map(str::to_owned));
+        out.push(Drift::new(
+            format!("{SPEC}:app"),
+            format!("{} builds no binary, so there is nothing to package", package.path),
+        ));
+        return Ok(());
     }
     let app = text
         .lines()

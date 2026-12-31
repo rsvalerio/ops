@@ -342,6 +342,8 @@ mod tests {
             "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
         )
         .expect("manifest");
+        std::fs::create_dir(dir.path().join("src")).expect("mkdir");
+        std::fs::write(dir.path().join("src/main.rs"), "").expect("main.rs");
         dir
     }
 

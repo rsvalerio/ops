@@ -288,13 +288,13 @@ pub fn scaffold(root: &Path, force: bool, scope: Scope) -> anyhow::Result<Vec<Wr
     Ok(written)
 }
 
-/// Check that `.ops.toml` can take the merge, before anything is written.
+/// The `.ops.toml` the merge would write, before anything is.
 ///
 /// # Errors
 ///
 /// As [`merge`].
-pub fn plan(root: &Path, scope: Scope) -> anyhow::Result<()> {
-    merge(&read(root, OPS_TOML)?, false, scope).map(|_| ())
+pub fn plan(root: &Path, scope: Scope) -> anyhow::Result<String> {
+    merge(&read(root, OPS_TOML)?, false, scope).map(|(merged, _)| merged)
 }
 
 fn read(root: &Path, rel: &str) -> anyhow::Result<String> {
