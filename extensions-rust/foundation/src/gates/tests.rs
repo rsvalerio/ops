@@ -39,7 +39,8 @@ fn a_fragment_that_turns_locking_off_is_drift() {
     assert_eq!(locations(&drift), [LOCKED_LOCATION]);
     assert!(drift[0].message.contains(".ops.d"), "{drift:?}");
 
-    repair_locked(dir.path()).expect("repair").expect("something to repair");
+    let written = repair_locked(dir.path()).expect("repair").expect("something to repair");
+    assert_eq!(written.target, ".ops.d/a.toml:cargo.locked");
     let mut drift = Vec::new();
     check_locked(dir.path(), &mut drift).expect("check");
     assert!(drift.is_empty(), "{drift:?}");

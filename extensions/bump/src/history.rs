@@ -6,14 +6,18 @@ use anyhow::Context as _;
 use ops_backlog::cmd::git;
 use semver::Version;
 
-/// One commit's id and full message.
+/// One commit as git stores it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawCommit {
     pub hash: String,
+    pub is_merge: bool,
+    pub author: String,
+    /// The committer date, in seconds since the epoch.
+    pub committed: i64,
     pub message: String,
 }
 
-/// The non-merge commits `git log <range>` selects, newest first.
+/// The commits `git log <range>` selects, newest first.
 ///
 /// # Errors
 ///
@@ -24,23 +28,29 @@ pub fn commits(dir: &Path, range: &str) -> anyhow::Result<Vec<RawCommit>> {
         [
             "log",
             "-z",
-            "--no-merges",
             // `log.showSignature` would mix gpg's output into the records.
             "--no-show-signature",
             "--encoding=UTF-8",
-            "--format=%H%n%B",
+            "--format=%H%n%P%n%an%n%ct%n%B",
             "--end-of-options",
             range,
             "--",
         ],
     )?;
-    Ok(git::nul_records(&raw)
+    git::nul_records(&raw)
         .iter()
         .map(|record| {
-            let (hash, message) = record.split_once('\n').unwrap_or((record, ""));
-            RawCommit { hash: hash.to_owned(), message: message.to_owned() }
+            let mut fields = record.splitn(5, '\n');
+            let mut next = || fields.next().unwrap_or_default();
+            Ok(RawCommit {
+                hash: next().to_owned(),
+                is_merge: next().contains(' '),
+                author: next().to_owned(),
+                committed: next().parse().context("reading a commit's date")?,
+                message: next().to_owned(),
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Whether the clone was cut off at some depth.
@@ -101,16 +111,6 @@ pub fn tag_in_the_way(dir: &Path, name: &str) -> anyhow::Result<Option<String>> 
         .lines()
         .find(|tag| is_under(tag, name) || is_under(name, tag))
         .map(str::to_owned))
-}
-
-/// How many commits `range` selects, merge commits included.
-///
-/// # Errors
-///
-/// `git` cannot run, or `range` does not resolve.
-pub fn count_with_merges(dir: &Path, range: &str) -> anyhow::Result<usize> {
-    let raw = git::run(dir, ["rev-list", "--count", "--end-of-options", range, "--"])?;
-    raw.trim().parse().context("reading the number of commits")
 }
 
 const TAG_NAME: &str = "--format=%(refname:strip=2)";

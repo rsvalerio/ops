@@ -15,13 +15,17 @@ use anyhow::{bail, Context};
 const CHECK_ARGS: &[&str] = &["cargo", "check", "--workspace", "--all-features", "--all-targets"];
 
 /// `ops msrv`: check clippy's `msrv` matches `rust-version`, then `cargo check` on that toolchain.
-/// Passes when `Cargo.toml` declares no `rust-version`.
+/// Passes when no `Cargo.toml` declares a `rust-version`.
 ///
 /// # Errors
 ///
-/// A malformed `rust-version`, a missing or mismatched clippy `msrv`, or rustup failed to spawn.
+/// A `rust-version` that is malformed or that only a workspace member declares, a missing or mismatched clippy `msrv`, or rustup failed to spawn.
 pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<ExitCode> {
     let Some(version) = checked_msrv(root)? else {
+        // Runs cargo, which a preview must not.
+        if !dry_run {
+            refuse_member_rust_version(root)?;
+        }
         writeln!(
             std::io::stdout().lock(),
             "Cargo.toml declares no rust-version ([workspace.package] or [package]); nothing to check"
@@ -68,7 +72,6 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
     let manifest = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     let Some(declared) = declared_rust_version(&manifest)? else {
-        refuse_member_rust_version(root, &manifest)?;
         return Ok(None);
     };
     let (clippy_file, configured) = clippy_msrv(root)?;
@@ -89,8 +92,10 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
 const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A `rust-version` only a member declares would go unchecked, so it is no pass.
-fn refuse_member_rust_version(root: &Path, manifest: &str) -> anyhow::Result<()> {
-    let manifest: toml::Table = toml::from_str(manifest).context("parsing Cargo.toml")?;
+fn refuse_member_rust_version(root: &Path) -> anyhow::Result<()> {
+    let manifest =
+        std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?;
+    let manifest: toml::Table = toml::from_str(&manifest).context("parsing Cargo.toml")?;
     if !manifest.contains_key("workspace") {
         return Ok(());
     }
@@ -231,10 +236,10 @@ mod tests {
         std::fs::write(member.join("src/lib.rs"), "").unwrap();
         let package = "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
         std::fs::write(member.join("Cargo.toml"), package).unwrap();
-        assert_eq!(checked_msrv(dir.path()).unwrap(), None);
+        assert_eq!(run_msrv(dir.path(), false, false).unwrap(), ExitCode::SUCCESS);
         let declared = format!("{package}rust-version = \"1.85\"\n");
         std::fs::write(member.join("Cargo.toml"), declared).unwrap();
-        let err = checked_msrv(dir.path()).unwrap_err().to_string();
+        let err = run_msrv(dir.path(), false, false).unwrap_err().to_string();
         assert!(err.contains("foo") && err.contains("[workspace.package]"), "{err}");
     }
 

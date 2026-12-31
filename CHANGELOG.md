@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.110.0](https://github.com/rsvalerio/ops/compare/cccb9aad30bfe3104408935b05d1ad7d24cbb54a..v0.110.0) - 2026-12-31
+#### 🚀 Features
+- (**cli**) release with ops bump - ([cccb9aa](https://github.com/rsvalerio/ops/commit/cccb9aad30bfe3104408935b05d1ad7d24cbb54a)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**cli**) keep a directory that a failed ops bump did not make - ([93a238c](https://github.com/rsvalerio/ops/commit/93a238ccd5bc58eb06976d3d4bbe9f9822f83f88)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) refuse ops bump during a merge and undo directories too - ([20658da](https://github.com/rsvalerio/ops/commit/20658da07f62c608a0874715eff693f1f31b96e4)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) make a breaking change on 0.x a minor release in ops bump - ([8aba3c4](https://github.com/rsvalerio/ops/commit/8aba3c4aa8412338385fa16228ac8ac3722172af)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.109.0](https://github.com/rsvalerio/ops/compare/25b7caba619530df5a128c2beec62876729de8a0..v0.109.0) - 2026-12-30
 #### 🚀 Features
 - (**cli**) add ops bump --dry-run - ([25b7cab](https://github.com/rsvalerio/ops/commit/25b7caba619530df5a128c2beec62876729de8a0)) - [@rsvalerio](https://github.com/rsvalerio)

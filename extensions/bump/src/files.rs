@@ -107,10 +107,7 @@ pub fn check_writable(root: &Path, files: &BTreeSet<PathBuf>) -> Result<(), Bump
             existing.push(file.as_path());
         }
     }
-    let listing = READ_ONLY.iter().chain(&["ls-files", "-z", "--"]).map(Path::new);
-    let raw = git::run(root, listing.chain(existing.iter().copied()))
-        .context("looking for untracked files")?;
-    let tracked: HashSet<PathBuf> = git::nul_records(&raw).into_iter().map(PathBuf::from).collect();
+    let tracked = tracked(root, existing.iter().copied())?;
     // Git lists `./CHANGELOG.md` without its dot.
     if let Some(file) = existing.iter().find(|file| !tracked.contains(&without_dots(file))) {
         return Err(BumpError::refused(format!(
@@ -121,6 +118,22 @@ pub fn check_writable(root: &Path, files: &BTreeSet<PathBuf>) -> Result<(), Bump
     Ok(())
 }
 
-fn without_dots(path: &Path) -> PathBuf {
+/// Those of `files` that git tracks.
+pub fn tracked<'a>(
+    root: &Path,
+    files: impl Iterator<Item = &'a Path>,
+) -> anyhow::Result<HashSet<PathBuf>> {
+    let mut files = files.peekable();
+    // Without a path git lists every file.
+    if files.peek().is_none() {
+        return Ok(HashSet::new());
+    }
+    let listing = READ_ONLY.iter().chain(&["ls-files", "-z", "--"]).map(Path::new);
+    let raw = git::run(root, listing.chain(files)).context("looking for untracked files")?;
+    Ok(git::nul_records(&raw).into_iter().map(PathBuf::from).collect())
+}
+
+/// `path` without its `.` components, as git lists it.
+pub fn without_dots(path: &Path) -> PathBuf {
     path.components().filter(|component| *component != Component::CurDir).collect()
 }

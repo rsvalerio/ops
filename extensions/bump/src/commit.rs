@@ -5,9 +5,21 @@ use std::fmt;
 use git_conventional::Commit;
 use ops_core::config::BumpSection;
 
-/// The types every project allows, on top of the keys of `[bump.types]`.
-const DEFAULT_TYPES: [&str; 11] =
-    ["feat", "fix", "perf", "revert", "docs", "test", "build", "ci", "refactor", "chore", "style"];
+/// The types every project allows, on top of the keys of `[bump.types]`, with their changelog
+/// titles and in the changelog's order. Both are cocogitto's.
+pub const DEFAULT_TYPES: [(&str, &str); 11] = [
+    ("feat", "Features"),
+    ("fix", "Bug Fixes"),
+    ("perf", "Performance Improvements"),
+    ("revert", "Revert"),
+    ("docs", "Documentation"),
+    ("test", "Tests"),
+    ("build", "Build system"),
+    ("ci", "Continuous Integration"),
+    ("refactor", "Refactoring"),
+    ("chore", "Miscellaneous Chores"),
+    ("style", "Style"),
+];
 
 /// Why a commit message is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +63,10 @@ pub fn subject(message: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parsed {
     pub kind: String,
+    pub scope: Option<String>,
+    pub summary: String,
+    /// The names of its `Co-authored-by` footers.
+    pub co_authors: Vec<String>,
     pub breaking: bool,
 }
 
@@ -81,7 +97,8 @@ pub fn parse(message: &str, config: &BumpSection) -> Result<Parsed, Problem> {
     }
     let kind = parsed.type_();
     let name = kind.as_str();
-    if !DEFAULT_TYPES.contains(&name) && !config.types.contains_key(name) {
+    let is_default = DEFAULT_TYPES.iter().any(|(default, _)| *default == name);
+    if !is_default && !config.types.contains_key(name) {
         return Err(Problem::UnknownType(name.to_owned()));
     }
     let whole = Commit::parse(message).map_err(|_| {
@@ -91,7 +108,19 @@ pub fn parse(message: &str, config: &BumpSection) -> Result<Parsed, Problem> {
             Problem::EmptyFooter
         }
     })?;
-    Ok(Parsed { kind: name.to_owned(), breaking: whole.breaking() })
+    let co_authors = whole
+        .footers()
+        .iter()
+        .filter(|footer| footer.token().as_str().eq_ignore_ascii_case("co-authored-by"))
+        .map(|footer| footer.value().split('<').next().unwrap_or_default().trim().to_owned())
+        .collect();
+    Ok(Parsed {
+        kind: name.to_owned(),
+        scope: whole.scope().map(|scope| scope.as_str().to_owned()),
+        summary: whole.description().to_owned(),
+        co_authors,
+        breaking: whole.breaking(),
+    })
 }
 
 /// Why `subject` does not parse. Read off the text, because the parser reports every
@@ -138,7 +167,7 @@ mod tests {
 
     #[test]
     fn every_default_type_is_allowed() {
-        for name in DEFAULT_TYPES {
+        for (name, _) in DEFAULT_TYPES {
             assert_eq!(reason(&format!("{name}: x")), None, "{name}");
         }
     }

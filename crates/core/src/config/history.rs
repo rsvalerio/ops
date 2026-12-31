@@ -43,6 +43,7 @@ pub struct OpsVersion {
 }
 
 impl OpsVersion {
+    /// The version `major.minor.patch`.
     #[must_use]
     pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
         Self { major, minor, patch }
@@ -86,7 +87,8 @@ impl FromStr for OpsVersion {
 /// Every config field by the release that first accepted it, newest first.
 /// `commands` entries are keyed by shape (`exec`, `composite`, `clone`).
 const HISTORY: &[(OpsVersion, &[&str])] = &[
-    (OpsVersion::new(0, 110, 0), &["skip"]),
+    (OpsVersion::new(0, 111, 0), &["skip"]),
+    (OpsVersion::new(0, 110, 0), &["bump.authors", "bump.pre_hooks", "bump.skip_ci"]),
     (OpsVersion::new(0, 109, 0), &["bump.branches", "bump.changelog"]),
     (OpsVersion::new(0, 108, 0), &["bump", "bump.tag_prefix", "bump.types"]),
     (OpsVersion::new(0, 92, 0), &["cargo.lint_exemptions"]),

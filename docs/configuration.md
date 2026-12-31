@@ -216,17 +216,29 @@ changes, not when a directory appears.
 
 ```toml
 [bump]
-tag_prefix = "v"   # default; what a release tag has before the version
+tag_prefix = "v"             # default; what a release tag has before the version
 branches = ["main"]          # default; globs of the branches `ops bump` releases from
 changelog = "CHANGELOG.md"   # default; `ops bump` refuses one that git does not track
+skip_ci = "[skip ci]"        # default; what `ops bump --skip-ci` adds to the commit message
+pre_hooks = ["./scripts/snippets.sh {{version}}"]   # default: none
+authors = { "Ann Lee" = "annlee" }   # git author name = GitHub login, for the changelog's links
 
 [bump.types]
 doc = "📚 Documentation"   # a changelog title
 wip = false                # allowed, but kept out of the changelog
 ```
 
-Types are case-sensitive. The titles are for the changelog `ops bump` will write;
-`ops lint-commits` reads only the names.
+Types are case-sensitive. The titles are for the changelog `ops bump` writes;
+`ops lint-commits` reads only the names. A breaking commit is listed even when its type is
+kept out.
+
+`pre_hooks` run through `sh -c` from the repository's root, after the new version is written
+and before the commit, which takes in what they change or create. They can use `{{version}}`,
+`{{version_tag}}`, `{{latest}}` and `{{latest_tag}}`; any other `{{…}}` is refused.
+`RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` are empty in them. ops sets the version itself, so
+`cargo set-version` is not needed. A lockfile outside the root workspace, such as a `fuzz/`
+crate's, is one a hook has to update. Hooks may not commit or switch branches, and what they do
+outside the repository is not undone.
 
 ## Cloning existing commands
 

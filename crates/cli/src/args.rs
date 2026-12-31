@@ -426,13 +426,16 @@ pub enum CoreSubcommand {
     /// read fails, such as a range that does not resolve.
     #[command(name = "lint-commits")]
     LintCommits(LintCommitsArgs),
-    /// Preview the release the commits since the latest tag call for.
+    /// Release what the commits since the latest tag call for.
     ///
-    /// Only `--dry-run` works for now. It writes nothing, and prints the next
-    /// tag or `nothing to release`: `feat` makes a minor release, `fix` a
-    /// patch and, from 1.0, a breaking change a major one. Exits 2 when a bump
-    /// would be refused, such as on another branch or with uncommitted
-    /// changes, and 3 when git or a file read fails.
+    /// `fix` makes a patch release, `feat` a minor one, and a breaking change
+    /// a minor one on 0.x and a major one from 1.0. Writes the changelog and
+    /// the version, runs the `[bump]` `pre_hooks`, commits and tags, and
+    /// never pushes. With `--dry-run` it checks the same and prints the
+    /// release, but writes nothing and runs no hooks. Exits 1 when a hook
+    /// fails, 2 when the bump is refused, such as on another branch or with
+    /// uncommitted changes, and 3 when git or a file fails; a bump that fails
+    /// is undone.
     Bump(BumpArgs),
     /// Show a command's resolved execution plan without running anything.
     ///
@@ -513,9 +516,15 @@ pub struct BumpArgs {
     /// the commits call for.
     #[arg(long, value_name = "X.Y.Z")]
     pub version: Option<String>,
+    /// Add the `[bump]` `skip_ci` marker to the commit message.
+    #[arg(long)]
+    pub skip_ci: bool,
     /// Print the outcome as a JSON object.
     #[arg(long)]
     pub json: bool,
+    /// Append `bumped`, `tag`, `version` and `base` to `$GITHUB_OUTPUT`.
+    #[arg(long)]
+    pub github_output: bool,
 }
 
 /// Arguments of `ops explain`.

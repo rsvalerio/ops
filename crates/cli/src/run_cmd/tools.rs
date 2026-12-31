@@ -120,7 +120,11 @@ fn ops_subcommand_tools(sub: &str) -> Vec<Tool> {
         ],
         "bump" | "lint-commits" => vec![Tool::required("git", None)],
         // `rustup run <rust-version> cargo check …`.
-        "msrv" => vec![Tool::required("rustup", Some("https://rustup.rs"))],
+        "msrv" => vec![
+            Tool::required("rustup", Some("https://rustup.rs")),
+            // `cargo metadata`, where the root declares no `rust-version`.
+            Tool::required("cargo", None),
+        ],
         "semver" => cargo_check_tools(&crate::cargo_check_cmd::SEMVER),
         "feature-matrix" => cargo_check_tools(&crate::cargo_check_cmd::FEATURE_MATRIX),
         #[cfg(feature = "stack-rust")]
@@ -239,7 +243,7 @@ mod tests {
         assert_eq!(tools("ops", &["lint-commits"]), ["git"]);
         assert_eq!(tools("ops", &["secrets"]), ["git", "gitleaks"]);
         assert_eq!(tools("ops", &["bump", "--dry-run"]), ["git"]);
-        assert_eq!(tools("ops", &["msrv"]), ["rustup"]);
+        assert_eq!(tools("ops", &["msrv"]), ["rustup", "cargo"]);
         assert_eq!(tools("ops", &["semver"]), ["cargo", "cargo-semver-checks"]);
         assert_eq!(tools("ops", &["feature-matrix"]), ["cargo", "cargo-hack"]);
         assert!(
