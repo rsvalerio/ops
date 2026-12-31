@@ -1,4 +1,7 @@
 use super::*;
+
+mod release;
+
 use ops_core::test_utils::{canonical_tempdir, git_fixture};
 use tempfile::TempDir;
 
@@ -25,7 +28,7 @@ fn repo() -> TempDir {
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "commit.gpgsign", "false"]);
     git(root, &["remote", "add", "origin", "https://github.com/o/r.git"]);
-    write(root, "Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+    write(root, "Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.0.0\"\n");
     git(root, &["add", "."]);
     commit(root, "chore: start");
     dir
@@ -35,10 +38,14 @@ fn config(toml: &str) -> BumpSection {
     toml::from_str(toml).expect("bump section")
 }
 
-fn preview(dir: &Path, config: &BumpSection, options: &BumpOptions) -> Result<String, BumpError> {
+fn bump(dir: &Path, config: &BumpSection, options: &BumpOptions) -> Result<String, BumpError> {
     let mut out = Vec::new();
-    preview_bump(dir, config, options, &mut out)?;
+    run_bump(dir, config, options, &mut out)?;
     Ok(String::from_utf8(out).expect("utf-8"))
+}
+
+fn preview(dir: &Path, config: &BumpSection, options: &BumpOptions) -> Result<String, BumpError> {
+    bump(dir, config, &BumpOptions { dry_run: true, ..options.clone() })
 }
 
 fn text(dir: &Path) -> String {
@@ -46,7 +53,7 @@ fn text(dir: &Path) -> String {
 }
 
 fn version(version: &str) -> BumpOptions {
-    BumpOptions { version: Some(version.to_owned()), json: false }
+    BumpOptions { version: Some(version.to_owned()), ..BumpOptions::default() }
 }
 
 #[track_caller]

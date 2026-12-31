@@ -138,6 +138,9 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
         copy_optional_field(&mut base.bump.tag_prefix, Some(&bump.tag_prefix));
         copy_optional_field(&mut base.bump.branches, Some(&bump.branches));
         copy_optional_field(&mut base.bump.changelog, Some(&bump.changelog));
+        copy_optional_field(&mut base.bump.skip_ci, Some(&bump.skip_ci));
+        copy_optional_field(&mut base.bump.pre_hooks, Some(&bump.pre_hooks));
+        merge_indexmap(&mut base.bump.authors, Some(bump.authors));
         merge_indexmap(&mut base.bump.types, Some(bump.types));
     }
     if let Some(cargo) = cargo.as_ref() {
@@ -399,6 +402,23 @@ mod tests {
         }
         assert_eq!(base.bump.branches(), ["release/*"]);
         assert_eq!(base.bump.changelog(), "docs/LOG.md");
+    }
+
+    /// Hooks are one list, which a later layer replaces; authors merge per name.
+    #[test]
+    fn merge_config_bump_hooks_marker_and_authors() {
+        let mut base = Config::default();
+        assert_eq!(base.bump.pre_hooks(), [""; 0]);
+        assert_eq!(base.bump.skip_ci(), "[skip ci]");
+        for layer in [
+            "[bump]\npre_hooks = [\"a\", \"b\"]\nskip_ci = \"[ci skip]\"\nauthors = { A = \"a\" }\n",
+            "[bump]\npre_hooks = [\"c\"]\nauthors = { B = \"b\" }\n",
+        ] {
+            merge_config(&mut base, toml::from_str(layer).expect("parse layer"));
+        }
+        assert_eq!(base.bump.pre_hooks(), ["c"]);
+        assert_eq!(base.bump.skip_ci(), "[ci skip]");
+        assert_eq!(base.bump.authors.len(), 2);
     }
 
     #[test]

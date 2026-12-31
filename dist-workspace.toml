@@ -17,6 +17,8 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Use .tar.gz instead of .tar.xz for broader compatibility
 unix-archive = ".tar.gz"
+# The licence of code ported into ops travels with every binary.
+include = ["./THIRD_PARTY.md"]
 # Build with all features so the released binary includes stack-rust (deps, about, etc.)
 all-features = true
 # Whether to install an updater program

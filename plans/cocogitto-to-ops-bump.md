@@ -1,7 +1,7 @@
 # Plan: `ops bump` and `ops lint-commits`, and no cocogitto
 
-> **Status, 2026-12-30:** step 1 (`ops lint-commits`) is merged in #245, and step 3's
-> `ops bump --dry-run` is built. The rest is not started.
+> **Status, 2026-12-31:** steps 1 (`ops lint-commits`, #245) and 3 (`ops bump`; its dry run in
+> #246) are built. Steps 4–7 are not started.
 >
 > Drafted 2026-12-10 and rewritten 2026-12-30. The rewrite moves the config to `.ops.toml`,
 > parses with `git-conventional`, adds commit linting and the scaffold changes, and drops
@@ -122,7 +122,7 @@ All exit 2, and all checked before the first write, in a dry run too:
 - a file ops would write that is outside the repository, or that has a symlink at any component
   below its root, wherever that points (AGENTS.md). The check creates nothing;
 - a workspace whose members do not share one version, or whose requirements on each other are
-  compound (`>=0.104, <0.106`);
+  compound (`>=0.104, <0.106`), or whose crates are above the version to release;
 - an `origin` that names no owner and repository.
 
 ### Order of a bump
@@ -265,7 +265,7 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
 1. `ops-bump` with `ops lint-commits`. Done in #245.
 2. forge `commits.yml` and `ops init --rust --commits`. A repo that switches first raises its ops
    pin to the release from step 1.
-3. `ops bump --dry-run` (done), then the full `ops bump`.
+3. `ops bump --dry-run`, then the full `ops bump`. Done.
 4. forge's `bump.yml` picks the engine, and its ops pin moves. forge-testbed releases through it.
 5. `ops init`: `[bump]`, `--no-container`, `--apt-repository`, virtual workspaces.
 6. ops, valypost, valycheck and dbsec migrate: `[bump]` in, `cog.toml` and the cocogitto pin out.

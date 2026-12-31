@@ -61,12 +61,19 @@ fn cli_lint_commits_exit_codes() {
     });
 }
 
-/// Without `--dry-run` nothing runs, and a refusal is told apart from a git failure.
+/// A refusal is told apart from a git failure.
 #[test]
 fn cli_bump_exit_codes() {
     with_ops_toml("", |dir| {
         let bump = |args: &[&str]| ops().current_dir(dir).arg("bump").args(args).assert();
-        bump(&[]).code(2).stderr(predicate::str::contains("ops bump --dry-run"));
+        ops()
+            .current_dir(dir)
+            .args(["bump", "--github-output"])
+            .env_remove("GITHUB_OUTPUT")
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("$GITHUB_OUTPUT"));
+        bump(&[]).code(3);
         bump(&["--dry-run", "--version", "v1"])
             .code(2)
             .stderr(predicate::str::contains("plain x.y.z"));

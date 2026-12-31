@@ -12,10 +12,12 @@ ops-core = { workspace = true }
 anyhow = { workspace = true }
 git-conventional = { workspace = true }
 globset = { workspace = true }
+jiff = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 
 [dev-dependencies]
 ops-core = { workspace = true, features = ["test-support"] }
