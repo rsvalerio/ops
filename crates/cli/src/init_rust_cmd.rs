@@ -129,7 +129,7 @@ fn scaffold_to(
 ) -> anyhow::Result<ExitCode> {
     match scope {
         Scope::Foundation => {}
-        Scope::Release(_) => ops_rust_foundation::plan_release(root)?,
+        Scope::Release(_) => ops_rust_foundation::plan_release_scaffold(root)?,
         Scope::Service(options, _) => ops_rust_foundation::plan_service(root, force, options)?,
     }
     let mut written = ops_rust_foundation::scaffold(root, force)?;
@@ -566,6 +566,27 @@ mod tests {
         let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
         assert!(run_scaffold_to(dir.path(), true, scope, &mut Vec::new()).is_err());
         assert_eq!(std::fs::read_to_string(&ci).expect("ci.yml"), before);
+
+        std::fs::write(dir.path().join(".ops.toml"), "extend = \"x\"\n").expect(".ops.toml");
+        let scope = Scope::Service(image, NO_DIST);
+        assert!(run_scaffold_to(dir.path(), true, scope, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&ci).expect("ci.yml"), before);
+    }
+
+    #[test]
+    fn a_ci_yml_that_cannot_take_the_deb_job_stops_the_scaffold_before_it_writes() {
+        let dir = rust_project();
+        let manifest = "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n";
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).expect("manifest");
+        std::fs::create_dir_all(dir.path().join(".github/workflows")).expect("mkdir");
+        std::fs::write(
+            dir.path().join(".github/workflows/ci.yml"),
+            "jobs:\n  rust:\n    runs-on: x\nname: CI\n",
+        )
+        .expect("ci.yml");
+        let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
+        assert!(run_scaffold_to(dir.path(), false, scope, &mut Vec::new()).is_err());
+        assert!(!dir.path().join("clippy.toml").exists());
     }
 
     #[test]

@@ -26,8 +26,8 @@ pub use gates::GATES_TEMPLATE;
 pub use gitignore::GITIGNORE_TEMPLATE;
 pub use release::dist_cli::{self, Generated, RELEASE_YML};
 pub use release::{
-    has_release_config, plan_release, releases_with_cog, scaffold_release, AptRepository, Workflow,
-    BUILD_SETUP, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
+    has_release_config, plan_release_scaffold, releases_with_cog, scaffold_release, AptRepository,
+    Workflow, BUILD_SETUP, PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
 };
 pub use service::{plan_service, scaffold_service, ServiceOptions, DEFAULT_PORT, GHCR_WORKFLOW};
 

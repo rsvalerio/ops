@@ -86,6 +86,16 @@ pub struct ServiceOptions {
     pub container: bool,
 }
 
+impl ServiceOptions {
+    const fn scope(self) -> Scope {
+        if self.container {
+            Scope::Container
+        } else {
+            Scope::Service
+        }
+    }
+}
+
 impl Default for ServiceOptions {
     fn default() -> Self {
         Self { port: DEFAULT_PORT, container: false }
@@ -197,10 +207,16 @@ fn plan(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<Ide
 ///
 /// # Errors
 ///
-/// If no one binary is the service, its name fits no `.deb`, or `force` would drop the image.
+/// If no one binary is the service, its name fits no `.deb`, `force` would drop the image, or
+/// `ci.yml` or `.ops.toml` cannot take the scaffold's entries.
 pub fn plan_service(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<()> {
-    release::plan_release(root)?;
-    plan(root, force, options).map(drop)
+    let id = plan(root, force, options)?;
+    release::plan_release(root, options.scope())?;
+    // Under `force` the foundation replaces ci.yml first.
+    if !force && root.join(CI_WORKFLOW).exists() {
+        plan_deb_job(root, &id)?;
+    }
+    Ok(())
 }
 
 fn service_package(root: &Path) -> anyhow::Result<Package> {
@@ -268,7 +284,7 @@ pub fn scaffold_service(
 ) -> anyhow::Result<Vec<Written>> {
     let id = plan(root, force, options)?;
     let deb_job = plan_deb_job(root, &id)?;
-    let scope = if options.container { Scope::Container } else { Scope::Service };
+    let scope = options.scope();
     let mut written = release::scaffold_release_for(root, force, scope, apt)?;
     let mut files = Vec::new();
     if options.container {

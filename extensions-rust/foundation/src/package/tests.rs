@@ -23,17 +23,36 @@ fn dist_releases_what_is_published_unless_told_otherwise() {
 #[test]
 fn a_binary_is_declared_or_found_where_cargo_finds_it() {
     let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
-    for path in ["main/src/main.rs", "multi/src/bin/tool.rs", "lib/src/lib.rs"] {
+    for path in
+        ["main/src/main.rs", "multi/src/bin/tool.rs", "lib/src/lib.rs", "lib/src/bin/data.txt"]
+    {
         let path = dir.path().join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, "").expect("write");
     }
-    let none = member("[package]\nname = \"app\"\n").manifest;
-    let declared = member("[package]\nname = \"app\"\n[[bin]]\nname = \"x\"\n").manifest;
-    assert!(has_binary(dir.path(), "main", &none));
-    assert!(has_binary(dir.path(), "multi", &none));
-    assert!(!has_binary(dir.path(), "lib", &none));
-    assert!(has_binary(dir.path(), "lib", &declared));
+    let found = |at: &str, lines: &str| {
+        let mut package = member(&format!("[package]\nname = \"app\"\n{lines}"));
+        package.path = format!("{at}/Cargo.toml");
+        has_binary(dir.path(), &package).expect("read")
+    };
+    assert!(found("main", ""));
+    assert!(found("multi", ""));
+    assert!(!found("lib", ""), "a src/bin with no target in it");
+    assert!(found("lib", "[[bin]]\nname = \"x\"\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_src_bin_outside_the_repo_names_no_binary() {
+    let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::write(outside.path().join("evil.rs"), "").expect("write");
+    std::fs::create_dir_all(dir.path().join("crates/app/src")).expect("mkdir");
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("crates/app/src/bin"))
+        .expect("symlink");
+    let package = member("[package]\nname = \"app\"\n");
+    assert!(package.service_binary(dir.path()).is_err());
+    assert!(has_binary(dir.path(), &package).is_err());
 }
 
 #[test]

@@ -614,8 +614,7 @@ pub fn scaffold_release_for(
     }
     // Planned first, so a `.ops.toml` the merge cannot handle writes nothing.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
-    gates::plan(root, scope)?;
-    plan_release(root)?;
+    plan_release(root, scope)?;
     let service = scope != gates::Scope::Release;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
@@ -654,13 +653,24 @@ pub fn scaffold_release_for(
 ///
 /// # Errors
 ///
-/// If a manifest cannot be read, or `bump` in `.ops.toml` is not a table.
-pub fn plan_release(root: &Path) -> anyhow::Result<()> {
+/// If a manifest cannot be read, or `.ops.toml` cannot take the scaffold's entries.
+pub fn plan_release(root: &Path, scope: gates::Scope) -> anyhow::Result<()> {
+    plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
+    gates::plan(root, scope)?;
     package::shipped(root)?;
     if matches!(bump_table(root)?, Bump::Invalid) {
         anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}");
     }
     Ok(())
+}
+
+/// What stops the release scaffold, checked before the foundation's writes a file.
+///
+/// # Errors
+///
+/// If a manifest cannot be read, or `.ops.toml` cannot take the scaffold's entries.
+pub fn plan_release_scaffold(root: &Path) -> anyhow::Result<()> {
+    plan_release(root, gates::Scope::Release)
 }
 
 /// Add `[bump]` to `.ops.toml`. Beside a `cog.toml` it changes no release yet.

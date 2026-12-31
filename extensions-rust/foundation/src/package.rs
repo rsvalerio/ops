@@ -6,7 +6,7 @@ use anyhow::Context;
 use toml::Value;
 
 use crate::release::get_value;
-use crate::{member_manifest, read_inside, workspace_members, MANIFEST};
+use crate::{ensure_inside, member_manifest, read_inside, workspace_members, MANIFEST};
 
 /// A package's manifest, with the root's `[workspace]` for the fields it inherits.
 #[derive(Debug, Clone)]
@@ -66,11 +66,7 @@ impl Package {
         if let [one] = names.as_slice() {
             return Ok(one.clone());
         }
-        let src = root.join(&self.path).with_file_name("src");
-        if src.join("main.rs").is_file() {
-            names.push(package.to_owned());
-        }
-        names.extend(discovered_binaries(&src.join("bin")));
+        names.extend(discovered_binaries(root, &self.path, package)?);
         match names.as_slice() {
             [] => Ok(package.to_owned()),
             [one] => Ok(one.clone()),
@@ -133,28 +129,40 @@ fn declared_binaries(manifest: &Value) -> impl Iterator<Item = &str> {
     bins.filter_map(|bin| bin.get("name")?.as_str())
 }
 
-/// The targets cargo finds in `src/bin`: `<name>.rs` and `<name>/main.rs`.
-fn discovered_binaries(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// The targets cargo finds beside the manifest at `path`: `src/main.rs`, named after the package,
+/// `src/bin/<name>.rs` and `src/bin/<name>/main.rs`.
+fn discovered_binaries(root: &Path, path: &str, package: &str) -> anyhow::Result<Vec<String>> {
+    let src = path.strip_suffix(MANIFEST).unwrap_or_default().to_owned() + "src";
+    let bin = format!("{src}/bin");
+    let canonical_root =
+        root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
+    for dir in [&src, &bin] {
+        ensure_inside(root, &canonical_root, dir)?;
+    }
+    let mut names = Vec::new();
+    if root.join(&src).join("main.rs").is_file() {
+        names.push(package.to_owned());
+    }
+    let Ok(entries) = std::fs::read_dir(root.join(&bin)) else {
+        return Ok(names);
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.join("main.rs").is_file()
-                || (path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
-        })
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
-        .collect();
+    names.extend(
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.join("main.rs").is_file()
+                    || (path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
+            })
+            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned())),
+    );
     names.sort();
-    names
+    Ok(names)
 }
 
-fn has_binary(root: &Path, member: &str, manifest: &Value) -> bool {
-    let declared = declared_binaries(manifest).next().is_some();
-    let src = root.join(member).join("src");
-    declared || src.join("main.rs").is_file() || src.join("bin").is_dir()
+fn has_binary(root: &Path, package: &Package) -> anyhow::Result<bool> {
+    Ok(declared_binaries(&package.manifest).next().is_some()
+        || !discovered_binaries(root, &package.path, "")?.is_empty())
 }
 
 /// Find the package `root` ships. A root `[package]` is it, unless it sets `dist = false` and
@@ -199,7 +207,7 @@ fn shipped_member(root: &Path, top: &Package) -> anyhow::Result<Shipped> {
         {
             table.insert("workspace".to_owned(), workspace.clone());
         }
-        if has_binary(root, &member, &package.manifest) {
+        if has_binary(root, &package)? {
             binaries.push(package);
         }
     }
