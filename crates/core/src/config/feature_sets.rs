@@ -7,8 +7,8 @@
 //! ```
 //!
 //! [`apply`] generates `features-lint` and `features-test`, each a matrix with a cell per set, and
-//! adds them to the default `qa` and `qa-next`. It runs before `[extend]` and `[skip]`, so both
-//! reach the generated commands.
+//! adds them to the default `qa` and `qa-next`. It runs before clones, `[extend]` and `[skip]`, so
+//! all three reach the generated commands.
 
 use std::path::Path;
 
@@ -44,7 +44,7 @@ fn matrix(feature_sets: &IndexMap<String, Vec<String>>) -> anyhow::Result<Matrix
         );
         for set in sets {
             anyhow::ensure!(
-                set.split(',').all(|feature| is_name(feature, "-_+./")),
+                set.split([',', '/']).all(|feature| is_name(feature, "-_+.")),
                 "[cargo.feature_sets] {package}: {set:?} is not a feature, or features joined by \
                  ',' without spaces"
             );
@@ -151,7 +151,9 @@ pub(super) fn apply(config: &mut Config, workspace_root: &Path) -> anyhow::Resul
 mod tests {
     use super::*;
 
-    const SETS: &str = "[cargo.feature_sets]\nmy-app = [\"server\", \"cli,tls\"]\n";
+    /// `locked` is set so the developer's global config cannot change the args.
+    const SETS: &str =
+        "[cargo]\nlocked = true\n[cargo.feature_sets]\nmy-app = [\"server\", \"cli,tls\"]\n";
 
     fn load(ops_toml: &str) -> anyhow::Result<Config> {
         let dir = crate::test_utils::canonical_tempdir().expect("tempdir");
@@ -180,6 +182,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn each_set_is_linted_and_tested_alone() {
         let config = load(SETS).expect("load");
         assert_eq!(
@@ -230,6 +233,7 @@ mod tests {
 
     /// `[extend.qa]` may still name a gate the default already runs.
     #[test]
+    #[serial_test::serial]
     fn extend_and_skip_reach_the_generated_steps() {
         let config = load(&format!(
             "{SETS}[extend.qa]\ncommands = [\"release-lint\", \"features-lint\", \"mine\"]\n\
@@ -244,6 +248,16 @@ mod tests {
         }
         assert!(!qa.iter().any(|s| s == TEST), "{qa:?}");
         assert!(cell_args(&config, LINT)[0].contains("--quiet --locked -- -D"));
+    }
+
+    #[test]
+    fn a_clone_copies_what_was_generated() {
+        let config = load(&format!(
+            "{SETS}[commands.ci-qa]\nclone = \"qa\"\n[commands.lint]\nclone = \"features-lint\"\n"
+        ))
+        .expect("load");
+        assert!(steps(&config, "ci-qa").ends_with(&[LINT.into(), TEST.into()]));
+        assert_eq!(cell_args(&config, "lint").len(), 2);
     }
 
     #[test]
@@ -283,6 +297,7 @@ mod tests {
             ("my-app = [\"\"]", "\"\""),
             ("my-app = [\"a b\"]", "a b"),
             ("my-app = [\"a,,b\"]", "a,,b"),
+            ("my-app = [\"a//b\"]", "a//b"),
             ("my-app = [\"--all-features\"]", "--all-features"),
             ("my-app = [\"${HOME}\"]", "HOME"),
             ("\"--workspace\" = [\"a\"]", "not a package name"),

@@ -227,8 +227,11 @@ set, and adds both to the end of the Rust `qa` and `qa-next`:
 - `features-test` runs `cargo test --package my-app --no-default-features --features server`.
 
 - Join features with `,` to build them together. Spaces are refused, as is an empty list.
+- The workspace needs cargo's feature resolver 2 or later, the default from edition 2021 on.
+  A workspace without a root package sets `resolver` itself. Resolver 1 does not apply the
+  feature flags to the package `--package` names.
 - Cells run one at a time, because they share cargo's target directory.
-- The commands can be extended (`[extend.features-lint]`) and skipped (`[skip.qa]`) like any
+- The commands can be extended (`[extend.features-lint]`), skipped (`[skip.qa]`) and cloned like any
   default. If you define a command under one of these names, yours is kept.
 - A `[commands.qa]` of your own does not gain the steps: name them in it, or name `qa-next`.
 - A later config layer that sets the table replaces it whole.

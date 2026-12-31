@@ -148,14 +148,14 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
 
     env::merge_env_vars(&mut config).context("loading OPS__ environment overlay")?;
 
+    // Before clones, `[extend]` and `[skip]`, so all three reach the commands and steps it generates.
+    super::feature_sets::apply(&mut config, workspace_root)
+        .context("applying [cargo.feature_sets]")?;
+
     // Clones materialize before extends: a clone copies the source pre-extend
     // and `[extend.<clone>]` then applies to the copy.
     super::clone::apply(&mut config, workspace_root)
         .context("applying [commands.<name>] clone sections")?;
-
-    // Before `[extend]` and `[skip]`, so both reach the commands and steps it generates.
-    super::feature_sets::apply(&mut config, workspace_root)
-        .context("applying [cargo.feature_sets]")?;
 
     super::extend::apply(&mut config, workspace_root)
         .context("applying [extend] command sections")?;
