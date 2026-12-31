@@ -184,10 +184,8 @@ impl Loaded {
 }
 
 pub fn load(root: &Path, rel: &str, out: &mut Vec<Drift>) -> anyhow::Result<Loaded> {
-    let text = match std::fs::read_to_string(root.join(rel)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Loaded::Missing),
-        Err(e) => return Err(e).with_context(|| format!("reading {rel}")),
+    let Some(text) = read_inside(root, rel)? else {
+        return Ok(Loaded::Missing);
     };
     match toml::from_str::<toml::Table>(&text) {
         Ok(t) => Ok(Loaded::Parsed(Value::Table(t))),
@@ -564,13 +562,9 @@ pub fn check_workflow(
     flags: &str,
     out: &mut Vec<Drift>,
 ) -> anyhow::Result<()> {
-    let text = match std::fs::read_to_string(root.join(workflow.path)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            out.push(Drift::new(workflow.path, missing_workflow(root, workflow, flags)));
-            return Ok(());
-        }
-        Err(e) => return Err(e).with_context(|| format!("reading {}", workflow.path)),
+    let Some(text) = read_inside(root, workflow.path)? else {
+        out.push(Drift::new(workflow.path, missing_workflow(root, workflow, flags)));
+        return Ok(());
     };
     if !calls_workflow(&text, workflow.calls) {
         out.push(Drift::new(

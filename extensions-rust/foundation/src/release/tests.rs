@@ -830,3 +830,17 @@ fn inline_package_metadata_takes_the_dist_key() {
         assert_eq!(manifest["package"]["metadata"]["dist"]["dist"].as_bool(), Some(true));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn config_that_resolves_outside_the_repo_is_not_read() {
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::write(outside.path().join("x"), "[bump]\n").expect("write");
+    for rel in [OPS_TOML, DIST, COG] {
+        let dir = project(PACKAGE);
+        std::os::unix::fs::symlink(outside.path().join("x"), dir.path().join(rel))
+            .expect("symlink");
+        let err = collect(dir.path(), false).expect_err(rel);
+        assert!(format!("{err:#}").contains("outside the repo"), "{rel}: {err:#}");
+    }
+}
