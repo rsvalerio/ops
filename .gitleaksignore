@@ -1,0 +1,3 @@
+# The sample token from jwt.io, in the tests of ops's own secret detection.
+ba85bd66c9ad3c7d85e5e52092f2bc6039f329cd:src/command/exec.rs:jwt:383
+ba85bd66c9ad3c7d85e5e52092f2bc6039f329cd:src/command/tests.rs:jwt:1362

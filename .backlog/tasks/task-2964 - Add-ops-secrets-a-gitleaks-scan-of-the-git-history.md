@@ -1,9 +1,10 @@
 ---
 id: TASK-2964
 title: 'Add ops secrets, a gitleaks scan of the git history'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-31 09:14'
+updated_date: '2026-12-31 09:34'
 labels:
   - ops-defaults
   - foundation
@@ -22,7 +23,14 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ops secrets fails on a secret a later commit removed
-- [ ] #2 A shallow clone is refused
-- [ ] #3 The --staged flag scans only what is staged
+- [x] #1 ops secrets fails on a secret a later commit removed
+- [x] #2 A shallow clone is refused
+- [x] #3 The --staged flag scans only what is staged
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+ops secrets added; gitleaks pinned in the mise.toml template. The two history findings in this repo are the jwt.io sample token, listed in .gitleaksignore.
+<!-- SECTION:NOTES:END -->

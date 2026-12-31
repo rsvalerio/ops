@@ -24,7 +24,7 @@ pub fn install_hook(
     git_dir: &Path,
     w: &mut dyn Write,
 ) -> anyhow::Result<PathBuf> {
-    let git_dir = canonical_git_dir(git_dir)?;
+    let git_dir = common_dir(&canonical_git_dir(git_dir)?).to_path_buf();
     let hooks_dir = git_dir.join("hooks");
     std::fs::create_dir_all(&hooks_dir).with_context(|| {
         format!("failed to create .git/hooks directory {}", hooks_dir.display())
@@ -37,6 +37,16 @@ pub fn install_hook(
         return Ok(installed);
     }
     handle_existing_hook(&hook_path, config, w)
+}
+
+/// The repository's own `.git` for a linked worktree's gitdir (`.git/worktrees/<name>`), whose
+/// `hooks` directory git never reads.
+fn common_dir(git_dir: &Path) -> &Path {
+    git_dir
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+        .and_then(Path::parent)
+        .unwrap_or(git_dir)
 }
 
 /// Refuse to install over a symlinked hook file.
@@ -860,6 +870,20 @@ mod tests {
     }
 
     /// A `.git` directory without `HEAD` is refused: the name alone is not enough.
+    #[test]
+    fn a_linked_worktree_installs_into_the_hooks_dir_git_reads() {
+        let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+        let git = dir.path().join(".git");
+        let linked = git.join("worktrees/feature");
+        std::fs::create_dir_all(&linked).unwrap();
+        for gitdir in [&git, &linked] {
+            std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+        let path = install_hook(&commit_config(), &linked, &mut Vec::new()).expect("install");
+        assert_eq!(path, git.join("hooks/pre-commit"));
+        assert!(!linked.join("hooks").exists());
+    }
+
     #[test]
     fn install_hook_rejects_bogus_dot_git_without_head() {
         let cfg = commit_config();

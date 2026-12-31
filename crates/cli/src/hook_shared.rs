@@ -76,6 +76,20 @@ fn load_hook_extensions(
     Ok(cmd_registry)
 }
 
+/// Refuse where `core.hooksPath` makes git ignore the directory ops installs into.
+fn refuse_hooks_path(cwd: &Path, hook_name: &str) -> anyhow::Result<()> {
+    let path =
+        ops_backlog::cmd::git::run(cwd, ["config", "--default", "", "--get", "core.hooksPath"])?;
+    let path = path.trim();
+    anyhow::ensure!(
+        path.is_empty(),
+        "core.hooksPath is set to {path:?}, so git would not run a hook installed in \
+         .git/hooks. Remove the setting (`git config --show-origin core.hooksPath` names its \
+         file), then run `ops {hook_name} install` again"
+    );
+    Ok(())
+}
+
 /// Shared install orchestration for all hook types.
 pub fn run_hook_install(
     config: &Config,
@@ -88,9 +102,15 @@ pub fn run_hook_install(
     })?;
     let git_dir = (ops.find_git_dir)(&cwd)
         .ok_or_else(|| anyhow::anyhow!("not inside a git repository (no .git found)"))?;
+    refuse_hooks_path(&cwd, ops.hook_name)?;
 
     let selected = match selector {
         CommandSelector::Fixed(s) => s.to_vec(),
+        // A new clone, or an upgrade of the scripts: there is nothing left to ask.
+        CommandSelector::Interactive if config.commands.contains_key(ops.hook_name) => {
+            (ops.install_hook)(&git_dir, w)?;
+            return Ok(());
+        }
         CommandSelector::Interactive => {
             crate::tty::require_tty(&format!("{} install", ops.hook_name))?;
             let stack = Stack::resolve(config.stack.as_deref(), &cwd);

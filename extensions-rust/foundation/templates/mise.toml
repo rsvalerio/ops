@@ -25,5 +25,6 @@ cargo-machete = "0.10.1"
 # No release binaries: mise compiles it.
 cargo-edit = "0.13.14"
 trivy = "0.77.0"
+gitleaks = "8.30.1"
 # `ops coverage`.
 "aqua:taiki-e/cargo-llvm-cov" = "0.9.4"

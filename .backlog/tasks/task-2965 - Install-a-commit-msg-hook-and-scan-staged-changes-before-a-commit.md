@@ -1,9 +1,10 @@
 ---
 id: TASK-2965
 title: 'Install a commit-msg hook and scan staged changes before a commit'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-31 09:14'
+updated_date: '2026-12-31 09:34'
 labels:
   - ops-defaults
   - foundation
@@ -22,7 +23,14 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A message that is not conventional is refused at commit time
-- [ ] #2 A staged secret is refused at commit time
-- [ ] #3 Installing under core.hooksPath fails with an explanation
+- [x] #1 A message that is not conventional is refused at commit time
+- [x] #2 A staged secret is refused at commit time
+- [x] #3 Installing under core.hooksPath fails with an explanation
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Settled on hooks built into ops. A linked worktree now installs into the common hooks directory, and install asks nothing where .ops.toml already has the command.
+<!-- SECTION:NOTES:END -->

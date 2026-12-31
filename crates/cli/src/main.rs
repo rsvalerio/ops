@@ -71,6 +71,7 @@ mod registry;
 mod row;
 mod run_cmd;
 mod sec_cmd;
+mod secrets_cmd;
 mod subcommands;
 mod theme_cmd;
 mod tty;
@@ -288,6 +289,7 @@ fn dispatch(
             | CoreSubcommand::FeatureMatrix
             | CoreSubcommand::DocIds
             | CoreSubcommand::CheckWorkspaces
+            | CoreSubcommand::Secrets { .. }
             | CoreSubcommand::LintActions { .. }),
         ) => return run_check(sub, early_config, cli.dry_run),
         Some(CoreSubcommand::LintCommits(args)) => {
@@ -360,6 +362,7 @@ fn run_check(
             };
             sec_cmd::run_sec(&cwd()?, dry_run, &overrides)
         }
+        CoreSubcommand::Secrets { staged } => secrets_cmd::run_secrets(&cwd()?, staged, dry_run),
         CoreSubcommand::ClippyFindings(args) => run_clippy_findings(args, dry_run),
         CoreSubcommand::Msrv { install } => msrv_cmd::run_msrv(&cwd()?, install, dry_run),
         CoreSubcommand::Foundation => run_foundation(config),
