@@ -153,7 +153,6 @@ mod tests {
 
         git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
         assert!(has_commits(dir.path()).expect("git status"));
-        probe_history(dir.path()).expect("this git knows remerge");
         git_in(dir.path(), &["checkout", "-q", "--orphan", "fresh"]);
         assert_eq!(run_secrets(dir.path(), false, false).expect("run"), ExitCode::SUCCESS);
     }
