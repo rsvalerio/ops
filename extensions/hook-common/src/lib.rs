@@ -29,7 +29,7 @@ pub use config::ensure_config_command;
 #[doc(inline)]
 pub use git::find_git_dir;
 #[doc(inline)]
-pub use install::install_hook;
+pub use install::{check_hook, install_hook};
 
 /// Describes one git-hook extension: which file to create, which env var to check, etc.
 /// `#[non_exhaustive]` so adding fields stays non-breaking; build via [`HookConfig::new`].

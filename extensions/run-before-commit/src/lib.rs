@@ -71,6 +71,7 @@ pub fn install_hooks(
     git_dir: &std::path::Path,
     w: &mut dyn std::io::Write,
 ) -> anyhow::Result<std::path::PathBuf> {
+    ops_hook_common::check_hook(&MESSAGE_HOOK_CONFIG, git_dir)?;
     let installed = install_hook(git_dir, w)?;
     ops_hook_common::install_hook(&MESSAGE_HOOK_CONFIG, git_dir, w)?;
     Ok(installed)
@@ -149,6 +150,18 @@ mod tests {
         let hook = |name: &str| std::fs::read_to_string(git_dir.join("hooks").join(name)).unwrap();
         assert_eq!(hook("pre-commit"), HOOK_SCRIPT);
         assert_eq!(hook("commit-msg"), MESSAGE_HOOK_SCRIPT);
+    }
+
+    #[test]
+    fn a_foreign_commit_msg_hook_stops_the_install_before_anything_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("hooks/commit-msg"), "#!/bin/sh\nmy-check\n").unwrap();
+        let err = install_hooks(&git_dir, &mut Vec::new()).expect_err("foreign").to_string();
+        assert!(err.contains("commit-msg hook already exists"), "{err}");
+        assert!(!git_dir.join("hooks/pre-commit").exists());
     }
 
     /// Runs both scripts with a stand-in `ops` that logs its arguments and fails on `fail_on`.

@@ -39,6 +39,23 @@ pub fn install_hook(
     handle_existing_hook(&hook_path, config, w)
 }
 
+/// Check that [`install_hook`] would not refuse the hook that is there, writing nothing: for an
+/// install of several hooks, so a refused one stops it before the first is written.
+///
+/// # Errors
+///
+/// The git directory cannot be canonicalized, or the hook is a symlink, cannot be read or was not
+/// installed by ops.
+pub fn check_hook(config: &HookConfig, git_dir: &Path) -> anyhow::Result<()> {
+    let git_dir = canonical_git_dir(git_dir)?;
+    let hook_path = common_dir(&git_dir).join("hooks").join(config.hook_filename);
+    reject_symlinked_hook(&hook_path)?;
+    if hook_path.symlink_metadata().is_ok() {
+        existing_ops_hook(&hook_path, config)?;
+    }
+    Ok(())
+}
+
 /// The repository's own `.git` for a linked worktree's gitdir (`.git/worktrees/<name>`), whose
 /// `hooks` directory git never reads. Git marks one with a `commondir` file; the name alone would
 /// also match the `.git` of a repository in a directory called `worktrees`.
@@ -162,11 +179,8 @@ fn read_existing_hook_capped(
     Ok(None)
 }
 
-fn handle_existing_hook(
-    hook_path: &Path,
-    config: &HookConfig,
-    w: &mut dyn Write,
-) -> anyhow::Result<PathBuf> {
+/// Classify the hook at `hook_path`; a foreign one is an error, so never returned.
+fn existing_ops_hook(hook_path: &Path, config: &HookConfig) -> anyhow::Result<ExistingHook> {
     // Over-cap or non-UTF-8 content can only be foreign.
     let Some(existing) = read_existing_hook_capped(hook_path, config)? else {
         anyhow::bail!(
@@ -179,11 +193,6 @@ fn handle_existing_hook(
         );
     };
     match classify_existing_hook(&existing, config) {
-        ExistingHook::Current => {
-            writeln!(w, "Hook already installed at {}", hook_path.display())?;
-            Ok(hook_path.to_path_buf())
-        }
-        ExistingHook::Legacy | ExistingHook::Partial => upgrade_legacy_hook(hook_path, config, w),
         ExistingHook::Foreign => {
             let first_line = existing.lines().next().unwrap_or("").trim();
             anyhow::bail!(
@@ -195,7 +204,20 @@ fn handle_existing_hook(
                 first_line,
             );
         }
+        ours => Ok(ours),
     }
+}
+
+fn handle_existing_hook(
+    hook_path: &Path,
+    config: &HookConfig,
+    w: &mut dyn Write,
+) -> anyhow::Result<PathBuf> {
+    if existing_ops_hook(hook_path, config)? == ExistingHook::Current {
+        writeln!(w, "Hook already installed at {}", hook_path.display())?;
+        return Ok(hook_path.to_path_buf());
+    }
+    upgrade_legacy_hook(hook_path, config, w)
 }
 
 /// Match a legacy ops marker as the leading word (optionally after `exec `) of an
