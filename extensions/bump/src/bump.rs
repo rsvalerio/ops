@@ -1,6 +1,7 @@
-//! `ops bump --dry-run`: the release the commits since the latest tag call for.
+//! `ops bump`: the release the commits since the latest tag call for.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,27 +12,35 @@ use ops_core::config::BumpSection;
 use semver::Version;
 use serde::Serialize;
 
+use crate::apply::Release;
+use crate::changelog::{self, Repository};
 use crate::commit::parse;
 use crate::error::BumpError;
-use crate::history::{
-    commits, count_with_merges, is_shallow, latest_tag, prerelease_above, tag_in_the_way,
-};
-use crate::version::{Level, level, next};
-use crate::{files, manifest};
+use crate::files;
+use crate::history::{commits, is_shallow, latest_tag, prerelease_above, tag_in_the_way};
+use crate::manifest::{self, Workspace};
+use crate::version::{level, next};
 
 /// What to release and how to report it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BumpOptions {
+    /// Check and report, but write nothing and run no hooks.
+    pub dry_run: bool,
     /// Release this version instead of the one the commits call for.
     pub version: Option<String>,
+    /// Add the configured `skip_ci` marker to the commit message.
+    pub skip_ci: bool,
     /// Print a JSON object instead of text.
     pub json: bool,
+    /// Append the outcome to this file, the one `$GITHUB_OUTPUT` names.
+    pub github_output: Option<PathBuf>,
 }
 
 /// What a bump comes to, as `--json` prints it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct Report {
     outcome: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
     tag: Option<String>,
     version: Option<String>,
@@ -46,26 +55,43 @@ struct Report {
     skipped: usize,
 }
 
-/// Check everything a bump checks and report what it would release to `out`, writing nothing.
+/// Release what the commits since the latest tag call for, and report it to `out`: set the
+/// version, write the changelog, run the hooks, commit and tag. Nothing is pushed.
 ///
 /// # Errors
 ///
-/// [`BumpError::Refused`] when the bump would not go ahead, [`BumpError::Failed`] when `git` or
-/// a file read fails.
-pub fn preview_bump(
+/// [`BumpError::Refused`] before anything is written, and [`BumpError::Hook`] or
+/// [`BumpError::Failed`] after the bump was undone.
+pub fn run_bump(
     dir: &Path,
     config: &BumpSection,
     options: &BumpOptions,
     out: &mut dyn Write,
 ) -> Result<(), BumpError> {
-    let report = plan(dir, config, options.version.as_deref())?;
-    write_report(&report, options.json, out).context("writing the report")?;
-    Ok(())
+    if options.dry_run && options.github_output.is_some() {
+        return Err(BumpError::refused("--github-output has nothing to report in a dry run"));
+    }
+    let (report, release) = plan(dir, config, options)?;
+    // Opened before the release, so that one it cannot be reported in is not made.
+    let mut github_output = options.github_output.as_deref().map(open_github_output).transpose()?;
+    let mut finish = || -> anyhow::Result<()> {
+        write_report(&report, options.json, out).context("writing the report")?;
+        github_output.as_mut().map_or(Ok(()), |file| write_github_output(&report, file))
+    };
+    match release {
+        Some(release) if !options.dry_run => release.make(finish),
+        _ => Ok(finish()?),
+    }
 }
 
-fn plan(dir: &Path, config: &BumpSection, wanted: Option<&str>) -> Result<Report, BumpError> {
-    let wanted = wanted.map(plain_version).transpose()?;
-    let root = check_repository(dir, config)?;
+/// Everything there is to check and to compute, before the first write.
+fn plan(
+    dir: &Path,
+    config: &BumpSection,
+    options: &BumpOptions,
+) -> Result<(Report, Option<Release>), BumpError> {
+    let wanted = options.version.as_deref().map(plain_version).transpose()?;
+    let Checked { root, branch, repository, workspace, changelog } = check_repository(dir, config)?;
 
     let prefix = config.tag_prefix();
     let latest = latest_tag(&root, prefix)?;
@@ -75,46 +101,141 @@ fn plan(dir: &Path, config: &BumpSection, wanted: Option<&str>) -> Result<Report
             "the pre-release tag {tag} is above the latest stable version, {base_version}"
         )));
     }
-    let previous = latest.map(|tag| tag.name);
+    let hooks = Hooks { config, latest: latest.as_ref().map(|_| &base_version) };
+    // Before it is known whether there is a release, so that a bad hook shows on a quiet day too.
+    hooks.render(&base_version)?;
+    let previous = latest.as_ref().map(|tag| tag.name.clone());
     let range =
         previous.as_ref().map_or_else(|| "HEAD".to_owned(), |tag| format!("refs/tags/{tag}..HEAD"));
-    let commits = commits(&root, &range)?;
-    let parsed: Vec<_> =
-        commits.iter().filter_map(|commit| parse(&commit.message, config).ok()).collect();
-    let called_for = parsed.iter().filter_map(|c| level(&c.kind, c.breaking, &base_version)).max();
+    let all = commits(&root, &range)?;
+    let counted = all.iter().filter(|commit| !commit.is_merge).count();
+    let parsed: Vec<_> = all
+        .iter()
+        .filter(|commit| !commit.is_merge)
+        .filter_map(|commit| parse(&commit.message, config).ok())
+        .collect();
+    // A first release has nothing to break.
+    let called_for = parsed
+        .iter()
+        .filter_map(|c| level(&c.kind, c.breaking && latest.is_some(), &base_version))
+        .max();
 
     let (version, bump) = match wanted {
         Some(version) => {
-            check_wanted(&version, &base_version, count_with_merges(&root, &range)?)?;
+            check_wanted(&version, &base_version, all.len())?;
             (Some(version), None)
         }
         None => (called_for.map(|level| next(&base_version, level)), called_for),
     };
-    let tag = version.as_ref().map(|version| format!("{prefix}{version}"));
-    if let Some(tag) = &tag
-        && let Some(other) = tag_in_the_way(&root, tag)?
-    {
-        return Err(BumpError::refused(if other == *tag {
-            format!("the tag {tag} already exists, on a commit that is not in this branch")
-        } else {
-            format!("git cannot create the tag {tag} beside the tag {other}")
-        }));
-    }
-    Ok(Report {
-        outcome: if tag.is_some() { "released" } else { "nothing" },
-        dry_run: true,
-        tag,
-        version: version.map(|version| version.to_string()),
+    let base = git::run(&root, ["rev-parse", "HEAD"])?.trim().to_owned();
+    let mut report = Report {
+        outcome: "nothing",
+        dry_run: options.dry_run,
+        tag: None,
+        version: None,
         previous,
-        base: git::run(&root, ["rev-parse", "HEAD"])?.trim().to_owned(),
-        bump: bump.map(|level: Level| level.to_string()),
-        commits: commits.len(),
-        skipped: commits.len().saturating_sub(parsed.len()),
-    })
+        base: base.clone(),
+        bump: bump.map(|level| level.to_string()),
+        commits: counted,
+        skipped: counted.saturating_sub(parsed.len()),
+    };
+    let Some(version) = version else {
+        return Ok((report, None));
+    };
+    let tag = format!("{prefix}{version}");
+    check_tag(&root, &tag)?;
+    if workspace.version > version {
+        return Err(BumpError::refused(format!(
+            "the crates are at {} already, above {version}",
+            workspace.version
+        )));
+    }
+
+    let mut files = workspace.with_version(&root, &version)?;
+    let section = changelog::section(&tag, &repository, &all, config)?;
+    let existing = files::read(&root, &changelog)?;
+    files.push((changelog, changelog::insert(existing.as_deref(), &section)?));
+    let mut message = format!("chore(version): {tag}");
+    if options.skip_ci {
+        message.push(' ');
+        message.push_str(config.skip_ci());
+    }
+    report.outcome = "released";
+    report.tag = Some(tag.clone());
+    report.version = Some(version.to_string());
+    let hooks = hooks.render(&version)?;
+    Ok((report, Some(Release { root, branch, base, files, hooks, message, tag })))
 }
 
-/// The refusals that do not depend on the version. Returns the repository's root.
-fn check_repository(dir: &Path, config: &BumpSection) -> Result<PathBuf, BumpError> {
+fn check_tag(root: &Path, tag: &str) -> Result<(), BumpError> {
+    match tag_in_the_way(root, tag)? {
+        None => Ok(()),
+        Some(other) if other == tag => Err(BumpError::refused(format!(
+            "the tag {tag} already exists, on a commit that is not in this branch"
+        ))),
+        Some(other) => Err(BumpError::refused(format!(
+            "git cannot create the tag {tag} beside the tag {other}"
+        ))),
+    }
+}
+
+/// The configured `pre_hooks` and what their placeholders stand for.
+struct Hooks<'a> {
+    config: &'a BumpSection,
+    latest: Option<&'a Version>,
+}
+
+impl Hooks<'_> {
+    fn render(&self, version: &Version) -> Result<Vec<String>, BumpError> {
+        let prefix = self.config.tag_prefix();
+        let latest = |hook: &str| {
+            self.latest.ok_or_else(|| {
+                BumpError::refused(format!(
+                    "the hook `{hook}` asks for the latest release, and there is none yet"
+                ))
+            })
+        };
+        let render = |hook: &String| -> Result<String, BumpError> {
+            let mut text = String::new();
+            let mut rest = hook.as_str();
+            while let Some((before, after)) = rest.split_once("{{") {
+                let Some((name, after)) = after.split_once("}}") else {
+                    break;
+                };
+                text.push_str(before);
+                let value = match name.trim() {
+                    "version" => version.to_string(),
+                    "version_tag" => format!("{prefix}{version}"),
+                    "latest" => latest(hook)?.to_string(),
+                    "latest_tag" => format!("{prefix}{}", latest(hook)?),
+                    other => {
+                        return Err(BumpError::refused(format!(
+                            "[bump] pre_hooks: {{{{{other}}}}} in `{hook}` is not one of version, \
+                             version_tag, latest and latest_tag"
+                        )));
+                    }
+                };
+                text.push_str(&value);
+                rest = after;
+            }
+            text.push_str(rest);
+            Ok(text)
+        };
+        self.config.pre_hooks().iter().map(render).collect()
+    }
+}
+
+/// A repository that a bump may write to.
+struct Checked {
+    root: PathBuf,
+    branch: String,
+    repository: Repository,
+    workspace: Workspace,
+    changelog: PathBuf,
+}
+
+/// The refusals that do not depend on the version.
+fn check_repository(dir: &Path, config: &BumpSection) -> Result<Checked, BumpError> {
     let root = git::toplevel(dir)?;
     let dir = dir.canonicalize().with_context(|| format!("resolving {}", dir.display()))?;
     if dir != root {
@@ -129,12 +250,13 @@ fn check_repository(dir: &Path, config: &BumpSection) -> Result<PathBuf, BumpErr
              (`git fetch --unshallow --tags`)",
         ));
     }
-    check_branch(&root, &config.branches())?;
+    let branch = check_branch(&root, &config.branches())?;
     check_tag_prefix(&root, config.tag_prefix())?;
     files::check_clean(&root)?;
-    check_origin(&root)?;
-    let mut written = manifest::files_to_write(&root)?;
-    let changelog = PathBuf::from(config.changelog());
+    check_nothing_pending(&root)?;
+    let repository = check_origin(&root)?;
+    let workspace = manifest::read(&root)?;
+    let changelog = Path::new(config.changelog());
     // Whatever its directory or, for a file system that ignores it, its case.
     let is_cargos = |name: &OsStr| {
         ["Cargo.toml", "Cargo.lock"].iter().any(|cargo| name.eq_ignore_ascii_case(cargo))
@@ -145,9 +267,38 @@ fn check_repository(dir: &Path, config: &BumpSection) -> Result<PathBuf, BumpErr
             changelog.display()
         )));
     }
-    written.insert(changelog);
+    let mut written = workspace.files();
+    written.insert(changelog.to_owned());
     files::check_writable(&root, &written)?;
-    Ok(root)
+    let changelog = files::without_dots(changelog);
+    let directory = changelog.parent().unwrap_or_else(|| Path::new(""));
+    if !files::metadata(&root, directory)?.is_some_and(|meta| meta.is_dir()) {
+        return Err(BumpError::refused(format!(
+            "[bump] changelog is {}, in a directory that does not exist",
+            changelog.display()
+        )));
+    }
+    Ok(Checked { root, branch, repository, workspace, changelog })
+}
+
+/// A merge or cherry-pick can wait for its commit with no file changed, and the release's own
+/// commit would end it.
+fn check_nothing_pending(root: &Path) -> Result<(), BumpError> {
+    for (name, operation) in [
+        ("MERGE_HEAD", "a merge"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+        ("sequencer", "a cherry-pick or revert of several commits"),
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+    ] {
+        let path = git::run(root, ["rev-parse", "--git-path", name])?;
+        let path = root.join(path.trim_end_matches(['\r', '\n']));
+        if path.try_exists().with_context(|| format!("reading {}", path.display()))? {
+            return Err(BumpError::refused(format!("{operation} is in progress; finish it first")));
+        }
+    }
+    Ok(())
 }
 
 /// Any version makes as good a tag name as another, so one stands for all.
@@ -162,7 +313,8 @@ fn check_tag_prefix(root: &Path, prefix: &str) -> Result<(), BumpError> {
     Ok(())
 }
 
-fn check_branch(root: &Path, globs: &[&str]) -> Result<(), BumpError> {
+/// The branch HEAD is on, which must match one of `globs`.
+fn check_branch(root: &Path, globs: &[&str]) -> Result<String, BumpError> {
     let branch = git::run(root, ["branch", "--show-current"])?;
     let branch = branch.trim_end_matches(['\n', '\r']);
     let mut matches = false;
@@ -180,7 +332,7 @@ fn check_branch(root: &Path, globs: &[&str]) -> Result<(), BumpError> {
         )));
     }
     if matches {
-        return Ok(());
+        return Ok(branch.to_owned());
     }
     Err(BumpError::refused(format!(
         "the branch {branch} is not one to release from; [bump] branches allows: {allowed}"
@@ -188,15 +340,17 @@ fn check_branch(root: &Path, globs: &[&str]) -> Result<(), BumpError> {
 }
 
 /// The changelog links to the owner and repository that `origin` names.
-fn check_origin(root: &Path) -> Result<(), BumpError> {
+fn check_origin(root: &Path) -> Result<Repository, BumpError> {
     if !git::run(root, ["remote"])?.lines().any(|name| name == "origin") {
         return Err(BumpError::refused("there is no origin remote to name the repository"));
     }
     let url = git::run(root, ["remote", "get-url", "origin"])?;
     // The URL is left out of the message: it can hold a token.
-    owner_and_repository(url.trim()).map(|_| ()).ok_or_else(|| {
-        BumpError::refused("the URL of origin names no owner and repository on a host")
-    })
+    owner_and_repository(url.trim())
+        .map(|(owner, name)| Repository { owner: owner.to_owned(), name: name.to_owned() })
+        .ok_or_else(|| {
+            BumpError::refused("the URL of origin names no owner and repository on a host")
+        })
 }
 
 /// `owner` and `repository` from `https://host/owner/repository.git` or
@@ -261,6 +415,25 @@ fn write_report(report: &Report, json: bool, out: &mut dyn Write) -> anyhow::Res
     let plural = if report.commits == 1 { "" } else { "s" };
     writeln!(out, "{tag} ({bump}{} commit{plural}, {} skipped)", report.commits, report.skipped)?;
     Ok(())
+}
+
+/// Append the step outputs forge's bump workflow reads.
+fn write_github_output(report: &Report, file: &mut File) -> anyhow::Result<()> {
+    let text = match (&report.tag, &report.version) {
+        (Some(tag), Some(version)) => {
+            format!("bumped=true\ntag={tag}\nversion={version}\nbase={}\n", report.base)
+        }
+        _ => "bumped=false\n".to_owned(),
+    };
+    file.write_all(text.as_bytes()).context("writing the step outputs")
+}
+
+fn open_github_output(path: &Path) -> anyhow::Result<File> {
+    File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 #[cfg(test)]

@@ -109,10 +109,11 @@ fn lint_range(
     config: &BumpSection,
     range: &str,
 ) -> anyhow::Result<(usize, Vec<Finding>)> {
-    let commits = commits(dir, range)?;
+    let mut commits = commits(dir, range)?;
+    commits.retain(|commit| !commit.is_merge);
     let findings = commits
         .iter()
-        .filter_map(|RawCommit { hash, message }| lint_message(Some(hash), message, config))
+        .filter_map(|RawCommit { hash, message, .. }| lint_message(Some(hash), message, config))
         .collect();
     Ok((commits.len(), findings))
 }

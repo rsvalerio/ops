@@ -12,15 +12,19 @@ fn workspace(files: &[(&str, &str)]) -> TempDir {
     dir
 }
 
+fn read_files(root: &Path) -> Result<BTreeSet<PathBuf>, BumpError> {
+    read(root).map(|workspace| workspace.files())
+}
+
 fn written(files: &[(&str, &str)]) -> Vec<String> {
     let dir = workspace(files);
-    let written = files_to_write(dir.path()).expect("files");
+    let written = read_files(dir.path()).expect("files");
     written.iter().map(|file| file.to_string_lossy().replace('\\', "/")).collect()
 }
 
 #[track_caller]
 fn assert_refused(files: &[(&str, &str)], reason: &str) {
-    match files_to_write(workspace(files).path()) {
+    match read_files(workspace(files).path()) {
         Err(BumpError::Refused(message)) => {
             assert!(message.contains(reason), "{message:?} does not mention {reason:?}");
         }
@@ -101,24 +105,6 @@ fn a_versioned_requirement_on_a_member_puts_its_manifest_on_the_list() {
 }
 
 #[test]
-fn a_requirement_a_new_version_does_not_fit_in_is_refused() {
-    for (requirement, fits) in [
-        ("0.4", true),
-        ("=0.4.0", true),
-        ("0.4.*", true),
-        ("0", true),
-        ("*", true),
-        (">=0.4", true),
-        (">=0.4, <0.6", false),
-        ("<0.5", false),
-        ("nonsense", false),
-    ] {
-        let file = Path::new("Cargo.toml");
-        assert_eq!(check_requirement(file, "a", requirement).is_ok(), fits, "{requirement}");
-    }
-}
-
-#[test]
 fn shapes_a_bump_does_not_handle_are_refused() {
     let other = "[package]\nname = \"x\"\nversion = \"0.5.0\"\n";
     let bare = "[package]\nname = \"x\"\n";
@@ -163,7 +149,7 @@ fn a_symlinked_file_beside_the_crates_is_passed_over() {
         workspace(&[("Cargo.toml", SHARED), ("README.md", ""), ("crates/a/Cargo.toml", INHERITED)]);
     let link = dir.path().join("crates/README.md");
     std::os::unix::fs::symlink("../README.md", link).expect("symlink");
-    assert_eq!(files_to_write(dir.path()).expect("files").len(), 1);
+    assert_eq!(read_files(dir.path()).expect("files").len(), 1);
 }
 
 #[cfg(unix)]
@@ -172,7 +158,7 @@ fn a_glob_does_not_look_behind_a_symlink() {
     let outside = workspace(&[("a/x", "")]);
     let dir = workspace(&[("Cargo.toml", SHARED)]);
     std::os::unix::fs::symlink(outside.path(), dir.path().join("crates")).expect("symlink");
-    let err = files_to_write(dir.path()).expect_err("refused");
+    let err = read_files(dir.path()).expect_err("refused");
     assert!(err.to_string().contains("crates goes through a symlink"), "{err}");
 }
 
@@ -182,6 +168,38 @@ fn a_symlinked_member_is_refused() {
     let dir = workspace(&[("Cargo.toml", SHARED), ("real/Cargo.toml", INHERITED)]);
     std::fs::create_dir(dir.path().join("crates")).expect("dir");
     std::os::unix::fs::symlink("../real", dir.path().join("crates/a")).expect("symlink");
-    let err = files_to_write(dir.path()).expect_err("refused");
+    let err = read_files(dir.path()).expect_err("refused");
     assert!(err.to_string().contains("goes through a symlink"), "{err}");
+}
+
+#[test]
+fn a_new_version_goes_into_versions_requirements_and_the_lockfile() {
+    let top = "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\n\
+               version = \"0.4.0\" # shared\n\n[workspace.dependencies]\n\
+               a = { path = \"crates/a\", version = \"0.4\" }\nserde = \"0.4.0\"\n";
+    let a = "[package]\nname = \"a\"\nversion.workspace = true\n";
+    let b = "[package]\nname = 'b'\nversion = '0.4.0'\n\n[target.'cfg(unix)'.dependencies.a]\n\
+             path = \"../a\"\nversion = \"=0.4.0\"\n";
+    let lock = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.4.0\"\n\n[[package]]\n\
+                name = \"b\"\nversion = \"0.4.0\"\ndependencies = [\n \"a\",\n]\n\n[[package]]\n\
+                name = \"serde\"\nversion = \"0.4.0\"\nsource = \"registry+x\"\n";
+    let dir = workspace(&[
+        ("Cargo.toml", top),
+        ("Cargo.lock", lock),
+        ("crates/a/Cargo.toml", a),
+        ("crates/b/Cargo.toml", b),
+    ]);
+    let read = read(dir.path()).expect("workspace");
+    let edited = read.with_version(dir.path(), &Version::new(0, 5, 0)).expect("edited");
+    let expected = [
+        (
+            "Cargo.toml",
+            top.replace("\"0.4.0\" # shared", "\"0.5.0\" # shared").replace("\"0.4\"", "\"0.5\""),
+        ),
+        ("crates/b/Cargo.toml", b.replace("0.4.0", "0.5.0")),
+        ("Cargo.lock", lock.replacen("0.4.0", "0.5.0", 2)),
+    ];
+    let expected: Vec<_> =
+        expected.into_iter().map(|(file, text)| (PathBuf::from(file), text)).collect();
+    assert_eq!(edited, expected);
 }

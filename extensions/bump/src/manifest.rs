@@ -6,13 +6,15 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context as _;
 use globset::GlobBuilder;
-use semver::{Op, Version, VersionReq};
+use semver::Version;
 use toml::{Table, Value};
 
 use crate::error::BumpError;
 use crate::files;
+use crate::rewrite::{self, Change, move_requirement};
 
 const MANIFEST: &str = "Cargo.toml";
+const LOCKFILE: &str = "Cargo.lock";
 const DEPENDENCY_TABLES: [&str; 5] = [
     "dependencies",
     "dev-dependencies",
@@ -21,25 +23,103 @@ const DEPENDENCY_TABLES: [&str; 5] = [
     "build_dependencies",
 ];
 
-/// The manifests and the lockfile a bump writes, relative to `root`.
+/// Where the crates' shared version is written.
+#[derive(Debug)]
+pub struct Workspace {
+    /// The version the crates have now.
+    pub version: Version,
+    /// The strings to change by manifest, relative to the root.
+    places: BTreeMap<PathBuf, Vec<Place>>,
+    /// The names of the crates, when there is a lockfile.
+    locked: Option<Vec<String>>,
+}
+
+/// A version, or a requirement on a crate of the workspace.
+#[derive(Debug)]
+struct Place {
+    keys: Vec<String>,
+    old: String,
+    is_requirement: bool,
+}
+
+impl Workspace {
+    /// The manifests and the lockfile a bump writes, relative to the root.
+    pub fn files(&self) -> BTreeSet<PathBuf> {
+        let lockfile = self.locked.as_ref().map(|_| PathBuf::from(LOCKFILE));
+        self.places.keys().cloned().chain(lockfile).collect()
+    }
+
+    /// Those files' contents with `version` in them.
+    ///
+    /// # Errors
+    ///
+    /// A file cannot be read, or does not take the version.
+    pub fn with_version(
+        &self,
+        root: &Path,
+        version: &Version,
+    ) -> Result<Vec<(PathBuf, String)>, BumpError> {
+        let text_of = |file: &Path| -> Result<String, BumpError> {
+            files::read(root, file)?
+                .ok_or_else(|| BumpError::refused(format!("{} is gone", file.display())))
+        };
+        let refused = |file: &Path, err: &anyhow::Error| {
+            BumpError::refused(format!("cannot set the version in {}: {err:#}", file.display()))
+        };
+        let mut edited = Vec::new();
+        for (file, places) in &self.places {
+            let mut changes = Vec::new();
+            for Place { keys, old, is_requirement } in places {
+                let new = if *is_requirement {
+                    move_requirement(old, version).ok_or_else(|| {
+                        BumpError::refused(format!(
+                            "{} has the requirement {old:?}, which cannot move to {version}",
+                            file.display()
+                        ))
+                    })?
+                } else {
+                    version.to_string()
+                };
+                changes.push(Change { keys: keys.clone(), old: old.clone(), new });
+            }
+            let text = rewrite::apply(&text_of(file)?, &changes).map_err(|e| refused(file, &e))?;
+            edited.push((file.clone(), text));
+        }
+        if let Some(names) = &self.locked {
+            let file = PathBuf::from(LOCKFILE);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let text = rewrite::apply_to_lockfile(&text_of(&file)?, &names, &self.version, version)
+                .map_err(|e| refused(&file, &e))?;
+            edited.push((file, text));
+        }
+        Ok(edited)
+    }
+}
+
+/// Read the workspace at `root`.
 ///
 /// # Errors
 ///
 /// A manifest cannot be read, or the workspace has a shape a bump does not handle.
-pub fn files_to_write(root: &Path) -> Result<BTreeSet<PathBuf>, BumpError> {
+pub fn read(root: &Path) -> Result<Workspace, BumpError> {
     let Some(top) = read_manifest(root, Path::new(""))? else {
         return Err(BumpError::refused("no Cargo.toml at the root of the repository"));
     };
     let members = members(root, &top)?;
-    let mut written = BTreeSet::new();
+    let mut places: BTreeMap<PathBuf, Vec<Place>> = BTreeMap::new();
+    let mut add = |file: PathBuf, keys: &[&str], old: &str, is_requirement: bool| {
+        let keys = keys.iter().map(|key| (*key).to_owned()).collect();
+        let place = Place { keys, old: old.to_owned(), is_requirement };
+        places.entry(file).or_default().push(place);
+    };
     let mut versions: Vec<(PathBuf, Version)> = Vec::new();
 
     let shared = top
         .get("workspace")
         .and_then(|workspace| workspace.get("package")?.get("version"))
         .and_then(Value::as_str);
-    if shared.is_some() {
-        written.insert(PathBuf::from(MANIFEST));
+    if let Some(shared) = shared {
+        add(PathBuf::from(MANIFEST), &["workspace", "package", "version"], shared, false);
     }
     for (dir, manifest) in &members {
         let file = dir.join(MANIFEST);
@@ -47,7 +127,7 @@ pub fn files_to_write(root: &Path) -> Result<BTreeSet<PathBuf>, BumpError> {
         match (version, shared) {
             (Some(Value::String(version)), _) => {
                 versions.push((file.clone(), parse_version(&file, version)?));
-                written.insert(file);
+                add(file, &["package", "version"], version, false);
             }
             // The shared version counts only once a crate inherits it.
             (Some(inherited), Some(shared)) if inherits(inherited) => {
@@ -71,27 +151,35 @@ pub fn files_to_write(root: &Path) -> Result<BTreeSet<PathBuf>, BumpError> {
         )));
     }
 
-    let workspace_dependencies = workspace_dependencies(&top)
-        .into_iter()
-        .flatten()
-        .map(|(name, dependency)| (PathBuf::new(), name.as_str(), dependency));
+    let workspace_dependencies =
+        workspace_dependencies(&top).into_iter().flatten().map(|(name, dependency)| {
+            (PathBuf::new(), vec!["workspace", "dependencies", name.as_str()], dependency)
+        });
     let own_dependencies = members.iter().flat_map(|(dir, manifest)| {
-        dependencies(manifest).map(|(name, dependency)| (dir.clone(), name, dependency))
+        dependencies(manifest).map(|(keys, dependency)| (dir.clone(), keys, dependency))
     });
-    for (dir, name, dependency) in workspace_dependencies.chain(own_dependencies) {
+    for (dir, mut keys, dependency) in workspace_dependencies.chain(own_dependencies) {
         let on_member = path_of(&dir, dependency).is_some_and(|path| members.contains_key(&path));
         let requirement = dependency.get("version").and_then(Value::as_str);
         if let (true, Some(requirement)) = (on_member, requirement) {
             let file = dir.join(MANIFEST);
-            check_requirement(&file, name, requirement)?;
-            written.insert(file);
+            if move_requirement(requirement, first).is_none() {
+                return Err(BumpError::refused(format!(
+                    "{} requires {} {requirement:?}, which ops bump cannot move to a new version",
+                    file.display(),
+                    keys.last().unwrap_or(&"a crate")
+                )));
+            }
+            keys.push("version");
+            add(file, &keys, requirement, true);
         }
     }
-    let lockfile = PathBuf::from("Cargo.lock");
-    if files::check_path(root, &lockfile)? {
-        written.insert(lockfile);
-    }
-    Ok(written)
+    let names = members
+        .values()
+        .filter_map(|manifest| manifest.get("package")?.get("name")?.as_str())
+        .map(str::to_owned);
+    let locked = files::check_path(root, Path::new(LOCKFILE))?.then(|| names.collect());
+    Ok(Workspace { version: first.clone(), places, locked })
 }
 
 /// The manifests of the workspace's crates by directory, as cargo finds them: the root package,
@@ -122,9 +210,9 @@ fn members(root: &Path, top: &Table) -> Result<BTreeMap<PathBuf, Table>, BumpErr
     let shared = workspace_dependencies(top);
     let path_dependencies = |dir: &Path, manifest: &Table| -> Vec<PathBuf> {
         dependencies(manifest)
-            .filter_map(|(name, dependency)| {
+            .filter_map(|(keys, dependency)| {
                 if inherits(dependency) {
-                    path_of(Path::new(""), shared?.get(name)?)
+                    path_of(Path::new(""), shared?.get(*keys.last()?)?)
                 } else {
                     path_of(dir, dependency)
                 }
@@ -234,32 +322,26 @@ fn parse_version(file: &Path, version: &str) -> Result<Version, BumpError> {
     })
 }
 
-/// Refuse a requirement that a new version cannot simply be written into, at the precision it
-/// has: going to 1.0.0, `0.4` becomes `1.0` and `0` becomes `1`.
-fn check_requirement(file: &Path, name: &str, requirement: &str) -> Result<(), BumpError> {
-    let single = VersionReq::parse(requirement).is_ok_and(|parsed| match &*parsed.comparators {
-        [] => true,
-        // An exclusive bound would shut out the very version it is set to.
-        [only] => !matches!(only.op, Op::Less | Op::Greater),
-        _ => false,
-    });
-    if single {
-        return Ok(());
-    }
-    Err(BumpError::refused(format!(
-        "{} requires {name} {requirement:?}, which ops bump cannot move to a new version",
-        file.display()
-    )))
-}
-
-/// Every dependency `manifest` declares for itself, those of its targets included.
-fn dependencies(manifest: &Table) -> impl Iterator<Item = (&str, &Value)> {
+/// Every dependency `manifest` declares for itself, those of its targets included, by its keys.
+fn dependencies(manifest: &Table) -> impl Iterator<Item = (Vec<&str>, &Value)> {
     let targets = manifest.get("target").and_then(Value::as_table).into_iter().flatten();
-    std::iter::once(manifest)
-        .chain(targets.filter_map(|(_, target)| target.as_table()))
-        .flat_map(|table| DEPENDENCY_TABLES.iter().filter_map(|name| table.get(*name)?.as_table()))
-        .flatten()
-        .map(|(name, dependency)| (name.as_str(), dependency))
+    std::iter::once((Vec::new(), manifest))
+        .chain(
+            targets.filter_map(|(name, target)| {
+                Some((vec!["target", name.as_str()], target.as_table()?))
+            }),
+        )
+        .flat_map(|(keys, table)| {
+            DEPENDENCY_TABLES.iter().filter_map(move |name| {
+                let keys: Vec<&str> = keys.iter().copied().chain([*name]).collect();
+                Some((keys, table.get(*name)?.as_table()?))
+            })
+        })
+        .flat_map(|(keys, table)| {
+            table.iter().map(move |(name, dependency)| {
+                (keys.iter().copied().chain([name.as_str()]).collect(), dependency)
+            })
+        })
 }
 
 fn workspace_dependencies(top: &Table) -> Option<&Table> {

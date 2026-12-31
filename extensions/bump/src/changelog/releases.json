@@ -1,0 +1,306 @@
+[
+  {
+    "tag": "v0.36.0",
+    "section": "## [v0.36.0](https://github.com/rsvalerio/ops/compare/574926793f7249c0cfb18a9a83669ead9bf5be21..v0.36.0) - 2026-08-13\n#### 🚀 Features\n- (**about**) add `ops about loc` splitting production, test and example lines - ([14aa874](https://github.com/rsvalerio/ops/commit/14aa874576966246844fb57d3cfd9fdaa4b3c964)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n- (**duckdb**) add Rust LOC region queries over rust_loc_summary - ([6814ad7](https://github.com/rsvalerio/ops/commit/6814ad78a7b5822f03b7c2889b3d3f0554881711)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n#### 🐛 Bug Fixes\n- (**core**) bound the pipe drain after a subprocess timeout - ([a5fc809](https://github.com/rsvalerio/ops/commit/a5fc8091c566e4283afc9077324dfa365365cac7)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n#### 📚 Documentation\n- (**readme**) document `ops about loc` and how it differs from `about code` - ([ff88dcf](https://github.com/rsvalerio/ops/commit/ff88dcf992830538ec53a7d6a533ca640a13ba81)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n#### 🧪 Testing\n- (**run-before-commit**) retry fake-git exec on ETXTBSY - ([8cee2ac](https://github.com/rsvalerio/ops/commit/8cee2ac99467225c9e76b51f37a03d9fffaa48a0)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n- (**tracing**) pin a global dispatcher so parallel log captures survive - ([55202b4](https://github.com/rsvalerio/ops/commit/55202b42c66f719a58cc179f028c093a31d312c3)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n#### 🔄 CI/CD\n- (**bump**) call forge's shared bump workflow - ([0626a6e](https://github.com/rsvalerio/ops/commit/0626a6e8da164155401c06c64bc460675acad2b1)) - Rodrigo Valerio, Claude Opus 5 (1M context)\n- (**bump**) publish the bump commit and tag as Verified (#9) - ([5749267](https://github.com/rsvalerio/ops/commit/574926793f7249c0cfb18a9a83669ead9bf5be21)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5 (1M context), Claude Opus 5 (1M context), Claude Opus 5 (1M context), Claude Opus 5 (1M context)\n#### ⚙️ Miscellaneous\n- Merge pull request #11 from rsvalerio/fix/test-stability - ([08c443c](https://github.com/rsvalerio/ops/commit/08c443cc29bf89599de468ce4e0e2d3215ed0c2a)) - [@rsvalerio](https://github.com/rsvalerio)\n- Merge pull request #10 - ([afd3fd7](https://github.com/rsvalerio/ops/commit/afd3fd7cbcfd0d54255da26dbd4e9f73d70abefe)) - [@rsvalerio](https://github.com/rsvalerio)\n",
+    "commits": [
+      {
+        "hash": "08c443cc29bf89599de468ce4e0e2d3215ed0c2a",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786604986,
+        "message": "chore: Merge pull request #11 from rsvalerio/fix/test-stability\n\nfix(core): bound the pipe drain and stabilise flaky parallel tests"
+      },
+      {
+        "hash": "ac39e9569abe0217147211d48ff648a919d7827e",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786604850,
+        "message": "Merge branch 'main' into fix/test-stability"
+      },
+      {
+        "hash": "795efbfbf2630001668d0b8f7c0246068b137deb",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786571566,
+        "message": "Merge pull request #12 from rsvalerio/ci/adopt-forge-bump\n\nci(bump): call forge's shared bump workflow"
+      },
+      {
+        "hash": "0626a6e8da164155401c06c64bc460675acad2b1",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786571125,
+        "message": "ci(bump): call forge's shared bump workflow\n\nThe inline bump job shelled out to .github/scripts/api-commit.sh, a script that was never committed — the step referencing it landed in #9 but the file only ever existed on a workstation. Every bump since has died with exit 127, including the one for #10.\n\nThat script now lives in forge as actions/signed-commit, so this becomes the thin wrapper forge/docs/consuming.md specifies. Three behaviour changes come with it: the commit is created via GraphQL createCommitOnBranch rather than the REST Git Data API (only the mutation actually produces a signature), bump commits carry [skip ci], and cog.toml's existing empty post_bump_hooks is now verified by the workflow rather than assumed.\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "afd3fd7cbcfd0d54255da26dbd4e9f73d70abefe",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786569712,
+        "message": "chore: Merge pull request #10"
+      },
+      {
+        "hash": "8cee2ac99467225c9e76b51f37a03d9fffaa48a0",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786567537,
+        "message": "test(run-before-commit): retry fake-git exec on ETXTBSY\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "55202b42c66f719a58cc179f028c093a31d312c3",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786567537,
+        "message": "test(tracing): pin a global dispatcher so parallel log captures survive\n\ntracing caches each callsite's Interest process-wide against the dispatchers registered when the callsite is first hit. With only scoped with_default subscribers, a parallel test thread can first-hit a callsite while none is registered, caching Interest::never() and dropping the event a capture asserts on.\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "a5fc8091c566e4283afc9077324dfa365365cac7",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786567537,
+        "message": "fix(core): bound the pipe drain after a subprocess timeout\n\nKilling a timed-out child does not close the pipe ends a surviving grandchild inherited, so joining the drain threads unconditionally held the call open for the grandchild's whole lifetime — 30s for a 1s deadline under a shell that forks instead of execs. Wait out a 500ms grace, then abandon a still-blocked drain with a breadcrumb.\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "ff88dcf992830538ec53a7d6a533ca640a13ba81",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786567532,
+        "message": "docs(readme): document `ops about loc` and how it differs from `about code`\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "14aa874576966246844fb57d3cfd9fdaa4b3c964",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786567532,
+        "message": "feat(about): add `ops about loc` splitting production, test and example lines\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "6814ad78a7b5822f03b7c2889b3d3f0554881711",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786567532,
+        "message": "feat(duckdb): add Rust LOC region queries over rust_loc_summary\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "574926793f7249c0cfb18a9a83669ead9bf5be21",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1786311200,
+        "message": "ci(bump): publish the bump commit and tag as Verified (#9)\n\n* ci(bump): publish the bump commit and tag through the Git Data API\n\nA commit made with `git commit` inside the job can never be Verified: a GitHub\nApp has no private key, and GitHub signs only the commit objects it creates\nitself. So cog now commits and tags locally only — `post_bump_hooks` is empty —\nand the workflow replays that commit through the Git Data API.\n\n`api-commit.sh` uploads one blob per changed path, builds a tree on the base\ncommit's tree, creates the commit object and PATCHes the branch ref. Author and\ncommitter are omitted so GitHub stamps the token owner (the my-cloud-ci App bot)\nand signs the result; deletions go as a tree entry with a null sha, and the ref\nupdate uses force: false so a branch that moved underneath the job fails loudly.\nThe tag is then pointed at the returned signed SHA — with the App token rather\nthan GITHUB_TOKEN, which is what still lets it trigger release.yml.\n\n--skip-ci is deliberately not passed: GitHub honours [skip ci] on the head commit\nof any push including tag pushes, so it would suppress the release and no\nbinaries would ship.\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n\n* docs(releasing): describe the API-published Verified bump\n\nThe verified-bump spec goes from proposed to implemented, with what actually\nshipped, how to exercise api-commit.sh against a stub gh, and why --skip-ci\nstays off. releasing.md drops the stale \"bump commit uses [skip ci]\" claim and\nthe post_bump_hooks step, and the manual-release recipe now tells you to push\nthe commit and tag yourself.\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n\n* chore(backlog): rescope TASK-1659 away from --skip-ci\n\nThe task asked for --skip-ci on the bump invocation, which would also suppress\nrelease.yml on the tag push. Reframed around suppressing CI only, with the docs\ncriterion already met.\n\nCo-Authored-By: Claude Opus 5 (1M context) <name@example.com>\n\n* chore: remove unused file\n\n---------\n\nCo-authored-by: Claude Opus 5 (1M context) <name@example.com>"
+      }
+    ]
+  },
+  {
+    "tag": "v0.36.2",
+    "section": "## [v0.36.2](https://github.com/rsvalerio/ops/compare/60a78e001f3a2e9de8d8edb2b1573d96301ecf16..v0.36.2) - 2026-08-15\n#### 🐛 Bug Fixes\n- (**tools**) cargo --list probe misreads every tool as missing under forced colour - ([f54757e](https://github.com/rsvalerio/ops/commit/f54757e348ff2e464dc620f69702e4e6fbb04f91)) - Rodrigo Valerio\n#### 📚 Documentation\n- (**changelog**) flag the v0.36.1 breaking change and how to fix it (#17) - ([ed8adf9](https://github.com/rsvalerio/ops/commit/ed8adf993d44e51f474b94ab9e1683de9b6d603a)) - [@rsvalerio](https://github.com/rsvalerio)\n- ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**releasing**) document that squash merges drop commit subjects - ([e50c832](https://github.com/rsvalerio/ops/commit/e50c832290f2ac03c978019eed6ddccec47d46fe)) - Rodrigo Valerio\n#### 🧪 Testing\n- (**core,runner**) replace wall-clock assertions with behavioural seams - ([98e9ef6](https://github.com/rsvalerio/ops/commit/98e9ef62fda7bce795da24c8b0c8076dcf84096d)) - Rodrigo Valerio\n- (**runner**) assert step duration at nanosecond, not millisecond, granularity - ([6e795fc](https://github.com/rsvalerio/ops/commit/6e795fc5b86ea01326d3c53a9ce42a8f92a905c8)) - Rodrigo Valerio\n- (**tools**) make the fake-cargo fixture argument-position independent - ([d9bd7ab](https://github.com/rsvalerio/ops/commit/d9bd7ab54cd1b5340ba7319985d5fa18723a1250)) - Rodrigo Valerio\n#### 🔄 CI/CD\n- run the full test suite, not only ignored tests - ([7257e53](https://github.com/rsvalerio/ops/commit/7257e5360a2aaf2bdba5e234781aab02a5248803)) - Rodrigo Valerio\n#### ⚙️ Miscellaneous\n- (**backlog**) triage nine stale In Progress tasks - ([f3cc88e](https://github.com/rsvalerio/ops/commit/f3cc88e4acc9abea8725aea19ceb8f178cddb923)) - Rodrigo Valerio\n- (**backlog**) close TASK-1656..1663 as done - ([60a78e0](https://github.com/rsvalerio/ops/commit/60a78e001f3a2e9de8d8edb2b1573d96301ecf16)) - Rodrigo Valerio\n- Merge pull request #19 from rsvalerio/fix/ci-runs-full-test-suite - ([0061411](https://github.com/rsvalerio/ops/commit/0061411cf249f4d35c23d3b7f7e94daca921d142)) - [@rsvalerio](https://github.com/rsvalerio)\n- Merge pull request #18 from rsvalerio/docs/breaking-changes-squash-caveat - ([50a1058](https://github.com/rsvalerio/ops/commit/50a10585995a07eecdc43b2915a7e2ca1344c7d9)) - [@rsvalerio](https://github.com/rsvalerio)\n- Merge pull request #16 from rsvalerio/chore/backlog-triage-stale-in-progress - ([591630c](https://github.com/rsvalerio/ops/commit/591630c38934214ebecc0b580b77cd86c330de83)) - [@rsvalerio](https://github.com/rsvalerio)\n- Merge pull request #15 from rsvalerio/chore/backlog-reconcile-1656-1663 - ([c73bb89](https://github.com/rsvalerio/ops/commit/c73bb897bba922258170baa171cada0e063e79df)) - [@rsvalerio](https://github.com/rsvalerio)\n",
+    "commits": [
+      {
+        "hash": "0061411cf249f4d35c23d3b7f7e94daca921d142",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786822176,
+        "message": "chore: Merge pull request #19 from rsvalerio/fix/ci-runs-full-test-suite\n\nci: run the full test suite, not only ignored tests"
+      },
+      {
+        "hash": "6e795fc5b86ea01326d3c53a9ce42a8f92a905c8",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786820774,
+        "message": "test(runner): assert step duration at nanosecond, not millisecond, granularity\n\nrun_plan_echo_success asserted result.duration.as_millis() > 0, which requires\nthe step to be at least a millisecond slow. `echo hi` on a fast runner finishes\nin under 1ms, as_millis() truncates to 0, and the test fails for being quick --\nobserved failing on CI while passing locally.\n\nThe invariant worth pinning is that the duration was measured at all, so assert\non as_nanos().\n\nTASK-1664\n"
+      },
+      {
+        "hash": "d9bd7ab54cd1b5340ba7319985d5fa18723a1250",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786820499,
+        "message": "test(tools): make the fake-cargo fixture argument-position independent\n\nThe fixture matched `$1` = --list. Adding --color never to the probe made $1\n--color, so the script stopped emitting its marker line and the test failed --\ncaught by CI on the previous commit.\n\nNow scans every argument, so a future change to the probe's argument list\ncannot quietly turn this test into a no-op.\n\nTASK-1665\n"
+      },
+      {
+        "hash": "f54757e348ff2e464dc620f69702e4e6fbb04f91",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786820030,
+        "message": "fix(tools): cargo --list probe misreads every tool as missing under forced colour\n\ncheck_cargo_tool_installed and capture_cargo_list parse `cargo --list` by\nsplitting each line on whitespace and comparing the first token. Neither passed\n--color never and the parser did not strip ANSI, so with CARGO_TERM_COLOR=always\nevery entry arrives as \\x1b[1m\\x1b[96madd rather than add, nothing matches, and\nevery cargo tool is reported as not installed.\n\nThis is a production bug: any user with that variable exported gets wrong\nanswers from ops. It is invisible on a workstation because cargo disables colour\nwhen stdout is not a TTY, and live on CI because ci.yml sets the variable.\n\nFixed in two independent layers. Both invocation sites pass --color never, so\nthe probe no longer depends on the caller's environment. is_in_cargo_list also\nstrips ANSI CSI sequences before comparing, because it is reachable with\narbitrary stdout through the public capture_cargo_list; strip_ansi borrows\nunchanged when no escape is present.\n\nRegression test asserts on the parser rather than a subprocess, so it holds\nregardless of which cargo is installed. Written before the parser fix and\nobserved failing, then passing.\n\nFound by TASK-1664 -- the drift test had been failing invisibly because CI only\never ran ignored tests.\n\nTASK-1665\n"
+      },
+      {
+        "hash": "7257e5360a2aaf2bdba5e234781aab02a5248803",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786809412,
+        "message": "ci: run the full test suite, not only ignored tests\n\n`cargo test --all --all-features -- --ignored` runs *only* ignored tests. The\nTest job was executing 22 of the workspace's ~2498 and filtering out 2476, so\nthe required Test check has been passing on roughly 1% of the suite.\n--include-ignored runs both sets.\n\nExpect this to be intermittently red until TASK-1664 AC #6 lands: turning it on\nsurfaces a pre-existing tail of load-sensitive and environment-dependent tests\nthat drifted while nothing was watching. Four of them are fixed in the previous\ncommit; the rest are catalogued on the task.\n\nTASK-1664\n"
+      },
+      {
+        "hash": "98e9ef62fda7bce795da24c8b0c8076dcf84096d",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786809403,
+        "message": "test(core,runner): replace wall-clock assertions with behavioural seams\n\nFour tests asserted on wall-clock budgets in a debug build. They pass on an\nidle machine and fail under CPU contention -- the normal state of a shared CI\nrunner -- which is why the suite could not be enabled there.\n\nfrom_env_hit_path_avoids_canonicalize_syscall: 200k calls under 1s (measured\n2.0-4.7s under load) -> counts canonicalize calls via a path-keyed seam and\nasserts zero on the warm path. Path-keyed, not global: tests run in parallel\nand unrelated ones bumped a global counter by 3.\n\nexpand_to_leaves_microbench_does_not_regress: 1k expansions under 2s (measured\n9.8s under load) -> counts store walks via a thread-local seam, asserting\nexactly one per visited node (551). The old budget could not have caught the\n2x regression it guarded; the count reports 1102 and fails immediately.\n\nemit_output_events_shares_buffer_across_lines: the wall-clock half is deleted\nrather than converted. Its own comment conceded it detected nothing while\nbeing the most reliable failure once tests run in parallel. The adjacent\npointer-identity assertion is the real detector and is untouched.\n\ntmpdir_swap_after_from_env_is_not_observed: set TMPDIR to a non-existent path.\nset_var is process-global while #[serial] only serialises against other\n#[serial] tests, so every concurrent tempfile::tempdir() caller failed during\nthe window -- ~85 candidates in ops-core alone. Now swaps to a real tempdir.\n\nEach conversion was verified to still catch its regression by reintroducing\nthe regression and confirming a failure.\n\nTASK-1664\n"
+      },
+      {
+        "hash": "50a10585995a07eecdc43b2915a7e2ca1344c7d9",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786796554,
+        "message": "chore: Merge pull request #18 from rsvalerio/docs/breaking-changes-squash-caveat\n\ndocs(releasing): document that squash merges drop commit subjects"
+      },
+      {
+        "hash": "e50c832290f2ac03c978019eed6ddccec47d46fe",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786795374,
+        "message": "docs(releasing): document that squash merges drop commit subjects\n\nThe Breaking Changes section says to put ! after the type or use a\nBREAKING CHANGE: footer. That is correct for merge commits, where\nignore_merge_commits = true makes cog skip the merge and read the individual\ncommits -- and silently insufficient for squash, where the squash subject is\nthe PR title and commit subjects become body bullets. Both merge styles are\nenabled on this repo and both are in use.\n\nAdds a table contrasting the two, the rule (put ! in the commit type AND the\nPR title, correct under either style), and PR #14 as a worked example: the\ncommit was correctly fix(runner)! but the PR title was a plain fix:.\n\nAlso notes that a breaking change on 0.x lands as a patch release, so the\nversion number gives no warning and the break should be spelled out in the\nchangelog entry.\n\nCorrects the v0.36.1 changelog note added in #17, which implied the patch\nversion was an oversight. It is documented cocogitto behaviour for 0.y.z, and\nthe note now says so.\n"
+      },
+      {
+        "hash": "ed8adf993d44e51f474b94ab9e1683de9b6d603a",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1786795221,
+        "message": "docs(changelog): flag the v0.36.1 breaking change and how to fix it (#17)\n\nv0.36.1 shipped a breaking change but was versioned as a patch. The generated\nentry already carries a BREAKING badge, so the break was flagged -- but not\nwhat breaks, who it affects, or how to resolve it, which is the part a reader\nhitting the error needs.\n\nAdds a note under the v0.36.1 heading covering the scope (only configs nesting\ngroups with differing parallel/fail_fast; no stack default triggers it), the\nexact error text, and the fix. Purely additive; the generated sections are\nuntouched.\n\nManual CHANGELOG edits persist across bumps -- cog prepends new version\nsections -- with precedent in 38404f9."
+      },
+      {
+        "hash": "591630c38934214ebecc0b580b77cd86c330de83",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786794961,
+        "message": "chore: Merge pull request #16 from rsvalerio/chore/backlog-triage-stale-in-progress\n\nchore(backlog): triage nine stale In Progress tasks"
+      },
+      {
+        "hash": "f3cc88e4acc9abea8725aea19ceb8f178cddb923",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786793310,
+        "message": "chore(backlog): triage nine stale In Progress tasks\n\nNone had moved since May and none had a ticked AC. Each was checked against\nthe tree rather than trusted, and the status set to what is actually true.\n\nClosed (all dependencies Done, wave never closed): TASK-1573 wave119 17/17,\nTASK-1574 wave120 25/25, TASK-1635 wave127 8/8.\n\nReset to To Do (verifiably not started): TASK-0137, no [workspace.lints] in\nCargo.toml; TASK-0165, no config/init.rs and mod.rs still 486 lines against a\n<150 target; TASK-1567, tools/src/tests.rs has grown to 1361 lines from the\n1196 in the report.\n\nLeft In Progress as accurate: TASK-1576 and TASK-1578 are each blocked on one\nremaining child (TASK-1540, TASK-1567); TASK-1540 has real partial progress --\nthe shared fixtures.rs helper exists, 23 inline json! literals remain.\n\nPartial progress and narrowed scope recorded in a Triage Notes section on each\ntask. No code changes.\n"
+      },
+      {
+        "hash": "c73bb897bba922258170baa171cada0e063e79df",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1786792701,
+        "message": "chore: Merge pull request #15 from rsvalerio/chore/backlog-reconcile-1656-1663\n\nchore(backlog): close TASK-1656..1663 as done"
+      },
+      {
+        "hash": "60a78e001f3a2e9de8d8edb2b1573d96301ecf16",
+        "is_merge": false,
+        "author": "Rodrigo Valerio",
+        "committed": 1786792093,
+        "message": "chore(backlog): close TASK-1656..1663 as done\n\nReconciles the tracker with work already merged in #14. Updates the four\nexisting tasks (1656-1659) to Done with ticked ACs and implementation\nnotes, including the Option 3 decision record on 1657, and creates the\nfour security tasks (1660-1663) that were found and fixed in the same\nsession and so never existed as files.\n\nThe four new files matter beyond bookkeeping: the ci(security) commit in\n#14 carries a TASK-1660..1663 trailer, so without them those IDs dangle\nand would be reassigned to unrelated work later.\n\nNo code changes.\n"
+      }
+    ]
+  },
+  {
+    "tag": "v0.72.0",
+    "section": "## [v0.72.0](https://github.com/rsvalerio/ops/compare/f24747592b33a708a999fa2d5be97204322b0a14..v0.72.0) - 2026-09-27\n#### 🚀 Features\n- (**about**) report per-profile incremental in about machine - ([b48dd38](https://github.com/rsvalerio/ops/commit/b48dd3838052a52a1439605215ac5e3e6aa482b5)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**cli**) make clippy-findings schema v2 the default - ([f405569](https://github.com/rsvalerio/ops/commit/f40556971e300da51ba0d1907e0379abf78621ba)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n#### 🐛 Bug Fixes\n- (**about**) follow cargo config includes in about machine - ([5a566b0](https://github.com/rsvalerio/ops/commit/5a566b04a97088d6d04ae6c313e7338ded15ffa9)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- (**about**) prefer .cargo/config over config.toml like cargo does - ([525f7e8](https://github.com/rsvalerio/ops/commit/525f7e838c4e0278d5eb1ce8e33e831d9e383699)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- (**about**) gate build-dependency and proc-macro edges on the host - ([02fd21c](https://github.com/rsvalerio/ops/commit/02fd21ced9bccb112f9d8ff3009a4ef0f1be12e5)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n#### 🧪 Testing\n- (**tfplan**) write terraform stubs out of process to avoid ETXTBSY - ([f247475](https://github.com/rsvalerio/ops/commit/f24747592b33a708a999fa2d5be97204322b0a14)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n#### ⚙️ Miscellaneous\n- (**backlog**) close TASK-2317 - ([818bf82](https://github.com/rsvalerio/ops/commit/818bf82d1231ac608de6e209f68ff18b2a2ce3ba)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- (**backlog**) close TASK-2320 - ([38a7080](https://github.com/rsvalerio/ops/commit/38a7080b67e424dbb8efc6a316ace2833fcf98ef)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- (**backlog**) close TASK-2319 - ([9ada8d8](https://github.com/rsvalerio/ops/commit/9ada8d8033e36020878aec37c9982c065ad85742)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- (**backlog**) close TASK-2318 - ([2fb8bf4](https://github.com/rsvalerio/ops/commit/2fb8bf41629d7d370dac15bbce7e685b5df7b0e3)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n",
+    "commits": [
+      {
+        "hash": "e16152e85580c1f98826a277f275512fb156e8ee",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1790538349,
+        "message": "Merge pull request #76 from rsvalerio/fix/backlog-2317-2320\n\nClose TASK-2317..2320: clippy-findings v2 default, host-side dep edges, profile incremental, tfplan ETXTBSY"
+      },
+      {
+        "hash": "5a566b04a97088d6d04ae6c313e7338ded15ffa9",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790536673,
+        "message": "fix(about): follow cargo config includes in about machine\n\nCargo (verified on stable 1.98) loads the files\na config's include array names. about machine ignored them, so every\nsetting set only in an included file, profile incremental included, was\nmisreported. Each include now becomes its own layer right below the file\nthat includes it, in cargo's precedence: later includes override earlier\nones and the including file overrides all of them. Missing optional\nincludes are skipped. Invalid entries, non-.toml paths and cycles are\nskipped with a warning.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "525f7e838c4e0278d5eb1ce8e33e831d9e383699",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790536297,
+        "message": "fix(about): prefer .cargo/config over config.toml like cargo does\n\nWhen both files exist in one directory cargo reads the extensionless\nlegacy config (and warns). about machine picked config.toml, so every\nsetting it reports, incremental profiles included, could name the wrong\nvalue and source.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "818bf82d1231ac608de6e209f68ff18b2a2ce3ba",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790529855,
+        "message": "chore(backlog): close TASK-2317\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "f40556971e300da51ba0d1907e0379abf78621ba",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790529854,
+        "message": "feat(cli)!: make clippy-findings schema v2 the default\n\nops clippy-findings now emits the camelCase report (schemaVersion 2,\nmanifestDir, targetKind, droppedOutOfTree, rustcWarnings) by default,\nmatching the other ops JSON reports. --schema-version 1 keeps the\nsnake_case report for older readers.\n\nBREAKING CHANGE: `ops clippy-findings` without --schema-version now\nprints schema v2 with camelCase keys; pass --schema-version 1 for the\nprevious snake_case output.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "38a7080b67e424dbb8efc6a316ace2833fcf98ef",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790529458,
+        "message": "chore(backlog): close TASK-2320\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "b48dd3838052a52a1439605215ac5e3e6aa482b5",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790529458,
+        "message": "feat(about): report per-profile incremental in about machine\n\nWhen no global override (CARGO_INCREMENTAL, CARGO_BUILD_INCREMENTAL,\nbuild.incremental) is set, cargo.incrementalProfiles reports the dev and\nrelease profiles' own incremental with its source: CARGO_PROFILE_*_INCREMENTAL,\na config file, the workspace Cargo.toml, or cargo's default.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "9ada8d8033e36020878aec37c9982c065ad85742",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790529200,
+        "message": "chore(backlog): close TASK-2319\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "02fd21ced9bccb112f9d8ff3009a4ef0f1be12e5",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790529200,
+        "message": "fix(about): gate build-dependency and proc-macro edges on the host\n\nWith a non-host --target, --duplicates evaluated every edge against the\nrequested targets. Cargo compiles build scripts' dependencies and\nproc-macros for the host, so edges beneath them are now matched against\nthe host platform, as cargo tree --target does.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "2fb8bf41629d7d370dac15bbce7e685b5df7b0e3",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790528622,
+        "message": "chore(backlog): close TASK-2318\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      },
+      {
+        "hash": "f24747592b33a708a999fa2d5be97204322b0a14",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790528613,
+        "message": "test(tfplan): write terraform stubs out of process to avoid ETXTBSY\n\nA sibling test forking while std::fs::write held the stub open handed\nits child a writable fd, so exec of the stub failed with Text file busy.\nA short-lived sh now writes and chmods the stub, so this process never\nholds it open for writing.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\nClaude-Session: https://claude.ai/code/session_01XMm6Difnb7LPzbRqZv9ZMs\n"
+      }
+    ]
+  },
+  {
+    "tag": "v0.77.0",
+    "section": "## [v0.77.0](https://github.com/rsvalerio/ops/compare/abc322c401db95633c72bfd41733764a162b486a..v0.77.0) - 2026-09-29\n#### 🚀 Features\n- (**runner**) register the text fixers' --check twins as builtins - ([abc322c](https://github.com/rsvalerio/ops/commit/abc322c401db95633c72bfd41733764a162b486a)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n- ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**stack**) make verify check-only and add verify-fix - ([fe7e8e4](https://github.com/rsvalerio/ops/commit/fe7e8e443e8e644a1590668b2c827df7d0a6ad4c)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n#### ⚙️ Miscellaneous\n- auto-fix on commit through verify-fix - ([11d4249](https://github.com/rsvalerio/ops/commit/11d424979c31367bb6a74556f7244c37b5d53ddb)) - [@rsvalerio](https://github.com/rsvalerio), Claude Opus 5.5 (1M context)\n",
+    "commits": [
+      {
+        "hash": "c9921cf285cbdbb5c4e1b368562e57d85a32e1e0",
+        "is_merge": true,
+        "author": "Rodrigo Valeri",
+        "committed": 1790705491,
+        "message": "Merge pull request #82 from rsvalerio/feat/verify-check-by-default\n\nfeat(stack)!: make verify check-only and add verify-fix"
+      },
+      {
+        "hash": "11d424979c31367bb6a74556f7244c37b5d53ddb",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790705128,
+        "message": "chore: auto-fix on commit through verify-fix\n\nverify is check-only now, so run-before-commit calls verify-fix to keep\nformatting and fixing files at commit time.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "fe7e8e443e8e644a1590668b2c827df7d0a6ad4c",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790705128,
+        "message": "feat(stack)!: make verify check-only and add verify-fix\n\nIn every stack, verify runs the check form of its formatters and text\nfixers (fmt-check, trailing-whitespace-check, end-of-file-fixer-check), so\na dirty tree fails instead of being repaired and the same command is safe\nin CI. verify-fix is the old rewriting plan. Go and Terraform gain\nfmt-check; Python's verify drops fmt, since lint already runs ruff check\nand black --check. The Rust verify keeps verify-check as an alias.\n\nBREAKING CHANGE: ops verify no longer formats or fixes files; run\nops verify-fix for that.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\n"
+      },
+      {
+        "hash": "abc322c401db95633c72bfd41733764a162b486a",
+        "is_merge": false,
+        "author": "Rodrigo Valeri",
+        "committed": 1790705128,
+        "message": "feat(runner): register the text fixers' --check twins as builtins\n\ntrailing-whitespace-check and end-of-file-fixer-check were registered only\nby the text-fixers extension, so a composite naming them failed to resolve\nwherever the runner had just its builtins. Both now come from one\nconstructor, ExecCommandSpec::ops_subcommand_check, shared by the runner\nand the extension.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <name@example.com>\n"
+      }
+    ]
+  }
+]
