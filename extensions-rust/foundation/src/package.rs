@@ -63,7 +63,11 @@ impl Package {
     pub fn binaries(&self, root: &Path) -> anyhow::Result<Vec<String>> {
         let package = self.str_field("name").unwrap_or_default();
         let mut names: Vec<String> = declared_binaries(&self.manifest).map(str::to_owned).collect();
-        names.extend(discovered_binaries(root, &self.path, package)?);
+        if get_value(&self.manifest, &["package", "autobins"]).and_then(Value::as_bool)
+            != Some(false)
+        {
+            names.extend(discovered_binaries(root, &self.path, package)?);
+        }
         Ok(names)
     }
 
@@ -71,7 +75,7 @@ impl Package {
     ///
     /// # Errors
     ///
-    /// If the package has several binaries and none carries its name, or a source path resolves
+    /// If the package has no binary, or several and none carries its name, or a source path resolves
     /// outside the repo.
     pub fn service_binary(&self, root: &Path) -> anyhow::Result<String> {
         let package = self
@@ -82,7 +86,10 @@ impl Package {
         }
         let names = self.binaries(root)?;
         match names.as_slice() {
-            [] => Ok(package.to_owned()),
+            [] => anyhow::bail!(
+                "{} builds no binary, and --service needs one: add src/main.rs or a [[bin]]",
+                self.path
+            ),
             [one] => Ok(one.clone()),
             _ if names.iter().any(|name| name == package) => Ok(package.to_owned()),
             _ => anyhow::bail!(
@@ -177,8 +184,7 @@ fn discovered_binaries(root: &Path, path: &str, package: &str) -> anyhow::Result
 }
 
 fn has_binary(root: &Path, package: &Package) -> anyhow::Result<bool> {
-    Ok(declared_binaries(&package.manifest).next().is_some()
-        || !discovered_binaries(root, &package.path, "")?.is_empty())
+    Ok(!package.binaries(root)?.is_empty())
 }
 
 /// Find the package `root` ships. A root `[package]` is it, unless it sets `dist = false` and

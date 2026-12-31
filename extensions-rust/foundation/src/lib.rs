@@ -302,6 +302,10 @@ fn read_inside(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
     let Some(resolved) = ensure_inside(root, &canonical_root, rel)? else {
         return Ok(None);
     };
+    // ops's own config has its own cap, the one every other command applies.
+    if rel == ".ops.toml" || rel.starts_with(".ops.d/") {
+        return ops_core::config::read_capped_toml_file(&resolved);
+    }
     // Refuses a FIFO or device, which would block, and an oversized file.
     ops_core::text::read_capped_to_string(&resolved)
         .map(Some)

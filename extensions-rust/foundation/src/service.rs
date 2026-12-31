@@ -210,7 +210,7 @@ fn plan(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<Ide
 /// `ci.yml` or `.ops.toml` cannot take the scaffold's entries.
 pub fn plan_service(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<()> {
     let id = plan(root, force, options)?;
-    release::plan_release(root, options.scope())?;
+    release::plan_release(root, force, options.scope())?;
     // Under `force` the foundation replaces ci.yml first.
     if !force {
         plan_deb_job(root, &id)?;
@@ -637,12 +637,19 @@ fn check_spec_app(root: &Path, text: &str, out: &mut Vec<Drift>) -> anyhow::Resu
         return Ok(());
     };
     let binaries = package.binaries(root)?;
+    if binaries.is_empty() {
+        out.push(Drift::new(
+            format!("{SPEC}:app"),
+            format!("{} builds no binary, so there is nothing to package", package.path),
+        ));
+        return Ok(());
+    }
     let app = text
         .lines()
         .find_map(|line| line.strip_prefix("app:"))
         .and_then(|value| value.split('#').next())
         .map(|value| value.trim().trim_matches(['"', '\'']));
-    let unknown = |app: &&str| !binaries.is_empty() && !binaries.iter().any(|name| name == app);
+    let unknown = |app: &&str| !binaries.iter().any(|name| name == app);
     if let Some(app) = app.filter(unknown) {
         out.push(Drift::new(
             format!("{SPEC}:app"),

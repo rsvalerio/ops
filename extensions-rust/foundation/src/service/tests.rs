@@ -19,6 +19,7 @@ fn project(manifest: &str) -> tempfile::TempDir {
     put(&dir, CI_WORKFLOW, CI);
     let mise = FILES.iter().find(|f| f.path == MISE).expect("mise template");
     put(&dir, MISE, &crate::pin_running_ops(mise.template));
+    put(&dir, "src/main.rs", "");
     dir
 }
 
@@ -517,6 +518,23 @@ fn a_spec_for_another_binary_than_the_released_one_is_drift() {
     put(&dir, "src/bin/web-worker.rs", "");
     put(&dir, SPEC, &read(&dir, SPEC).replace("\"web-next\"", "web-worker"));
     assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app"), none);
+}
+
+#[test]
+fn a_spec_is_drift_when_the_package_builds_no_such_binary() {
+    let dir = scaffolded();
+    let manifest = read(&dir, crate::MANIFEST).replace("\"web-app\"", "\"web-core\"");
+    put(&dir, crate::MANIFEST, &manifest);
+    std::fs::remove_file(dir.path().join("src/main.rs")).expect("rm");
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app").len(), 1, "a library now");
+    put(&dir, crate::MANIFEST, &manifest.replace("\"web-core\"", "\"web-app\""));
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app").len(), 1, "with its old name");
+
+    let manifest = manifest.replace("[package]\n", "[package]\nautobins = false\n")
+        + "\n[[bin]]\nname = \"web-next\"\npath = \"src/next.rs\"\n";
+    put(&dir, crate::MANIFEST, &manifest);
+    put(&dir, "src/bin/web-app.rs", "");
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app").len(), 1, "a leftover file");
 }
 
 #[cfg(unix)]

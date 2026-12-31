@@ -38,16 +38,21 @@ pub const OPS_TOML_MAX_BYTES_ENV: &str = "OPS_TOML_MAX_BYTES";
 
 static OPS_TOML_MAX_BYTES: OnceLock<u64> = OnceLock::new();
 
-/// Resolve the `.ops.toml` byte cap, honouring [`OPS_TOML_MAX_BYTES_ENV`].
+/// Resolve the `.ops.toml` byte cap, honouring `OPS_TOML_MAX_BYTES`.
 ///
 /// Cached on first call, so a test overriding the env var must set it first.
+#[must_use]
 pub fn ops_toml_max_bytes() -> u64 {
     cached_byte_cap_env(&OPS_TOML_MAX_BYTES, OPS_TOML_MAX_BYTES_ENV, DEFAULT_OPS_TOML_MAX_BYTES)
 }
 
 /// Read a `.ops.toml`-style file with a hard byte cap; `Ok(None)` if missing.
 ///
-/// Symlinks at `path` are refused; see [`SymlinkPolicy`].
+/// Symlinks at `path` are refused.
+///
+/// # Errors
+///
+/// If the file is a symlink, is not a regular file, exceeds the cap, or cannot be read.
 pub fn read_capped_toml_file(path: &Path) -> anyhow::Result<Option<String>> {
     read_capped_toml_file_with(path, ops_toml_max_bytes())
 }
