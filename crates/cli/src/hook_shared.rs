@@ -78,11 +78,13 @@ fn load_hook_extensions(
 
 /// Refuse where `core.hooksPath` makes git ignore the directory ops installs into.
 fn refuse_hooks_path(cwd: &Path, hook_name: &str) -> anyhow::Result<()> {
+    // Set but empty also turns the default directory off, so unset needs a value of its own.
+    const UNSET: &str = "<unset>";
     let path =
-        ops_backlog::cmd::git::run(cwd, ["config", "--default", "", "--get", "core.hooksPath"])?;
+        ops_backlog::cmd::git::run(cwd, ["config", "--default", UNSET, "--get", "core.hooksPath"])?;
     let path = path.trim();
     anyhow::ensure!(
-        path.is_empty(),
+        path == UNSET,
         "core.hooksPath is set to {path:?}, so git would not run a hook installed in \
          .git/hooks. Remove the setting (`git config --show-origin core.hooksPath` names its \
          file), then run `ops {hook_name} install` again"

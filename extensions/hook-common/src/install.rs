@@ -40,10 +40,12 @@ pub fn install_hook(
 }
 
 /// The repository's own `.git` for a linked worktree's gitdir (`.git/worktrees/<name>`), whose
-/// `hooks` directory git never reads.
+/// `hooks` directory git never reads. Git marks one with a `commondir` file; the name alone would
+/// also match the `.git` of a repository in a directory called `worktrees`.
 fn common_dir(git_dir: &Path) -> &Path {
     git_dir
         .parent()
+        .filter(|_| git_dir.join("commondir").is_file())
         .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
         .and_then(Path::parent)
         .unwrap_or(git_dir)
@@ -879,9 +881,20 @@ mod tests {
         for gitdir in [&git, &linked] {
             std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         }
+        std::fs::write(linked.join("commondir"), "../..\n").unwrap();
         let path = install_hook(&commit_config(), &linked, &mut Vec::new()).expect("install");
         assert_eq!(path, git.join("hooks/pre-commit"));
         assert!(!linked.join("hooks").exists());
+    }
+
+    #[test]
+    fn a_repository_in_a_directory_called_worktrees_keeps_its_hooks() {
+        let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+        let git = dir.path().join("worktrees/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let path = install_hook(&commit_config(), &git, &mut Vec::new()).expect("install");
+        assert_eq!(path, git.join("hooks/pre-commit"));
     }
 
     #[test]

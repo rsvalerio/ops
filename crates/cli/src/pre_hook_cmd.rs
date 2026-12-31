@@ -154,11 +154,11 @@ mod tests {
     #[test]
     fn install_is_refused_where_git_would_ignore_the_hook() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for args in [&["init", "-q"][..], &["config", "core.hooksPath", ".githooks"]] {
-            ops_backlog::cmd::git::run(dir.path(), args).expect("git");
-        }
+        ops_backlog::cmd::git::run(dir.path(), ["init", "-q"]).expect("git init");
         let _guard = CwdGuard::new(dir.path()).expect("CwdGuard");
-        for ops in [&COMMIT_OPS, &PUSH_OPS] {
+        for (ops, path) in [(&COMMIT_OPS, ".githooks"), (&PUSH_OPS, "")] {
+            ops_backlog::cmd::git::run(dir.path(), ["config", "core.hooksPath", path])
+                .expect("git config");
             let err = hook_shared::run_hook_install(
                 &ops_core::config::Config::default(),
                 ops,
