@@ -26,7 +26,8 @@
 //!
 //! Lists concatenate across layers while `help`/`category` replace; [`apply`]
 //! materializes the result into `Config::commands`, cloning stack-default targets.
-//! Appended names resolve at plan expansion, so runtime-only names work.
+//! Appended names resolve at plan expansion, so runtime-only names work. A step the stack
+//! default already runs is not appended again.
 
 use std::path::Path;
 
@@ -192,7 +193,12 @@ pub(super) fn apply(config: &mut Config, workspace_root: &Path) -> anyhow::Resul
             apply_to_spec(target, spec, entry)?;
         } else if let Some(default_spec) = defaults.and_then(|d| d.get(target)) {
             let mut extended = default_spec.clone();
-            apply_to_spec(target, &mut extended, entry)?;
+            let mut entry = entry.clone();
+            // A config written before the default gained a step may still append it.
+            if let CommandSpec::Composite(default) = default_spec {
+                entry.commands.retain(|c| !default.commands.contains(c));
+            }
+            apply_to_spec(target, &mut extended, &entry)?;
             config.commands.insert(target.clone(), extended);
             config.provenance.extended_stack_defaults.push(target.clone());
         } else {
@@ -265,6 +271,19 @@ mod tests {
             "appended command must land at the end of the default list"
         );
         assert_eq!(verify.commands.last().map(String::as_str), Some("extra"));
+    }
+
+    #[test]
+    fn a_step_the_stack_default_already_runs_is_not_appended_again() {
+        let dir = rust_workspace();
+        let mut config = config_with_extend("qa", &["release-lint", "mine"]);
+        apply(&mut config, dir.path()).unwrap();
+        let Some(CommandSpec::Composite(qa)) = config.commands.get("qa") else {
+            panic!("qa must be a materialized composite");
+        };
+        let runs = |name: &str| qa.commands.iter().filter(|c| *c == name).count();
+        assert_eq!((runs("release-lint"), runs("mine")), (1, 1), "{:?}", qa.commands);
+        assert!(qa.help.as_deref().is_some_and(|h| h.ends_with("; then mine")), "{:?}", qa.help);
     }
 
     #[test]

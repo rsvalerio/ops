@@ -156,6 +156,10 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     super::extend::apply(&mut config, workspace_root)
         .context("applying [extend] command sections")?;
 
+    // After `[extend]`, so an appended step can be skipped too; before `doctests`, or a
+    // skipped `test-doc` would be reported missing where that pass had dropped it.
+    super::skip::apply(&mut config, workspace_root).context("applying [skip] sections")?;
+
     // After `[extend]`, so an extended stack default fans out in its
     // materialized copy; before `locked`, so every cell is locked too.
     super::workspaces::apply(&mut config, workspace_root).context("applying [cargo] workspaces")?;

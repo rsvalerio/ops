@@ -26,6 +26,7 @@ pub(crate) mod merge;
 pub(crate) mod overlay;
 pub(crate) mod root;
 pub(crate) mod sections;
+mod skip;
 pub(crate) mod strategy;
 pub mod theme_types;
 mod workspaces;

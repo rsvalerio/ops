@@ -88,6 +88,21 @@ args = ["nextest", "run", "--workspace", "--all-features", "--run-ignored", "ign
 help = "Run ignored tests with nextest"
 category = "Code Quality"
 
+# The only gate that compiles `#[cfg(not(debug_assertions))]` arms.
+[commands.release-lint]
+program = "cargo"
+args = ["clippy", "--release", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
+help = "Clippy the workspace in the release profile (-D warnings)"
+category = "Code Quality"
+
+# The only gate with default features and no dev targets, so dev-dependency features
+# stay out of resolution and a non-test call to a test-only helper fails here.
+[commands.default-features]
+program = "cargo"
+args = ["clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"]
+help = "Clippy every member's lib and bins with default features and no dev targets"
+category = "Code Quality"
+
 [commands.clean]
 program = "cargo"
 args = ["clean"]
@@ -97,38 +112,41 @@ category = "Build"
 # Check-only: a dirty tree fails instead of being repaired, so it is safe in CI.
 # No `check` (`build --all-targets` and clippy cover it, and it would be a third
 # compile) and no `test-doc` (running tests is `qa`'s job). `doc-ids` fails on a
-# task id in a doc comment, where it rots once the task closes.
+# task id in a doc comment, where it rots once the task closes. `lint-actions` compiles
+# nothing and passes in a repo with no workflows.
 [commands.verify]
-commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids"]
+commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids", "lint-actions"]
 aliases = ["verify-check"]
 parallel = true
 fail_fast = true
-help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids in parallel; fixes nothing in place"
+help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids, lint-actions in parallel; fixes nothing in place"
 category = "Code Quality"
 
 # `verify` with the rewriters, which run alone and in order before the readers.
 # trailing-whitespace must precede end-of-file-fixer: the EOF fixer strips only
 # newlines, so running it first leaves a double newline.
 [commands.verify-fix]
-commands = ["fmt", "trailing-whitespace", "end-of-file-fixer", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids"]
+commands = ["fmt", "trailing-whitespace", "end-of-file-fixer", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids", "lint-actions"]
 parallel = true
 fail_fast = true
-help = "Run fmt, trailing-whitespace, end-of-file-fixer, then clippy, build, check-json, check-yaml, doc, doc-ids in parallel; rewrites files in place"
+help = "Run fmt, trailing-whitespace, end-of-file-fixer, then clippy, build, check-json, check-yaml, doc, doc-ids, lint-actions in parallel; rewrites files in place"
 category = "Code Quality"
 
 # `release-check` passes with nothing to check and runs in milliseconds, so it goes
-# first and a broken release config fails before the test legs.
+# first and a broken release config fails before the test legs. The last three recompile
+# the workspace, so they run after everything cheaper. A repo that cannot take one says
+# why in `[skip.qa]`.
 [commands.qa]
-commands = ["release-check", "deps", "test", "test-doc", "sec"]
+commands = ["release-check", "deps", "test", "test-doc", "sec", "release-lint", "default-features", "msrv-install"]
 parallel = false
 fail_fast = true
-help = "Run release-check, deps, test, test-doc, sec"
+help = "Run release-check, deps, test, test-doc, sec, release-lint, default-features, msrv-install"
 category = "Code Quality"
 
 [commands.qa-next]
 aliases = ["qax"]
-commands = ["release-check", "deps", "next", "test-doc", "sec"]
+commands = ["release-check", "deps", "next", "test-doc", "sec", "release-lint", "default-features", "msrv-install"]
 parallel = false
 fail_fast = true
-help = "Run release-check, deps, next, test-doc, sec"
+help = "Run release-check, deps, next, test-doc, sec, release-lint, default-features, msrv-install"
 category = "Code Quality"

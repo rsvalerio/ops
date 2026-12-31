@@ -14,12 +14,19 @@ use anyhow::{bail, Context};
 const CHECK_ARGS: &[&str] = &["cargo", "check", "--workspace", "--all-features", "--all-targets"];
 
 /// `ops msrv`: check clippy's `msrv` matches `rust-version`, then `cargo check` on that toolchain.
+/// Passes when `Cargo.toml` declares no `rust-version`.
 ///
 /// # Errors
 ///
-/// No or malformed `rust-version`, a missing or mismatched clippy `msrv`, or rustup failed to spawn.
+/// A malformed `rust-version`, a missing or mismatched clippy `msrv`, or rustup failed to spawn.
 pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<ExitCode> {
-    let version = checked_msrv(root)?;
+    let Some(version) = checked_msrv(root)? else {
+        writeln!(
+            std::io::stdout().lock(),
+            "Cargo.toml declares no rust-version ([workspace.package] or [package]); nothing to check"
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    };
     let rustup = ops_core::subprocess::resolve_rustup_bin();
     let mut steps: Vec<Vec<OsString>> = Vec::new();
     if install {
@@ -54,15 +61,17 @@ pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-/// The declared floor, after checking `clippy.toml` agrees with it.
-fn checked_msrv(root: &Path) -> anyhow::Result<String> {
+/// The declared floor, if any, after checking `clippy.toml` agrees with it.
+fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
     let manifest_path = root.join("Cargo.toml");
     let manifest = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
-    let declared = declared_rust_version(&manifest)?;
+    let Some(declared) = declared_rust_version(&manifest)? else {
+        return Ok(None);
+    };
     let (clippy_file, configured) = clippy_msrv(root)?;
     match configured {
-        Some(configured) if same_version(&declared, &configured) => Ok(declared),
+        Some(configured) if same_version(&declared, &configured) => Ok(Some(declared)),
         Some(configured) => bail!(
             "MSRV mismatch: Cargo.toml rust-version is {declared:?} but {clippy_file} msrv is \
              {configured:?}; set them equal"
@@ -75,17 +84,19 @@ fn checked_msrv(root: &Path) -> anyhow::Result<String> {
 }
 
 /// `rust-version` from `[workspace.package]`, else from `[package]`.
-fn declared_rust_version(manifest: &str) -> anyhow::Result<String> {
+fn declared_rust_version(manifest: &str) -> anyhow::Result<Option<String>> {
     let doc: toml::Table = toml::from_str(manifest).context("parsing Cargo.toml")?;
     let rust_version = |table: Option<&toml::Value>| table?.get("rust-version").cloned();
-    let value = rust_version(doc.get("workspace").and_then(|w| w.get("package")))
+    let Some(value) = rust_version(doc.get("workspace").and_then(|w| w.get("package")))
         .or_else(|| rust_version(doc.get("package")))
-        .context("Cargo.toml declares no rust-version ([workspace.package] or [package])")?;
+    else {
+        return Ok(None);
+    };
     let Some(version) = value.as_str() else {
         bail!("Cargo.toml rust-version must be a string such as \"1.85\", found {value}");
     };
     validate(version)?;
-    Ok(version.to_owned())
+    Ok(Some(version.to_owned()))
 }
 
 /// The file clippy reads (`.clippy.toml` first, as clippy does) and its
@@ -159,20 +170,27 @@ mod tests {
 
     #[test]
     fn reads_workspace_then_package_rust_version() {
-        assert_eq!(declared_rust_version(WORKSPACE).unwrap(), "1.85");
+        assert_eq!(declared_rust_version(WORKSPACE).unwrap().as_deref(), Some("1.85"));
         assert_eq!(
-            declared_rust_version("[package]\nname = \"x\"\nrust-version = \"1.80.1\"\n").unwrap(),
-            "1.80.1"
+            declared_rust_version("[package]\nname = \"x\"\nrust-version = \"1.80.1\"\n")
+                .unwrap()
+                .as_deref(),
+            Some("1.80.1")
         );
         let inherited = "[workspace.package]\nrust-version = \"1.90\"\n\
                          [package]\nrust-version.workspace = true\n";
-        assert_eq!(declared_rust_version(inherited).unwrap(), "1.90");
+        assert_eq!(declared_rust_version(inherited).unwrap().as_deref(), Some("1.90"));
     }
 
     #[test]
-    fn missing_or_malformed_rust_version_is_an_error() {
-        let err = declared_rust_version("[package]\nname = \"x\"\n").unwrap_err();
-        assert!(err.to_string().contains("no rust-version"), "{err}");
+    fn no_rust_version_passes_without_reading_clippy_toml() {
+        let dir = root("[package]\nname = \"x\"\n", None);
+        assert_eq!(checked_msrv(dir.path()).unwrap(), None);
+        assert_eq!(run_msrv(dir.path(), true, false).unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn malformed_rust_version_is_an_error() {
         for bad in ["stable", "1.85; rm -rf /", "1..2", "1.2.3.4", ""] {
             let manifest = format!("[package]\nrust-version = {bad:?}\n");
             assert!(declared_rust_version(&manifest).is_err(), "{bad:?}");
@@ -182,14 +200,14 @@ mod tests {
     #[test]
     fn matching_clippy_msrv_passes() {
         let dir = root(WORKSPACE, Some(("clippy.toml", "msrv = \"1.85.0\"\n")));
-        assert_eq!(checked_msrv(dir.path()).unwrap(), "1.85");
+        assert_eq!(checked_msrv(dir.path()).unwrap().as_deref(), Some("1.85"));
     }
 
     #[test]
     fn dot_clippy_toml_takes_precedence() {
         let dir = root(WORKSPACE, Some((".clippy.toml", "msrv = \"1.85\"\n")));
         std::fs::write(dir.path().join("clippy.toml"), "msrv = \"1.70\"\n").unwrap();
-        assert_eq!(checked_msrv(dir.path()).unwrap(), "1.85");
+        assert_eq!(checked_msrv(dir.path()).unwrap().as_deref(), Some("1.85"));
     }
 
     #[test]

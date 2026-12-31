@@ -22,6 +22,9 @@ pub struct ConfigOverlay {
     pub commands: Option<IndexMap<String, CommandSpec>>,
     #[serde(default)]
     pub extend: Option<IndexMap<String, super::extend::ExtendEntry>>,
+    /// Steps merge per composite; a later layer never drops an earlier one.
+    #[serde(default)]
+    pub skip: Option<IndexMap<String, super::skip::SkippedSteps>>,
     #[serde(default)]
     pub data: Option<DataConfigOverlay>,
     #[serde(default)]
