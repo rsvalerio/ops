@@ -407,8 +407,12 @@ fn ops_own_mise_toml_matches_the_template() {
     let actual = Value::Table(toml::from_str(&text).expect("ops's mise.toml parses"));
     let mut expected = mise_template();
     let mut drift = Vec::new();
-    // This repo can only pin a release after the build that raises the floor to it.
-    check_ops_pin(&mut expected, &actual, &mut Vec::new());
+    // Compared with the template's own floor: this repo can only pin the release that raises it
+    // once that release is out.
+    let floor = expected["tools"].as_table_mut().and_then(|tools| tools.remove("ops"));
+    let version = |v: &Value| v.as_str().and_then(|v| v.parse::<OpsVersion>().ok());
+    let pin = version(&actual["tools"]["ops"]).expect("ops's mise.toml pins a release of ops");
+    assert!(pin >= floor.as_ref().and_then(version).expect("floor"), "{pin}");
     compare::compare(&expected, Some(&actual), "mise.toml", Rule::Exact, &mut drift);
     assert!(drift.is_empty(), "{drift:?}");
 }

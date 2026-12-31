@@ -200,16 +200,9 @@ mod tests {
         }
     }
 
-    /// Canonical, because the loader refuses a path through a symlink such as macOS's `/var`.
-    fn loadable_workspace() -> tempfile::TempDir {
-        let dir = crate::test_utils::canonical_tempdir().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        dir
-    }
-
     #[test]
     fn a_composite_left_without_steps_fails_the_load() {
-        let dir = loadable_workspace();
+        let dir = rust_workspace();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
         let Some(CommandSpec::Composite(qa)) =
@@ -224,20 +217,24 @@ mod tests {
             "[commands.one]\ncommands = [\"a\"]\n\n[skip.one]\na = \"x\"\n".to_owned(),
             format!("[skip.qa]\n{}\n", skips.join("\n")),
         ] {
-            std::fs::write(dir.path().join(".ops.toml"), &toml).unwrap();
-            let err = super::super::load_config_at(dir.path()).expect_err(&toml);
-            assert!(format!("{err:#}").contains("no step is left"), "{err:#}");
+            let mut config = config(&toml);
+            apply(&mut config, dir.path()).unwrap();
+            super::super::doctests::apply(&mut config, dir.path());
+            let err = ensure_steps_left(&config).expect_err(&toml).to_string();
+            assert!(err.contains("no step is left"), "{err}");
         }
     }
 
     #[test]
     fn a_materialized_default_yields_its_alias_to_the_repos_own_command() {
-        let dir = loadable_workspace();
+        let dir = rust_workspace();
         for own in ["[commands.verify-check]", "[commands.mine]\naliases = [\"verify-check\"]"] {
             let toml =
                 format!("{own}\nprogram = \"true\"\n\n[skip.verify]\nlint-actions = \"x\"\n");
-            std::fs::write(dir.path().join(".ops.toml"), &toml).unwrap();
-            let config = super::super::load_config_at(dir.path()).expect(&toml);
+            let mut config = config(&toml);
+            apply(&mut config, dir.path()).unwrap();
+            config.yield_default_aliases();
+            config.validate().expect(&toml);
             assert!(composite(&config, "verify").aliases.is_empty(), "{toml}");
         }
     }
