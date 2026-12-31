@@ -190,7 +190,14 @@ pub(super) fn apply(config: &mut Config, workspace_root: &Path) -> anyhow::Resul
             );
         }
         if let Some(spec) = config.commands.get_mut(target) {
-            apply_to_spec(target, spec, entry)?;
+            let mut entry = entry.clone();
+            // A default `[cargo.feature_sets]` already materialized is still a default.
+            if let CommandSpec::Composite(c) = &*spec {
+                if config.provenance.extended_stack_defaults.contains(target) {
+                    entry.commands.retain(|name| !c.commands.contains(name));
+                }
+            }
+            apply_to_spec(target, spec, &entry)?;
         } else if let Some(default_spec) = defaults.and_then(|d| d.get(target)) {
             let mut extended = default_spec.clone();
             let mut entry = entry.clone();

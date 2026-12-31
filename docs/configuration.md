@@ -209,6 +209,36 @@ manifests are root members or fixtures. ops only searches when you run those
 two commands, never on an ordinary run: the plan changes when `.ops.toml`
 changes, not when a directory appears.
 
+## Feature sets
+
+`ops qa` builds with every feature and with the default ones. Code that only compiles when a
+feature is on *alone* needs a build of its own. List those sets per package:
+
+```toml
+[cargo.feature_sets]
+my-app = ["server", "cli", "worker,metrics"]
+```
+
+This generates two [matrix](#running-one-command-over-a-matrix) commands with one cell per
+set, and adds both to the end of the Rust `qa` and `qa-next`:
+
+- `features-lint` runs `cargo clippy --package my-app --all-targets --no-default-features
+  --features server -- -D warnings`;
+- `features-test` runs `cargo test --package my-app --no-default-features --features server`.
+
+- Join features with `,` to build them together. Spaces are refused, as is an empty list.
+- The workspace needs cargo's feature resolver 2 or later, the default from edition 2021 on.
+  A workspace without a root package sets `resolver` itself. Resolver 1 does not apply the
+  feature flags to the package `--package` names.
+- Cells run one at a time, because they share cargo's target directory.
+- The commands can be extended (`[extend.features-lint]`), skipped (`[skip.qa]`) and cloned like any
+  default. If you define a command under one of these names, yours is kept.
+- A `[commands.qa]` of your own does not gain the steps: name them in it, or name `qa-next`.
+- A later config layer that sets the table replaces it whole.
+- Without the table nothing is generated. It needs ops 0.113.0.
+
+To only type-check *every* feature alone, without listing any, run `ops feature-matrix`.
+
 ## Commit types and release tags
 
 `ops lint-commits` allows `feat`, `fix`, `perf`, `revert`, `docs`, `test`, `build`, `ci`,

@@ -87,6 +87,7 @@ impl FromStr for OpsVersion {
 /// Every config field by the release that first accepted it, newest first.
 /// `commands` entries are keyed by shape (`exec`, `composite`, `clone`).
 const HISTORY: &[(OpsVersion, &[&str])] = &[
+    (OpsVersion::new(0, 113, 0), &["cargo.feature_sets"]),
     (OpsVersion::new(0, 111, 0), &["skip"]),
     (OpsVersion::new(0, 110, 0), &["bump.authors", "bump.pre_hooks", "bump.skip_ci"]),
     (OpsVersion::new(0, 109, 0), &["bump.branches", "bump.changelog"]),

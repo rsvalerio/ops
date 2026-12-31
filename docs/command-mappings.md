@@ -93,6 +93,10 @@ download a toolchain, passes when no `rust-version` is declared, and fails when 
 workspace member declares one. A repo that cannot take one skips it with a reason, see [Skipping steps of a
 default](configuration.md#skipping-steps-of-a-default).
 
+**`[cargo.feature_sets]` adds to `qa` and `qa-next`:** `features-lint` and
+`features-test` run clippy and the tests of each listed feature set alone, see
+[Feature sets](configuration.md#feature-sets).
+
 **`gate` is everything there is to check:** `lint-commits` and `secrets` need the
 full history and an `origin/main`, so they are not in `qa`, which forge's rust-ci
 runs on a shallow checkout. A CI job that runs `ops gate` needs `fetch-depth: 0`.

@@ -18,6 +18,7 @@ pub(crate) mod commands;
 mod doctests;
 mod edit;
 pub(crate) mod extend;
+mod feature_sets;
 mod history;
 mod init;
 mod loader;

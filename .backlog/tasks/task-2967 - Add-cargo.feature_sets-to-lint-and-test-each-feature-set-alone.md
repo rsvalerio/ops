@@ -1,10 +1,10 @@
 ---
 id: TASK-2967
 title: 'Add [cargo.feature_sets] to lint and test each feature set alone'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-31 09:14'
-updated_date: '2026-12-31 09:24'
+updated_date: '2026-12-31 12:07'
 labels:
   - ops-defaults
   - foundation
@@ -24,6 +24,13 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Each listed feature is linted and tested alone
-- [ ] #2 A repo without the table runs nothing new
+- [x] #1 Each listed feature is linted and tested alone
+- [x] #2 A repo without the table runs nothing new
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Kept ops feature-matrix as it is: it only type-checks, through cargo-hack. The two commands are generated before [extend] and [skip], in crates/core/src/config/feature_sets.rs.
+<!-- SECTION:NOTES:END -->
