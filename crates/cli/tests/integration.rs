@@ -472,6 +472,12 @@ fn cli_a_stack_default_does_not_run_over_a_config_that_fails_to_load() {
                 .stderr(predicate::str::contains("has no such step"))
                 .stderr(predicate::str::contains("no command was run"));
         }
+        ops()
+            .current_dir(dir)
+            .args(["explain", "qa", "--json"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("nothing to explain"));
         ops().current_dir(dir).arg("--help").assert().success();
     });
 }

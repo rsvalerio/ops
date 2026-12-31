@@ -111,7 +111,7 @@ release-lint = "no cfg(debug_assertions) arms in this repo"
 
 - It runs after `[extend]` and works on your own composites too. The step goes from the composite's help as well.
 - Each composite is its own table: a step skipped in `qa` still runs in `qa-next`.
-- A blank reason, a step the composite does not run, or a name that is not a composite fails the load, so a skip cannot outlive the step it names. As with any config that does not load, `ops <command>` then runs nothing and exits with an error.
+- A blank reason, a step the composite does not run, or a name that is not a composite fails the load, so a skip cannot outlive the step it names. As with any config that does not load, `ops <command>` then runs nothing and exits with an error, and so does `ops explain`.
 - Layers add to each other, as with `[extend]`.
 
 ## Locked cargo commands
