@@ -1,0 +1,30 @@
+#!/bin/sh
+# `ops hooks`: make git run the hooks in this directory instead of those in its own.
+set -eu
+
+refuse() {
+  echo "ops hooks: $1" >&2
+  exit 1
+}
+
+# The three hooks here each run the one they replace. Any other would silently stop running.
+dir=$(git rev-parse --git-common-dir)/hooks
+lost=
+for hook in "$dir"/*; do
+  name=${hook##*/}
+  case $name in
+    commit-msg | pre-commit | pre-push) continue ;;
+    *.*) continue ;; # git runs no name with a dot, such as pre-commit.sample
+  esac
+  if [ -f "$hook" ] && [ -x "$hook" ]; then lost="$lost $name"; fi
+done
+[ -z "$lost" ] ||
+  refuse "$dir has other active hooks, which git would stop running:$lost. Move them to .githooks, or remove them, then run this again."
+
+current=$(git config --get core.hooksPath) || current=
+case $current in
+  '' | .githooks) ;;
+  *) refuse "core.hooksPath is already $current, and its hooks would stop running. To use .githooks instead, run: git config core.hooksPath .githooks" ;;
+esac
+
+git config core.hooksPath .githooks

@@ -1,0 +1,35 @@
+name: Commits
+
+# Written by `ops init --rust --commits`. A thin wrapper: forge's commits.yml
+# checks again what .githooks refuse, for a commit made without them: secrets,
+# commit messages and the pull request's title.
+# See https://github.com/rsvalerio/forge/blob/v1/docs/consuming.md#commits
+#
+# No paths or branches filter on pull requests: a secret in a page is still a
+# leak, whatever branch it goes to.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # `edited` is not a default: without it a title changed after the check is
+    # never checked.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+# Pushes are not grouped by branch: GitHub would drop all but the last of those
+# waiting, and each has its own commits to check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  commits:
+    uses: rsvalerio/forge/.github/workflows/commits.yml@v1
+    permissions:
+      contents: read
+    with:
+      # ops and gitleaks as mise.toml pins them, so CI and the hooks agree.
+      tool-pins: repo

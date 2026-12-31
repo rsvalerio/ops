@@ -48,7 +48,8 @@ is the repo's own value and not part of the baseline.
 
 `--rust` writes only the foundation, `--rust --release` adds the release config
 (see [Release config](#release-config)), and `--rust --service` adds the service config
-on top of that (see [Service](#service)). Run `ops init` separately for `.ops.toml`.
+on top of that (see [Service](#service)). `--commits` goes with any of them (see
+[Commit checks](#commit-checks)). Run `ops init` separately for `.ops.toml`.
 
 ## Check: `ops init --rust --check`
 
@@ -364,6 +365,59 @@ release does not ship:
 Service locations take [waivers](#waivers) like the others. Only
 `ops init --rust --service --check` reports an unused one: `ops foundation`,
 `ops release-check` and `ops init --rust --release --check` leave them alone.
+
+## Commit checks
+
+`ops init --rust --commits` keeps secrets and messages that are not conventional commits out
+of the history, once in each clone and again in CI. It combines with `--release` and
+`--service`.
+
+```bash
+ops init --rust --commits           # the foundation plus the files below
+ops init --rust --commits --check   # the foundation check plus the rules below
+ops hooks                           # once per clone: turn the git hooks on
+```
+
+| File | What it carries |
+|------|-----------------|
+| `.githooks/pre-commit` | Runs `gitleaks` on what is staged |
+| `.githooks/commit-msg` | Runs `ops lint-commits --file` on the message |
+| `.githooks/pre-push` | Checks nothing itself, see below |
+| `.githooks/enable` | The script behind `ops hooks` |
+| `.github/workflows/commits.yml` | A wrapper around forge's `commits.yml`, which checks the history for secrets, the new commits, and the pull request's title. It also runs on `edited`, or a title changed after the check would never be checked |
+| `.ops.toml` | The commands `hooks`, `commits` (`ops lint-commits`) and `secrets` (`gitleaks` over the history of `HEAD`), and forge's `[lint_actions] allow` entry |
+| `mise.toml` | A `gitleaks` pin, when there is none |
+
+The hooks run `gitleaks` and `ops` through `mise exec`, so mise must be on `PATH` and the
+repo must pin ops 0.108.0 or later. The scaffold does not move an older pin; it lists it as
+`todo`. The wrapper uses the same pins. It needs a forge `v1` that has `commits.yml`.
+
+`ops hooks` sets `core.hooksPath` to `.githooks`, and git then stops reading its own hooks
+directory, where `ops run-before-commit install` and `ops run-before-push install` write. So
+each of the three hooks ends by running the one of the same name there, if there is one.
+`ops hooks` refuses when that directory has any other active hook, or when `core.hooksPath`
+already names another directory. The setting covers the clone's linked worktrees too; one
+whose branch has no `.githooks` runs no hook at all.
+
+Neither `commits` nor `secrets` joins `ops qa`: they need the full history, which forge's
+rust-ci does not check out. If `ops secrets` reports something that is not a secret, put its
+fingerprint in `.gitleaksignore`. A real one must be revoked: it stays in the history.
+
+The files are the repo's own to edit. The check asks only that:
+
+- the four scripts exist, and git can run the three hooks (`.githooks/<name>`);
+- `commit-msg` runs `lint-commits`, `pre-commit` runs `gitleaks`, and each hook runs git's own
+  (`.githooks/<name>:lint-commits`, `:gitleaks`, `:forward`);
+- the workflow calls forge's `commits.yml` (`.github/workflows/commits.yml`) on `edited` too
+  (`:edited`);
+- the three commands run what the scaffold wrote (`.ops.toml:commands.<name>`, `.program`,
+  `.args`);
+- `mise.toml` pins `gitleaks` (`mise.toml:tools.gitleaks`) and an ops with `lint-commits`
+  (`.githooks/commit-msg:ops`).
+
+Each location can be [waived](#waivers). Only `--commits --check` reports an unused waiver for
+one of them. `foundation-release` does not run this check; a repo that wants it in `ops qa`
+adds a command for it.
 
 ## Waivers
 

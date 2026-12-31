@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use indexmap::IndexMap;
 use ops_core::config::Config;
 use ops_core::ui::sanitise_to_string;
-use ops_rust_foundation::{Outcome, Report, ServiceOptions};
+use ops_rust_foundation::{Outcome, Report, ServiceOptions, Written};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,6 +25,8 @@ pub struct InitRust {
     pub release: bool,
     /// Include the service config, and with it the release config.
     pub service: Option<ServiceOptions>,
+    /// Include the git hooks and the commit checks, whichever of the others is chosen.
+    pub commits: bool,
 }
 
 /// Which config beyond the foundation a run covers.
@@ -57,18 +59,65 @@ impl Scope {
 /// Run `ops init --rust`: scaffold or drift-check the Rust foundation files.
 pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode> {
     let cwd = crate::cwd()?;
+    let waivers = &config.foundation.waivers;
     let mut out = std::io::stdout().lock();
-    if opts.check {
-        run_check_to(
-            &cwd,
-            &config.foundation.waivers,
-            config.cargo.workspaces(),
-            Scope::of(opts),
-            &mut out,
-        )
+    let code = if opts.check {
+        run_check_to(&cwd, waivers, config.cargo.workspaces(), Scope::of(opts), &mut out)?
     } else {
-        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)
+        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)?
+    };
+    if !opts.commits {
+        return Ok(code);
     }
+    let commits = if opts.check {
+        run_commits_check_to(&cwd, waivers, &mut out)?
+    } else {
+        run_commits_scaffold_to(&cwd, opts.force, waivers, &mut out)?
+    };
+    Ok(if code == ExitCode::SUCCESS { commits } else { code })
+}
+
+/// Write the commit checks, then list what is still to do, such as a kept older ops pin.
+fn run_commits_scaffold_to(
+    root: &Path,
+    force: bool,
+    waivers: &IndexMap<String, String>,
+    w: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    render_written(&ops_rust_foundation::scaffold_commits(root, force)?, w)?;
+    for d in ops_rust_foundation::check_commits(root, waivers)?.drift {
+        writeln!(
+            w,
+            "todo     {}: {}",
+            sanitise_to_string(&d.location),
+            sanitise_to_string(&d.message)
+        )?;
+    }
+    writeln!(
+        w,
+        "Commit checks from ops {VERSION}. Run `ops hooks` once per clone to turn the git hooks \
+         on, and check the files any time with `ops init --rust --commits --check`."
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_commits_check_to(
+    root: &Path,
+    waivers: &IndexMap<String, String>,
+    w: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    let report = ops_rust_foundation::check_commits(root, waivers)?;
+    render_entries(&report, w)?;
+    let waived = report.waived.len();
+    match report.drift.len() {
+        0 => writeln!(w, "Commit checks pass the ops {VERSION} rules ({waived} waived).")?,
+        n => writeln!(
+            w,
+            "Commit checks: {n} problem(s). Fix them, reset the files with `ops init --rust \
+             --commits --force`, or record why under [foundation.waivers] in .ops.toml."
+        )?,
+    }
+    Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 /// Run `ops release-check`; a repo without release config passes.
@@ -114,17 +163,7 @@ fn run_scaffold_to(
             written.extend(ops_rust_foundation::scaffold_service(root, force, options)?);
         }
     }
-    for written in written {
-        let target = sanitise_to_string(&written.target);
-        match written.outcome {
-            Outcome::Created => writeln!(w, "created  {target}")?,
-            Outcome::Replaced => writeln!(w, "replaced {target}")?,
-            Outcome::Added => writeln!(w, "added    {target}")?,
-            Outcome::Kept => {
-                writeln!(w, "kept     {target} (already present; --force replaces it)")?;
-            }
-        }
-    }
+    render_written(&written, w)?;
     if !root.join("Cargo.lock").exists() {
         writeln!(
             w,
@@ -144,6 +183,21 @@ fn run_scaffold_to(
         "Rust foundation from ops {VERSION}. Check it any time with `ops init {flags} --check`."
     )?;
     Ok(code)
+}
+
+fn render_written(written: &[Written], w: &mut dyn Write) -> anyhow::Result<()> {
+    for written in written {
+        let target = sanitise_to_string(&written.target);
+        match written.outcome {
+            Outcome::Created => writeln!(w, "created  {target}")?,
+            Outcome::Replaced => writeln!(w, "replaced {target}")?,
+            Outcome::Added => writeln!(w, "added    {target}")?,
+            Outcome::Kept => {
+                writeln!(w, "kept     {target} (already present; --force replaces it)")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run `dist generate --mode=ci` when release.yml is missing, or always under
@@ -297,6 +351,43 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("created"), "{text}");
+    }
+
+    #[test]
+    fn a_commits_scaffold_names_the_next_step_and_what_is_left_then_passes() {
+        let dir = rust_project();
+        std::fs::write(dir.path().join("mise.toml"), "[tools]\nops = \"0.107.0\"\n").expect("mise");
+        let text =
+            output(|w| run_commits_scaffold_to(dir.path(), false, &IndexMap::new(), w).map(drop));
+        assert!(text.contains("created  .githooks/pre-commit\n"), "{text}");
+        assert!(text.contains("added    .ops.toml:commands.hooks\n"), "{text}");
+        assert!(text.contains("todo     .githooks/commit-msg:ops: "), "{text}");
+        assert!(text.contains("Run `ops hooks` once per clone"), "{text}");
+
+        let mut buf = Vec::new();
+        let code = run_commits_check_to(dir.path(), &IndexMap::new(), &mut buf).expect("check");
+        let text = String::from_utf8(buf).expect("utf8");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(text.contains("1 problem(s)"), "{text}");
+
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[tools]\nops = \"0.108.0\"\ngitleaks = \"8.30.1\"\n",
+        )
+        .expect("mise");
+        let mut buf = Vec::new();
+        let code = run_commits_check_to(dir.path(), &IndexMap::new(), &mut buf).expect("check");
+        assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&buf));
+
+        let config = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
+        let table: toml::Table = config.parse().expect("parse");
+        let section: ops_core::config::LintActionsSection =
+            table["lint_actions"].clone().try_into().expect("[lint_actions]");
+        assert_eq!(
+            crate::lint_actions_cmd::run_lint_actions(dir.path(), &section.allow)
+                .expect("lint-actions"),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]

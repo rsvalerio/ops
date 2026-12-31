@@ -105,6 +105,14 @@ pub struct InitArgs {
     #[cfg(feature = "stack-rust")]
     #[arg(long, value_name = "PORT", requires = "service", conflicts_with = "check")]
     pub port: Option<u16>,
+    /// With `--rust`: also write git hooks that refuse a secret or a message
+    /// that is not a conventional commit, the `hooks`, `commits` and
+    /// `secrets` commands, and the wrapper around forge's commits.yml.
+    /// Combines with `--release` and `--service`. With `--check`, check
+    /// them too.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, requires = "rust")]
+    pub commits: bool,
     /// With `--rust`: write nothing, report drift from this ops version's
     /// templates, and exit 1 on drift not waived under
     /// `[foundation.waivers]` in `.ops.toml`.

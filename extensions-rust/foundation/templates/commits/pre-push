@@ -1,0 +1,11 @@
+#!/bin/sh
+# Checks nothing itself: it is here so `ops hooks` does not turn off the clone's own hook.
+set -eu
+
+# Run the clone's own hook, which core.hooksPath turned off. In a linked worktree .git is a
+# file, so ask git where it is. `-ef` keeps a hook that is this same file from looping.
+hook=$(git rev-parse --git-common-dir)/hooks/pre-push
+# shellcheck disable=SC3013 # not POSIX, but in dash, bash and busybox
+if [ -f "$hook" ] && [ -x "$hook" ] && ! [ "$hook" -ef "$0" ]; then
+  exec "$hook" "$@"
+fi

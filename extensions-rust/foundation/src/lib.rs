@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod ci;
+mod commits;
 mod compare;
 mod gates;
 mod gitignore;
@@ -20,6 +21,7 @@ use ops_core::config::{atomic_write, fields_used, mise_ops_pin, OpsVersion};
 use toml::Value;
 
 pub use ci::CI_WORKFLOW;
+pub use commits::{check_commits, scaffold_commits, COMMITS_WORKFLOW};
 pub use compare::{Drift, Rule};
 pub use gates::GATES_TEMPLATE;
 pub use gitignore::GITIGNORE_TEMPLATE;
@@ -386,6 +388,7 @@ pub fn check(
         !release::is_release_location(key)
             && !service::is_service_location(key)
             && !gates::is_release_location(key)
+            && !commits::is_commits_location(key)
     }))
 }
 
@@ -404,7 +407,9 @@ pub fn check_with_release(
     drift.extend(release::collect(root, true)?);
     gates::check(root, gates::Scope::Release, &mut drift)?;
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
-    Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
+    Ok(apply_waivers(drift, waivers, |key| {
+        !service::is_service_location(key) && !commits::is_commits_location(key)
+    }))
 }
 
 /// [`check_with_release`] plus the service config.
@@ -423,7 +428,7 @@ pub fn check_with_service(
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     drift.extend(service::collect(root)?);
     gates::check(root, gates::Scope::Service, &mut drift)?;
-    Ok(apply_waivers(drift, waivers, |_| true))
+    Ok(apply_waivers(drift, waivers, |key| !commits::is_commits_location(key)))
 }
 
 /// The static release rules alone, for `ops release-check`.

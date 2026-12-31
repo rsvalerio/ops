@@ -106,7 +106,7 @@ fn for_service(spec: &Value) -> Value {
 }
 
 fn command_block(name: &str, scope: Scope) -> Option<String> {
-    let text = block(&format!("commands.{name}"))?;
+    let text = block(GATES_TEMPLATE, &format!("commands.{name}"))?;
     Some(if scope == Scope::Service && RELEASE_COMMANDS.contains(&name) {
         text.replace(&format!("\"{RELEASE_FLAG}\""), &format!("\"{SERVICE_FLAG}\""))
             .replace(&format!("{RELEASE_FLAG} --check"), &format!("{SERVICE_FLAG} --check"))
@@ -115,10 +115,8 @@ fn command_block(name: &str, scope: Scope) -> Option<String> {
     })
 }
 
-fn block(header: &str) -> Option<&'static str> {
-    GATES_TEMPLATE
-        .split("\n\n")
-        .find(|block| block.lines().any(|line| line == format!("[{header}]")))
+fn block(template: &'static str, header: &str) -> Option<&'static str> {
+    template.split("\n\n").find(|block| block.lines().any(|line| line == format!("[{header}]")))
 }
 
 /// Merge the gates `scope` selects into `.ops.toml` text, keeping set keys unless `force`.
@@ -160,14 +158,63 @@ pub fn merge(text: &str, force: bool, scope: Scope) -> anyhow::Result<(String, V
         written.push(Written { target: EXTEND_LOCATION.to_owned(), outcome });
     }
 
+    Ok((append_blocks(&doc, &blocks)?, written))
+}
+
+fn append_blocks(doc: &toml_edit::DocumentMut, blocks: &[String]) -> anyhow::Result<String> {
     let mut out = doc.to_string();
     for b in blocks {
-        append_block(&mut out, &b);
+        append_block(&mut out, b.trim_end());
         out.push('\n');
     }
     out.parse::<toml_edit::DocumentMut>()
-        .context("merging the house gates into .ops.toml would not parse; add them by hand")?;
-    Ok((out, written))
+        .context("the merged .ops.toml would not parse; add the commands by hand")?;
+    Ok(out)
+}
+
+/// Merge the commands `names` of `template` into `.ops.toml` text, keeping set keys unless
+/// `force`. Nothing is added to `[extend.qa]`.
+///
+/// # Errors
+///
+/// As [`merge`].
+pub fn merge_commands(
+    text: &str,
+    force: bool,
+    template: &'static str,
+    names: &[&str],
+) -> anyhow::Result<(String, Vec<Written>)> {
+    let specs = crate::template_value(template)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing .ops.toml")?;
+    let mut blocks = Vec::new();
+    let mut written = Vec::new();
+    for name in names {
+        let missing = || format!("template has no [commands.{name}] block");
+        let gate = Gate {
+            name,
+            spec: specs
+                .get("commands")
+                .and_then(|commands| commands.get(name))
+                .with_context(missing)?,
+            block: block(template, &format!("commands.{name}")).with_context(missing)?.to_owned(),
+            widen: None,
+        };
+        written.push(Written {
+            target: format!("{OPS_TOML}:commands.{name}"),
+            outcome: merge_command(&mut doc, &gate, force, &mut blocks)?,
+        });
+    }
+    Ok((append_blocks(&doc, &blocks)?, written))
+}
+
+/// The keys of a command's `spec` the check compares.
+pub fn compared(spec: &Value) -> Value {
+    Value::Table(
+        COMPARED_KEYS
+            .iter()
+            .filter_map(|k| Some(((*k).to_owned(), spec.get(k)?.clone())))
+            .collect(),
+    )
 }
 
 fn merge_locked(
@@ -176,7 +223,11 @@ fn merge_locked(
     blocks: &mut Vec<String>,
 ) -> anyhow::Result<Outcome> {
     let Some(cargo) = doc.get_mut("cargo") else {
-        blocks.push(block("cargo").context("gates template has no [cargo] block")?.to_owned());
+        blocks.push(
+            block(GATES_TEMPLATE, "cargo")
+                .context("gates template has no [cargo] block")?
+                .to_owned(),
+        );
         return Ok(Outcome::Added);
     };
     let cargo = cargo.as_table_like_mut().context("[cargo] is not a table in .ops.toml")?;
@@ -281,7 +332,8 @@ fn merge_extend(
                 .context("[extend] is not a table in .ops.toml")?;
             extend.insert("qa", toml_edit::Item::Table(table));
         } else {
-            let text = block("extend.qa").context("gates template has no [extend.qa] block")?;
+            let text = block(GATES_TEMPLATE, "extend.qa")
+                .context("gates template has no [extend.qa] block")?;
             blocks.push(release_free_extend(text));
         }
         return Ok(Some(Outcome::Added));
@@ -377,14 +429,6 @@ pub fn check(root: &Path, scope: Scope, out: &mut Vec<Drift>) -> anyhow::Result<
     };
     let mut run_by_qa = qa_commands(&["extend", "qa", "commands"]);
     run_by_qa.extend(qa_commands(&["commands", "qa", "commands"]));
-    let compared = |spec: &Value| -> Value {
-        Value::Table(
-            COMPARED_KEYS
-                .iter()
-                .filter_map(|k| Some(((*k).to_owned(), spec.get(k)?.clone())))
-                .collect(),
-        )
-    };
     for (name, spec) in commands(&template, scope) {
         let location = format!("{OPS_TOML}:commands.{}", compare::key_segment(name));
         match actual.get("commands").and_then(|c| c.get(name)) {
