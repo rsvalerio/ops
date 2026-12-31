@@ -4,7 +4,7 @@ title: 'Stop scaffolding and requiring the gates that became Rust defaults'
 status: Done
 assignee: []
 created_date: '2026-12-31 09:14'
-updated_date: '2026-12-31 11:20'
+updated_date: '2026-12-31 11:55'
 labels:
   - ops-defaults
   - foundation
@@ -43,5 +43,7 @@ The floor now moves by itself: ops_floor asks for 0.110.0 once the running ops i
 0.110.0 went out without these changes: the release they wait for is 0.111.0.
 
 0.111.0 is out: this repo pins it and its .ops.toml no longer names the three gates. The floor in effect is 0.111.0, computed by ops_floor.
+
+The pin went to 0.112.0 in the same pull request, and locked, the copied verify list and the repeated run-before-commit steps were dropped as well.
 
 <!-- SECTION:NOTES:END -->

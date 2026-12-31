@@ -2,11 +2,6 @@
 theme = "compact"
 #theme = "classic"
 
-# A gate fails instead of silently re-resolving Cargo.lock; ops adds `--locked`
-# to every cargo command that resolves the lockfile.
-[cargo]
-locked = true
-
 # forge's first-party reusable workflows are pinned by version tag, not SHA.
 [lint_actions]
 allow = ["rsvalerio/forge/"]
@@ -34,18 +29,11 @@ env = { RUSTDOCFLAGS = "-D warnings -D missing_docs" }
 help = "Fail on undocumented public items in the crates that opted in to missing_docs"
 category = "Code Quality"
 
-# The rust stack's default `verify` with `doc-ids` and `missing-docs` appended.
-[commands.verify]
-commands = ["fmt-check", "trailing-whitespace-check", "end-of-file-fixer-check", "clippy", "build", "check-json", "check-yaml", "doc", "doc-ids", "missing-docs"]
-aliases = ["verify-check"]
-parallel = true
-fail_fast = true
-help = "Run fmt-check, trailing-whitespace-check, end-of-file-fixer-check, clippy, build, check-json, check-yaml, doc, doc-ids, missing-docs in parallel; fixes nothing in place"
-category = "Code Quality"
+[extend.verify]
+commands = ["missing-docs"]
 
-# `lint-actions` compiles nothing and runs in milliseconds, so it runs at commit time.
 [commands.run-before-commit]
-commands = ["verify-fix","end-of-file-fixer","trailing-whitespace","lint-actions"]
+commands = ["verify-fix"]
 fail_fast = true
 help = "Run run-before-commit checks before committing"
 
