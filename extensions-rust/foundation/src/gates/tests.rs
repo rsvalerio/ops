@@ -38,11 +38,16 @@ fn a_fragment_that_turns_locking_off_is_drift() {
     check_locked(dir.path(), &mut drift).expect("check");
     assert_eq!(locations(&drift), [LOCKED_LOCATION]);
     assert!(drift[0].message.contains(".ops.d"), "{drift:?}");
+
+    repair_locked(dir.path()).expect("repair").expect("something to repair");
+    let mut drift = Vec::new();
+    check_locked(dir.path(), &mut drift).expect("check");
+    assert!(drift.is_empty(), "{drift:?}");
 }
 
 #[test]
 fn a_forced_scaffold_turns_locking_back_on_and_keeps_the_rest() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
     let path = dir.path().join(OPS_TOML);
     std::fs::write(&path, "# why\n[cargo]\nlocked = false\nworkspaces = [\"fuzz\"]\n")
         .expect("write");

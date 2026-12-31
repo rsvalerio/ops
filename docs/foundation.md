@@ -130,7 +130,7 @@ its keys.
 The check reports these locations, each of which can be waived:
 
 - `.ops.toml:cargo.locked` when `.ops.toml` or an `.ops.d` fragment sets it to anything but
-  `true`; `--force` sets the one in `.ops.toml` back;
+  `true`; `--force` sets it back;
 - `.ops.toml:commands.foundation-release` when the command is missing, and its
   `.program` or `.args` when it runs something else (its `help` and `category` are the
   repo's own);

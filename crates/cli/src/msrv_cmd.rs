@@ -94,9 +94,11 @@ fn refuse_member_rust_version(root: &Path, manifest: &str) -> anyhow::Result<()>
             continue;
         }
         let path = root.join(&member).join("Cargo.toml");
-        // Cargo reports a member it cannot read.
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        // Refuses a symlink or a FIFO in a manifest's place.
+        let text = match ops_core::text::read_capped_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).context("reading a workspace member"),
         };
         if let Some(version) = declared_rust_version(&text)? {
             bail!(
@@ -218,7 +220,9 @@ mod tests {
     #[cfg(feature = "stack-rust")]
     #[test]
     fn a_rust_version_only_a_member_declares_is_an_error() {
-        let dir = root("[workspace]\nmembers = [\"a\"]\n", None);
+        // Canonical, because a path through a symlink such as macOS's `/var` is refused.
+        let dir = ops_core::test_utils::canonical_tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
         std::fs::create_dir(dir.path().join("a")).unwrap();
         let member = dir.path().join("a/Cargo.toml");
         std::fs::write(&member, "[package]\nname = \"a\"\n").unwrap();
