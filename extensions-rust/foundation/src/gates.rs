@@ -17,6 +17,7 @@ pub const GATES_TEMPLATE: &str = include_str!("../templates/ops-gates.toml");
 /// Release-config checks, written and required only with `--release` or `--service`.
 const GATE_COMMANDS: &[&str] = &["foundation-release"];
 
+pub const ARGS_LOCATION: &str = ".ops.toml:commands.foundation-release.args";
 const RELEASE_FLAG: &str = "--release";
 
 /// What a scaffold or check covers, each including the ones before it.

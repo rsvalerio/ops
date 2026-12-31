@@ -1,12 +1,13 @@
 //! The package a release ships: the root's, or in a virtual workspace the member with the binary.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Context;
 use toml::Value;
 
 use crate::release::get_value;
-use crate::{member_manifest, workspace_members, MANIFEST};
+use crate::{ensure_inside, member_manifest, workspace_members, MANIFEST};
 
 /// A package's manifest, with the root's `[workspace]` for the fields it inherits.
 #[derive(Debug, Clone)]
@@ -50,7 +51,47 @@ impl Package {
 
     /// Whether dist skips the package until `[package.metadata.dist] dist = true`.
     pub fn needs_opt_in(&self) -> bool {
-        self.unpublished() && self.dist_setting() != Some(true)
+        !self.released()
+    }
+
+    /// The name of the binary to run as a service: the one target, or the package's namesake.
+    ///
+    /// # Errors
+    ///
+    /// If the package has several binaries and none carries its name.
+    pub fn service_binary(&self, root: &Path) -> anyhow::Result<String> {
+        let package = self
+            .str_field("name")
+            .with_context(|| format!("[package] has no name in {}", self.path))?;
+        let mut names: Vec<String> = declared_binaries(&self.manifest).map(str::to_owned).collect();
+        if let [one] = names.as_slice() {
+            return Ok(one.clone());
+        }
+        let src = root.join(&self.path).with_file_name("src");
+        if src.join("main.rs").is_file() {
+            names.push(package.to_owned());
+        }
+        names.extend(discovered_binaries(&src.join("bin")));
+        match names.as_slice() {
+            [] => Ok(package.to_owned()),
+            [one] => Ok(one.clone()),
+            _ if names.iter().any(|name| name == package) => Ok(package.to_owned()),
+            _ => anyhow::bail!(
+                "{} has several binaries and none is named {package}, so --service cannot tell \
+                 which is the service: {}",
+                self.path,
+                names.join(", ")
+            ),
+        }
+    }
+
+    /// Cargo's flag for building this package from the root: `--bin` alone misses a member
+    /// that `default-members` leaves out.
+    pub fn select_flag(&self) -> String {
+        if self.path == MANIFEST {
+            return String::new();
+        }
+        self.str_field("name").map_or_else(String::new, |name| format!("--package {name} "))
     }
 
     fn released(&self) -> bool {
@@ -85,8 +126,30 @@ fn parse(path: String, text: String) -> anyhow::Result<Package> {
     Ok(Package { path, text, manifest: Value::Table(manifest) })
 }
 
+fn declared_binaries(manifest: &Value) -> impl Iterator<Item = &str> {
+    let bins = manifest.get("bin").and_then(Value::as_array).into_iter().flatten();
+    bins.filter_map(|bin| bin.get("name")?.as_str())
+}
+
+/// The targets cargo finds in `src/bin`: `<name>.rs` and `<name>/main.rs`.
+fn discovered_binaries(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.join("main.rs").is_file() || path.extension().is_some_and(|ext| ext == "rs")
+        })
+        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
 fn has_binary(root: &Path, member: &str, manifest: &Value) -> bool {
-    let declared = manifest.get("bin").and_then(Value::as_array).is_some_and(|b| !b.is_empty());
+    let declared = declared_binaries(manifest).next().is_some();
     let src = root.join(member).join("src");
     declared || src.join("main.rs").is_file() || src.join("bin").is_dir()
 }
@@ -95,7 +158,7 @@ fn has_binary(root: &Path, member: &str, manifest: &Value) -> bool {
 ///
 /// # Errors
 ///
-/// If a manifest cannot be read or does not parse.
+/// If a manifest cannot be read, does not parse, or resolves outside the repo.
 pub fn shipped(root: &Path) -> anyhow::Result<Shipped> {
     let path = root.join(MANIFEST);
     let text = std::fs::read_to_string(&path).with_context(|| {
@@ -105,11 +168,18 @@ pub fn shipped(root: &Path) -> anyhow::Result<Shipped> {
     if top.manifest.get("package").is_some() {
         return Ok(Shipped::One(Box::new(top)));
     }
+    let canonical_root =
+        root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
     let mut binaries = Vec::new();
     for member in workspace_members(root, &top.text, false)? {
         let path = member_manifest(&member);
-        let text =
-            std::fs::read_to_string(root.join(&path)).with_context(|| format!("reading {path}"))?;
+        ensure_inside(root, &canonical_root, &path)?;
+        let text = match std::fs::read_to_string(root.join(&path)) {
+            Ok(text) => text,
+            // A glob only cargo expands, or a member not created yet.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+        };
         let mut package = parse(path, text)?;
         if let (Some(table), Some(workspace)) =
             (package.manifest.as_table_mut(), top.manifest.get("workspace"))

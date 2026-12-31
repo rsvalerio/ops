@@ -40,6 +40,8 @@ pub const RELEASE_FILES: [ConfigFile; 1] =
 const COG_BASELINE: ConfigFile =
     ConfigFile { path: COG, template: include_str!("../templates/cog.toml") };
 
+const INVALID_BUMP: &str = "not a table; write it as [bump]";
+
 const BUMP_BLOCK: &str = "\
 # `ops bump` releases this repo, run by forge's bump workflow. Its defaults are the house's:
 # `v` tags from `main`, and CHANGELOG.md. `ops lint-commits` reads this table too.
@@ -112,6 +114,8 @@ enum Bump {
     Missing,
     /// `.ops.toml` does not parse, which the check of the ops pin reports.
     Unknown,
+    /// `bump` is not a table, so no ops accepts the config.
+    Invalid,
     Table(Value),
 }
 
@@ -119,10 +123,15 @@ fn bump_table(root: &Path) -> anyhow::Result<Bump> {
     let mut ignored = Vec::new();
     Ok(match load(root, OPS_TOML, &mut ignored)? {
         Loaded::Broken => Bump::Unknown,
-        loaded => loaded
-            .value()
-            .and_then(|ops| ops.get("bump"))
-            .map_or(Bump::Missing, |bump| Bump::Table(bump.clone())),
+        loaded => {
+            loaded.value().and_then(|ops| ops.get("bump")).map_or(
+                Bump::Missing,
+                |bump| match bump {
+                    Value::Table(_) => Bump::Table(bump.clone()),
+                    _ => Bump::Invalid,
+                },
+            )
+        }
     })
 }
 
@@ -241,7 +250,8 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
     if !cog.exists() {
         match bump_table(root)? {
             Bump::Table(bump) => check_bump_hooks(&bump, &mut out),
-            Bump::Missing if templates => out.push(Drift::new(
+            Bump::Invalid => out.push(Drift::new(BUMP_LOCATION, INVALID_BUMP)),
+            Bump::Missing if templates || bumped_by_forge(root)? => out.push(Drift::new(
                 BUMP_LOCATION,
                 format!("missing, so forge's bump does not release this repo; {SCAFFOLD_HINT}"),
             )),
@@ -301,6 +311,15 @@ fn runs(hook: &str, program: &str) -> bool {
 fn sets_version(hook: &str) -> bool {
     let tokens: Vec<&str> = hook.split_whitespace().collect();
     tokens.windows(2).any(|w| w == ["cargo", "set-version"])
+}
+
+fn bumped_by_forge(root: &Path) -> anyhow::Result<bool> {
+    let [bump, _] = &WORKFLOWS;
+    match std::fs::read_to_string(root.join(bump.path)) {
+        Ok(text) => Ok(calls_workflow(&text, bump.calls)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading {}", bump.path)),
+    }
 }
 
 /// The hook cocogitto needs, carried over to a bump that has set the version already.
@@ -447,15 +466,16 @@ fn check_dist_metadata(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> 
         Shipped::One(package) if package.needs_opt_in() => out.push(Drift::new(
             format!("{}:{METADATA_KEY}", package.path),
             format!(
-                "the package sets publish = false, so dist skips it and finds nothing to \
-                 release; add [package.metadata.dist] with dist = true ({SCAFFOLD_HINT})"
+                "dist skips the package (publish = false, or dist = false) and finds nothing to \
+                 release; set dist = true in [package.metadata.dist] ({SCAFFOLD_HINT})"
             ),
         )),
         Shipped::Unclear { members, released: false } => out.push(Drift::new(
             format!("{MANIFEST}:{METADATA_KEY}"),
             format!(
-                "every package with a binary sets publish = false, so dist finds nothing to \
-                 release; add [package.metadata.dist] with dist = true to the one to ship: {}",
+                "dist skips every package with a binary (publish = false, or dist = false) and \
+                 finds nothing to release; set dist = true in [package.metadata.dist] of the one \
+                 to ship: {}",
                 members.join(", ")
             ),
         )),
@@ -599,6 +619,9 @@ pub fn scaffold_release_for(
     // Planned first, so a `.ops.toml` the merge cannot handle writes nothing.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
     gates::plan(root, scope)?;
+    if matches!(bump_table(root)?, Bump::Invalid) {
+        anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}");
+    }
     let service = scope != gates::Scope::Release;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
@@ -735,6 +758,17 @@ fn scaffold_dist_metadata(root: &Path, rel: &str, force: bool) -> anyhow::Result
     let path = root.join(rel);
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {rel}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {rel}"))?;
+    // A header cannot extend an inline table.
+    if let Some(metadata) = doc
+        .get_mut("package")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|p| p.get_mut("metadata"))
+        .and_then(toml_edit::Item::as_inline_table_mut)
+    {
+        if !metadata.contains_key("dist") {
+            metadata.insert("dist", toml_edit::InlineTable::new().into());
+        }
+    }
     // `TableLike::get_mut`: `Item::get_mut` inserts an empty inline table that
     // the appended `[package.metadata.dist]` header would collide with.
     let table = doc

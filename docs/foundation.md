@@ -328,8 +328,9 @@ a release that would fail only after the tag, and each message names the fix:
 | `cog.toml:pre_bump_hooks` | A hook runs cargo while `.cargo/config.toml` sets `build.rustc-wrapper`, and the hook does not clear it with `env RUSTC_WRAPPER=` |
 | `dist-workspace.toml:dist.cargo-dist-version` | It differs from mise.toml's cargo-dist pin (a tool whose name or `[tool_alias]` target ends in `cargo-dist`), or `mise.toml` exists and pins no cargo-dist, so CI has no `dist` |
 | `cog.toml:post_bump_hooks` | A hook pushes; forge's bump publishes the commit and tag itself, and rejects such a `cog.toml` |
+| `.ops.toml:bump` | It is not a table, or forge's `bump.yml` is called with neither a `cog.toml` nor a `[bump]` to pick an engine from |
 | `.ops.toml:bump.pre_hooks` | There is no `cog.toml` and a hook runs `cargo set-version`, which `ops bump` has done already and the bump runner cannot run |
-| `<package>/Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the [released package](#the-released-package) sets `publish = false`, and `dist = true` is missing, so dist finds nothing to release |
+| `<package>/Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the [released package](#the-released-package) sets `publish = false` without `dist = true`, or sets `dist = false`, so dist finds nothing to release |
 | `.cargo/config.toml:build.rustc-wrapper` | `dist-workspace.toml` exists and `.cargo/config.toml` sets a rustc wrapper, which dist's release runners do not install; set it in `mise.toml` `[env]` instead |
 
 It is the first step of the Rust stack's default `qa` and `qa-next`, and passes with
@@ -352,7 +353,9 @@ ops init --rust --service --check        # the foundation, release and service c
 The check covers the image's files only with `--container`, so the `foundation-release` gate of a
 repo that ships one passes it too. Up to ops 0.113.0 `--service` covered both: there,
 `--service --check` now fails with a drift that says to run
-`ops init --rust --service --container`, which adds the flag to the gate.
+`ops init --rust --service --container`, which adds the flag to the gate. `--service --force` refuses such a repo, since it would stop
+publishing the image. Both forms, and a release check with no `cog.toml`, need ops 0.114.0, and
+the check holds the `mise.toml` pin to it.
 
 The service is the [released package](#the-released-package)'s binary: its one `[[bin]]`, or the package name. That
 name also names the `.deb`, its system user and its unit, so it must be two or more
@@ -401,7 +404,8 @@ release does not ship:
 | `Dockerfile:rust` | No stage builds `FROM rust:<tag>` whose version is mise.toml's rust pin, so the image would build with another toolchain than the gates ran |
 | `Dockerfile:digest` | A `FROM` image (not a build stage or `scratch`) has no `@sha256:` digest |
 | `Dockerfile:binary` | The Dockerfile lacks the `BINARY` switch: `ARG BINARY` before the first `FROM`, a `binary-source` stage, a `binary-dist` stage that copies from `dist-bin/`, or a stage built `FROM binary-${BINARY}`; the release would compile the service again |
-| `.github/workflows/publish-ghcr.yml` | Missing, or does not call forge's `publish-ghcr.yml`; without `--container`, `publish-jobs` holds `"./publish-ghcr"`, so the image's files go unchecked |
+| `.github/workflows/publish-ghcr.yml` | Missing, or does not call forge's `publish-ghcr.yml` |
+| `.ops.toml:commands.foundation-release.args` | Without `--container`: the repo has the `publish-ghcr.yml` wrapper or its `publish-jobs` entry, so its image's files would go unchecked |
 | `.github/workflows/publish-ghcr.yml:binary` | The wrapper calls forge but does not pass `binary: dist` |
 | `dist-workspace.toml:dist.publish-jobs.publish-ghcr` | `publish-jobs` lacks `"./publish-ghcr"`, so the release never publishes the image |
 | `packaging/deb/package.yml:description`, `:maintainer` | The spec lacks the key; deb-from-dist fails without it. A `Cargo.toml` with no `authors` scaffolds the maintainer commented out |

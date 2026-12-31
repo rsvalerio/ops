@@ -579,6 +579,14 @@ fn the_floor_moves_to_the_release_that_made_the_gates_defaults() {
 }
 
 #[test]
+fn a_pin_older_than_the_release_scopes_is_drift() {
+    let drift = release_pin_drift(OpsVersion::new(0, 113, 0)).expect("drift");
+    assert_eq!(drift.location, "mise.toml:tools.ops");
+    assert!(drift.message.contains("\"0.114.0\" or later"), "{drift:?}");
+    assert!(release_pin_drift(RELEASE_SCOPES_SINCE).is_none());
+}
+
+#[test]
 fn an_ops_pin_below_the_floor_or_unversioned_is_drift() {
     let template = mise_template()["tools"]["ops"].as_str().expect("floor").parse().expect("floor");
     let floor = ops_floor(template, env!("CARGO_PKG_VERSION").parse().expect("running version"));

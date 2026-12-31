@@ -43,7 +43,7 @@ jobs:
       # The dist profile, put where the Dockerfile's binary-dist stage reads it.
       - name: Build the release binary
         run: |
-          cargo build --profile dist --locked --bin __APP__
+          cargo build --profile dist --locked __SELECT__--bin __APP__
           mkdir -p dist-bin
           cp target/dist/__APP__ dist-bin/__APP__
       # forge's image-smoke builds the image and waits for its HEALTHCHECK and

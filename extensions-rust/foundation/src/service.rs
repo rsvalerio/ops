@@ -12,7 +12,7 @@ use crate::compare::Drift;
 use crate::gates::Scope;
 use crate::package::{self, Package, Shipped};
 use crate::release::{self, AptRepository, Workflow};
-use crate::{split_location, waiver_covers, write_file, Outcome, Written, MISE};
+use crate::{gates, split_location, waiver_covers, write_file, Outcome, Written, MISE};
 
 const FLAGS: &str = "--rust --service";
 const SCAFFOLD_HINT: &str = "`ops init --rust --service` writes it";
@@ -110,6 +110,8 @@ struct Identity {
     app: String,
     /// The settings' prefix: `app` upper-cased, `-` as `_`.
     env: String,
+    /// `--package <name> ` when the binary is a workspace member's.
+    select: String,
     port: u16,
     /// `ghcr.io/<owner>/<repo>` when `repository` is a GitHub URL.
     image: Option<String>,
@@ -120,14 +122,15 @@ struct Identity {
 }
 
 impl Identity {
-    fn read(package: &Package, options: ServiceOptions) -> anyhow::Result<Self> {
-        let app = binary_name(package)?;
+    fn read(root: &Path, package: &Package, options: ServiceOptions) -> anyhow::Result<Self> {
+        let app = binary_name(root, package)?;
         let field = |key: &str| package.str_field(key).map(str::to_owned);
         let maintainer = package.first_author().map(str::to_owned);
         let repository = field("repository");
         Ok(Self {
             env: app.to_ascii_uppercase().replace('-', "_"),
             app,
+            select: package.select_flag(),
             port: options.port,
             image: repository.as_deref().and_then(ghcr_image),
             license: field("license").filter(|l| is_spdx_expression(l)),
@@ -139,6 +142,7 @@ impl Identity {
 
     fn render(&self, template: &str) -> String {
         template
+            .replace("__SELECT__", &self.select)
             .replace("__APP__", &self.app)
             .replace("__ENV__", &self.env)
             .replace("__PORT__", &self.port.to_string())
@@ -188,21 +192,8 @@ fn service_package(root: &Path) -> anyhow::Result<Package> {
     }
 }
 
-fn binary_name(package: &Package) -> anyhow::Result<String> {
-    let bins: Vec<&str> = package
-        .manifest
-        .get("bin")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|b| b.get("name")?.as_str())
-        .collect();
-    let name = match bins.as_slice() {
-        [one] => *one,
-        _ => package
-            .str_field("name")
-            .with_context(|| format!("[package] has no name in {}", package.path))?,
-    };
+fn binary_name(root: &Path, package: &Package) -> anyhow::Result<String> {
+    let name = package.service_binary(root)?;
     let valid = name.len() >= 2
         && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
@@ -211,7 +202,7 @@ fn binary_name(package: &Package) -> anyhow::Result<String> {
         "--service names the .deb, its system user and its unit after the binary, so \
          `{name}` must be two or more lowercase letters, digits and hyphens"
     );
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 fn ghcr_image(repository: &str) -> Option<String> {
@@ -247,7 +238,13 @@ pub fn scaffold_service(
     apt: Option<&AptRepository>,
 ) -> anyhow::Result<Vec<Written>> {
     let package = service_package(root)?;
-    let id = Identity::read(&package, options)?;
+    let id = Identity::read(root, &package, options)?;
+    anyhow::ensure!(
+        !force || options.container || !ships_image(root)?,
+        "the repo ships an image, and --force without --container would stop publishing it; add \
+         --container, or delete {} and its publish-jobs entry first",
+        GHCR_WORKFLOW.path
+    );
     let deb_job = plan_deb_job(root, &id)?;
     let scope = if options.container { Scope::Container } else { Scope::Service };
     let mut written = release::scaffold_release_for(root, force, scope, apt)?;
@@ -353,12 +350,14 @@ pub fn collect(root: &Path, container: bool) -> anyhow::Result<Vec<Drift>> {
     let mut out = Vec::new();
     if container {
         check_container(root, &mut out)?;
-    } else if publishes_image(root)? == Some(true) {
+    } else if ships_image(root)? {
         out.push(Drift::new(
-            GHCR_WORKFLOW.path,
+            gates::ARGS_LOCATION,
             format!(
-                "the release publishes an image, whose files are checked only with \
-                 `--container`; `ops init {CONTAINER_FLAGS}` adds it to the gate in .ops.toml"
+                "the repo ships an image, whose files only `--container` checks; \
+                 `ops init {CONTAINER_FLAGS}` adds the flag, or, to stop shipping it, delete {} \
+                 and its publish-jobs entry",
+                GHCR_WORKFLOW.path
             ),
         ));
     }
@@ -388,6 +387,13 @@ fn read_optional(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {rel}")),
     }
+}
+
+/// Whether the release publishes an image, or has the workflow to and lost the job.
+fn ships_image(root: &Path) -> anyhow::Result<bool> {
+    let wrapper = read_optional(root, GHCR_WORKFLOW.path)?
+        .is_some_and(|text| release::calls_workflow(&text, GHCR_WORKFLOW.calls));
+    Ok(wrapper || publishes_image(root)? == Some(true))
 }
 
 fn check_container(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {

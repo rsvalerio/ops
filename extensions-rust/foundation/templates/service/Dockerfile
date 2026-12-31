@@ -17,7 +17,7 @@ COPY . .
 # the same step.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --profile dist --locked --bin __APP__ \
+    cargo build --profile dist --locked __SELECT__--bin __APP__ \
     && cp target/dist/__APP__ /usr/local/bin/__APP__
 
 FROM builder AS binary-source

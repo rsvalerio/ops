@@ -418,7 +418,7 @@ fn without_the_container_flag_a_service_ships_no_image() {
 fn a_gate_without_the_container_flag_fails_where_the_release_publishes_an_image() {
     let dir = scaffolded();
     let drift = collect(dir.path(), false).expect("collect");
-    let messages = at(&drift, GHCR_WORKFLOW.path);
+    let messages = at(&drift, gates::ARGS_LOCATION);
     assert_eq!(messages.len(), 1, "{drift:?}");
     assert!(messages[0].contains("--rust --service --container"), "{messages:?}");
     assert_eq!(drift.len(), 1, "{drift:?}");
@@ -444,4 +444,44 @@ fn a_virtual_workspaces_service_is_its_one_binary() {
     let err = scaffold_service(dir.path(), false, WITH_IMAGE, None).expect_err("two binaries");
     let text = format!("{err:#}");
     assert!(text.contains("crates/web-app/Cargo.toml, crates/web-cli/Cargo.toml"), "{text}");
+}
+
+#[test]
+fn an_image_that_lost_its_publish_job_still_needs_the_container_flag() {
+    let dir = scaffolded();
+    let dist = read(&dir, DIST).replace(", \"./publish-ghcr\"", "");
+    assert!(!dist.contains("\"./publish-ghcr\""), "{dist}");
+    put(&dir, DIST, &dist);
+    let drift = collect(dir.path(), false).expect("collect");
+    assert_eq!(at(&drift, gates::ARGS_LOCATION).len(), 1, "{drift:?}");
+}
+
+#[test]
+fn a_forced_service_scaffold_does_not_drop_the_image() {
+    let dir = scaffolded();
+    let dist = read(&dir, DIST);
+    let options = ServiceOptions { container: false, ..WITH_IMAGE };
+    let err = scaffold_service(dir.path(), true, options, None).expect_err("refused");
+    assert!(format!("{err:#}").contains("--container"), "{err:#}");
+    assert_eq!(read(&dir, DIST), dist);
+    scaffold_service(dir.path(), true, WITH_IMAGE, None).expect("scaffold --force");
+}
+
+#[test]
+fn a_members_binary_is_built_by_package_and_the_roots_by_name_alone() {
+    let build = |dir: &tempfile::TempDir, flags: &str| {
+        for rel in [CI_WORKFLOW, DOCKERFILE, DOCKER_WORKFLOW] {
+            let text = read(dir, rel);
+            assert!(
+                text.contains(&format!("cargo build --profile dist --locked {flags}")),
+                "{rel}: {text}"
+            );
+        }
+    };
+    build(&scaffolded(), "--bin web-app");
+    let dir = project("[workspace]\nmembers = [\"crates/web\"]\n");
+    put(&dir, "crates/web/Cargo.toml", "[package]\nname = \"web\"\nversion = \"0.1.0\"\n");
+    put(&dir, "crates/web/src/bin/webd.rs", "fn main() {}\n");
+    scaffold_service(dir.path(), false, WITH_IMAGE, None).expect("scaffold");
+    build(&dir, "--package web --bin webd");
 }

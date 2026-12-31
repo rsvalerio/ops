@@ -408,6 +408,9 @@ pub fn check_with_release(
 ) -> anyhow::Result<Report> {
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
+    if !releases_with_cog(root) {
+        check_release_pin(root, &mut drift);
+    }
     gates::check(root, gates::Scope::Release, &mut drift)?;
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
@@ -430,6 +433,7 @@ pub fn check_with_service(
     drift.extend(release::collect(root, true)?);
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     drift.extend(service::collect(root, container)?);
+    check_release_pin(root, &mut drift);
     gates::check(root, scope, &mut drift)?;
     Ok(apply_waivers(drift, waivers, |key| container || !service::is_container_location(key)))
 }
@@ -582,6 +586,40 @@ fn ops_floor(template: OpsVersion, running: OpsVersion) -> OpsVersion {
     }
 }
 
+fn pinned_version(pin: &Value) -> Option<OpsVersion> {
+    pin.as_str().or_else(|| pin.get("version")?.as_str())?.parse().ok()
+}
+
+/// The first release that checks a repo without `cog.toml`, or a service without its image.
+const RELEASE_SCOPES_SINCE: OpsVersion = OpsVersion::new(0, 114, 0);
+
+/// Drift when CI's ops is too old for the release checks. An unusable pin is
+/// [`check_ops_pin`]'s drift.
+fn check_release_pin(root: &Path, out: &mut Vec<Drift>) {
+    let running = OPS_VERSION.parse::<OpsVersion>().ok();
+    if running.is_none_or(|running| running < RELEASE_SCOPES_SINCE) {
+        return;
+    }
+    let mise = release::load(root, MISE, &mut Vec::new()).ok();
+    let pin = mise
+        .as_ref()
+        .and_then(release::Loaded::value)
+        .and_then(|mise| pinned_version(mise.get("tools")?.get("ops")?));
+    out.extend(pin.and_then(release_pin_drift));
+}
+
+fn release_pin_drift(pin: OpsVersion) -> Option<Drift> {
+    (pin < RELEASE_SCOPES_SINCE).then(|| {
+        Drift::new(
+            format!("{MISE}:tools.ops"),
+            format!(
+                "expected \"{RELEASE_SCOPES_SINCE}\" or later, found \"{pin}\": an older ops fails \
+                 this repo's release gate in CI"
+            ),
+        )
+    })
+}
+
 /// The ops pin is a floor, so a newer pin passes; it is taken out of `expected`.
 fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
     let Some(floor) = expected
@@ -596,13 +634,10 @@ fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
         out.push(Drift::new(location, "missing"));
         return;
     };
-    let version = |v: &Value| {
-        v.as_str().or_else(|| v.get("version")?.as_str()).and_then(|v| v.parse::<OpsVersion>().ok())
-    };
-    let floor = version(&floor)
+    let floor = pinned_version(&floor)
         .zip(OPS_VERSION.parse().ok())
         .map(|(template, running)| ops_floor(template, running));
-    if version(pin).zip(floor).is_none_or(|(have, want)| have < want) {
+    if pinned_version(pin).zip(floor).is_none_or(|(have, want)| have < want) {
         let floor = floor.map_or_else(|| OPS_VERSION.to_owned(), |floor| floor.to_string());
         out.push(Drift::new(
             location,

@@ -800,3 +800,33 @@ fn the_dist_template_points_at_the_build_setup_file() {
     assert!(BUILD_SETUP.path.ends_with("dist-build-setup.yml"));
     assert!(get_value(&dist, &["dist", "allow-dirty"]).is_none());
 }
+
+#[test]
+fn forges_bump_without_an_engine_is_drift_to_the_static_check_too() {
+    let dir = released();
+    std::fs::remove_file(dir.path().join(COG)).expect("rm cog.toml");
+    assert!(rules(&dir).is_empty(), "a repo that bumps its own way: {:?}", rules(&dir));
+    put(&dir, WORKFLOWS[0].path, WORKFLOWS[0].template);
+    assert_eq!(at(&rules(&dir), BUMP_LOCATION).len(), 1, "{:?}", rules(&dir));
+}
+
+#[test]
+fn a_bump_that_is_not_a_table_is_drift_and_stops_the_scaffold() {
+    let dir = project(PACKAGE);
+    put(&dir, OPS_TOML, "bump = false\n");
+    let drift = collect(dir.path(), false).expect("check");
+    assert_eq!(at(&drift, BUMP_LOCATION), vec![INVALID_BUMP]);
+    let err = scaffold_release(dir.path(), true, None).expect_err("refused");
+    assert!(format!("{err:#}").contains(INVALID_BUMP), "{err:#}");
+    assert!(!dir.path().join(DIST).exists());
+}
+
+#[test]
+fn inline_package_metadata_takes_the_dist_key() {
+    for metadata in ["{ custom = true }", "{ dist = { formula = \"app\" } }"] {
+        let dir = project(&format!("{PACKAGE}publish = false\nmetadata = {metadata}\n"));
+        scaffold_release(dir.path(), false, None).expect("scaffold");
+        let manifest: toml::Table = toml::from_str(&read(&dir, MANIFEST)).expect("still parses");
+        assert_eq!(manifest["package"]["metadata"]["dist"]["dist"].as_bool(), Some(true));
+    }
+}
