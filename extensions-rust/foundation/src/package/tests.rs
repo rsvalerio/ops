@@ -66,13 +66,15 @@ fn a_src_bin_outside_the_repo_names_no_binary() {
 
 #[test]
 fn the_service_binary_is_the_target_cargo_builds() {
-    let cases: [(&str, &[&str], Option<&str>); 7] = [
+    let cases: [(&str, &[&str], Option<&str>); 9] = [
         ("", &["src/main.rs"], Some("app")),
         ("", &["src/bin/appd.rs"], Some("appd")),
         ("", &["src/bin/appd/main.rs"], Some("appd")),
         ("", &["src/bin/appd.rs", "src/bin/fixtures.rs/data.txt"], Some("appd")),
         ("", &["src/main.rs", "src/bin/tool.rs"], Some("app")),
         ("", &["src/bin/one.rs", "src/bin/two.rs"], None),
+        ("", &["src/lib.rs"], None),
+        ("autobins = false\n", &["src/main.rs"], None),
         ("[[bin]]\nname = \"appd\"\npath = \"src/main.rs\"\n", &["src/main.rs"], Some("appd")),
     ];
     for (lines, files, expected) in cases {

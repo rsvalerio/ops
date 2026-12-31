@@ -190,7 +190,7 @@ To release by hand instead, start from a clean, up-to-date `main`, and see what 
 - The push needs the ruleset's bypass, since `main` otherwise takes changes only through a PR.
 - The tag alone starts no release. `--ref "$tag"` builds the tagged commit, where `--ref main` would take in whatever merged since.
 - If the signing, the tag or the push fails, nothing was released. Fix the cause and finish the remaining steps, or start over: `git tag -d <tag> && git fetch origin && git reset --hard origin/main`.
-- If the dispatch fails, the release commit and tag are on GitHub, so do not bump again: run the last line once more.
+- If the dispatch fails, the release commit and tag are on GitHub, so do not bump again: start the release with `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`.
 
 ## Supported Platforms
 

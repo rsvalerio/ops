@@ -210,7 +210,7 @@ fn plan(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<Ide
 /// `ci.yml` or `.ops.toml` cannot take the scaffold's entries.
 pub fn plan_service(root: &Path, force: bool, options: ServiceOptions) -> anyhow::Result<()> {
     let id = plan(root, force, options)?;
-    release::plan_release(root, options.scope())?;
+    release::plan_release(root, force, options.scope())?;
     // Under `force` the foundation replaces ci.yml first.
     if !force {
         plan_deb_job(root, &id)?;

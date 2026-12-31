@@ -150,7 +150,7 @@ fn scaffold_to(
 ) -> anyhow::Result<ExitCode> {
     match scope {
         Scope::Foundation => {}
-        Scope::Release(_) => ops_rust_foundation::plan_release_scaffold(root)?,
+        Scope::Release(_) => ops_rust_foundation::plan_release_scaffold(root, force)?,
         Scope::Service(options, _) => ops_rust_foundation::plan_service(root, force, options)?,
     }
     // The foundation replaces ci.yml and the service adds its job back, so a failure between them

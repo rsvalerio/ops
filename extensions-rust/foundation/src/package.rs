@@ -75,7 +75,7 @@ impl Package {
     ///
     /// # Errors
     ///
-    /// If the package has several binaries and none carries its name, or a source path resolves
+    /// If the package has no binary, or several and none carries its name, or a source path resolves
     /// outside the repo.
     pub fn service_binary(&self, root: &Path) -> anyhow::Result<String> {
         let package = self
@@ -86,7 +86,10 @@ impl Package {
         }
         let names = self.binaries(root)?;
         match names.as_slice() {
-            [] => Ok(package.to_owned()),
+            [] => anyhow::bail!(
+                "{} builds no binary, and --service needs one: add src/main.rs or a [[bin]]",
+                self.path
+            ),
             [one] => Ok(one.clone()),
             _ if names.iter().any(|name| name == package) => Ok(package.to_owned()),
             _ => anyhow::bail!(

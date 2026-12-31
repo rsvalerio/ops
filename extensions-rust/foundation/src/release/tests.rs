@@ -876,15 +876,36 @@ fn ops_toml_is_read_under_its_own_size_limit() {
     assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
 }
 
+/// The scaffold fits exactly up to the limit, with every edit it makes counted.
 #[test]
 fn a_scaffold_that_would_grow_ops_toml_past_the_limit_writes_nothing() {
-    let dir = project(PACKAGE);
-    let room = usize::try_from(ops_core::config::ops_toml_max_bytes()).expect("cap") - 64;
-    let text = format!("# {}\n", "x".repeat(room));
-    put(&dir, OPS_TOML, &text);
-    let err = plan_release_scaffold(dir.path()).expect_err("too large");
-    assert!(format!("{err:#}").contains("past the"), "{err:#}");
-    assert!(scaffold_release(dir.path(), false, None).is_err());
-    assert_eq!(std::fs::read_to_string(dir.path().join(OPS_TOML)).expect("read"), text);
-    assert!(!dir.path().join(DIST).exists());
+    let cap = usize::try_from(ops_core::config::ops_toml_max_bytes()).expect("cap");
+    // The comment has no newline at its end, so each block added brings its own.
+    let config = |filler: usize| {
+        let dir = project(PACKAGE);
+        put(
+            &dir,
+            OPS_TOML,
+            &format!("[commands.foundation-release]\nprogram = \"x\"\n# {}", "x".repeat(filler)),
+        );
+        dir
+    };
+    for force in [false, true] {
+        let size = |filler: usize| {
+            let dir = config(filler);
+            crate::scaffold(dir.path(), force).expect("foundation");
+            scaffold_release(dir.path(), force, None).expect("release");
+            std::fs::read_to_string(dir.path().join(OPS_TOML)).expect("read").len()
+        };
+        let filler = cap - size(0);
+        assert_eq!(size(filler), cap, "force: {force}");
+
+        let dir = config(filler + 1);
+        let before = std::fs::read_to_string(dir.path().join(OPS_TOML)).expect("read");
+        let err = plan_release_scaffold(dir.path(), force).expect_err("one byte over");
+        assert!(format!("{err:#}").contains("past the"), "{err:#}");
+        assert!(scaffold_release(dir.path(), force, None).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(OPS_TOML)).expect("read"), before);
+        assert!(!dir.path().join(DIST).exists());
+    }
 }

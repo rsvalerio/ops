@@ -9,6 +9,7 @@ use toml::Value;
 use crate::compare::{self, Drift, Rule};
 
 pub mod dist_cli;
+use crate::ci::CI_WORKFLOW;
 use crate::package::{self, Package, Shipped};
 use crate::{
     append_block, edit_ops_toml, ensure_inside, gates, get_path, parse_failure, read_inside,
@@ -23,8 +24,6 @@ const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
 const METADATA_KEY: &str = "package.metadata.dist.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
 const SCAFFOLD_FLAGS: &str = "--rust --release";
-/// At most what the `[lint_actions]` entry adds to `.ops.toml`, its header included.
-const LINT_ALLOW_ROOM: usize = 128;
 const BUMP_LOCATION: &str = ".ops.toml:bump";
 const DIST_MISE_KEY: &str = "github:axodotdev/cargo-dist";
 const OPS_TOML: &str = ".ops.toml";
@@ -611,7 +610,7 @@ pub fn scaffold_release_for(
     }
     // Planned first, so a `.ops.toml` the merge cannot handle writes nothing.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
-    plan_release(root, scope)?;
+    plan_release(root, force, scope)?;
     let service = scope != gates::Scope::Release;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
@@ -651,20 +650,32 @@ pub fn scaffold_release_for(
 /// # Errors
 ///
 /// If a manifest cannot be read, or `.ops.toml` cannot take the scaffold's entries.
-pub fn plan_release(root: &Path, scope: gates::Scope) -> anyhow::Result<()> {
-    let mut size = gates::plan(root, scope)?.len();
-    if plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?.is_some() {
-        size = size.saturating_add(LINT_ALLOW_ROOM);
-    }
+pub fn plan_release(root: &Path, force: bool, scope: gates::Scope) -> anyhow::Result<()> {
     package::shipped(root)?;
-    match bump_table(root)? {
-        Bump::Invalid => anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}"),
-        Bump::Missing => size = size.saturating_add(BUMP_BLOCK.len()).saturating_add(1),
-        Bump::Table(_) | Bump::Unknown => {}
+    let bump = bump_table(root)?;
+    if matches!(bump, Bump::Invalid) {
+        anyhow::bail!("{BUMP_LOCATION}: {INVALID_BUMP}");
     }
+    // The edits of the foundation and the release, in the order they are written.
+    let mut text = edit_ops_toml(root)?.to_string();
+    for calls in [&[CI_WORKFLOW.calls][..], &WORKFLOWS.map(|w| w.calls)] {
+        let mut doc: toml_edit::DocumentMut = text.parse()?;
+        if allow_calls(&mut doc, calls)? {
+            text = doc.to_string();
+        }
+    }
+    text = gates::plan(&text, force, scope)?;
+    if matches!(bump, Bump::Missing) {
+        append_block(&mut text, BUMP_BLOCK);
+    }
+    ensure_fits(&text)
+}
+
+/// Refuse to write an `.ops.toml` that ops would then refuse to read.
+fn ensure_fits(text: &str) -> anyhow::Result<()> {
     let cap = ops_core::config::ops_toml_max_bytes();
     anyhow::ensure!(
-        u64::try_from(size)? <= cap,
+        u64::try_from(text.len())? <= cap,
         "the scaffold would grow {OPS_TOML} past the {cap} bytes ops reads; move some of it to \
          .ops.d/"
     );
@@ -676,8 +687,8 @@ pub fn plan_release(root: &Path, scope: gates::Scope) -> anyhow::Result<()> {
 /// # Errors
 ///
 /// If a manifest cannot be read, or `.ops.toml` cannot take the scaffold's entries.
-pub fn plan_release_scaffold(root: &Path) -> anyhow::Result<()> {
-    plan_release(root, gates::Scope::Release)
+pub fn plan_release_scaffold(root: &Path, force: bool) -> anyhow::Result<()> {
+    plan_release(root, force, gates::Scope::Release)
 }
 
 /// Add `[bump]` to `.ops.toml`. Beside a `cog.toml` it changes no release yet.
@@ -737,7 +748,16 @@ pub fn plan_lint_allow(
     let path = root.join(OPS_TOML);
     let existed = path.symlink_metadata().is_ok();
     let mut doc = edit_ops_toml(root)?;
-    let table = ops_core::config::ensure_table(&mut doc, "lint_actions")?;
+    if !allow_calls(&mut doc, calls)? {
+        return Ok(None);
+    }
+    ensure_fits(&doc.to_string())?;
+    Ok(Some((doc, if existed { Outcome::Added } else { Outcome::Created })))
+}
+
+/// Add [`FORGE_LINT_ALLOW`] to `doc` unless its entries cover `calls`; whether it was added.
+fn allow_calls(doc: &mut toml_edit::DocumentMut, calls: &[&str]) -> anyhow::Result<bool> {
+    let table = ops_core::config::ensure_table(doc, "lint_actions")?;
     let allow = table
         .entry("allow")
         .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
@@ -749,11 +769,10 @@ pub fn plan_lint_allow(
             .filter_map(toml_edit::Value::as_str)
             .any(|prefix| ops_core::config::LintActionsSection::prefix_allows(prefix, call))
     });
-    if covered {
-        return Ok(None);
+    if !covered {
+        allow.push(FORGE_LINT_ALLOW);
     }
-    allow.push(FORGE_LINT_ALLOW);
-    Ok(Some((doc, if existed { Outcome::Added } else { Outcome::Created })))
+    Ok(!covered)
 }
 
 /// Append `[profile.dist]` to the root manifest; under `force`, replace it.
