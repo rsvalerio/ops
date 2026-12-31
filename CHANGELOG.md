@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.113.0](https://github.com/rsvalerio/ops/compare/a9c745c70b0044542d66b436dd80a2ba66ec5deb..v0.113.0) - 2026-12-31
+#### 🚀 Features
+- (**config**) lint and test feature sets alone with [cargo.feature_sets] - ([516f445](https://github.com/rsvalerio/ops/commit/516f44501004241389b8671bf4f0489ecdd61987)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**config**) let clones reach the feature set commands - ([e3e9909](https://github.com/rsvalerio/ops/commit/e3e990925e02f3928e1c177faba0105b51688d6a)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- pin ops 0.112.0 and leave more of .ops.toml to its defaults - ([858fedb](https://github.com/rsvalerio/ops/commit/858fedb3379880a3df3955954d76e21f274fb6b5)) - [@rsvalerio](https://github.com/rsvalerio)
+- pin ops 0.111.0 and drop the gates it runs by default - ([a9c745c](https://github.com/rsvalerio/ops/commit/a9c745c70b0044542d66b436dd80a2ba66ec5deb)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.112.0](https://github.com/rsvalerio/ops/compare/28482e075000741300e0d881fd175ad7317bc4d7..v0.112.0) - 2026-12-31
 #### 🚀 Features
 - ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**cli**) add ops secrets, a commit-msg hook and the gate composite - ([28482e0](https://github.com/rsvalerio/ops/commit/28482e075000741300e0d881fd175ad7317bc4d7)) - [@rsvalerio](https://github.com/rsvalerio)
