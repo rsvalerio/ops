@@ -2,6 +2,19 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.114.1](https://github.com/rsvalerio/ops/compare/f649d74524f815f50192e3058f899904dff3e8ff..v0.114.1) - 2026-12-31
+#### 🐛 Bug Fixes
+- (**cli**) check the exact .ops.toml a scaffold would write - ([6928275](https://github.com/rsvalerio/ops/commit/69282756c6f27a026c46f55bf8c7523e1659f8dc)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) match the .deb spec check to the binaries cargo builds - ([38b0588](https://github.com/rsvalerio/ops/commit/38b05883072a7875af6622a6cb03c692d9557b88)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) match the .deb spec check to the binaries cargo builds - ([e451482](https://github.com/rsvalerio/ops/commit/e451482c3b0110016b797d0b4ad38b881c5dd533)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 📚 Documentation
+- stop a release by hand at the first failed step - ([5153a5d](https://github.com/rsvalerio/ops/commit/5153a5deec2ee9cc6612bb16af3e6568b7e00dfe)) - [@rsvalerio](https://github.com/rsvalerio)
+- sign, push and dispatch a release made by hand - ([39358e8](https://github.com/rsvalerio/ops/commit/39358e86845114f2dcaa0a9e6ff3e32eb6b7e287)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- release with ops bump instead of cocogitto - ([f649d74](https://github.com/rsvalerio/ops/commit/f649d74524f815f50192e3058f899904dff3e8ff)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.114.0](https://github.com/rsvalerio/ops/compare/9a4a25861a9be5055a821e14e60f43c9019b9593..v0.114.0) - 2026-12-31
 #### 🚀 Features
 - ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**cli**) scaffold ops bump and make the container opt-in - ([9a4a258](https://github.com/rsvalerio/ops/commit/9a4a25861a9be5055a821e14e60f43c9019b9593)) - [@rsvalerio](https://github.com/rsvalerio)
