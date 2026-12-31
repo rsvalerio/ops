@@ -461,6 +461,22 @@ timeout_secs = 1
 }
 
 #[test]
+fn cli_a_stack_default_does_not_run_over_a_config_that_fails_to_load() {
+    with_ops_toml("stack = \"rust\"\n[skip.qa]\nrelease-lnt = \"x\"\n", |dir| {
+        for args in [&["qa"][..], &["--dry-run", "qa"]] {
+            ops()
+                .current_dir(dir)
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("has no such step"))
+                .stderr(predicate::str::contains("no command was run"));
+        }
+        ops().current_dir(dir).arg("--help").assert().success();
+    });
+}
+
+#[test]
 fn cli_run_with_malformed_toml() {
     // Must cite the parse error, not just any non-zero exit.
     with_ops_toml(

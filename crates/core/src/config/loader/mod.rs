@@ -184,16 +184,18 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
 /// warning naming `context`. Cwd-sensitive; prefer [`load_config_or_default_at`].
 #[must_use]
 pub fn load_config_or_default(context: &str) -> Config {
-    load_config_or_default_with(load_config(), context)
+    config_or_default(load_config(), context)
 }
 
 /// Workspace-root-aware variant of [`load_config_or_default`].
 #[must_use]
 pub fn load_config_or_default_at(workspace_root: &Path, context: &str) -> Config {
-    load_config_or_default_with(load_config_at(workspace_root), context)
+    config_or_default(load_config_at(workspace_root), context)
 }
 
-fn load_config_or_default_with(result: anyhow::Result<Config>, context: &str) -> Config {
+/// [`load_config_or_default`] for a load already made, so its caller can tell the two apart.
+#[must_use]
+pub fn config_or_default(result: anyhow::Result<Config>, context: &str) -> Config {
     match result {
         Ok(c) => c,
         Err(e) => {

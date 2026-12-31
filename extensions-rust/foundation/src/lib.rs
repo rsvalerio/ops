@@ -227,9 +227,13 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     for member in &manifest.members {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
-    // First, so a config that does not parse fails before anything is written.
+    // Before any write, so a config that cannot take the scaffold fails with nothing changed.
+    let mut lint_allow = ci::plan_lint_allow(root)?;
     let locked = if force { gates::repair_locked(root)? } else { None };
-    let lint_allow = ci::plan_lint_allow(root)?;
+    if locked.is_some() {
+        // The plan holds the text of `.ops.toml` from before the repair.
+        lint_allow = ci::plan_lint_allow(root)?;
+    }
     let mut written = Vec::new();
     for file in &FILES {
         let outcome =

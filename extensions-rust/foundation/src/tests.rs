@@ -546,6 +546,21 @@ fn a_forced_scaffold_writes_nothing_over_a_config_that_does_not_parse() {
 }
 
 #[test]
+fn a_forced_scaffold_repairs_locking_and_the_allow_list_together_or_not_at_all() {
+    let dir = workspace();
+    let config = dir.path().join(".ops.toml");
+    let refused = "lint_actions = { allow = [] }\n[cargo]\nlocked = false\n";
+    std::fs::write(&config, refused).expect("write");
+    scaffold(dir.path(), true).expect_err("an inline table cannot take the entry");
+    assert_eq!(read(&dir, ".ops.toml"), refused);
+
+    std::fs::write(&config, "[cargo]\nlocked = false\n").expect("write");
+    scaffold(dir.path(), true).expect("scaffold");
+    let text = read(&dir, ".ops.toml");
+    assert!(text.contains("locked = true") && text.contains("rsvalerio/forge/"), "{text}");
+}
+
+#[test]
 fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
     let dir = workspace();
     scaffold(dir.path(), false).expect("scaffold");
