@@ -28,7 +28,8 @@ pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<Exi
         if !is_workspace(root)? {
             writeln!(out, "nothing to check")?;
         } else if dry_run {
-            writeln!(out, "cargo {}", METADATA_ARGS.join(" "))?;
+            let cargo = ops_core::subprocess::resolve_cargo_bin();
+            writeln!(out, "{}", render(&cargo, &os(METADATA_ARGS)))?;
             writeln!(out, "then fails if a workspace member declares one")?;
         } else {
             refuse_member_rust_version(root)?;
