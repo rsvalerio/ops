@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 
@@ -67,7 +68,6 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
     let manifest = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     let Some(declared) = declared_rust_version(&manifest)? else {
-        #[cfg(feature = "stack-rust")]
         refuse_member_rust_version(root, &manifest)?;
         return Ok(None);
     };
@@ -85,26 +85,32 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
+/// Bound on `cargo metadata --no-deps`, which resolves nothing.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A `rust-version` only a member declares would go unchecked, so it is no pass.
-#[cfg(feature = "stack-rust")]
 fn refuse_member_rust_version(root: &Path, manifest: &str) -> anyhow::Result<()> {
-    let manifest = ops_cargo_toml::CargoToml::parse(manifest).context("parsing Cargo.toml")?;
-    for member in ops_about_rust::resolved_workspace_members(&manifest, root) {
-        if !ops_about_rust::member_path_is_workspace_safe_or_warn(&member, "msrv") {
-            continue;
-        }
-        let path = root.join(&member).join("Cargo.toml");
-        // Refuses a symlink or a FIFO in a manifest's place.
-        let text = match ops_core::text::read_capped_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).context("reading a workspace member"),
-        };
-        if let Some(version) = declared_rust_version(&text)? {
+    let manifest: toml::Table = toml::from_str(manifest).context("parsing Cargo.toml")?;
+    if !manifest.contains_key("workspace") {
+        return Ok(());
+    }
+    let label = "cargo metadata --no-deps";
+    let args = ["metadata", "--no-deps", "--format-version", "1"];
+    let output = ops_core::subprocess::run_cargo(&args, root, METADATA_TIMEOUT, label)
+        .context("listing the workspace members")?;
+    if !output.status.success() {
+        bail!("{label} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).with_context(|| format!("parsing {label}"))?;
+    let packages =
+        metadata.get("packages").and_then(|p| p.as_array()).map_or(&[][..], Vec::as_slice);
+    for package in packages {
+        if let Some(version) = package.get("rust_version").and_then(|v| v.as_str()) {
             bail!(
-                "{member}/Cargo.toml declares rust-version {version:?}, but the root Cargo.toml \
-                 declares none; set it in [workspace.package] and inherit it with \
-                 `rust-version.workspace = true`"
+                "{} declares rust-version {version:?}, but the root Cargo.toml declares none; \
+                 set it in [workspace.package] and inherit it with `rust-version.workspace = true`",
+                package.get("name").and_then(|n| n.as_str()).unwrap_or("a workspace member")
             );
         }
     }
@@ -217,19 +223,19 @@ mod tests {
         assert_eq!(run_msrv(dir.path(), true, false).unwrap(), ExitCode::SUCCESS);
     }
 
-    #[cfg(feature = "stack-rust")]
     #[test]
     fn a_rust_version_only_a_member_declares_is_an_error() {
-        // Canonical, because a path through a symlink such as macOS's `/var` is refused.
-        let dir = ops_core::test_utils::canonical_tempdir().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
-        std::fs::create_dir(dir.path().join("a")).unwrap();
-        let member = dir.path().join("a/Cargo.toml");
-        std::fs::write(&member, "[package]\nname = \"a\"\n").unwrap();
+        let dir = root("[workspace]\nresolver = \"2\"\nmembers = [\"crates/f*\"]\n", None);
+        let member = dir.path().join("crates/foo");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(member.join("src/lib.rs"), "").unwrap();
+        let package = "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        std::fs::write(member.join("Cargo.toml"), package).unwrap();
         assert_eq!(checked_msrv(dir.path()).unwrap(), None);
-        std::fs::write(&member, "[package]\nname = \"a\"\nrust-version = \"1.85\"\n").unwrap();
+        let declared = format!("{package}rust-version = \"1.85\"\n");
+        std::fs::write(member.join("Cargo.toml"), declared).unwrap();
         let err = checked_msrv(dir.path()).unwrap_err().to_string();
-        assert!(err.contains("a/Cargo.toml") && err.contains("[workspace.package]"), "{err}");
+        assert!(err.contains("foo") && err.contains("[workspace.package]"), "{err}");
     }
 
     #[test]
