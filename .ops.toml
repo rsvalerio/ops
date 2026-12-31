@@ -62,3 +62,21 @@ category = "Testing"
 commands = ["qa"]
 fail_fast = true
 help = "Run run-before-push checks before pushing"
+
+# `ops bump` releases ops itself, run by forge's bump workflow. See docs/releasing.md.
+[bump]
+authors = { "Rodrigo Valeri" = "rsvalerio" }
+
+# The changelog's section titles.
+[bump.types]
+feat = "🚀 Features"
+fix = "🐛 Bug Fixes"
+doc = "📚 Documentation"
+docs = "📚 Documentation"
+perf = "⚡ Performance"
+refactor = "🚜 Refactoring"
+style = "🎨 Styling"
+test = "🧪 Testing"
+build = "🔧 Build System"
+ci = "🔄 CI/CD"
+chore = "⚙️ Miscellaneous"
