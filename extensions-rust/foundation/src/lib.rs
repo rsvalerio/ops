@@ -13,7 +13,7 @@ mod service;
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use indexmap::IndexMap;
@@ -226,6 +226,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
     // Before any write, so a config that cannot take the scaffold fails with nothing changed.
+    read_inside(root, gitignore::GITIGNORE)?;
     let mut lint_allow = ci::plan_lint_allow(root)?;
     let locked = if force { gates::repair_locked(root)? } else { None };
     if locked.is_some() {
@@ -298,12 +299,13 @@ fn ensure_real_dir(dir: &Path) -> anyhow::Result<()> {
 fn read_inside(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
     let canonical_root =
         root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
-    ensure_inside(root, &canonical_root, rel)?;
-    match std::fs::read_to_string(root.join(rel)) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {rel}")),
-    }
+    let Some(resolved) = ensure_inside(root, &canonical_root, rel)? else {
+        return Ok(None);
+    };
+    // Refuses a FIFO or device, which would block, and an oversized file.
+    ops_core::text::read_capped_to_string(&resolved)
+        .map(Some)
+        .with_context(|| format!("reading {rel}"))
 }
 
 /// The root `Cargo.toml`, which every command here needs.
@@ -315,19 +317,22 @@ fn read_root_manifest(root: &Path) -> anyhow::Result<String> {
 
 /// `.ops.toml` for editing, empty when there is none.
 fn edit_ops_toml(root: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
-    read_inside(root, ".ops.toml")?;
+    let canonical_root =
+        root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
+    ensure_inside(root, &canonical_root, ".ops.toml")?;
     ops_core::config::read_ops_toml(&root.join(".ops.toml"))
 }
 
-/// Refuse a path resolving outside `canonical_root`, as through a symlinked member.
-fn ensure_inside(root: &Path, canonical_root: &Path, rel: &str) -> anyhow::Result<()> {
+/// Where `rel` resolves to, or `None` when it does not exist. Refuses a path resolving outside
+/// `canonical_root`, as through a symlinked member.
+fn ensure_inside(root: &Path, canonical_root: &Path, rel: &str) -> anyhow::Result<Option<PathBuf>> {
     match root.join(rel).canonicalize() {
-        Ok(resolved) if resolved.starts_with(canonical_root) => Ok(()),
+        Ok(resolved) if resolved.starts_with(canonical_root) => Ok(Some(resolved)),
         Ok(resolved) => anyhow::bail!(
             "{rel} resolves to {}, outside the repo; refusing to follow it",
             resolved.display()
         ),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("resolving {rel}")),
     }
 }
@@ -433,7 +438,7 @@ pub fn check_with_release(
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
     if !releases_with_cog(root) {
-        check_release_pin(root, &mut drift);
+        check_release_pin(root, &mut drift)?;
     }
     gates::check(root, gates::Scope::Release, &mut drift)?;
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
@@ -457,7 +462,7 @@ pub fn check_with_service(
     drift.extend(release::collect(root, true)?);
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
     drift.extend(service::collect(root, container)?);
-    check_release_pin(root, &mut drift);
+    check_release_pin(root, &mut drift)?;
     gates::check(root, scope, &mut drift)?;
     Ok(apply_waivers(drift, waivers, |key| container || !service::is_container_location(key)))
 }
@@ -615,17 +620,15 @@ const RELEASE_SCOPES_SINCE: OpsVersion = OpsVersion::new(0, 114, 0);
 
 /// Drift when CI's ops is too old for the release checks. An unusable pin is
 /// [`check_ops_pin`]'s drift.
-fn check_release_pin(root: &Path, out: &mut Vec<Drift>) {
+fn check_release_pin(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let running = OPS_VERSION.parse::<OpsVersion>().ok();
     if running.is_none_or(|running| running < RELEASE_SCOPES_SINCE) {
-        return;
+        return Ok(());
     }
-    let mise = release::load(root, MISE, &mut Vec::new()).ok();
-    let pin = mise
-        .as_ref()
-        .and_then(release::Loaded::value)
-        .and_then(|mise| pinned_version(mise.get("tools")?.get("ops")?));
+    let mise = release::load(root, MISE, &mut Vec::new())?;
+    let pin = mise.value().and_then(|mise| pinned_version(mise.get("tools")?.get("ops")?));
     out.extend(pin.and_then(release_pin_drift));
+    Ok(())
 }
 
 fn release_pin_drift(pin: OpsVersion) -> Option<Drift> {

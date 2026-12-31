@@ -4,10 +4,11 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use indexmap::IndexMap;
 use ops_core::config::Config;
 use ops_core::ui::sanitise_to_string;
-use ops_rust_foundation::{AptRepository, Outcome, Report, ServiceOptions};
+use ops_rust_foundation::{AptRepository, Outcome, Report, ServiceOptions, Written};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -120,18 +121,12 @@ fn run_release_check_to(
 
 /// Under `--release` and `--service`, the scope's dist program writes
 /// release.yml once the scaffold has written the config it is generated from.
-fn scaffold_to(
+fn write_scaffold(
     root: &Path,
     force: bool,
     scope: Scope,
     extras: Extras<'_>,
-    w: &mut dyn Write,
-) -> anyhow::Result<ExitCode> {
-    match scope {
-        Scope::Foundation => {}
-        Scope::Release(_) => ops_rust_foundation::plan_release_scaffold(root)?,
-        Scope::Service(options, _) => ops_rust_foundation::plan_service(root, force, options)?,
-    }
+) -> anyhow::Result<Vec<Written>> {
     let mut written = ops_rust_foundation::scaffold(root, force)?;
     match scope {
         Scope::Foundation => {}
@@ -146,6 +141,37 @@ fn scaffold_to(
     if extras.commits {
         written.extend(ops_rust_foundation::scaffold_commits(root, force)?);
     }
+    Ok(written)
+}
+
+fn scaffold_to(
+    root: &Path,
+    force: bool,
+    scope: Scope,
+    extras: Extras<'_>,
+    w: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    match scope {
+        Scope::Foundation => {}
+        Scope::Release(_) => ops_rust_foundation::plan_release_scaffold(root)?,
+        Scope::Service(options, _) => ops_rust_foundation::plan_service(root, force, options)?,
+    }
+    // The foundation replaces ci.yml and the service adds its job back, so a failure between them
+    // would leave CI without it.
+    let ci = root.join(ops_rust_foundation::CI_WORKFLOW.path);
+    let before = if force && matches!(scope, Scope::Service(..)) {
+        ops_core::text::read_capped_to_string(&ci).ok()
+    } else {
+        None
+    };
+    let written = match (write_scaffold(root, force, scope, extras), before) {
+        (Err(e), Some(before)) => {
+            ops_core::config::atomic_write(&ci, before.as_bytes())
+                .with_context(|| format!("restoring ci.yml after: {e:#}"))?;
+            return Err(e);
+        }
+        (written, _) => written?,
+    };
     for written in written {
         let target = sanitise_to_string(&written.target);
         match written.outcome {
@@ -569,6 +595,22 @@ mod tests {
 
         std::fs::write(dir.path().join(".ops.toml"), "extend = \"x\"\n").expect(".ops.toml");
         let scope = Scope::Service(image, NO_DIST);
+        assert!(run_scaffold_to(dir.path(), true, scope, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&ci).expect("ci.yml"), before);
+    }
+
+    /// Found only once the service scaffold runs, after the foundation replaced ci.yml.
+    #[test]
+    fn a_forced_service_scaffold_that_fails_midway_puts_ci_yml_back() {
+        let dir = rust_project();
+        let manifest = "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n";
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).expect("manifest");
+        let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
+        output(|w| run_scaffold_to(dir.path(), false, scope, w).map(drop));
+        let ci = dir.path().join(".github/workflows/ci.yml");
+        let before = std::fs::read_to_string(&ci).expect("ci.yml");
+        std::fs::remove_dir_all(dir.path().join("packaging")).expect("rm");
+        std::fs::write(dir.path().join("packaging"), "a file, not a directory").expect("write");
         assert!(run_scaffold_to(dir.path(), true, scope, &mut Vec::new()).is_err());
         assert_eq!(std::fs::read_to_string(&ci).expect("ci.yml"), before);
     }

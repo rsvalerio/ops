@@ -7,7 +7,7 @@ use anyhow::Context;
 
 use crate::{append_block, Outcome, Written};
 
-const GITIGNORE: &str = ".gitignore";
+pub const GITIGNORE: &str = ".gitignore";
 
 /// The entries a Rust repo ignores.
 pub const GITIGNORE_TEMPLATE: &str = include_str!("../templates/gitignore");

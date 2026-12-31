@@ -428,7 +428,7 @@ fn ships_image(root: &Path) -> anyhow::Result<bool> {
 
 fn check_container(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     match read_inside(root, DOCKERFILE)? {
-        Some(text) => check_dockerfile(root, &text, out),
+        Some(text) => check_dockerfile(mise_rust_pin(root)?.as_deref(), &text, out),
         None => out.push(Drift::new(DOCKERFILE, format!("missing; {CONTAINER_HINT}"))),
     }
     for path in [DOCKERIGNORE, DOCKER_WORKFLOW] {
@@ -483,7 +483,7 @@ fn is_rust_image(image: &str) -> bool {
 
 /// Every base image is pinned by digest, and the Rust builder's tag names
 /// mise.toml's toolchain, so the image builds what the gates tested.
-fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
+fn check_dockerfile(pin: Option<&str>, text: &str, out: &mut Vec<Drift>) {
     let mut stages: Vec<&str> = Vec::new();
     let mut rust_tags: Vec<&str> = Vec::new();
     for (image, stage) in from_lines(text) {
@@ -504,7 +504,7 @@ fn check_dockerfile(root: &Path, text: &str, out: &mut Vec<Drift>) {
         stages.extend(stage);
     }
     check_binary_switch(text, out);
-    let Some(pin) = mise_rust_pin(root) else {
+    let Some(pin) = pin else {
         return;
     };
     let pin = pin.trim_start_matches('v');
@@ -589,11 +589,12 @@ fn copies_dist_bin(text: &str) -> bool {
 }
 
 /// mise.toml's rust version; a missing or broken file is the gate check's.
-fn mise_rust_pin(root: &Path) -> Option<String> {
-    let text = read_inside(root, MISE).ok()??;
-    let mise: toml::Table = toml::from_str(&text).ok()?;
-    let spec = mise.get("tools")?.get("rust")?;
-    spec.as_str().or_else(|| spec.get("version")?.as_str()).map(str::to_owned)
+fn mise_rust_pin(root: &Path) -> anyhow::Result<Option<String>> {
+    let mise = release::load(root, MISE, &mut Vec::new())?;
+    Ok(mise.value().and_then(|mise| {
+        let spec = mise.get("tools")?.get("rust")?;
+        spec.as_str().or_else(|| spec.get("version")?.as_str()).map(str::to_owned)
+    }))
 }
 
 /// Whether dist runs the image's publish job; `None` where `dist-workspace.toml` is missing or
@@ -632,21 +633,23 @@ fn spec_keys(text: &str) -> impl Iterator<Item = &str> {
 /// archive no longer has it.
 fn check_spec_app(root: &Path, text: &str, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let shipped = package::shipped(root)?;
-    let Some(binary) = shipped.package().and_then(|package| package.service_binary(root).ok())
-    else {
+    let Some(package) = shipped.package() else {
         return Ok(());
     };
+    let binaries = package.binaries(root)?;
     let app = text
         .lines()
         .find_map(|line| line.strip_prefix("app:"))
         .and_then(|value| value.split('#').next())
         .map(|value| value.trim().trim_matches(['"', '\'']));
-    if let Some(app) = app.filter(|app| *app != binary) {
+    let unknown = |app: &&str| !binaries.is_empty() && !binaries.iter().any(|name| name == app);
+    if let Some(app) = app.filter(unknown) {
         out.push(Drift::new(
             format!("{SPEC}:app"),
             format!(
-                "packages `{app}`, but the release ships `{binary}`; name it here, in the spec's \
-                 other fields and in the unit, the env file and the CI deb job"
+                "packages `{app}`, but the release ships {}; name one here, in the spec's \
+                 other fields and in the unit, the env file and the CI deb job",
+                binaries.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")
             ),
         ));
     }

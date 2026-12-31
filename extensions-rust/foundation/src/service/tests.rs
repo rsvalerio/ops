@@ -52,7 +52,8 @@ fn at<'a>(drift: &'a [Drift], location: &str) -> Vec<&'a str> {
 fn the_dockerfile_template_builds_with_the_mise_rust_pin_from_digests() {
     let dir = project(PACKAGE);
     let mut out = Vec::new();
-    check_dockerfile(dir.path(), DOCKERFILE_TEMPLATE, &mut out);
+    let pin = mise_rust_pin(dir.path()).expect("mise.toml");
+    check_dockerfile(pin.as_deref(), DOCKERFILE_TEMPLATE, &mut out);
     assert!(out.is_empty(), "{out:?}");
     assert!(GHCR_WORKFLOW.template.contains(&format!("uses: {}@v1", GHCR_WORKFLOW.calls)));
 }
@@ -501,6 +502,7 @@ fn an_image_wrapper_outside_the_repo_is_not_read() {
 #[test]
 fn a_spec_for_another_binary_than_the_released_one_is_drift() {
     let dir = scaffolded();
+    put(&dir, "src/main.rs", "");
     let manifest = read(&dir, crate::MANIFEST).replace("\"web-app\"", "\"web-next\"");
     put(&dir, crate::MANIFEST, &manifest);
     let found = drift(&dir);
@@ -509,6 +511,11 @@ fn a_spec_for_another_binary_than_the_released_one_is_drift() {
     assert!(messages[0].contains("`web-app`") && messages[0].contains("`web-next`"));
     put(&dir, SPEC, &read(&dir, SPEC).replace("app: web-app", "app: \"web-next\" # the binary"));
     let none: [&str; 0] = [];
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app"), none);
+
+    // A second binary is in the archive too, so the spec may package it.
+    put(&dir, "src/bin/web-worker.rs", "");
+    put(&dir, SPEC, &read(&dir, SPEC).replace("\"web-next\"", "web-worker"));
     assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app"), none);
 }
 

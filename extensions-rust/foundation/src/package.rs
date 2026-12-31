@@ -55,20 +55,32 @@ impl Package {
         !self.released()
     }
 
+    /// Every binary the package builds, declared or where cargo finds it.
+    ///
+    /// # Errors
+    ///
+    /// If a source path resolves outside the repo.
+    pub fn binaries(&self, root: &Path) -> anyhow::Result<Vec<String>> {
+        let package = self.str_field("name").unwrap_or_default();
+        let mut names: Vec<String> = declared_binaries(&self.manifest).map(str::to_owned).collect();
+        names.extend(discovered_binaries(root, &self.path, package)?);
+        Ok(names)
+    }
+
     /// The name of the binary to run as a service: the one target, or the package's namesake.
     ///
     /// # Errors
     ///
-    /// If the package has several binaries and none carries its name.
+    /// If the package has several binaries and none carries its name, or a source path resolves
+    /// outside the repo.
     pub fn service_binary(&self, root: &Path) -> anyhow::Result<String> {
         let package = self
             .str_field("name")
             .with_context(|| format!("[package] has no name in {}", self.path))?;
-        let mut names: Vec<String> = declared_binaries(&self.manifest).map(str::to_owned).collect();
-        if let [one] = names.as_slice() {
-            return Ok(one.clone());
+        if let [one] = declared_binaries(&self.manifest).collect::<Vec<_>>().as_slice() {
+            return Ok((*one).to_owned());
         }
-        names.extend(discovered_binaries(root, &self.path, package)?);
+        let names = self.binaries(root)?;
         match names.as_slice() {
             [] => Ok(package.to_owned()),
             [one] => Ok(one.clone()),
@@ -138,26 +150,28 @@ fn discovered_binaries(root: &Path, path: &str, package: &str) -> anyhow::Result
     let bin = format!("{src}/bin");
     let canonical_root =
         root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
-    for dir in [&src, &bin] {
-        ensure_inside(root, &canonical_root, dir)?;
-    }
+    let inside = |rel: &str| ensure_inside(root, &canonical_root, rel);
+    let is_file = |rel: &str| Ok::<_, anyhow::Error>(inside(rel)?.is_some_and(|p| p.is_file()));
+    inside(&src)?;
     let mut names = Vec::new();
-    if root.join(&src).join("main.rs").is_file() {
+    if is_file(&format!("{src}/main.rs"))? {
         names.push(package.to_owned());
     }
-    let Ok(entries) = std::fs::read_dir(root.join(&bin)) else {
+    let Some(Ok(entries)) = inside(&bin)?.map(std::fs::read_dir) else {
         return Ok(names);
     };
-    names.extend(
-        entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.join("main.rs").is_file()
-                    || (path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
-            })
-            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned())),
-    );
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        let rel = format!("{bin}/{name}");
+        if let Some(stem) = name.strip_suffix(".rs") {
+            if is_file(&rel)? {
+                names.push(stem.to_owned());
+            }
+        } else if inside(&rel)?.is_some_and(|p| p.is_dir()) && is_file(&format!("{rel}/main.rs"))? {
+            names.push(name.to_owned());
+        }
+    }
     names.sort();
     Ok(names)
 }

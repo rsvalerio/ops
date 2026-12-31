@@ -53,6 +53,13 @@ fn a_src_bin_outside_the_repo_names_no_binary() {
     let package = member("[package]\nname = \"app\"\n");
     assert!(package.service_binary(dir.path()).is_err());
     assert!(has_binary(dir.path(), &package).is_err());
+
+    let bin = dir.path().join("crates/app/src/bin");
+    std::fs::remove_file(&bin).expect("rm");
+    std::fs::create_dir(&bin).expect("mkdir");
+    std::os::unix::fs::symlink(outside.path().join("evil.rs"), bin.join("tool.rs"))
+        .expect("symlink");
+    assert!(has_binary(dir.path(), &package).is_err());
 }
 
 #[test]

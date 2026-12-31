@@ -259,7 +259,7 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
         check_dist_metadata(root, &mut out)?;
     }
     if let Some(dist) = dist.value() {
-        check_dist_pin(root, dist, &mut out);
+        check_dist_pin(root, dist, &mut out)?;
         check_cargo_wrapper(root, &mut out)?;
     }
     Ok(out)
@@ -491,16 +491,16 @@ fn mise_cargo_dist_pin(mise: &Value) -> Option<(&str, &str)> {
 
 /// release.yml installs `cargo-dist-version` while a local `dist plan` runs
 /// mise's pin, so a mismatch passes locally and fails in the release.
-fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
+fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let Some(want) = get_value(dist, &["dist", "cargo-dist-version"]).and_then(Value::as_str)
     else {
-        return;
+        return Ok(());
     };
-    let Ok(Some(text)) = read_inside(root, MISE) else {
-        return;
+    let Some(text) = read_inside(root, MISE)? else {
+        return Ok(());
     };
     let Ok(mise) = toml::from_str::<toml::Table>(&text).map(Value::Table) else {
-        return;
+        return Ok(());
     };
     let Some((key, have)) = mise_cargo_dist_pin(&mise) else {
         out.push(Drift::new(
@@ -512,7 +512,7 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
                  adds it)"
             ),
         ));
-        return;
+        return Ok(());
     };
     if have.trim_start_matches('v') != want.trim_start_matches('v') {
         out.push(Drift::new(
@@ -525,6 +525,7 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
             ),
         ));
     }
+    Ok(())
 }
 
 /// Whether an uncommented `uses:` line calls `calls` at some ref.
@@ -537,12 +538,14 @@ pub fn calls_workflow(text: &str, calls: &str) -> bool {
 }
 
 /// The hint for a missing wrapper: a rename if an earlier ops's copy is at its old path.
-fn missing_workflow(root: &Path, workflow: &Workflow, flags: &str) -> String {
-    let old = workflow.formerly.filter(|old| {
-        read_inside(root, old)
-            .is_ok_and(|text| text.is_some_and(|text| calls_workflow(&text, workflow.calls)))
-    });
-    old.map_or_else(
+fn missing_workflow(root: &Path, workflow: &Workflow, flags: &str) -> anyhow::Result<String> {
+    let old = match workflow.formerly {
+        Some(old) => read_inside(root, old)?
+            .is_some_and(|text| calls_workflow(&text, workflow.calls))
+            .then_some(old),
+        None => None,
+    };
+    Ok(old.map_or_else(
         || format!("missing; `ops init {flags}` writes it"),
         |old| {
             format!(
@@ -550,7 +553,7 @@ fn missing_workflow(root: &Path, workflow: &Workflow, flags: &str) -> String {
                  at {old}; rename it, and its name in {DIST} publish-jobs and release.yml"
             )
         },
-    )
+    ))
 }
 
 /// `flags` are the `ops init` flags that write `workflow`, for the hint.
@@ -561,7 +564,7 @@ pub fn check_workflow(
     out: &mut Vec<Drift>,
 ) -> anyhow::Result<()> {
     let Some(text) = read_inside(root, workflow.path)? else {
-        out.push(Drift::new(workflow.path, missing_workflow(root, workflow, flags)));
+        out.push(Drift::new(workflow.path, missing_workflow(root, workflow, flags)?));
         return Ok(());
     };
     if !calls_workflow(&text, workflow.calls) {
