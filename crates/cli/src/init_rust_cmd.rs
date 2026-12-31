@@ -465,6 +465,35 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_commits_scaffold_replaces_a_symlinked_mise_toml() {
+        let dir = rust_project();
+        let target = dir.path().join("elsewhere.toml");
+        std::fs::write(&target, "[tools]\n").expect("target");
+        let mise = dir.path().join("mise.toml");
+        std::os::unix::fs::symlink(&target, &mise).expect("symlink");
+        assert_eq!(commits(&dir, "--force", &[]).0, ExitCode::SUCCESS);
+        assert!(!mise.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "[tools]\n");
+        assert_eq!(commits(&dir, "--check", &[]).0, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_forced_command_loads_beside_its_old_extension() {
+        for (rest, kept) in [("", false), ("help = \"Ours\"\n", true)] {
+            let dir = rust_project();
+            let config = format!(
+                "[commands.commits]\ncommands = [\"a\"]\n[extend.commits]\ncommands = [\"b\"]\n{rest}"
+            );
+            std::fs::write(dir.path().join(".ops.toml"), config).expect(".ops.toml");
+            assert_eq!(commits(&dir, "--force", &[]).0, ExitCode::SUCCESS);
+            ops_core::config::load_config_at(dir.path()).expect("loads");
+            let text = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
+            assert_eq!(text.contains("[extend.commits]"), kept, "{text}");
+        }
+    }
+
     #[test]
     fn a_waiver_either_check_uses_is_not_unused() {
         let dir = rust_project();

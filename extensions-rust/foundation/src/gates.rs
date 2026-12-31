@@ -296,7 +296,8 @@ fn merge_command(
         return Ok(Outcome::Replaced);
     }
     // The spec is a single program, and a composite's or a clone's keys do not load beside it.
-    if ["commands", "clone"].iter().any(|key| table.contains_key(key)) {
+    let converted = ["commands", "clone"].iter().any(|key| table.contains_key(key));
+    if converted {
         let names = ["aliases", "alias"].map(|key| (key, table.remove(key)));
         table.clear();
         for (key, item) in names {
@@ -310,7 +311,26 @@ fn merge_command(
     for (key, item) in rendered.iter() {
         table.insert(key, item.clone());
     }
+    if converted {
+        drop_composite_extend(doc, name);
+    }
     Ok(Outcome::Replaced)
+}
+
+/// Drop from `[extend.<name>]` what a single program without a strategy does not take, and the
+/// entry when nothing is left: neither loads.
+fn drop_composite_extend(doc: &mut toml_edit::DocumentMut, name: &str) {
+    let Some(extend) = doc.get_mut("extend").and_then(toml_edit::Item::as_table_like_mut) else {
+        return;
+    };
+    let Some(entry) = extend.get_mut(name).and_then(toml_edit::Item::as_table_like_mut) else {
+        return;
+    };
+    entry.remove("commands");
+    entry.remove("matrix");
+    if entry.is_empty() {
+        extend.remove(name);
+    }
 }
 
 /// Add the missing `names` to `[extend.qa]`; `None` when nothing was missing.

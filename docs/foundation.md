@@ -403,7 +403,7 @@ whose branch has no `.githooks` runs no hook at all.
 
 Neither `commits` nor `secrets` joins `ops qa`: they need the full history, which forge's
 rust-ci does not check out. `ops secrets` also scans what a merge of two branches changed
-itself, such as a conflict's resolution, which needs git 2.35 or later; of a merge of three or
+itself, such as a conflict's resolution, which needs git 2.36 or later; of a merge of three or
 more only the workflow does. If `ops secrets` reports something that is not a secret, put its
 fingerprint in `.gitleaksignore`. A real one must be revoked: it stays in the history.
 

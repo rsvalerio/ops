@@ -214,12 +214,16 @@ pub struct GitleaksPin {
 }
 
 /// Read the pin before a forced [`crate::scaffold`] rewrites `mise.toml`, for
-/// [`scaffold_commits`] to put back. `None` when there is none, or the file does not parse.
+/// [`scaffold_commits`] to put back. `None` when there is none, or the file does not parse or is
+/// a symlink, which the scaffold replaces.
 ///
 /// # Errors
 ///
-/// If `mise.toml` exists but cannot be read, or is a symlink.
+/// If `mise.toml` exists but cannot be read.
 pub fn gitleaks_pin(root: &Path) -> anyhow::Result<Option<GitleaksPin>> {
+    if root.join(MISE).is_symlink() {
+        return Ok(None);
+    }
     let Some(doc) = read(root, MISE)?.and_then(|t| t.parse::<toml_edit::DocumentMut>().ok()) else {
         return Ok(None);
     };
