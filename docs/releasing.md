@@ -161,23 +161,28 @@ If there is nothing to release (no `feat`, `fix` or breaking commit since the la
 
 ### Manual Release (Emergency)
 
-If you need to release manually:
+If the Bump workflow failed, re-run it first (`gh run rerun <run-id>`): its commit is signed and it dispatches the release. To release by hand, start from a clean, up-to-date `main` with at least one commit since the latest tag:
 
 ```bash
 # See what it would release
 ops bump --dry-run
 
-# Bump automatically based on commits (commits and tags locally only)
-ops bump
+# Commit and tag locally. --skip-ci keeps the push from starting the Bump workflow, which
+# could release a second time. Add --version X.Y.Z, above the latest tag, to pick the version.
+ops bump --skip-ci
+tag="$(git describe --tags --exact-match)"
 
-# Or bump to a specific version
-ops bump --version 0.2.0
+# ops bump does not sign, and main requires signed commits: sign with your own key, then move
+# the tag to the signed commit.
+git commit --amend --no-edit -S
+git tag -f "$tag"
 
-# Push the commit and tag yourself.
-# Note these will be Unverified unless your own commit signing is configured.
-git push
-git push origin "$(git describe --tags --exact-match)"
+# Push both or neither, then start the release: the tag alone does not.
+git push --atomic origin main "$tag"
+gh workflow run release.yml --ref main -f tag="$tag"
 ```
+
+The push needs the ruleset's bypass, since `main` otherwise takes changes only through a PR.
 
 ## Supported Platforms
 
