@@ -111,7 +111,11 @@ fn plan(
         .filter(|commit| !commit.is_merge)
         .filter_map(|commit| parse(&commit.message, config).ok())
         .collect();
-    let called_for = parsed.iter().filter_map(|c| level(&c.kind, c.breaking, &base_version)).max();
+    // A first release has nothing to break.
+    let called_for = parsed
+        .iter()
+        .filter_map(|c| level(&c.kind, c.breaking && latest.is_some(), &base_version))
+        .max();
 
     let (version, bump) = match wanted {
         Some(version) => {

@@ -99,12 +99,20 @@ fn the_range_starts_at_the_highest_reachable_stable_tag() {
 }
 
 #[test]
-fn a_breaking_change_is_major_from_1_0() {
+fn a_breaking_change_is_minor_on_0_x_and_major_from_1_0() {
     let dir = repo();
     let root = dir.path();
-    git(root, &["tag", "v0.4.0"]);
     commit(root, "chore!: drop a");
+    assert_eq!(text(root), "nothing to release\n", "a first release breaks nothing");
+    git(root, &["tag", "v0.4.0"]);
     assert_eq!(text(root), "nothing to release\n");
+    for breaking in ["chore!: b", "fix(api)!: b", "fix: b\n\nBREAKING CHANGE: c"] {
+        commit(root, breaking);
+        assert_eq!(text(root), "v0.5.0 (minor, 1 commit, 0 skipped)\n", "{breaking}");
+        git(root, &["reset", "-q", "--hard", "v0.4.0"]);
+    }
+    commit(root, "fix: a\n\nfix!: is only quoted here");
+    assert_eq!(text(root), "v0.4.1 (patch, 1 commit, 0 skipped)\n");
     git(root, &["tag", "v1.0.0"]);
     commit(root, "refactor: b\n\nBREAKING CHANGE: c");
     assert_eq!(text(root), "v2.0.0 (major, 1 commit, 0 skipped)\n");

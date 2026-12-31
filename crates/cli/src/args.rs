@@ -417,8 +417,8 @@ pub enum CoreSubcommand {
     LintCommits(LintCommitsArgs),
     /// Release what the commits since the latest tag call for.
     ///
-    /// `fix` makes a patch release, `feat` a minor one, and from
-    /// 1.0 a breaking change a major one. Writes the changelog and
+    /// `fix` makes a patch release, `feat` a minor one, and a breaking change
+    /// a minor one on 0.x and a major one from 1.0. Writes the changelog and
     /// the version, runs the `[bump]` `pre_hooks`, commits and tags, and
     /// never pushes. With `--dry-run` it checks the same and prints the
     /// release, but writes nothing and runs no hooks. Exits 1 when a hook

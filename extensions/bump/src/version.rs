@@ -24,12 +24,10 @@ impl fmt::Display for Level {
 
 /// The release a commit of type `kind` calls for on top of `base`.
 ///
-/// On 0.x the breaking mark is ignored and the type decides.
+/// On 0.x a breaking change is a minor release, because Cargo takes 0.2.3 to 0.2.4 as compatible.
 pub fn level(kind: &str, breaking: bool, base: &Version) -> Option<Level> {
-    if breaking && base.major > 0 {
-        return Some(Level::Major);
-    }
     match kind {
+        _ if breaking => Some(if base.major > 0 { Level::Major } else { Level::Minor }),
         "feat" => Some(Level::Minor),
         "fix" => Some(Level::Patch),
         _ => None,
@@ -50,12 +48,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_type_decides_on_0_x_and_a_breaking_change_is_major_from_1_0() {
+    fn a_breaking_change_is_minor_on_0_x_and_major_from_1_0() {
         for (base, kind, breaking, expected) in [
             ("0.4.2", "feat", false, Some("0.5.0")),
             ("0.4.2", "feat", true, Some("0.5.0")),
-            ("0.4.2", "fix", true, Some("0.4.3")),
-            ("0.4.2", "chore", true, None),
+            ("0.4.2", "fix", false, Some("0.4.3")),
+            ("0.4.2", "fix", true, Some("0.5.0")),
+            ("0.4.2", "chore", true, Some("0.5.0")),
             ("1.4.2", "feat", false, Some("1.5.0")),
             ("1.4.2", "fix", false, Some("1.4.3")),
             ("1.4.2", "fix", true, Some("2.0.0")),

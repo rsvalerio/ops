@@ -101,8 +101,9 @@ docs = "📚 Documentation"
 - The latest tag is the highest stable `<tag_prefix><semver>` reachable from HEAD, by semver and not
   by date. With none, the range is the whole history and the base is 0.0.0.
 - From 1.0: a breaking change is major, `feat` minor, `fix` patch. The highest wins.
-- **On 0.x the breaking mark is ignored** and the type decides: `feat!` is minor, `fix!` patch,
-  and `chore!` releases nothing. This is what cog does.
+- **On 0.x a breaking change of any type is minor**, as forge's bump does since forge #57: Cargo
+  takes 0.2.3 to 0.2.4 as compatible. Without a release tag the mark is ignored. cog alone always
+  ignores it on 0.x.
 - No other type releases. Commits that do not parse, or whose type is not allowed, are skipped
   and counted.
 - HEAD on the latest tag is nothing to release. cog releases the tagged commits again.
@@ -308,5 +309,5 @@ Each ops step ends with `ops verify` and `ops qa` green, and a release.
   - the config is `[bump]` in `.ops.toml`, not `cog.toml`;
   - `git-conventional` is the parser, not cog's;
   - commit linting is in scope, opt-in through forge, so dbsec can drop cog too;
-  - the version rule stays the earlier plan's, 0.x included;
   - a service can ship as a `.deb` without a container.
+- 2026-12-31: a breaking change on 0.x is minor, which replaces the earlier plan's rule.
