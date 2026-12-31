@@ -2,14 +2,11 @@
 //! caller of forge's rust-ci at its moving `@v1` tag, so the gates follow
 //! forge's releases. Jobs a repo adds are its own.
 
-use std::io::ErrorKind;
 use std::path::Path;
-
-use anyhow::Context;
 
 use crate::compare::Drift;
 use crate::release::{self, Workflow, LINT_ALLOW_LOCATION};
-use crate::{write_file, Outcome, Written};
+use crate::{read_inside, write_file, Outcome, Written};
 
 /// The wrapper around forge's rust-ci.
 pub const CI_WORKFLOW: Workflow = Workflow {
@@ -86,13 +83,9 @@ fn call_refs<'a>(text: &'a str, calls: &str) -> Vec<&'a str> {
 /// Drift unless `ci.yml` calls forge's rust-ci at [`FORGE_REF`].
 pub fn check(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let path = CI_WORKFLOW.path;
-    let text = match std::fs::read_to_string(root.join(path)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            out.push(Drift::new(path, "missing; `ops init --rust` writes it"));
-            return Ok(());
-        }
-        Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+    let Some(text) = read_inside(root, path)? else {
+        out.push(Drift::new(path, "missing; `ops init --rust` writes it"));
+        return Ok(());
     };
     let refs = call_refs(&text, CI_WORKFLOW.calls);
     if refs.is_empty() {

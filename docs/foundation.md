@@ -411,6 +411,7 @@ release does not ship:
 | `.github/workflows/publish-ghcr.yml:binary` | The wrapper calls forge but does not pass `binary: dist` |
 | `dist-workspace.toml:dist.publish-jobs.publish-ghcr` | `publish-jobs` lacks `"./publish-ghcr"`, so the release never publishes the image |
 | `packaging/deb/package.yml:description`, `:maintainer` | The spec lacks the key; deb-from-dist fails without it. A `Cargo.toml` with no `authors` scaffolds the maintainer commented out |
+| `packaging/deb/package.yml:app` | The spec names another binary than the [released package](#the-released-package)'s, as after a rename |
 | `.github/workflows/publish-deb-dist.yml:spec` | The wrapper does not pass `spec: packaging/deb/package.yml` |
 | `.github/workflows/ci.yml:jobs.deb` | `ci.yml` does not use `deb-from-dist` and `deb-service-smoke` with `spec: packaging/deb/package.yml` |
 

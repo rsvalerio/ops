@@ -6,7 +6,9 @@ use anyhow::Context;
 use toml::Value;
 
 use crate::release::get_value;
-use crate::{ensure_inside, member_manifest, read_inside, workspace_members, MANIFEST};
+use crate::{
+    ensure_inside, member_manifest, read_inside, read_root_manifest, workspace_members, MANIFEST,
+};
 
 /// A package's manifest, with the root's `[workspace]` for the fields it inherits.
 #[derive(Debug, Clone)]
@@ -172,11 +174,7 @@ fn has_binary(root: &Path, package: &Package) -> anyhow::Result<bool> {
 ///
 /// If a manifest cannot be read, does not parse, or resolves outside the repo.
 pub fn shipped(root: &Path) -> anyhow::Result<Shipped> {
-    let path = root.join(MANIFEST);
-    let text = std::fs::read_to_string(&path).with_context(|| {
-        format!("reading {} (run from the root of a Rust project)", path.display())
-    })?;
-    let top = parse(MANIFEST.to_owned(), text)?;
+    let top = parse(MANIFEST.to_owned(), read_root_manifest(root)?)?;
     if top.manifest.get("package").is_some() {
         if top.dist_setting() == Some(false) && top.manifest.get("workspace").is_some() {
             match shipped_member(root, &top)? {

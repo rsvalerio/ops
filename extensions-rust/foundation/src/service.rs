@@ -353,7 +353,7 @@ fn has_job(text: &str, name: &str) -> bool {
 /// If the file cannot be read or parsed, or `publish-jobs` is not an array.
 pub fn scaffold_publish_job(root: &Path) -> anyhow::Result<Written> {
     let path = root.join(DIST);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {DIST}"))?;
+    let text = read_inside(root, DIST)?.with_context(|| format!("no {DIST}"))?;
     let mut doc: toml_edit::DocumentMut =
         text.parse().with_context(|| format!("parsing {DIST}"))?;
     let dist = doc
@@ -397,7 +397,10 @@ pub fn collect(root: &Path, container: bool) -> anyhow::Result<Vec<Drift>> {
         ));
     }
     match read_inside(root, SPEC)? {
-        Some(text) => check_spec(&text, &mut out),
+        Some(text) => {
+            check_spec(&text, &mut out);
+            check_spec_app(root, &text, &mut out)?;
+        }
         None => out.push(Drift::new(SPEC, format!("missing; {SCAFFOLD_HINT}"))),
     }
     if let Some(text) = read_inside(root, PUBLISH_DEB)? {
@@ -587,7 +590,7 @@ fn copies_dist_bin(text: &str) -> bool {
 
 /// mise.toml's rust version; a missing or broken file is the gate check's.
 fn mise_rust_pin(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(MISE)).ok()?;
+    let text = read_inside(root, MISE).ok()??;
     let mise: toml::Table = toml::from_str(&text).ok()?;
     let spec = mise.get("tools")?.get("rust")?;
     spec.as_str().or_else(|| spec.get("version")?.as_str()).map(str::to_owned)
@@ -623,6 +626,31 @@ fn spec_keys(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .filter(|l| !l.starts_with([' ', '\t', '#']))
         .filter_map(|l| l.split_once(':').map(|(key, _)| key.trim()))
+}
+
+/// A spec still naming the binary of before a rename: CI builds the old one, and the release's
+/// archive no longer has it.
+fn check_spec_app(root: &Path, text: &str, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    let shipped = package::shipped(root)?;
+    let Some(binary) = shipped.package().and_then(|package| package.service_binary(root).ok())
+    else {
+        return Ok(());
+    };
+    let app = text
+        .lines()
+        .find_map(|line| line.strip_prefix("app:"))
+        .and_then(|value| value.split('#').next())
+        .map(|value| value.trim().trim_matches(['"', '\'']));
+    if let Some(app) = app.filter(|app| *app != binary) {
+        out.push(Drift::new(
+            format!("{SPEC}:app"),
+            format!(
+                "packages `{app}`, but the release ships `{binary}`; name it here, in the spec's \
+                 other fields and in the unit, the env file and the CI deb job"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// deb-from-dist fails the CI job and the release without these.

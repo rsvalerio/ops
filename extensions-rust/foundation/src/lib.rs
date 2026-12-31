@@ -129,12 +129,9 @@ struct Root {
 
 impl Root {
     fn load(root: &Path) -> anyhow::Result<Self> {
-        let path = root.join(MANIFEST);
-        let text = std::fs::read_to_string(&path).with_context(|| {
-            format!("reading {} (run from the root of a Rust project)", path.display())
-        })?;
+        let text = read_root_manifest(root)?;
         let value: toml::Table =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            toml::from_str(&text).with_context(|| format!("parsing {MANIFEST}"))?;
         let shape = if value.contains_key("workspace") { Shape::Workspace } else { Shape::Package };
         let rust_version = value
             .get("workspace")
@@ -309,6 +306,19 @@ fn read_inside(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
     }
 }
 
+/// The root `Cargo.toml`, which every command here needs.
+fn read_root_manifest(root: &Path) -> anyhow::Result<String> {
+    read_inside(root, MANIFEST)?.with_context(|| {
+        format!("no {MANIFEST} in {} (run from the root of a Rust project)", root.display())
+    })
+}
+
+/// `.ops.toml` for editing, empty when there is none.
+fn edit_ops_toml(root: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
+    read_inside(root, ".ops.toml")?;
+    ops_core::config::read_ops_toml(&root.join(".ops.toml"))
+}
+
 /// Refuse a path resolving outside `canonical_root`, as through a symlinked member.
 fn ensure_inside(root: &Path, canonical_root: &Path, rel: &str) -> anyhow::Result<()> {
     match root.join(rel).canonicalize() {
@@ -342,10 +352,8 @@ fn scaffold_lints(root: &Path, manifest: &Root, force: bool) -> anyhow::Result<W
 fn scaffold_member_opt_in(root: &Path, member: &str) -> anyhow::Result<Option<Written>> {
     let rel = member_manifest(member);
     let path = root.join(&rel);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {rel}")),
+    let Some(text) = read_inside(root, &rel)? else {
+        return Ok(None);
     };
     let doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {rel}"))?;
     if doc.contains_key("lints") {
@@ -556,13 +564,9 @@ fn check_workspaces(root: &Path, configured: &[String], out: &mut Vec<Drift>) {
 }
 
 fn check_file(root: &Path, file: &ConfigFile, out: &mut Vec<Drift>) -> anyhow::Result<()> {
-    let text = match std::fs::read_to_string(root.join(file.path)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            out.push(Drift::new(file.path, "missing"));
-            return Ok(());
-        }
-        Err(e) => return Err(e).with_context(|| format!("reading {}", file.path)),
+    let Some(text) = read_inside(root, file.path)? else {
+        out.push(Drift::new(file.path, "missing"));
+        return Ok(());
     };
     let actual = match toml::from_str::<toml::Table>(&text) {
         Ok(t) => Value::Table(t),
@@ -676,10 +680,8 @@ fn check_lints(manifest: &Root, out: &mut Vec<Drift>) -> anyhow::Result<()> {
 
 fn check_member_opt_in(root: &Path, member: &str, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let rel = member_manifest(member);
-    let text = match std::fs::read_to_string(root.join(&rel)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {rel}")),
+    let Some(text) = read_inside(root, &rel)? else {
+        return Ok(());
     };
     let manifest = match toml::from_str::<toml::Table>(&text) {
         Ok(t) => t,

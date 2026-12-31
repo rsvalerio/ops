@@ -280,7 +280,7 @@ fn merge_extend(
 /// As [`merge`], or if the file cannot be read or written.
 pub fn scaffold(root: &Path, force: bool, scope: Scope) -> anyhow::Result<Vec<Written>> {
     let path = root.join(OPS_TOML);
-    let text = read(&path)?;
+    let text = read(root, OPS_TOML)?;
     let (merged, written) = merge(&text, force, scope)?;
     if merged != text {
         crate::atomic_write(&path, merged.as_bytes()).context("writing .ops.toml")?;
@@ -294,15 +294,11 @@ pub fn scaffold(root: &Path, force: bool, scope: Scope) -> anyhow::Result<Vec<Wr
 ///
 /// As [`merge`].
 pub fn plan(root: &Path, scope: Scope) -> anyhow::Result<()> {
-    merge(&read(&root.join(OPS_TOML))?, false, scope).map(|_| ())
+    merge(&read(root, OPS_TOML)?, false, scope).map(|_| ())
 }
 
-fn read(path: &Path) -> anyhow::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
+fn read(root: &Path, rel: &str) -> anyhow::Result<String> {
+    Ok(crate::read_inside(root, rel)?.unwrap_or_default())
 }
 
 /// Report a `[cargo] locked` that is set to anything but `true`, in `.ops.toml` or the `.ops.d`
@@ -319,7 +315,7 @@ pub fn check_locked(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let Some(used) = fields.iter().find(|used| used.field == "cargo.locked") else {
         return Ok(());
     };
-    let Ok(table) = toml::from_str::<toml::Table>(&read(&root.join(&used.file))?) else {
+    let Ok(table) = toml::from_str::<toml::Table>(&read(root, &used.file)?) else {
         return Ok(());
     };
     match table.get("cargo").and_then(|c| c.get("locked")) {
@@ -345,7 +341,7 @@ pub fn repair_locked(root: &Path) -> anyhow::Result<Option<Written>> {
     };
     let path = root.join(&used.file);
     let mut doc: toml_edit::DocumentMut =
-        read(&path)?.parse().with_context(|| format!("parsing {}", used.file))?;
+        read(root, &used.file)?.parse().with_context(|| format!("parsing {}", used.file))?;
     let locked = doc
         .get_mut("cargo")
         .and_then(toml_edit::Item::as_table_like_mut)
@@ -366,7 +362,7 @@ pub fn repair_locked(root: &Path) -> anyhow::Result<Option<Written>> {
 /// If `.ops.toml` exists but cannot be read.
 pub fn check(root: &Path, scope: Scope, out: &mut Vec<Drift>) -> anyhow::Result<()> {
     let template = template()?;
-    let Ok(actual) = toml::from_str::<toml::Table>(&read(&root.join(OPS_TOML))?) else {
+    let Ok(actual) = toml::from_str::<toml::Table>(&read(root, OPS_TOML)?) else {
         return Ok(());
     };
     let actual = Value::Table(actual);

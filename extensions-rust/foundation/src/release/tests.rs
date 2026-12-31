@@ -840,7 +840,30 @@ fn config_that_resolves_outside_the_repo_is_not_read() {
         let dir = project(PACKAGE);
         std::os::unix::fs::symlink(outside.path().join("x"), dir.path().join(rel))
             .expect("symlink");
+        assert!(has_release_config(dir.path()), "{rel}: not skipped as nothing to check");
         let err = collect(dir.path(), false).expect_err(rel);
+        assert!(format!("{err:#}").contains("outside the repo"), "{rel}: {err:#}");
+    }
+}
+
+/// Every config the crate reads goes through the guard, the root manifest included.
+#[cfg(unix)]
+#[test]
+fn the_foundation_reads_nothing_outside_the_repo() {
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    for rel in [MANIFEST, OPS_TOML, MISE, "clippy.toml", ".gitignore", ".github/workflows/ci.yml"] {
+        let dir = project(PACKAGE);
+        crate::scaffold(dir.path(), false).expect("scaffold");
+        let path = dir.path().join(rel);
+        let target = outside.path().join("x");
+        std::fs::rename(&path, &target).expect("move");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        let result = if rel == ".gitignore" {
+            crate::scaffold(dir.path(), false).map(drop)
+        } else {
+            crate::check_with_release(dir.path(), &IndexMap::new(), &[], None).map(drop)
+        };
+        let err = result.expect_err(rel);
         assert!(format!("{err:#}").contains("outside the repo"), "{rel}: {err:#}");
     }
 }

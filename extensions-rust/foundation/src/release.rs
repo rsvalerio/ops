@@ -1,7 +1,6 @@
 //! The release config of a forge-released Rust repo, checked by static rules
 //! that catch what a release would otherwise fail on only after tagging.
 
-use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Context;
@@ -12,8 +11,9 @@ use crate::compare::{self, Drift, Rule};
 pub mod dist_cli;
 use crate::package::{self, Package, Shipped};
 use crate::{
-    append_block, ensure_inside, gates, get_path, parse_failure, read_inside, split_location,
-    template_value, write_file, ConfigFile, Outcome, Written, MANIFEST, MISE,
+    append_block, edit_ops_toml, ensure_inside, gates, get_path, parse_failure, read_inside,
+    read_root_manifest, split_location, template_value, write_file, ConfigFile, Outcome, Written,
+    MANIFEST, MISE,
 };
 
 const COG: &str = "cog.toml";
@@ -100,7 +100,8 @@ const DEB_METADATA_MARKER: &str = "      # ops:package-metadata\n";
 #[must_use]
 pub fn has_release_config(root: &Path) -> bool {
     [COG, DIST].iter().any(|f| root.join(f).symlink_metadata().is_ok())
-        || matches!(bump_table(root), Ok(Bump::Table(_)))
+        // An unreadable or invalid one is for the check to report.
+        || !matches!(bump_table(root), Ok(Bump::Missing | Bump::Unknown))
 }
 
 /// Whether cocogitto releases the repo: forge's bump runs it wherever there is a `cog.toml`.
@@ -197,12 +198,9 @@ pub fn load(root: &Path, rel: &str, out: &mut Vec<Drift>) -> anyhow::Result<Load
 }
 
 pub fn read_manifest(root: &Path) -> anyhow::Result<(String, Value)> {
-    let path = root.join(MANIFEST);
-    let text = std::fs::read_to_string(&path).with_context(|| {
-        format!("reading {} (run from the root of a Rust project)", path.display())
-    })?;
-    let value = toml::from_str::<toml::Table>(&text)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let text = read_root_manifest(root)?;
+    let value =
+        toml::from_str::<toml::Table>(&text).with_context(|| format!("parsing {MANIFEST}"))?;
     Ok((text, Value::Table(value)))
 }
 
@@ -498,7 +496,7 @@ fn check_dist_pin(root: &Path, dist: &Value, out: &mut Vec<Drift>) {
     else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(root.join(MISE)) else {
+    let Ok(Some(text)) = read_inside(root, MISE) else {
         return;
     };
     let Ok(mise) = toml::from_str::<toml::Table>(&text).map(Value::Table) else {
@@ -541,8 +539,8 @@ pub fn calls_workflow(text: &str, calls: &str) -> bool {
 /// The hint for a missing wrapper: a rename if an earlier ops's copy is at its old path.
 fn missing_workflow(root: &Path, workflow: &Workflow, flags: &str) -> String {
     let old = workflow.formerly.filter(|old| {
-        std::fs::read_to_string(root.join(old))
-            .is_ok_and(|text| calls_workflow(&text, workflow.calls))
+        read_inside(root, old)
+            .is_ok_and(|text| text.is_some_and(|text| calls_workflow(&text, workflow.calls)))
     });
     old.map_or_else(
         || format!("missing; `ops init {flags}` writes it"),
@@ -674,7 +672,7 @@ fn scaffold_bump(root: &Path) -> anyhow::Result<Written> {
         return Ok(Written { target, outcome: Outcome::Kept });
     }
     let path = root.join(OPS_TOML);
-    let mut text = ops_core::config::read_ops_toml(&path)?.to_string();
+    let mut text = edit_ops_toml(root)?.to_string();
     append_block(&mut text, BUMP_BLOCK);
     ops_core::config::atomic_write(&path, text.as_bytes()).context("writing .ops.toml")?;
     Ok(Written { target, outcome: Outcome::Added })
@@ -682,7 +680,7 @@ fn scaffold_bump(root: &Path) -> anyhow::Result<Written> {
 
 /// Pin cargo-dist in `mise.toml` at `cargo-dist-version`, keeping an existing pin.
 fn scaffold_dist_pin(root: &Path) -> anyhow::Result<Option<Written>> {
-    let Ok(dist) = std::fs::read_to_string(root.join(DIST)) else {
+    let Some(dist) = read_inside(root, DIST)? else {
         return Ok(None);
     };
     let Some(version) = toml::from_str::<toml::Table>(&dist)
@@ -693,10 +691,8 @@ fn scaffold_dist_pin(root: &Path) -> anyhow::Result<Option<Written>> {
         return Ok(None);
     };
     let path = root.join(MISE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {MISE}")),
+    let Some(text) = read_inside(root, MISE)? else {
+        return Ok(None);
     };
     let (Ok(mut doc), Ok(mise)) =
         (text.parse::<toml_edit::DocumentMut>(), toml::from_str::<toml::Table>(&text))
@@ -725,7 +721,7 @@ pub fn plan_lint_allow(
 ) -> anyhow::Result<Option<(toml_edit::DocumentMut, Outcome)>> {
     let path = root.join(OPS_TOML);
     let existed = path.symlink_metadata().is_ok();
-    let mut doc = ops_core::config::read_ops_toml(&path)?;
+    let mut doc = edit_ops_toml(root)?;
     let table = ops_core::config::ensure_table(&mut doc, "lint_actions")?;
     let allow = table
         .entry("allow")
@@ -767,7 +763,7 @@ fn scaffold_profile(root: &Path, text: &str, force: bool) -> anyhow::Result<Writ
 fn scaffold_dist_metadata(root: &Path, rel: &str, force: bool) -> anyhow::Result<Written> {
     let target = format!("{rel}:{METADATA_KEY}");
     let path = root.join(rel);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {rel}"))?;
+    let text = read_inside(root, rel)?.with_context(|| format!("no {rel}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {rel}"))?;
     // A header cannot extend an inline table.
     if let Some(metadata) = doc
