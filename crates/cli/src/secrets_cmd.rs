@@ -15,7 +15,7 @@ const GITLEAKS: &str = "gitleaks";
 pub const GITLEAKS_INSTALL: &str = "`mise use gitleaks` or `brew install gitleaks`";
 
 /// `HEAD`, because gitleaks scans every local branch by default, stashes included. `remerge`
-/// (git 2.35) shows what a merge commit changed beyond merging, which `git log -p` leaves out.
+/// (git 2.36) shows what a merge commit changed beyond merging, which `git log -p` leaves out.
 const HISTORY_ARGS: &[&str] = &["--log-opts=--diff-merges=remerge HEAD"];
 const STAGED_ARGS: &[&str] = &["--pre-commit", "--staged"];
 
@@ -56,6 +56,7 @@ pub fn run_secrets(cwd: &Path, staged: bool, dry_run: bool) -> anyhow::Result<Ex
             return Ok(ExitCode::SUCCESS);
         }
         refuse_shallow(&root)?;
+        probe_history(&root)?;
     }
     out.flush()?;
     let status =
@@ -81,6 +82,13 @@ pub fn run_secrets(cwd: &Path, staged: bool, dry_run: bool) -> anyhow::Result<Ex
 fn has_commits(root: &Path) -> anyhow::Result<bool> {
     let args = ["status", "--porcelain=v2", "--branch", "--untracked-files=no"];
     Ok(!git::run(root, args)?.lines().any(|line| line == "# branch.oid (initial)"))
+}
+
+/// gitleaks exits 0 when the `git log` it starts fails, so run the same one on a single commit first.
+fn probe_history(root: &Path) -> anyhow::Result<()> {
+    git::run(root, ["log", "--max-count=1", "--format=", "--diff-merges=remerge", "HEAD"])
+        .context("git cannot list the history for `ops secrets`, which needs git 2.36 or later")?;
+    Ok(())
 }
 
 /// A shallow clone would pass on the few commits it has.
@@ -145,8 +153,17 @@ mod tests {
 
         git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
         assert!(has_commits(dir.path()).expect("git status"));
+        probe_history(dir.path()).expect("this git knows remerge");
         git_in(dir.path(), &["checkout", "-q", "--orphan", "fresh"]);
         assert_eq!(run_secrets(dir.path(), false, false).expect("run"), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_history_git_cannot_list_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git_in(dir.path(), &["init", "-q"]);
+        let err = probe_history(dir.path()).expect_err("HEAD names no commit").to_string();
+        assert!(err.contains("git 2.36"), "{err}");
     }
 
     #[test]
