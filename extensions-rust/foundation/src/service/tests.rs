@@ -519,6 +519,20 @@ fn a_spec_for_another_binary_than_the_released_one_is_drift() {
     assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app"), none);
 }
 
+#[test]
+fn a_spec_is_drift_when_the_package_builds_no_such_binary() {
+    let dir = scaffolded();
+    let manifest = read(&dir, crate::MANIFEST).replace("\"web-app\"", "\"web-core\"");
+    put(&dir, crate::MANIFEST, &manifest);
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app").len(), 1, "a library now");
+
+    let manifest = manifest.replace("[package]\n", "[package]\nautobins = false\n")
+        + "\n[[bin]]\nname = \"web-next\"\npath = \"src/next.rs\"\n";
+    put(&dir, crate::MANIFEST, &manifest);
+    put(&dir, "src/bin/web-app.rs", "");
+    assert_eq!(at(&drift(&dir), "packaging/deb/package.yml:app").len(), 1, "a leftover file");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_ci_yml_outside_the_repo_is_not_read() {

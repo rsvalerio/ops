@@ -39,6 +39,8 @@ fn a_binary_is_declared_or_found_where_cargo_finds_it() {
     assert!(found("multi", ""));
     assert!(!found("lib", ""), "a src/bin with no target in it");
     assert!(found("lib", "[[bin]]\nname = \"x\"\n"));
+    assert!(!found("main", "autobins = false\n"));
+    assert!(!found("multi", "autobins = false\n"));
 }
 
 #[cfg(unix)]

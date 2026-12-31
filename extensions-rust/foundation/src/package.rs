@@ -63,7 +63,11 @@ impl Package {
     pub fn binaries(&self, root: &Path) -> anyhow::Result<Vec<String>> {
         let package = self.str_field("name").unwrap_or_default();
         let mut names: Vec<String> = declared_binaries(&self.manifest).map(str::to_owned).collect();
-        names.extend(discovered_binaries(root, &self.path, package)?);
+        if get_value(&self.manifest, &["package", "autobins"]).and_then(Value::as_bool)
+            != Some(false)
+        {
+            names.extend(discovered_binaries(root, &self.path, package)?);
+        }
         Ok(names)
     }
 
@@ -177,8 +181,7 @@ fn discovered_binaries(root: &Path, path: &str, package: &str) -> anyhow::Result
 }
 
 fn has_binary(root: &Path, package: &Package) -> anyhow::Result<bool> {
-    Ok(declared_binaries(&package.manifest).next().is_some()
-        || !discovered_binaries(root, &package.path, "")?.is_empty())
+    Ok(!package.binaries(root)?.is_empty())
 }
 
 /// Find the package `root` ships. A root `[package]` is it, unless it sets `dist = false` and

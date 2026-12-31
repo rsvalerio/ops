@@ -47,7 +47,11 @@ pub fn ops_toml_max_bytes() -> u64 {
 
 /// Read a `.ops.toml`-style file with a hard byte cap; `Ok(None)` if missing.
 ///
-/// Symlinks at `path` are refused; see [`SymlinkPolicy`].
+/// Symlinks at `path` are refused.
+///
+/// # Errors
+///
+/// If the file is a symlink, is not a regular file, exceeds the cap, or cannot be read.
 pub fn read_capped_toml_file(path: &Path) -> anyhow::Result<Option<String>> {
     read_capped_toml_file_with(path, ops_toml_max_bytes())
 }

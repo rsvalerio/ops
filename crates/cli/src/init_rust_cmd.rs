@@ -125,21 +125,18 @@ fn write_scaffold(
     root: &Path,
     force: bool,
     scope: Scope,
-    extras: Extras<'_>,
+    apt: Option<&AptRepository>,
 ) -> anyhow::Result<Vec<Written>> {
     let mut written = ops_rust_foundation::scaffold(root, force)?;
     match scope {
         Scope::Foundation => {}
         Scope::Release(_) => {
-            written.extend(ops_rust_foundation::scaffold_release(root, force, extras.apt)?);
+            written.extend(ops_rust_foundation::scaffold_release(root, force, apt)?);
         }
         Scope::Service(options, _) => {
-            let service = ops_rust_foundation::scaffold_service(root, force, options, extras.apt)?;
+            let service = ops_rust_foundation::scaffold_service(root, force, options, apt)?;
             written.extend(service);
         }
-    }
-    if extras.commits {
-        written.extend(ops_rust_foundation::scaffold_commits(root, force)?);
     }
     Ok(written)
 }
@@ -157,14 +154,14 @@ fn scaffold_to(
         Scope::Service(options, _) => ops_rust_foundation::plan_service(root, force, options)?,
     }
     // The foundation replaces ci.yml and the service adds its job back, so a failure between them
-    // would leave CI without it.
+    // would leave CI without it. Once both are done, ci.yml matches the new spec and stays.
     let ci = root.join(ops_rust_foundation::CI_WORKFLOW.path);
     let before = if force && matches!(scope, Scope::Service(..)) {
         ops_core::text::read_capped_to_string(&ci).ok()
     } else {
         None
     };
-    let written = match (write_scaffold(root, force, scope, extras), before) {
+    let mut written = match (write_scaffold(root, force, scope, extras.apt), before) {
         (Err(e), Some(before)) => {
             ops_core::config::atomic_write(&ci, before.as_bytes())
                 .with_context(|| format!("restoring ci.yml after: {e:#}"))?;
@@ -172,6 +169,9 @@ fn scaffold_to(
         }
         (written, _) => written?,
     };
+    if extras.commits {
+        written.extend(ops_rust_foundation::scaffold_commits(root, force)?);
+    }
     for written in written {
         let target = sanitise_to_string(&written.target);
         match written.outcome {
@@ -613,6 +613,22 @@ mod tests {
         std::fs::write(dir.path().join("packaging"), "a file, not a directory").expect("write");
         assert!(run_scaffold_to(dir.path(), true, scope, &mut Vec::new()).is_err());
         assert_eq!(std::fs::read_to_string(&ci).expect("ci.yml"), before);
+    }
+
+    #[test]
+    fn a_failed_commits_wrapper_keeps_the_ci_yml_that_matches_the_new_spec() {
+        let dir = rust_project();
+        let manifest = "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n";
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).expect("manifest");
+        let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
+        output(|w| run_scaffold_to(dir.path(), false, scope, w).map(drop));
+        std::fs::write(dir.path().join("Cargo.toml"), manifest.replace("svc", "next"))
+            .expect("manifest");
+        std::fs::create_dir(dir.path().join(".github/workflows/commits.yml")).expect("mkdir");
+        let extras = Extras { commits: true, apt: None };
+        assert!(scaffold_to(dir.path(), true, scope, extras, &mut Vec::new()).is_err());
+        let ci = std::fs::read_to_string(dir.path().join(".github/workflows/ci.yml"));
+        assert!(ci.expect("ci.yml").contains("target/dist/next"));
     }
 
     #[test]

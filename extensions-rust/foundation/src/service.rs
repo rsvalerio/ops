@@ -636,13 +636,17 @@ fn check_spec_app(root: &Path, text: &str, out: &mut Vec<Drift>) -> anyhow::Resu
     let Some(package) = shipped.package() else {
         return Ok(());
     };
-    let binaries = package.binaries(root)?;
+    let mut binaries = package.binaries(root)?;
+    if binaries.is_empty() {
+        // The name the scaffold would give the spec.
+        binaries.extend(package.str_field("name").map(str::to_owned));
+    }
     let app = text
         .lines()
         .find_map(|line| line.strip_prefix("app:"))
         .and_then(|value| value.split('#').next())
         .map(|value| value.trim().trim_matches(['"', '\'']));
-    let unknown = |app: &&str| !binaries.is_empty() && !binaries.iter().any(|name| name == app);
+    let unknown = |app: &&str| !binaries.iter().any(|name| name == app);
     if let Some(app) = app.filter(unknown) {
         out.push(Drift::new(
             format!("{SPEC}:app"),

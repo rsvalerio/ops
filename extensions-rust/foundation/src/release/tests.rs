@@ -867,3 +867,11 @@ fn the_foundation_reads_nothing_outside_the_repo() {
         assert!(format!("{err:#}").contains("outside the repo"), "{rel}: {err:#}");
     }
 }
+
+#[test]
+fn ops_toml_is_read_under_its_own_size_limit() {
+    let dir = project(PACKAGE);
+    put(&dir, OPS_TOML, &format!("[bump]\n# {}\n", "x".repeat(300 * 1024)));
+    let err = collect(dir.path(), false).expect_err("over the limit ops loads it with");
+    assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+}
