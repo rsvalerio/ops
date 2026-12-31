@@ -198,7 +198,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
 - [pre-commit](https://pre-commit.com): the trailing-whitespace and
   end-of-file-fixer hooks follow its exit-code contract
 - [Conventional Commits](https://www.conventionalcommits.org/) and
-  [Cocogitto](https://docs.cocogitto.io): release automation
+  [Cocogitto](https://docs.cocogitto.io), whose changelog format `ops bump` follows:
+  release automation
 - [cargo-dist](https://github.com/axodotdev/cargo-dist): release builds and installers
 
 ## Contributing

@@ -2,7 +2,7 @@
 
 This project uses automated release management with two tools:
 
-- **[cocogitto](https://docs.cocogitto.io/)** - Handles version bumps, changelog generation, and git tags based on conventional commits
+- **`ops bump`** - Handles version bumps, changelog generation, and git tags based on conventional commits, configured by `[bump]` in [`.ops.toml`](../.ops.toml)
 - **[cargo-dist](https://opensource.axo.dev/cargo-dist/)** - Builds binaries, creates GitHub releases, and publishes to package managers
 
 ## How It Works
@@ -20,7 +20,7 @@ This project uses automated release management with two tools:
 │  git push + open PR         Lint   ─┼─► all must pass       ▼              │
 │       │                     Build  ─┤   to merge       4. Auto Bump        │
 │       ▼                     Test   ─┤   ──────────────────────────────     │
-│  Ruleset enforces:          Deps   ─┘   cog bump --auto                    │
+│  Ruleset enforces:          Deps   ─┘   ops bump                           │
 │  • required status checks                • CHANGELOG update                │
 │  • review thread resolution              • Cargo.toml bump                 │
 │  • signed commits                        • Git tag (v*.*.*)                │
@@ -83,18 +83,16 @@ BREAKING CHANGE: The config format has changed from YAML to TOML.
 
 Breaking changes normally trigger a **major** version bump (e.g. 1.x.x → 2.0.0).
 
-**0.y.z caveat:** With `cog bump --auto`, Cocogitto [does not move a 0.y.z project to 1.0.0 automatically](https://docs.cocogitto.io/guide/bump.html), even if commits include breaking changes. When you are ready to leave **0.x**, bump explicitly, for example `cog bump --version 1.0.0`.
-
-On `0.x` cog itself ignores the breaking mark, but forge's bump workflow does not: a breaking commit of any type is a **minor** release there, because Cargo takes 0.2.3 to 0.2.4 as compatible. `ops bump` follows the same rule. A plain `cog bump --auto` by hand still picks a patch for `fix!` and nothing for `chore!`. Say what breaks, and how to fix it, in the PR description and in a note on the changelog entry. v0.36.1, from before that rule, is a worked example.
+**0.y.z caveat:** On `0.x` a breaking commit of any type is a **minor** release, because Cargo takes 0.2.3 to 0.2.4 as compatible. `ops bump` never moves a 0.y.z project to 1.0.0 by itself: when you are ready to leave **0.x**, run `ops bump --version 1.0.0`. Say what breaks, and how to fix it, in the PR description and in a note on the changelog entry. v0.36.1, from before that rule, is a worked example.
 
 #### Squash merges drop your commit subjects
 
-Both merge styles are enabled on this repo, and cocogitto reads them differently:
+Both merge styles are enabled on this repo, and `ops bump` reads them differently:
 
-| Merged via | What cog parses | Does `!` on your commit count? |
+| Merged via | What `ops bump` parses | Does `!` on your commit count? |
 |---|---|---|
-| **Merge commit** | your individual commits — `ignore_merge_commits = true` in `cog.toml` makes cog skip the merge commit itself | **Yes.** `feat!:` or a trailing `BREAKING CHANGE:` footer works exactly as above. |
-| **Squash** | the squash commit, whose subject is the **PR title**; your commit subjects become `*` bullets in its body | **No.** A `!` that appears only on an individual commit is not in the subject cog reads. |
+| **Merge commit** | your individual commits — the merge commit itself is skipped | **Yes.** `feat!:` or a trailing `BREAKING CHANGE:` footer works exactly as above. |
+| **Squash** | the squash commit, whose subject is the **PR title**; your commit subjects become `*` bullets in its body | **No.** A `!` that appears only on an individual commit is not in the subject `ops bump` reads. |
 
 So the guidance above holds for merge commits, and is not enough on its own for squash.
 
@@ -147,15 +145,15 @@ Once all checks pass and review threads are resolved, merge the PR into `main`.
 
 The [Bump workflow](../.github/workflows/bump.yml) runs when the **CI** workflow completes successfully on `main` (`workflow_run`). It only runs for this upstream repo (`github.repository_owner == 'rsvalerio'`); forks do not auto-bump.
 
-The job runs `cog bump --auto`, which:
+The job runs `ops bump --skip-ci`, which:
 1. Analyzes conventional commits since the last tag
 2. Determines the appropriate version bump (major/minor/patch)
-3. **pre_bump_hooks**: runs `cargo set-version` to update `Cargo.toml`
-4. Updates `CHANGELOG.md`, creates a version commit and git tag (e.g., `v0.2.0`) — **locally only**, `cog.toml` has no post-bump hooks
+3. Sets the version in `Cargo.toml` and `Cargo.lock`, and adds the release to `CHANGELOG.md`
+4. Creates a version commit and git tag (e.g., `v0.2.0`) — **locally only**: `ops bump` never pushes
 
-The workflow then publishes that commit itself. `.github/workflows/bump.yml` is a thin wrapper around [forge's shared bump workflow](https://github.com/rsvalerio/forge/blob/v1/.github/workflows/bump.yml), which replays cog's local commit through the GraphQL `createCommitOnBranch` mutation and points the tag at the result. Only that mutation yields a signature — GitHub signs a commit solely when *it* builds the commit object, so `git push` and both REST endpoints all produce `verified=false`. The bump commit therefore lands **Verified**, attributed to the `my-cloud-ci[bot]` App. The tag ref itself is unsigned, which is normal and invisible in the UI; it uses the App token, which is what lets it trigger cargo-dist (`GITHUB_TOKEN` would not). See [forge's verified-bump notes](https://github.com/rsvalerio/forge/blob/v1/docs/verified-bump.md).
+The workflow then publishes that commit itself. `.github/workflows/bump.yml` is a thin wrapper around [forge's shared bump workflow](https://github.com/rsvalerio/forge/blob/v1/.github/workflows/bump.yml), which replays that local commit through the GraphQL `createCommitOnBranch` mutation and points the tag at the result. Only that mutation yields a signature — GitHub signs a commit solely when *it* builds the commit object, so `git push` and both REST endpoints all produce `verified=false`. The bump commit therefore lands **Verified**, attributed to the `my-cloud-ci[bot]` App. The tag ref itself is unsigned, which is normal and invisible in the UI; it uses the App token, which is what lets it trigger cargo-dist (`GITHUB_TOKEN` would not). See [forge's verified-bump notes](https://github.com/rsvalerio/forge/blob/v1/docs/verified-bump.md).
 
-Bump commits carry `[skip ci]`, so they no longer re-trigger the CI + Bump cycle. `cog.toml` always defined `skip_ci`, but it applies only when `cog bump` is passed `--skip-ci`, which the old inline workflow never did.
+Bump commits carry `[skip ci]`, so they do not re-trigger the CI + Bump cycle.
 
 If there is nothing to release (no `feat`, `fix` or breaking commit since the last tag), the job does not create a new version commit or tag.
 
@@ -163,23 +161,28 @@ If there is nothing to release (no `feat`, `fix` or breaking commit since the la
 
 ### Manual Release (Emergency)
 
-If you need to release manually:
+If the Bump workflow failed, re-run it first (`gh run rerun <run-id>`): its commit is signed and it dispatches the release. To release by hand, start from a clean, up-to-date `main` with at least one commit since the latest tag:
 
 ```bash
-# Install cocogitto and cargo-edit
-cargo install cocogitto cargo-edit
+# See what it would release
+ops bump --dry-run
 
-# Bump automatically based on commits (commits and tags locally only)
-cog bump --auto
+# Commit and tag locally. --skip-ci keeps the push from starting the Bump workflow, which
+# could release a second time. Add --version X.Y.Z, above the latest tag, to pick the version.
+ops bump --skip-ci
+tag="$(git describe --tags --exact-match)"
 
-# Or bump to a specific version
-cog bump --version 0.2.0
+# ops bump does not sign, and main requires signed commits: sign with your own key, then move
+# the tag to the signed commit.
+git commit --amend --no-edit -S
+git tag -f "$tag"
 
-# cog.toml has no post_bump_hooks, so push the commit and tag yourself.
-# Note these will be Unverified unless your own commit signing is configured.
-git push
-git push origin "v$(cog get-version)"
+# Push both or neither, then start the release: the tag alone does not.
+git push --atomic origin main "$tag"
+gh workflow run release.yml --ref main -f tag="$tag"
 ```
+
+The push needs the ruleset's bypass, since `main` otherwise takes changes only through a PR.
 
 ## Supported Platforms
 
@@ -227,9 +230,7 @@ The custom publish job ([`publish-homebrew.yml`](../.github/workflows/publish-ho
 ## Configuration Files
 
 These files are ops's own copy of the release config every forge-released Rust repo
-carries, except `cog.toml`: a new repo gets `[bump]` in `.ops.toml` and releases with `ops bump`
-(see [`ops bump` or cocogitto](foundation.md#ops-bump-or-cocogitto)).
-`ops init --rust --release` writes the shared part of it into another repo
+carries. `ops init --rust --release` writes the shared part of it into another repo
 from templates built into ops, and `ops init --rust --release --check` reports where a
 repo has drifted from them; see [Release config](foundation.md#release-config). ops
 passes that check itself.
@@ -242,24 +243,9 @@ without `[package.metadata.dist] dist = true`. Release PRs only run `dist plan`,
 catches none of these, so without it each one surfaces after the bump has already
 tagged.
 
-### cog.toml
+### `[bump]` in .ops.toml
 
-Controls version bumping, changelog generation, and tagging. The repo file also sets `ignore_merge_commits`, `skip_untracked`, `skip_ci`, a `[changelog]` block (remote GitHub template, authors), and `[commit_types]` for section titles—see [`cog.toml`](../cog.toml) for the full source of truth.
-
-```toml
-from_latest_tag = true
-tag_prefix = "v"                   # Tag format: v0.2.0
-branch_whitelist = ["main"]        # cog bump refuses any other branch
-
-# Runs cargo-edit to set version in Cargo.toml before bump commit
-pre_bump_hooks = [
-  "cargo set-version {{version}}",
-]
-
-# Empty on purpose: the Bump workflow publishes via the GitHub API so the
-# commit and tag are Verified. A `git push` here would land an unsigned copy first.
-post_bump_hooks = []
-```
+Controls version bumping, changelog generation, and tagging. The defaults cover the `v` tags, the `main` branch, `CHANGELOG.md` and the `[skip ci]` marker, so ops's own table sets only the changelog's section titles (`[bump.types]`) and the GitHub login behind each author (`authors`). See [Commit types and release tags](configuration.md#commit-types-and-release-tags) for every key.
 
 ### dist-workspace.toml
 
