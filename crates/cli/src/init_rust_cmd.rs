@@ -128,8 +128,8 @@ fn run_scaffold_to(
     if !root.join("Cargo.lock").exists() {
         writeln!(
             w,
-            "note     [cargo] locked = true runs cargo with --locked, which needs a Cargo.lock: \
-             run `cargo generate-lockfile` and commit it"
+            "note     no Cargo.lock, so ops runs cargo without --locked: run \
+             `cargo generate-lockfile` and commit it"
         )?;
     }
     let code = match scope {

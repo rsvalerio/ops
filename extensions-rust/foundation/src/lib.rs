@@ -228,7 +228,6 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
     let lint_allow = ci::plan_lint_allow(root)?;
-    gates::plan(root, gates::Scope::Foundation)?;
     let mut written = Vec::new();
     for file in &FILES {
         let outcome =
@@ -242,7 +241,6 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         }
     }
     written.extend(ci::scaffold(root, force, lint_allow)?);
-    written.extend(gates::scaffold(root, force, gates::Scope::Foundation)?);
     written.push(gitignore::scaffold(root)?);
     Ok(written)
 }
@@ -449,7 +447,7 @@ fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> 
         check_file(root, file, &mut drift)?;
     }
     ci::check(root, &mut drift)?;
-    gates::check(root, gates::Scope::Foundation, &mut drift)?;
+    gates::check_locked(root, &mut drift)?;
     check_lints(&manifest, &mut drift)?;
     for member in &manifest.members {
         check_member_opt_in(root, member, &mut drift)?;

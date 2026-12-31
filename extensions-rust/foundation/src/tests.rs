@@ -70,11 +70,6 @@ fn scaffold_then_check_is_clean() {
             ("crates/b/Cargo.toml:lints", &Outcome::Added),
             (".github/workflows/ci.yml", &Outcome::Created),
             (".ops.toml:lint_actions.allow", &Outcome::Created),
-            (".ops.toml:cargo.locked", &Outcome::Added),
-            (".ops.toml:commands.release-lint", &Outcome::Added),
-            (".ops.toml:commands.default-features", &Outcome::Added),
-            (".ops.toml:commands.msrv-install", &Outcome::Added),
-            (".ops.toml:extend.qa.commands", &Outcome::Added),
             (".gitignore", &Outcome::Created),
         ]
     );
@@ -86,6 +81,21 @@ fn scaffold_then_check_is_clean() {
     assert!(manifest.contains("[workspace.lints.clippy]"));
     assert!(!manifest.contains("\n[lints."), "headers rewritten for a workspace");
     assert!(read(&dir, "crates/a/Cargo.toml").ends_with("\n\n[lints]\nworkspace = true\n"));
+}
+
+/// Before these gates became stack defaults, the scaffold wrote them into `.ops.toml`.
+#[test]
+fn gates_an_older_scaffold_wrote_and_their_waivers_pass() {
+    let dir = workspace();
+    scaffold(dir.path(), false).expect("scaffold");
+    let ops_toml = read(&dir, ".ops.toml")
+        + "\n[cargo]\nlocked = true\n\n[commands.release-lint]\nprogram = \"cargo\"\nargs = [\"clippy\", \"--release\"]\n\n[extend.qa]\ncommands = [\"release-lint\"]\n";
+    std::fs::write(dir.path().join(".ops.toml"), ops_toml).expect("write");
+    let waiver = ".ops.toml:commands.msrv-install".to_owned();
+    let waivers = IndexMap::from([(waiver.clone(), "no toolchain download".to_owned())]);
+    let report = check(dir.path(), &waivers, &[]).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+    assert_eq!(report.unused_waivers, [waiver]);
 }
 
 #[test]
