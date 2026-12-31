@@ -19,17 +19,21 @@ const CHECK_ARGS: &[&str] = &["cargo", "check", "--workspace", "--all-features",
 ///
 /// # Errors
 ///
-/// A `rust-version` that is malformed or that only a workspace member declares, a missing or mismatched clippy `msrv`, or rustup failed to spawn.
+/// A `rust-version` that is malformed or that only a workspace member declares, a missing or
+/// mismatched clippy `msrv`, or cargo or rustup failed to spawn.
 pub fn run_msrv(root: &Path, install: bool, dry_run: bool) -> anyhow::Result<ExitCode> {
     let Some(version) = checked_msrv(root)? else {
-        // Runs cargo, which a preview must not.
-        if !dry_run {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "Cargo.toml declares no rust-version ([workspace.package] or [package])")?;
+        if !is_workspace(root)? {
+            writeln!(out, "nothing to check")?;
+        } else if dry_run {
+            writeln!(out, "cargo {}", METADATA_ARGS.join(" "))?;
+            writeln!(out, "then fails if a workspace member declares one")?;
+        } else {
             refuse_member_rust_version(root)?;
+            writeln!(out, "no workspace member declares one either; nothing to check")?;
         }
-        writeln!(
-            std::io::stdout().lock(),
-            "Cargo.toml declares no rust-version ([workspace.package] or [package]); nothing to check"
-        )?;
         return Ok(ExitCode::SUCCESS);
     };
     let rustup = ops_core::subprocess::resolve_rustup_bin();
@@ -88,26 +92,33 @@ fn checked_msrv(root: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
+fn is_workspace(root: &Path) -> anyhow::Result<bool> {
+    let manifest =
+        std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?;
+    let manifest: toml::Table = toml::from_str(&manifest).context("parsing Cargo.toml")?;
+    Ok(manifest.contains_key("workspace"))
+}
+
+const METADATA_ARGS: &[&str] = &["metadata", "--no-deps", "--format-version", "1"];
+
 /// Bound on `cargo metadata --no-deps`, which resolves nothing.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A `rust-version` only a member declares would go unchecked, so it is no pass.
 fn refuse_member_rust_version(root: &Path) -> anyhow::Result<()> {
-    let manifest =
-        std::fs::read_to_string(root.join("Cargo.toml")).context("reading Cargo.toml")?;
-    let manifest: toml::Table = toml::from_str(&manifest).context("parsing Cargo.toml")?;
-    if !manifest.contains_key("workspace") {
-        return Ok(());
-    }
     let label = "cargo metadata --no-deps";
-    let args = ["metadata", "--no-deps", "--format-version", "1"];
-    let output = ops_core::subprocess::run_cargo(&args, root, METADATA_TIMEOUT, label)
+    let output = ops_core::subprocess::run_cargo(METADATA_ARGS, root, METADATA_TIMEOUT, label)
         .context("listing the workspace members")?;
     if !output.status.success() {
         bail!("{label} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
     let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).with_context(|| format!("parsing {label}"))?;
+        serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "parsing {label}; if its output is over the capture cap, raise {}",
+                ops_core::subprocess::OUTPUT_CAP_ENV
+            )
+        })?;
     let packages =
         metadata.get("packages").and_then(|p| p.as_array()).map_or(&[][..], Vec::as_slice);
     for package in packages {
