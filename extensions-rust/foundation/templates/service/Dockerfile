@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
-# Written by `ops init --rust --service`. Base images are pinned by digest; bump
-# the tag and digest together. `ops init --rust --service --check` holds the Rust
+# Written by `ops init --rust --service --container`. Base images are pinned by digest; bump
+# the tag and digest together. `ops init --rust --service --container --check` holds the Rust
 # tag to mise.toml's rust pin, every FROM to a digest and the BINARY switch below;
 # the rest of this file is yours.
 

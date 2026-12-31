@@ -227,7 +227,9 @@ The custom publish job ([`publish-homebrew.yml`](../.github/workflows/publish-ho
 ## Configuration Files
 
 These files are ops's own copy of the release config every forge-released Rust repo
-carries. `ops init --rust --release` writes the shared part of it into another repo
+carries, except `cog.toml`: a new repo gets `[bump]` in `.ops.toml` and releases with `ops bump`
+(see [`ops bump` or cocogitto](foundation.md#ops-bump-or-cocogitto)).
+`ops init --rust --release` writes the shared part of it into another repo
 from templates built into ops, and `ops init --rust --release --check` reports where a
 repo has drifted from them; see [Release config](foundation.md#release-config). ops
 passes that check itself.

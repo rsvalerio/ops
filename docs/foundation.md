@@ -47,8 +47,15 @@ not overwrite one that exists. An `.ops.toml` that does not parse, or whose
 is the repo's own value and not part of the baseline.
 
 `--rust` writes only the foundation, `--rust --release` adds the release config
-(see [Release config](#release-config)), and `--rust --service` adds the service config
-on top of that (see [Service](#service)). Run `ops init` separately for `.ops.toml`.
+(see [Release config](#release-config)), `--rust --service` adds the service config on top
+of that, and `--rust --service --container` its container image (see [Service](#service)).
+Run `ops init` separately for `.ops.toml`.
+
+`--commits`, with any of them, also writes `.github/workflows/commits.yml`: a wrapper around
+forge's `commits.yml`, which scans for secrets and runs `ops lint-commits` on a pull request's
+commits and title, with the ops and gitleaks `mise.toml` pins. It is opt-in, so no check asks
+for it. For the same checks before a push, see `ops run-before-commit` and the other git hooks
+in [commands.md](commands.md).
 
 ## Check: `ops init --rust --check`
 
@@ -123,7 +130,8 @@ One gate stays in `.ops.toml`, because only a repo with the release config has i
 check. `ops init --rust --release` and `--service` write it from
 `extensions-rust/foundation/templates/ops-gates.toml`: `foundation-release` runs
 `ops init --rust --release --check`, or `--service --check` in a repo scaffolded with
-`--service`, so a lost service file fails `ops qa` too. It is added to `[extend.qa]
+`--service` (`--service --container --check` with an image), so a lost service file fails
+`ops qa` too. It is added to `[extend.qa]
 commands`, which is only ever added to. An existing command is kept; `--force` rewrites
 its keys.
 
@@ -138,8 +146,8 @@ The check reports these locations, each of which can be waived:
   nor a redeclared `[commands.qa] commands` names it.
 
 `foundation-release` is checked only by `ops init --rust --release --check`, which takes
-either form, and by `ops init --rust --service --check`, which requires the `--service`
-one. `ops init --rust --service` rewrites a `foundation-release` that still runs the
+any of the three forms, and by `ops init --rust --service --check`, which requires one of the
+`--service` ones, and the `--container` one when it runs with `--container`. `ops init --rust --service` rewrites a `foundation-release` that still runs the
 `--release` check, `--force` or not; one the repo changed otherwise is kept and
 reported.
 
@@ -195,21 +203,49 @@ only `dist init` writes, surfaces in the release build, not in any PR check.
 
 | File | What it carries |
 |------|-----------------|
-| `cog.toml` | `from_latest_tag`, `ignore_merge_commits`, `tag_prefix = "v"`, `branch_whitelist = ["main"]`, `skip_ci`, the `cargo set-version {{version}}` pre-bump hook and empty `post_bump_hooks` |
 | `dist-workspace.toml` | `ci = "github"`, the shell installer, both linux-gnu targets, `.tar.gz` archives, `publish-jobs = ["./publish-deb-dist"]`, `dispatch-releases = true`, and the settings that make dist's `release.yml` need no hand edits: `github-build-setup`, `[dist.github-action-commits]` and `[dist.github-custom-job-permissions]` |
-| `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the root package sets `publish = false` |
+| `Cargo.toml` | `[profile.dist]` (`inherits = "release"`, `lto = "thin"`), and `[package.metadata.dist] dist = true` when the [released package](#the-released-package) sets `publish = false` |
 | `.github/workflows/bump.yml` | A wrapper around forge's `bump.yml` |
 | `.github/workflows/publish-deb-dist.yml` | A wrapper around forge's `publish-deb-dist.yml`, with the package's description, first author and homepage (or repository) from `Cargo.toml` |
 | `.github/dist-build-setup.yml` | The steps dist's `release.yml` runs before `dist build`: the workspace-pinned toolchain, and pipefail for dist's install step |
 | `.github/workflows/release.yml` | Not written by ops: the scaffold runs `dist generate --mode=ci` once the files above exist |
 | `mise.toml` | `"github:axodotdev/cargo-dist"` pinned at `dist-workspace.toml`'s `cargo-dist-version`, unless it already pins cargo-dist, so CI (which installs only what `mise.toml` pins) has the `dist` that `foundation-release` runs |
-| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`), and the `foundation-release` gate with its `[extend.qa]` entry (see [House gates](#house-gates-in-opstoml)) |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge (`--rust` alone adds it for `ci.yml`), the `foundation-release` gate with its `[extend.qa]` entry (see [House gates](#house-gates-in-opstoml)), and an empty `[bump]`, which makes [`ops bump`](configuration.md) the release engine; one that exists is kept, `--force` included |
 
 ```bash
 ops init --rust --release           # write whatever is missing, foundation included
 ops init --rust --release --force   # replace them with the templates
 ops init --rust --release --check   # the foundation check plus the release config
 ```
+
+### `ops bump` or cocogitto
+
+forge's bump runs `cog` where there is a `cog.toml`, and `ops bump` where there is none and
+`.ops.toml` has `[bump]`. The check follows the same rule: a `cog.toml` is held to the hooks and
+keys forge needs, whether or not there is a `[bump]`, and without one a missing `[bump]` is drift
+at `.ops.toml:bump`. Deleting `cog.toml` is what switches a repo, so the scaffold never deletes
+it: it adds `[bump]` beside it and says so. When switching, move `[commit_types]` to
+`[bump.types]` and the changelog's `authors` to `[bump.authors]`, and leave the
+`cargo set-version` hook out, since `ops bump` sets the version itself.
+
+### The released package
+
+The root package, or in a virtual workspace the member with a binary. With several, it is the one
+dist would release: published, or with `[package.metadata.dist] dist = true`. The scaffold sets
+that key in the member's own `Cargo.toml` and takes the `.deb`'s description, author and homepage
+from it. When every member with a binary sets `publish = false`, the check reports
+`Cargo.toml:package.metadata.dist.dist` and names them, since only you know which to ship.
+
+### Another apt repository
+
+forge publishes the `.deb` to `rsvalerio/apt`. With `--apt-repository <owner>/<name>` the
+`publish-deb-dist.yml` wrapper passes `apt-repository` and `owner`, which scopes the App token:
+
+```bash
+ops init --rust --release --apt-repository valycorp/apt
+```
+
+An existing wrapper is kept without `--force`. The check leaves both inputs to the repo.
 
 The `.deb` wrapper has the name dist's `release.yml` calls it by: its
 `custom-publish-deb-dist` job runs `$/.github/workflows/publish-deb-dist.yml`, which is
@@ -292,31 +328,40 @@ a release that would fail only after the tag, and each message names the fix:
 | `cog.toml:pre_bump_hooks` | A hook runs cargo while `.cargo/config.toml` sets `build.rustc-wrapper`, and the hook does not clear it with `env RUSTC_WRAPPER=` |
 | `dist-workspace.toml:dist.cargo-dist-version` | It differs from mise.toml's cargo-dist pin (a tool whose name or `[tool_alias]` target ends in `cargo-dist`), or `mise.toml` exists and pins no cargo-dist, so CI has no `dist` |
 | `cog.toml:post_bump_hooks` | A hook pushes; forge's bump publishes the commit and tag itself, and rejects such a `cog.toml` |
-| `Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the root package sets `publish = false`, and `dist = true` is missing, so dist finds nothing to release |
+| `.ops.toml:bump.pre_hooks` | There is no `cog.toml` and a hook runs `cargo set-version`, which `ops bump` has done already and the bump runner cannot run |
+| `<package>/Cargo.toml:package.metadata.dist.dist` | `dist-workspace.toml` exists, the [released package](#the-released-package) sets `publish = false`, and `dist = true` is missing, so dist finds nothing to release |
 | `.cargo/config.toml:build.rustc-wrapper` | `dist-workspace.toml` exists and `.cargo/config.toml` sets a rustc wrapper, which dist's release runners do not install; set it in `mise.toml` `[env]` instead |
 
 It is the first step of the Rust stack's default `qa` and `qa-next`, and passes with
-nothing to check in a repo with neither `cog.toml` nor `dist-workspace.toml`.
+nothing to check in a repo with none of `cog.toml`, `dist-workspace.toml` and `[bump]`.
 `ops init --rust --release --check` runs the same rules on top of the comparison.
 
 ## Service
 
-A repo that ships a long-running binary, such as a web app, also ships it as a container
-image and as a service `.deb`. `ops init --rust --service` writes both on top of the
-release config, which it implies:
+A repo that ships a long-running binary, such as a web app, ships it as a service `.deb`, and
+with `--container` as a container image too. `ops init --rust --service` writes the first on
+top of the release config, which it implies:
 
 ```bash
-ops init --rust --service                # release config plus the files below
+ops init --rust --service                # release config plus the service .deb
+ops init --rust --service --container    # and the container image
 ops init --rust --service --port 3001    # the port the service listens on (default 8080)
 ops init --rust --service --check        # the foundation, release and service checks
 ```
 
-The service is the root package's binary: its one `[[bin]]`, or the package name. That
+The check covers the image's files only with `--container`, so the `foundation-release` gate of a
+repo that ships one passes it too. Up to ops 0.113.0 `--service` covered both: there,
+`--service --check` now fails with a drift that says to run
+`ops init --rust --service --container`, which adds the flag to the gate.
+
+The service is the [released package](#the-released-package)'s binary: its one `[[bin]]`, or the package name. That
 name also names the `.deb`, its system user and its unit, so it must be two or more
 lowercase letters, digits and hyphens. The settings' prefix is the name upper-cased with
 `-` as `_` (`web-app` reads `WEB_APP_LISTEN` and `WEB_APP_DATA_DIR`), so the app reads
 its listen address and data directory from those two variables and answers
 `GET /healthz` with 200.
+
+The first four files, and the `publish-jobs` entry, are the image's: only `--container` writes them.
 
 | File | What it carries |
 |------|-----------------|
@@ -351,11 +396,12 @@ release does not ship:
 
 | Location | Fails when |
 |----------|------------|
-| `Dockerfile`, `.dockerignore`, `.github/workflows/docker.yml`, `packaging/deb/package.yml` | Missing |
+| `packaging/deb/package.yml` | Missing |
+| `Dockerfile`, `.dockerignore`, `.github/workflows/docker.yml` | Missing, with `--container` |
 | `Dockerfile:rust` | No stage builds `FROM rust:<tag>` whose version is mise.toml's rust pin, so the image would build with another toolchain than the gates ran |
 | `Dockerfile:digest` | A `FROM` image (not a build stage or `scratch`) has no `@sha256:` digest |
 | `Dockerfile:binary` | The Dockerfile lacks the `BINARY` switch: `ARG BINARY` before the first `FROM`, a `binary-source` stage, a `binary-dist` stage that copies from `dist-bin/`, or a stage built `FROM binary-${BINARY}`; the release would compile the service again |
-| `.github/workflows/publish-ghcr.yml` | Missing, or does not call forge's `publish-ghcr.yml` |
+| `.github/workflows/publish-ghcr.yml` | Missing, or does not call forge's `publish-ghcr.yml`; without `--container`, `publish-jobs` holds `"./publish-ghcr"`, so the image's files go unchecked |
 | `.github/workflows/publish-ghcr.yml:binary` | The wrapper calls forge but does not pass `binary: dist` |
 | `dist-workspace.toml:dist.publish-jobs.publish-ghcr` | `publish-jobs` lacks `"./publish-ghcr"`, so the release never publishes the image |
 | `packaging/deb/package.yml:description`, `:maintainer` | The spec lacks the key; deb-from-dist fails without it. A `Cargo.toml` with no `authors` scaffolds the maintainer commented out |
@@ -364,7 +410,8 @@ release does not ship:
 
 Service locations take [waivers](#waivers) like the others. Only
 `ops init --rust --service --check` reports an unused one: `ops foundation`,
-`ops release-check` and `ops init --rust --release --check` leave them alone.
+`ops release-check` and `ops init --rust --release --check` leave them alone, and so does
+`--service --check` without `--container` for the image's.
 
 ## Waivers
 

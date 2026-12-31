@@ -198,3 +198,24 @@ fn a_toml_the_merge_cannot_take_is_an_error() {
     assert!(merge("commands = 1\n", false, Scope::Release).is_err());
     assert!(merge("not toml [", false, Scope::Release).is_err());
 }
+
+#[test]
+fn a_container_scaffold_widens_both_narrower_gates_and_neither_covers_it() {
+    let args = "args = [\"init\", \"--rust\", \"--service\", \"--container\", \"--check\"]";
+    for narrow in [Scope::Release, Scope::Service] {
+        let (text, _) = merge("", false, narrow).expect("merge");
+        assert!(!check_text(&text, Scope::Container).is_empty(), "{text}");
+        let (widened, _) = merge(&text, false, Scope::Container).expect("merge");
+        assert!(widened.contains(args), "{widened}");
+        assert!(
+            widened.contains("`ops init --rust --service --container --check`"),
+            "help follows: {widened}"
+        );
+        for scope in Scope::ALL {
+            let drift = check_text(&widened, scope);
+            assert!(drift.is_empty(), "{scope:?}: {drift:?}");
+        }
+        // A narrower scaffold never takes the image's check away.
+        assert_eq!(merge(&widened, false, narrow).expect("merge").0, widened);
+    }
+}

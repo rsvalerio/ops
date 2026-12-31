@@ -10,18 +10,20 @@ use toml::Value;
 use crate::compare::{self, Drift, Rule};
 
 pub mod dist_cli;
+use crate::package::{self, Package, Shipped};
 use crate::{
-    append_block, get_path, parse_failure, split_location, template_value, write_file, ConfigFile,
-    Outcome, Written, MANIFEST, MISE,
+    append_block, ensure_inside, gates, get_path, parse_failure, split_location, template_value,
+    write_file, ConfigFile, Outcome, Written, MANIFEST, MISE,
 };
 
 const COG: &str = "cog.toml";
 const DIST: &str = "dist-workspace.toml";
 const CARGO_CONFIG: &str = ".cargo/config.toml";
 const PROFILE_LOCATION: &str = "Cargo.toml:profile.dist";
-const METADATA_LOCATION: &str = "Cargo.toml:package.metadata.dist";
+const METADATA_KEY: &str = "package.metadata.dist.dist";
 const SCAFFOLD_HINT: &str = "`ops init --rust --release` writes it";
 const SCAFFOLD_FLAGS: &str = "--rust --release";
+const BUMP_LOCATION: &str = ".ops.toml:bump";
 const DIST_MISE_KEY: &str = "github:axodotdev/cargo-dist";
 const OPS_TOML: &str = ".ops.toml";
 pub const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
@@ -31,10 +33,18 @@ pub const LINT_ALLOW_LOCATION: &str = ".ops.toml:lint_actions.allow";
 const FORGE_LINT_ALLOW: &str = "rsvalerio/forge/";
 
 /// The TOML release templates, written whole and compared as baselines.
-pub const RELEASE_FILES: [ConfigFile; 2] = [
-    ConfigFile { path: COG, template: include_str!("../templates/cog.toml") },
-    ConfigFile { path: DIST, template: include_str!("../templates/dist-workspace.toml") },
-];
+pub const RELEASE_FILES: [ConfigFile; 1] =
+    [ConfigFile { path: DIST, template: include_str!("../templates/dist-workspace.toml") }];
+
+/// What a `cog.toml` is held to. No longer written: a new repo releases with `ops bump`.
+const COG_BASELINE: ConfigFile =
+    ConfigFile { path: COG, template: include_str!("../templates/cog.toml") };
+
+const BUMP_BLOCK: &str = "\
+# `ops bump` releases this repo, run by forge's bump workflow. Its defaults are the house's:
+# `v` tags from `main`, and CHANGELOG.md. `ops lint-commits` reads this table too.
+[bump]
+";
 
 const RULE_KEYS: [(&str, &[&str]); 4] = [
     (COG, &["pre_bump_hooks"]),
@@ -88,12 +98,41 @@ const DEB_METADATA_MARKER: &str = "      # ops:package-metadata\n";
 #[must_use]
 pub fn has_release_config(root: &Path) -> bool {
     [COG, DIST].iter().any(|f| root.join(f).symlink_metadata().is_ok())
+        || matches!(bump_table(root), Ok(Bump::Table(_)))
+}
+
+/// Whether cocogitto releases the repo: forge's bump runs it wherever there is a `cog.toml`.
+#[must_use]
+pub fn releases_with_cog(root: &Path) -> bool {
+    root.join(COG).symlink_metadata().is_ok()
+}
+
+/// `[bump]` in `.ops.toml`, the one file forge's bump looks for it in.
+enum Bump {
+    Missing,
+    /// `.ops.toml` does not parse, which the check of the ops pin reports.
+    Unknown,
+    Table(Value),
+}
+
+fn bump_table(root: &Path) -> anyhow::Result<Bump> {
+    let mut ignored = Vec::new();
+    Ok(match load(root, OPS_TOML, &mut ignored)? {
+        Loaded::Broken => Bump::Unknown,
+        loaded => loaded
+            .value()
+            .and_then(|ops| ops.get("bump"))
+            .map_or(Bump::Missing, |bump| Bump::Table(bump.clone())),
+    })
 }
 
 /// Whether a waiver key names a release location.
 pub fn is_release_location(key: &str) -> bool {
     if crate::service::is_service_location(key) {
         return false;
+    }
+    if crate::waiver_covers(BUMP_LOCATION, key) {
+        return true;
     }
     let (file, rest) = split_location(key);
     if file == COG
@@ -105,10 +144,11 @@ pub fn is_release_location(key: &str) -> bool {
     {
         return true;
     }
-    file == MANIFEST
+    let manifest = file == MANIFEST || file.ends_with("/Cargo.toml");
+    manifest
         && rest.is_some_and(|rest| {
             let segments = compare::key_segments(rest);
-            segments.starts_with(&["profile", "dist"])
+            (file == MANIFEST && segments.starts_with(&["profile", "dist"]))
                 || segments.starts_with(&["package", "metadata", "dist"])
         })
 }
@@ -170,8 +210,11 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
     let cog = load(root, COG, &mut out)?;
     let dist = load(root, DIST, &mut out)?;
     if templates {
+        if cog.exists() {
+            compare_baseline(&COG_BASELINE, &cog, &mut out)?;
+        }
         for file in &RELEASE_FILES {
-            compare_baseline(file, if file.path == COG { &cog } else { &dist }, &mut out)?;
+            compare_baseline(file, &dist, &mut out)?;
         }
         if let Some(cog) = cog.value() {
             check_set_version_hook(cog, &mut out);
@@ -195,9 +238,19 @@ pub fn collect(root: &Path, templates: bool) -> anyhow::Result<Vec<Drift>> {
         check_hook_wrapper(root, cog, &mut out)?;
         check_push_hooks(cog, &mut out);
     }
+    if !cog.exists() {
+        match bump_table(root)? {
+            Bump::Table(bump) => check_bump_hooks(&bump, &mut out),
+            Bump::Missing if templates => out.push(Drift::new(
+                BUMP_LOCATION,
+                format!("missing, so forge's bump does not release this repo; {SCAFFOLD_HINT}"),
+            )),
+            Bump::Missing | Bump::Unknown => {}
+        }
+    }
     if templates || dist.exists() {
         check_dist_profile(&manifest, &mut out)?;
-        check_dist_metadata(&manifest, &mut out);
+        check_dist_metadata(root, &mut out)?;
     }
     if let Some(dist) = dist.value() {
         check_dist_pin(root, dist, &mut out);
@@ -245,13 +298,27 @@ fn runs(hook: &str, program: &str) -> bool {
     hook.split_whitespace().any(|t| t == program || t.ends_with(&format!("/{program}")))
 }
 
+fn sets_version(hook: &str) -> bool {
+    let tokens: Vec<&str> = hook.split_whitespace().collect();
+    tokens.windows(2).any(|w| w == ["cargo", "set-version"])
+}
+
+/// The hook cocogitto needs, carried over to a bump that has set the version already.
+fn check_bump_hooks(bump: &Value, out: &mut Vec<Drift>) {
+    for hook in hooks(bump, "pre_hooks").filter(|hook| sets_version(hook)) {
+        out.push(Drift::new(
+            format!("{BUMP_LOCATION}.pre_hooks"),
+            format!(
+                "`{hook}` fails on the bump runner, which installs no cargo-edit; `ops bump` \
+                 sets the version itself, so remove the hook"
+            ),
+        ));
+    }
+}
+
 /// The template's hook: without it the tag is cut from an unbumped manifest.
 fn check_set_version_hook(cog: &Value, out: &mut Vec<Drift>) {
-    let bumps = hooks(cog, "pre_bump_hooks").any(|hook| {
-        let tokens: Vec<&str> = hook.split_whitespace().collect();
-        tokens.windows(2).any(|w| w == ["cargo", "set-version"])
-    });
-    if !bumps {
+    if !hooks(cog, "pre_bump_hooks").any(sets_version) {
         out.push(Drift::new(
             format!("{COG}:pre_bump_hooks"),
             "no hook runs `cargo set-version {{version}}`, so the release builds the version \
@@ -370,42 +437,31 @@ fn check_dist_profile(manifest: &Value, out: &mut Vec<Drift>) -> anyhow::Result<
     Ok(())
 }
 
-/// A root `[package]` field, following `field.workspace = true`.
-pub fn package_field<'a>(manifest: &'a Value, key: &str) -> Option<&'a Value> {
-    let value = manifest.get("package")?.get(key)?;
-    if value.get("workspace").and_then(Value::as_bool) == Some(true) {
-        return manifest.get("workspace")?.get("package")?.get(key);
-    }
-    Some(value)
-}
-
-fn root_unpublished(manifest: &Value) -> bool {
-    match package_field(manifest, "publish") {
-        Some(Value::Boolean(false)) => true,
-        Some(Value::Array(registries)) => registries.is_empty(),
-        _ => false,
-    }
-}
-
-fn dist_opted_in(manifest: &Value) -> bool {
-    get_value(manifest, &["package", "metadata", "dist", "dist"]).and_then(Value::as_bool)
-        == Some(true)
-}
-
 pub fn get_value<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(value, |v, key| v.get(key))
 }
 
-fn check_dist_metadata(manifest: &Value, out: &mut Vec<Drift>) {
-    if root_unpublished(manifest) && !dist_opted_in(manifest) {
-        out.push(Drift::new(
-            format!("{METADATA_LOCATION}.dist"),
+/// A package dist skips, so the release ships nothing.
+fn check_dist_metadata(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    match package::shipped(root)? {
+        Shipped::One(package) if package.needs_opt_in() => out.push(Drift::new(
+            format!("{}:{METADATA_KEY}", package.path),
             format!(
-                "the root package sets publish = false, so dist skips it and finds nothing to \
+                "the package sets publish = false, so dist skips it and finds nothing to \
                  release; add [package.metadata.dist] with dist = true ({SCAFFOLD_HINT})"
             ),
-        ));
+        )),
+        Shipped::Unclear { members, released: false } => out.push(Drift::new(
+            format!("{MANIFEST}:{METADATA_KEY}"),
+            format!(
+                "every package with a binary sets publish = false, so dist finds nothing to \
+                 release; add [package.metadata.dist] with dist = true to the one to ship: {}",
+                members.join(", ")
+            ),
+        )),
+        Shipped::One(_) | Shipped::Nothing | Shipped::Unclear { .. } => {}
     }
+    Ok(())
 }
 
 fn mise_cargo_dist_pin(mise: &Value) -> Option<(&str, &str)> {
@@ -517,44 +573,77 @@ pub fn check_workflow(
 /// # Errors
 ///
 /// If a manifest does not parse, a directory on the way is a symlink, or a write fails.
-pub fn scaffold_release(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
-    scaffold_release_for(root, force, false)
+pub fn scaffold_release(
+    root: &Path,
+    force: bool,
+    apt: Option<&AptRepository>,
+) -> anyhow::Result<Vec<Written>> {
+    scaffold_release_for(root, force, gates::Scope::Release, apt)
 }
 
-/// [`scaffold_release`], shaped for a service when `service` is set.
+/// [`scaffold_release`], shaped for what `scope` ships.
 pub fn scaffold_release_for(
     root: &Path,
     force: bool,
-    service: bool,
+    scope: gates::Scope,
+    apt: Option<&AptRepository>,
 ) -> anyhow::Result<Vec<Written>> {
-    let (text, manifest) = read_manifest(root)?;
+    let (text, _) = read_manifest(root)?;
+    let shipped = package::shipped(root)?;
+    let package = shipped.package();
+    if let Some(package) = package {
+        let canonical_root =
+            root.canonicalize().with_context(|| format!("resolving {}", root.display()))?;
+        ensure_inside(root, &canonical_root, &package.path)?;
+    }
     // Planned first, so a `.ops.toml` the merge cannot handle writes nothing.
     let lint_allow = plan_lint_allow(root, &WORKFLOWS.map(|w| w.calls))?;
-    let gates = if service { crate::gates::Scope::Service } else { crate::gates::Scope::Release };
-    crate::gates::plan(root, gates)?;
+    gates::plan(root, scope)?;
+    let service = scope != gates::Scope::Release;
     let mut written = Vec::new();
     for file in &RELEASE_FILES {
         let outcome = write_file(root, file.path, file.template, force)?;
         written.push(Written { target: file.path.to_owned(), outcome });
     }
     written.extend(scaffold_dist_pin(root)?);
-    if service {
+    if scope == gates::Scope::Container {
         written.push(crate::service::scaffold_publish_job(root)?);
     }
     for workflow in &WORKFLOWS {
-        let outcome =
-            write_file(root, workflow.path, &render_workflow(workflow, &manifest, service), force)?;
+        let outcome = write_file(
+            root,
+            workflow.path,
+            &render_workflow(workflow, package, service, apt),
+            force,
+        )?;
         written.push(Written { target: workflow.path.to_owned(), outcome });
     }
     let outcome = write_file(root, BUILD_SETUP.path, BUILD_SETUP.template, force)?;
     written.push(Written { target: BUILD_SETUP.path.to_owned(), outcome });
-    written.extend(scaffold_manifest(root, &text, &manifest, force)?);
+    written.push(scaffold_profile(root, &text, force)?);
+    if let Some(package) = package.filter(|p| p.needs_opt_in()) {
+        written.push(scaffold_dist_metadata(root, &package.path, force)?);
+    }
     if let Some((doc, outcome)) = lint_allow {
         ops_core::config::write_ops_toml(&root.join(OPS_TOML), &doc)?;
         written.push(Written { target: LINT_ALLOW_LOCATION.to_owned(), outcome });
     }
-    written.extend(crate::gates::scaffold(root, force, gates)?);
+    written.extend(gates::scaffold(root, force, scope)?);
+    written.push(scaffold_bump(root)?);
     Ok(written)
+}
+
+/// Add `[bump]` to `.ops.toml`. Beside a `cog.toml` it changes no release yet.
+fn scaffold_bump(root: &Path) -> anyhow::Result<Written> {
+    let target = BUMP_LOCATION.to_owned();
+    if !matches!(bump_table(root)?, Bump::Missing) {
+        return Ok(Written { target, outcome: Outcome::Kept });
+    }
+    let path = root.join(OPS_TOML);
+    let mut text = ops_core::config::read_ops_toml(&path)?.to_string();
+    append_block(&mut text, BUMP_BLOCK);
+    ops_core::config::atomic_write(&path, text.as_bytes()).context("writing .ops.toml")?;
+    Ok(Written { target, outcome: Outcome::Added })
 }
 
 /// Pin cargo-dist in `mise.toml` at `cargo-dist-version`, keeping an existing pin.
@@ -622,109 +711,128 @@ pub fn plan_lint_allow(
     Ok(Some((doc, if existed { Outcome::Added } else { Outcome::Created })))
 }
 
-fn scaffold_manifest(
-    root: &Path,
-    text: &str,
-    manifest: &Value,
-    force: bool,
-) -> anyhow::Result<Vec<Written>> {
+/// Append `[profile.dist]` to the root manifest; under `force`, replace it.
+fn scaffold_profile(root: &Path, text: &str, force: bool) -> anyhow::Result<Written> {
+    let target = PROFILE_LOCATION.to_owned();
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing Cargo.toml")?;
-    let mut written = Vec::new();
-    let mut blocks = Vec::new();
+    let exists = get_path(doc.as_item(), &["profile", "dist"]).is_some();
+    if exists && !force {
+        return Ok(Written { target, outcome: Outcome::Kept });
+    }
+    if let Some(p) = doc.get_mut("profile").and_then(toml_edit::Item::as_table_like_mut) {
+        p.remove("dist");
+    }
+    let mut out = doc.to_string();
+    append_block(&mut out, PROFILE_TEMPLATE);
+    ops_core::config::atomic_write(&root.join(MANIFEST), out.as_bytes())
+        .context("writing Cargo.toml")?;
+    Ok(Written { target, outcome: if exists { Outcome::Replaced } else { Outcome::Added } })
+}
 
-    let profile = get_path(doc.as_item(), &["profile", "dist"]).is_some();
-    let outcome = match (profile, force) {
-        (true, false) => Outcome::Kept,
-        (true, true) => {
-            if let Some(p) = doc.get_mut("profile").and_then(toml_edit::Item::as_table_like_mut) {
-                p.remove("dist");
-            }
-            blocks.push(PROFILE_TEMPLATE.to_owned());
-            Outcome::Replaced
+/// Set `[package.metadata.dist] dist = true` in the manifest at `rel`.
+fn scaffold_dist_metadata(root: &Path, rel: &str, force: bool) -> anyhow::Result<Written> {
+    let target = format!("{rel}:{METADATA_KEY}");
+    let path = root.join(rel);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {rel}"))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {rel}"))?;
+    // `TableLike::get_mut`: `Item::get_mut` inserts an empty inline table that
+    // the appended `[package.metadata.dist]` header would collide with.
+    let table = doc
+        .get_mut("package")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|p| p.get_mut("metadata"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|m| m.get_mut("dist"))
+        .and_then(toml_edit::Item::as_table_like_mut);
+    let (out, outcome) = match table {
+        Some(table) if table.contains_key("dist") && !force => {
+            return Ok(Written { target, outcome: Outcome::Kept });
         }
-        (false, _) => {
-            blocks.push(PROFILE_TEMPLATE.to_owned());
-            Outcome::Added
+        Some(table) => {
+            let existed = table.contains_key("dist");
+            table.insert("dist", toml_edit::value(true));
+            let outcome = if existed { Outcome::Replaced } else { Outcome::Added };
+            (doc.to_string(), outcome)
+        }
+        None => {
+            let mut out = text;
+            append_block(
+                &mut out,
+                "# The package sets publish = false, and dist releases only what it\n\
+                 # would publish unless told otherwise.\n\
+                 [package.metadata.dist]\ndist = true\n",
+            );
+            (out, Outcome::Added)
         }
     };
-    written.push(Written { target: PROFILE_LOCATION.to_owned(), outcome });
-
-    if root_unpublished(manifest) && !dist_opted_in(manifest) {
-        // `TableLike::get_mut`: `Item::get_mut` inserts an empty inline table that
-        // the appended `[package.metadata.dist]` header would collide with.
-        let table = doc
-            .get_mut("package")
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|p| p.get_mut("metadata"))
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|m| m.get_mut("dist"))
-            .and_then(toml_edit::Item::as_table_like_mut);
-        match table {
-            Some(table) if table.contains_key("dist") && !force => {
-                written.push(Written {
-                    target: format!("{METADATA_LOCATION}.dist"),
-                    outcome: Outcome::Kept,
-                });
-            }
-            Some(table) => {
-                let existed = table.contains_key("dist");
-                table.insert("dist", toml_edit::value(true));
-                let outcome = if existed { Outcome::Replaced } else { Outcome::Added };
-                written.push(Written { target: format!("{METADATA_LOCATION}.dist"), outcome });
-            }
-            None => {
-                blocks.push(
-                    "# The root package sets publish = false, and dist releases only what it\n\
-                     # would publish unless told otherwise.\n\
-                     [package.metadata.dist]\ndist = true\n"
-                        .to_owned(),
-                );
-                written.push(Written {
-                    target: format!("{METADATA_LOCATION}.dist"),
-                    outcome: Outcome::Added,
-                });
-            }
-        }
-    }
-
-    if written.iter().any(|w| w.outcome != Outcome::Kept) {
-        let mut out = doc.to_string();
-        for block in &blocks {
-            append_block(&mut out, block);
-        }
-        ops_core::config::atomic_write(&root.join(MANIFEST), out.as_bytes())
-            .context("writing Cargo.toml")?;
-    }
-    Ok(written)
+    ops_core::config::atomic_write(&path, out.as_bytes())
+        .with_context(|| format!("writing {rel}"))?;
+    Ok(Written { target, outcome })
 }
 
 /// The workflow's bytes, publish-deb filled with the package's metadata.
-fn render_workflow(workflow: &Workflow, manifest: &Value, service: bool) -> String {
-    if !workflow.template.contains(DEB_METADATA_MARKER) {
-        return workflow.template.to_owned();
-    }
-    if service {
-        return workflow.template.replacen(DEB_METADATA_MARKER, crate::service::SPEC_INPUT, 1);
-    }
-    let field = |key: &str| package_field(manifest, key).and_then(Value::as_str);
-    let maintainer = package_field(manifest, "authors")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str);
-    let homepage = field("homepage").or_else(|| field("repository"));
-    let mut lines = String::new();
-    for (key, value) in
-        [("description", field("description")), ("maintainer", maintainer), ("homepage", homepage)]
-    {
-        if let Some(value) = value {
-            lines.push_str("      ");
-            lines.push_str(key);
-            lines.push_str(": ");
-            lines.push_str(&yaml_quoted(value));
-            lines.push('\n');
-        }
+fn render_workflow(
+    workflow: &Workflow,
+    package: Option<&Package>,
+    service: bool,
+    apt: Option<&AptRepository>,
+) -> String {
+    let mut lines = if service {
+        crate::service::SPEC_INPUT.to_owned()
+    } else {
+        package.map_or_else(String::new, deb_metadata)
+    };
+    if let Some(apt) = apt {
+        lines.push_str(&apt.inputs());
     }
     workflow.template.replacen(DEB_METADATA_MARKER, &lines, 1)
+}
+
+fn deb_metadata(package: &Package) -> String {
+    let homepage = package.str_field("homepage").or_else(|| package.str_field("repository"));
+    [
+        ("description", package.str_field("description")),
+        ("maintainer", package.first_author()),
+        ("homepage", homepage),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some(format!("      {key}: {}\n", yaml_quoted(value?))))
+    .collect()
+}
+
+/// The GitHub repository whose apt pool a release publishes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AptRepository {
+    owner: String,
+    name: String,
+}
+
+impl AptRepository {
+    fn inputs(&self) -> String {
+        let Self { owner, name } = self;
+        format!(
+            "      apt-repository: {}\n      owner: {}\n",
+            yaml_quoted(&format!("{owner}/{name}")),
+            yaml_quoted(owner)
+        )
+    }
+}
+
+impl std::str::FromStr for AptRepository {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let valid = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        match text.split_once('/') {
+            Some((owner, name)) if valid(owner) && valid(name) => {
+                Ok(Self { owner: owner.to_owned(), name: name.to_owned() })
+            }
+            _ => Err("expected <owner>/<name>, such as rsvalerio/apt".to_owned()),
+        }
+    }
 }
 
 /// A YAML double-quoted scalar, control characters dropped so a Cargo.toml

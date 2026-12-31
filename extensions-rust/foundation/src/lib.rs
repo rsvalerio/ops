@@ -7,6 +7,7 @@ mod ci;
 mod compare;
 mod gates;
 mod gitignore;
+mod package;
 mod release;
 mod service;
 
@@ -19,14 +20,14 @@ use indexmap::IndexMap;
 use ops_core::config::{atomic_write, fields_used, mise_ops_pin, OpsVersion};
 use toml::Value;
 
-pub use ci::CI_WORKFLOW;
+pub use ci::{scaffold_commits, CI_WORKFLOW};
 pub use compare::{Drift, Rule};
 pub use gates::GATES_TEMPLATE;
 pub use gitignore::GITIGNORE_TEMPLATE;
 pub use release::dist_cli::{self, Generated, RELEASE_YML};
 pub use release::{
-    has_release_config, scaffold_release, Workflow, BUILD_SETUP, PROFILE_TEMPLATE, RELEASE_FILES,
-    WORKFLOWS,
+    has_release_config, releases_with_cog, scaffold_release, AptRepository, Workflow, BUILD_SETUP,
+    PROFILE_TEMPLATE, RELEASE_FILES, WORKFLOWS,
 };
 pub use service::{scaffold_service, ServiceOptions, DEFAULT_PORT, GHCR_WORKFLOW};
 
@@ -412,7 +413,7 @@ pub fn check_with_release(
     Ok(apply_waivers(drift, waivers, |key| !service::is_service_location(key)))
 }
 
-/// [`check_with_release`] plus the service config.
+/// [`check_with_release`] plus the service config, and the image's files if `container`.
 ///
 /// # Errors
 ///
@@ -422,13 +423,15 @@ pub fn check_with_service(
     waivers: &IndexMap<String, String>,
     workspaces: &[String],
     dist: Option<&str>,
+    container: bool,
 ) -> anyhow::Result<Report> {
+    let scope = if container { gates::Scope::Container } else { gates::Scope::Service };
     let mut drift = gate_drift(root, workspaces)?;
     drift.extend(release::collect(root, true)?);
     drift.extend(dist.and_then(|program| release::dist_cli::plan_drift(root, program)));
-    drift.extend(service::collect(root)?);
-    gates::check(root, gates::Scope::Service, &mut drift)?;
-    Ok(apply_waivers(drift, waivers, |_| true))
+    drift.extend(service::collect(root, container)?);
+    gates::check(root, scope, &mut drift)?;
+    Ok(apply_waivers(drift, waivers, |key| container || !service::is_container_location(key)))
 }
 
 /// The static release rules alone, for `ops release-check`.

@@ -18,23 +18,36 @@ pub const GATES_TEMPLATE: &str = include_str!("../templates/ops-gates.toml");
 const GATE_COMMANDS: &[&str] = &["foundation-release"];
 
 const RELEASE_FLAG: &str = "--release";
-const SERVICE_FLAG: &str = "--service";
 
-/// Which gates a scaffold or check covers.
+/// What a scaffold or check covers, each including the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     /// The release gates (`ops init --rust --release --check`).
     Release,
     /// The release gates of a `--service` repo, so a lost service file fails `ops qa`.
     Service,
+    /// The same for a `--service --container` repo and its image's files.
+    Container,
 }
 
 impl Scope {
-    const fn flags(self) -> &'static str {
+    const ALL: [Self; 3] = [Self::Release, Self::Service, Self::Container];
+
+    /// The flags after `ops init --rust`.
+    const fn flags(self) -> &'static [&'static str] {
         match self {
-            Self::Release => " --release",
-            Self::Service => " --service",
+            Self::Release => &[RELEASE_FLAG],
+            Self::Service => &["--service"],
+            Self::Container => &["--service", "--container"],
         }
+    }
+
+    fn narrower(self) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().take_while(move |scope| *scope != self)
+    }
+
+    fn wider(self) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().skip_while(move |scope| *scope != self).skip(1)
     }
 }
 
@@ -68,39 +81,41 @@ fn template() -> anyhow::Result<Value> {
     crate::template_value(GATES_TEMPLATE)
 }
 
-/// The template's commands, adjusted for the service scope.
+/// The template's commands, checking what `scope` covers.
 fn commands(template: &Value, scope: Scope) -> Vec<(&'static str, Value)> {
     GATE_COMMANDS
         .iter()
         .filter_map(|name| {
             let spec = template.get("commands")?.get(name)?;
-            Some((*name, if scope == Scope::Service { for_service(spec) } else { spec.clone() }))
+            Some((*name, for_scope(spec, scope)))
         })
         .collect()
 }
 
-fn for_service(spec: &Value) -> Value {
+fn for_scope(spec: &Value, scope: Scope) -> Value {
     let mut spec = spec.clone();
     if let Some(args) = spec.get_mut("args").and_then(Value::as_array_mut) {
-        for arg in args.iter_mut().filter(|a| a.as_str() == Some(RELEASE_FLAG)) {
-            *arg = Value::String(SERVICE_FLAG.to_owned());
+        if let Some(at) = args.iter().position(|a| a.as_str() == Some(RELEASE_FLAG)) {
+            let flags = scope.flags().iter().map(|flag| Value::String((*flag).to_owned()));
+            args.splice(at..=at, flags);
         }
     }
     if let Some(Value::String(help)) = spec.get_mut("help") {
-        *help =
-            help.replace(&format!("{RELEASE_FLAG} --check"), &format!("{SERVICE_FLAG} --check"));
+        *help = help_for_scope(help, scope);
     }
     spec
 }
 
+fn help_for_scope(text: &str, scope: Scope) -> String {
+    let flags = scope.flags().join(" ");
+    text.replace(&format!("{RELEASE_FLAG} --check"), &format!("{flags} --check"))
+}
+
 fn command_block(name: &str, scope: Scope) -> Option<String> {
     let text = block(&format!("commands.{name}"))?;
-    Some(if scope == Scope::Service {
-        text.replace(&format!("\"{RELEASE_FLAG}\""), &format!("\"{SERVICE_FLAG}\""))
-            .replace(&format!("{RELEASE_FLAG} --check"), &format!("{SERVICE_FLAG} --check"))
-    } else {
-        text.to_owned()
-    })
+    let args: Vec<String> = scope.flags().iter().map(|flag| format!("\"{flag}\"")).collect();
+    let text = text.replace(&format!("\"{RELEASE_FLAG}\""), &args.join(", "));
+    Some(help_for_scope(&text, scope))
 }
 
 fn block(header: &str) -> Option<&'static str> {
@@ -127,10 +142,10 @@ pub fn merge(text: &str, force: bool, scope: Scope) -> anyhow::Result<(String, V
             spec,
             block: command_block(name, scope)
                 .with_context(|| format!("gates template has no [commands.{name}] block"))?,
-            widen: template
-                .get("commands")
-                .and_then(|c| c.get(name))
-                .filter(|_| scope == Scope::Service),
+            narrower: scope
+                .narrower()
+                .filter_map(|scope| Some(for_scope(template.get("commands")?.get(name)?, scope)))
+                .collect(),
         };
         written.push(Written {
             target: format!("{OPS_TOML}:commands.{name}"),
@@ -156,8 +171,8 @@ struct Gate<'a> {
     name: &'a str,
     spec: &'a Value,
     block: String,
-    /// A release spec whose matching `args` a service scaffold widens, even without `force`.
-    widen: Option<&'a Value>,
+    /// Specs of a narrower scope, whose matching `args` are widened even without `force`.
+    narrower: Vec<Value>,
 }
 
 fn merge_command(
@@ -166,7 +181,7 @@ fn merge_command(
     force: bool,
     blocks: &mut Vec<String>,
 ) -> anyhow::Result<Outcome> {
-    let Gate { name, spec, widen, .. } = *gate;
+    let Gate { name, spec, .. } = *gate;
     // `as_table_like_mut` first: `Item::get_mut` would insert the key.
     let existing = doc
         .get_mut("commands")
@@ -180,27 +195,25 @@ fn merge_command(
         .as_table_like_mut()
         .with_context(|| format!("[commands.{name}] is not a table in .ops.toml"))?;
     if !force {
-        let args = |v: Option<&Value>| -> Option<Vec<String>> {
-            let list = v?.get("args")?.as_array()?;
+        let args = |v: &Value| -> Option<Vec<String>> {
+            let list = v.get("args")?.as_array()?;
             list.iter().map(|a| a.as_str().map(str::to_owned)).collect()
         };
         let have: Option<Vec<String>> = table.get("args").and_then(|item| {
             let list = item.as_array()?;
             list.iter().map(|a| a.as_str().map(str::to_owned)).collect()
         });
-        let narrow = widen.is_some() && have.is_some() && have == args(widen);
-        if !narrow {
+        let Some(narrow) = gate.narrower.iter().find(|s| have.is_some() && have == args(s)) else {
             return Ok(Outcome::Kept);
-        }
+        };
         let rendered: toml_edit::DocumentMut =
             toml::to_string(spec).context("rendering a gates command")?.parse()?;
         if let Some(item) = rendered.get("args") {
             table.insert("args", item.clone());
         }
         // The template's help names the check it runs; a reworded one is the repo's.
-        let help = |v: Option<&Value>| v?.get("help")?.as_str().map(str::to_owned);
-        let have_help = table.get("help").and_then(toml_edit::Item::as_str).map(str::to_owned);
-        if have_help.is_some() && have_help == help(widen) {
+        let have_help = table.get("help").and_then(toml_edit::Item::as_str);
+        if have_help.is_some() && have_help == narrow.get("help").and_then(Value::as_str) {
             if let Some(item) = rendered.get("help") {
                 table.insert("help", item.clone());
             }
@@ -356,7 +369,8 @@ pub fn check(root: &Path, scope: Scope, out: &mut Vec<Drift>) -> anyhow::Result<
         return Ok(());
     };
     let actual = Value::Table(actual);
-    let hint = |what: &str| format!("missing {what}; `ops init --rust{}` writes it", scope.flags());
+    let flags = scope.flags().join(" ");
+    let hint = |what: &str| format!("missing {what}; `ops init --rust {flags}` writes it");
 
     let qa_commands = |path: &[&str]| -> Vec<String> {
         path.iter()
@@ -378,6 +392,7 @@ pub fn check(root: &Path, scope: Scope, out: &mut Vec<Drift>) -> anyhow::Result<
                 .collect(),
         )
     };
+    let wider: Vec<_> = scope.wider().map(|scope| commands(&template, scope)).collect();
     for (name, spec) in commands(&template, scope) {
         let location = format!("{OPS_TOML}:commands.{}", compare::key_segment(name));
         match actual.get("commands").and_then(|c| c.get(name)) {
@@ -385,13 +400,18 @@ pub fn check(root: &Path, scope: Scope, out: &mut Vec<Drift>) -> anyhow::Result<
             Some(have) => {
                 let mut drift = Vec::new();
                 compare::compare(&compared(&spec), Some(have), &location, Rule::Exact, &mut drift);
-                let service_ok = scope == Scope::Release && !drift.is_empty() && {
-                    let mut service = Vec::new();
-                    let want = compared(&for_service(&spec));
-                    compare::compare(&want, Some(have), &location, Rule::Exact, &mut service);
-                    service.is_empty()
-                };
-                if !service_ok {
+                let checks_more = wider.iter().flatten().any(|(other, spec)| {
+                    let mut drift = Vec::new();
+                    compare::compare(
+                        &compared(spec),
+                        Some(have),
+                        &location,
+                        Rule::Exact,
+                        &mut drift,
+                    );
+                    *other == name && drift.is_empty()
+                });
+                if !checks_more {
                     out.extend(drift);
                 }
             }

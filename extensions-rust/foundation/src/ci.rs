@@ -19,6 +19,15 @@ pub const CI_WORKFLOW: Workflow = Workflow {
     formerly: None,
 };
 
+/// The wrapper around forge's commit checks, written by [`scaffold_commits`] and checked by nothing:
+/// a repo opts in.
+const COMMITS_WORKFLOW: Workflow = Workflow {
+    path: ".github/workflows/commits.yml",
+    template: include_str!("../templates/commits.yml"),
+    calls: "rsvalerio/forge/.github/workflows/commits.yml",
+    formerly: None,
+};
+
 /// The ref `ci.yml` must call rust-ci at: forge's moving major tag.
 pub const FORGE_REF: &str = "v1";
 
@@ -33,13 +42,32 @@ pub fn plan_lint_allow(root: &Path) -> anyhow::Result<LintAllow> {
 
 /// Write `ci.yml` (kept unless `force`) and the planned allow entry.
 pub fn scaffold(root: &Path, force: bool, lint_allow: LintAllow) -> anyhow::Result<Vec<Written>> {
-    let outcome = write_file(root, CI_WORKFLOW.path, CI_WORKFLOW.template, force)?;
-    let mut written = vec![Written { target: CI_WORKFLOW.path.to_owned(), outcome }];
+    write_wrapper(root, &CI_WORKFLOW, force, lint_allow)
+}
+
+fn write_wrapper(
+    root: &Path,
+    workflow: &Workflow,
+    force: bool,
+    lint_allow: LintAllow,
+) -> anyhow::Result<Vec<Written>> {
+    let outcome = write_file(root, workflow.path, workflow.template, force)?;
+    let mut written = vec![Written { target: workflow.path.to_owned(), outcome }];
     if let Some((doc, outcome)) = lint_allow {
         ops_core::config::write_ops_toml(&root.join(".ops.toml"), &doc)?;
         written.push(Written { target: LINT_ALLOW_LOCATION.to_owned(), outcome });
     }
     Ok(written)
+}
+
+/// Write `commits.yml` (kept unless `force`), with its allow entry when none covers it.
+///
+/// # Errors
+///
+/// If `.ops.toml` cannot take the entry, or a file cannot be written.
+pub fn scaffold_commits(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
+    let lint_allow = release::plan_lint_allow(root, &[COMMITS_WORKFLOW.calls])?;
+    write_wrapper(root, &COMMITS_WORKFLOW, force, lint_allow)
 }
 
 /// The refs each uncommented `uses:` line calls `calls` at.

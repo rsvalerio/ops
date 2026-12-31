@@ -63,6 +63,10 @@ pub struct Cli {
 
 /// `ops init` flags.
 #[derive(clap::Args, Debug, Clone)]
+#[cfg_attr(
+    feature = "stack-rust",
+    command(group(clap::ArgGroup::new("releases").args(["release", "service"]).multiple(true)))
+)]
 pub struct InitArgs {
     /// Overwrite existing `.ops.toml` if present (with `--rust`: the
     /// foundation files and the lint table instead).
@@ -85,23 +89,39 @@ pub struct InitArgs {
     #[cfg(feature = "stack-rust")]
     #[arg(long, conflicts_with_all = ["output", "themes", "commands"])]
     pub rust: bool,
-    /// With `--rust`: also write the release config: cog.toml,
-    /// dist-workspace.toml, `[profile.dist]` (and `[package.metadata.dist]`
-    /// for an unpublished root package) in Cargo.toml, and forge's bump and
-    /// publish-deb-dist wrapper workflows. With `--check`, check them too.
+    /// With `--rust`: also write the release config: `[bump]` in
+    /// `.ops.toml`, dist-workspace.toml, `[profile.dist]` in Cargo.toml (and
+    /// `[package.metadata.dist]` for an unpublished package), and forge's
+    /// bump and publish-deb-dist wrapper workflows. With `--check`, check
+    /// them too.
     #[cfg(feature = "stack-rust")]
     #[arg(long, requires = "rust")]
     pub release: bool,
     /// With `--rust`, for a repo that ships a long-running binary: the
-    /// release config plus the container files (Dockerfile, .dockerignore,
-    /// docker.yml and forge's publish-ghcr wrapper) and the service .deb
-    /// (packaging/deb, the spec-based publish-deb-dist wrapper and a `deb`
-    /// job in ci.yml). Implies `--release`. With `--check`, check them too.
+    /// release config plus the service .deb (packaging/deb, the spec-based
+    /// publish-deb-dist wrapper and a `deb` job in ci.yml). Implies
+    /// `--release`. With `--check`, check them too.
     #[cfg(feature = "stack-rust")]
     #[arg(long, requires = "rust")]
     pub service: bool,
-    /// With `--service`: the port the service listens on, in the image and
-    /// the .deb's settings. Defaults to 8080.
+    /// With `--service`: also ship a container image (Dockerfile,
+    /// .dockerignore, docker.yml and forge's publish-ghcr wrapper). With
+    /// `--check`, check them too.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, requires = "service")]
+    pub container: bool,
+    /// With `--release` or `--service`: the apt repository releases publish
+    /// the .deb to. Defaults to forge's own, rsvalerio/apt.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, value_name = "OWNER/NAME", requires = "releases", conflicts_with = "check")]
+    pub apt_repository: Option<ops_rust_foundation::AptRepository>,
+    /// With `--rust`: also write commits.yml, the wrapper around forge's
+    /// checks of a pull request's commits, title and secrets.
+    #[cfg(feature = "stack-rust")]
+    #[arg(long, requires = "rust", conflicts_with = "check")]
+    pub commits: bool,
+    /// With `--service`: the port the service listens on, in the .deb's
+    /// settings and the image. Defaults to 8080.
     #[cfg(feature = "stack-rust")]
     #[arg(long, value_name = "PORT", requires = "service", conflicts_with = "check")]
     pub port: Option<u16>,
@@ -353,14 +373,16 @@ pub enum CoreSubcommand {
     Foundation,
     /// Catch broken release config before the bump tags it.
     ///
-    /// Static checks of cog.toml, dist-workspace.toml and Cargo.toml for what
+    /// Static checks of the bump's config (cog.toml, or `[bump]` in
+    /// `.ops.toml`), dist-workspace.toml and Cargo.toml for what
     /// a release otherwise fails on only after the tag: a missing
     /// `[profile.dist]`, a cargo pre-bump hook under a `.cargo/config.toml`
     /// rustc wrapper, a `cargo-dist-version` that differs from mise.toml's
-    /// pin, a pushing post-bump hook, and an unpublished root package without
+    /// pin, a pushing post-bump hook, a `cargo set-version` that `ops bump`
+    /// does not need, and an unpublished package without
     /// `[package.metadata.dist] dist = true`. Waivers come from
     /// `[foundation.waivers]`. Passes with nothing to check when the repo has
-    /// neither cog.toml nor dist-workspace.toml.
+    /// none of cog.toml, dist-workspace.toml and `[bump]`.
     #[command(name = "release-check")]
     ReleaseCheck,
     /// Check public API compatibility with cargo-semver-checks.

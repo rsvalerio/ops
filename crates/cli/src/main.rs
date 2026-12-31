@@ -347,7 +347,10 @@ fn run_init(args: &args::InitArgs, config: &ops_core::config::Config) -> anyhow:
                 release: args.release,
                 service: args.service.then(|| ops_rust_foundation::ServiceOptions {
                     port: args.port.unwrap_or(ops_rust_foundation::DEFAULT_PORT),
+                    container: args.container,
                 }),
+                apt_repository: args.apt_repository.as_ref(),
+                commits: args.commits,
             },
             config,
         );
@@ -406,7 +409,14 @@ fn run_check(
 #[cfg(feature = "stack-rust")]
 fn run_foundation(config: &ops_core::config::Config) -> anyhow::Result<ExitCode> {
     init_rust_cmd::run_init_rust(
-        init_rust_cmd::InitRust { force: false, check: true, release: false, service: None },
+        init_rust_cmd::InitRust {
+            force: false,
+            check: true,
+            release: false,
+            service: None,
+            apt_repository: None,
+            commits: false,
+        },
         config,
     )
 }

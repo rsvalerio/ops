@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use indexmap::IndexMap;
 use ops_core::config::Config;
 use ops_core::ui::sanitise_to_string;
-use ops_rust_foundation::{Outcome, Report, ServiceOptions};
+use ops_rust_foundation::{AptRepository, Outcome, Report, ServiceOptions};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -16,7 +16,7 @@ const DIST: &str = "dist";
 
 /// The `ops init --rust` flags this handler reads.
 #[derive(Debug, Clone, Copy)]
-pub struct InitRust {
+pub struct InitRust<'a> {
     /// Replace existing files and tables with the templates.
     pub force: bool,
     /// Write nothing; report drift.
@@ -25,6 +25,10 @@ pub struct InitRust {
     pub release: bool,
     /// Include the service config, and with it the release config.
     pub service: Option<ServiceOptions>,
+    /// Publish the `.deb` to this apt repository instead of forge's default.
+    pub apt_repository: Option<&'a AptRepository>,
+    /// Also write the wrapper around forge's commit checks.
+    pub commits: bool,
 }
 
 /// Which config beyond the foundation a run covers.
@@ -37,7 +41,7 @@ enum Scope {
 }
 
 impl Scope {
-    const fn of(opts: InitRust) -> Self {
+    const fn of(opts: InitRust<'_>) -> Self {
         match (opts.service, opts.release) {
             (Some(service), _) => Self::Service(service, DIST),
             (None, true) => Self::Release(DIST),
@@ -49,13 +53,21 @@ impl Scope {
         match self {
             Self::Foundation => "--rust",
             Self::Release(_) => "--rust --release",
-            Self::Service(..) => "--rust --service",
+            Self::Service(ServiceOptions { container: false, .. }, _) => "--rust --service",
+            Self::Service(..) => "--rust --service --container",
         }
     }
 }
 
+/// What a scaffold writes besides its scope's files.
+#[derive(Debug, Clone, Copy, Default)]
+struct Extras<'a> {
+    apt: Option<&'a AptRepository>,
+    commits: bool,
+}
+
 /// Run `ops init --rust`: scaffold or drift-check the Rust foundation files.
-pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode> {
+pub fn run_init_rust(opts: InitRust<'_>, config: &Config) -> anyhow::Result<ExitCode> {
     let cwd = crate::cwd()?;
     let mut out = std::io::stdout().lock();
     if opts.check {
@@ -67,7 +79,8 @@ pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode
             &mut out,
         )
     } else {
-        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)
+        let extras = Extras { apt: opts.apt_repository, commits: opts.commits };
+        scaffold_to(&cwd, opts.force, Scope::of(opts), extras, &mut out)
     }
 }
 
@@ -82,17 +95,24 @@ fn run_release_check_to(
     w: &mut dyn Write,
 ) -> anyhow::Result<ExitCode> {
     if !ops_rust_foundation::has_release_config(root) {
-        writeln!(w, "Release config: no cog.toml or dist-workspace.toml, nothing to check.")?;
+        writeln!(
+            w,
+            "Release config: no cog.toml, dist-workspace.toml or [bump], nothing to check."
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
     let report = ops_rust_foundation::check_release(root, waivers)?;
     render_entries(&report, w)?;
     let waived = report.waived.len();
     match report.drift.len() {
-        0 => writeln!(w, "Release config passes the ops {VERSION} release checks ({waived} waived).")?,
+        0 => writeln!(
+            w,
+            "Release config passes the ops {VERSION} release checks ({waived} waived)."
+        )?,
         n => writeln!(
             w,
-            "Release config: {n} problem(s) a release would hit only after the bump has              tagged. Fix them, or record why under [foundation.waivers] in .ops.toml."
+            "Release config: {n} problem(s) a release would hit only after the bump has \
+             tagged. Fix them, or record why under [foundation.waivers] in .ops.toml."
         )?,
     }
     Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -100,19 +120,26 @@ fn run_release_check_to(
 
 /// Under `--release` and `--service`, the scope's dist program writes
 /// release.yml once the scaffold has written the config it is generated from.
-fn run_scaffold_to(
+fn scaffold_to(
     root: &Path,
     force: bool,
     scope: Scope,
+    extras: Extras<'_>,
     w: &mut dyn Write,
 ) -> anyhow::Result<ExitCode> {
     let mut written = ops_rust_foundation::scaffold(root, force)?;
     match scope {
         Scope::Foundation => {}
-        Scope::Release(_) => written.extend(ops_rust_foundation::scaffold_release(root, force)?),
-        Scope::Service(options, _) => {
-            written.extend(ops_rust_foundation::scaffold_service(root, force, options)?);
+        Scope::Release(_) => {
+            written.extend(ops_rust_foundation::scaffold_release(root, force, extras.apt)?);
         }
+        Scope::Service(options, _) => {
+            let service = ops_rust_foundation::scaffold_service(root, force, options, extras.apt)?;
+            written.extend(service);
+        }
+    }
+    if extras.commits {
+        written.extend(ops_rust_foundation::scaffold_commits(root, force)?);
     }
     for written in written {
         let target = sanitise_to_string(&written.target);
@@ -130,6 +157,13 @@ fn run_scaffold_to(
             w,
             "note     no Cargo.lock: run `cargo generate-lockfile` and commit it. Until then ops \
              runs cargo without --locked, or fails where `[cargo] locked = true` asks for it"
+        )?;
+    }
+    if !matches!(scope, Scope::Foundation) && ops_rust_foundation::releases_with_cog(root) {
+        writeln!(
+            w,
+            "note     cog.toml: cocogitto still releases this repo. Delete the file to release \
+             with `ops bump` and the [bump] table"
         )?;
     }
     let code = match scope {
@@ -197,9 +231,13 @@ fn run_check_to(
         Scope::Release(dist) => {
             ops_rust_foundation::check_with_release(root, waivers, workspaces, Some(dist))?
         }
-        Scope::Service(_, dist) => {
-            ops_rust_foundation::check_with_service(root, waivers, workspaces, Some(dist))?
-        }
+        Scope::Service(options, dist) => ops_rust_foundation::check_with_service(
+            root,
+            waivers,
+            workspaces,
+            Some(dist),
+            options.container,
+        )?,
     };
     render_report(&report, w)?;
     Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -256,6 +294,15 @@ mod tests {
     /// A dist program that is never installed, so tests do not depend on
     /// whether the machine has cargo-dist.
     const NO_DIST: &str = "ops-test-no-such-dist";
+
+    fn run_scaffold_to(
+        root: &Path,
+        force: bool,
+        scope: Scope,
+        w: &mut dyn Write,
+    ) -> anyhow::Result<ExitCode> {
+        scaffold_to(root, force, scope, Extras::default(), w)
+    }
 
     fn rust_project() -> tempfile::TempDir {
         let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
@@ -335,7 +382,8 @@ mod tests {
         let dir = rust_project();
         let text =
             output(|w| run_scaffold_to(dir.path(), false, Scope::Release(NO_DIST), w).map(drop));
-        assert!(text.contains("created  cog.toml\n"), "{text}");
+        assert!(text.contains("added    .ops.toml:bump\n"), "{text}");
+        assert!(!text.contains("cog.toml"), "{text}");
         assert!(text.contains("created  .github/workflows/bump.yml\n"), "{text}");
         assert!(text.contains("created  .github/dist-build-setup.yml\n"), "{text}");
         assert!(text.contains("added    Cargo.toml:profile.dist\n"), "{text}");
@@ -452,7 +500,8 @@ mod tests {
             "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nauthors = [\"Ann <ann@example.com>\"]\n",
         )
         .expect("manifest");
-        let scope = Scope::Service(ServiceOptions::default(), NO_DIST);
+        let options = ServiceOptions { container: true, ..ServiceOptions::default() };
+        let scope = Scope::Service(options, NO_DIST);
         let text = output(|w| run_scaffold_to(dir.path(), false, scope, w).map(drop));
         assert!(text.contains("created  .github/workflows/ci.yml\n"), "{text}");
         assert!(text.contains("created  Dockerfile\n"), "{text}");
@@ -461,14 +510,14 @@ mod tests {
             .expect("release.yml");
         assert!(text.contains("created  packaging/deb/svc.service\n"), "{text}");
         assert!(text.contains("added    .github/workflows/ci.yml:jobs.deb\n"), "{text}");
-        assert!(text.contains("`ops init --rust --service --check`"), "{text}");
+        assert!(text.contains("`ops init --rust --service --container --check`"), "{text}");
 
         let mut buf = Vec::new();
         let code = run_check_to(
             dir.path(),
             &IndexMap::new(),
             &[],
-            Scope::Service(ServiceOptions::default(), "true"),
+            Scope::Service(options, "true"),
             &mut buf,
         )
         .expect("check");
@@ -480,6 +529,36 @@ mod tests {
             table["lint_actions"].clone().try_into().expect("[lint_actions]");
         assert_eq!(
             crate::lint_actions_cmd::run_lint_actions(dir.path(), &section.allow)
+                .expect("lint-actions"),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn a_release_scaffold_keeps_cog_toml_and_says_what_deleting_it_does() {
+        let dir = rust_project();
+        std::fs::write(dir.path().join("cog.toml"), "tag_prefix = \"v\"\n").expect("cog.toml");
+        let text =
+            output(|w| run_scaffold_to(dir.path(), true, Scope::Release(NO_DIST), w).map(drop));
+        assert!(text.contains("added    .ops.toml:bump\n"), "{text}");
+        assert!(text.contains("note     cog.toml: cocogitto still releases this repo"), "{text}");
+        let cog = std::fs::read_to_string(dir.path().join("cog.toml")).expect("cog.toml");
+        assert_eq!(cog, "tag_prefix = \"v\"\n");
+    }
+
+    #[test]
+    fn the_commit_checks_are_written_only_when_asked_for_and_pass_lint_actions() {
+        let dir = rust_project();
+        let commits = dir.path().join(".github/workflows/commits.yml");
+        output(|w| run_scaffold_to(dir.path(), false, Scope::Foundation, w).map(drop));
+        assert!(!commits.exists());
+        let extras = Extras { commits: true, apt: None };
+        let text =
+            output(|w| scaffold_to(dir.path(), false, Scope::Foundation, extras, w).map(drop));
+        assert!(text.contains("created  .github/workflows/commits.yml\n"), "{text}");
+        assert!(commits.is_file());
+        assert_eq!(
+            crate::lint_actions_cmd::run_lint_actions(dir.path(), &["rsvalerio/forge/".to_owned()])
                 .expect("lint-actions"),
             ExitCode::SUCCESS
         );

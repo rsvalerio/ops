@@ -1,6 +1,6 @@
 name: Docker
 
-# Written by `ops init --rust --service`. Builds the image the way the release
+# Written by `ops init --rust --service --container`. Builds the image the way the release
 # does (BINARY=dist) and checks it serves /healthz; nothing is pushed.
 # A change that touches only the backlog runs no job.
 on:

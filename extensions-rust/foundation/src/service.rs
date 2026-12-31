@@ -1,6 +1,6 @@
-//! The service config built on the release config: the container image and
-//! the service `.deb`. [`collect`] checks them by rule, not by value: once
-//! written, the files are the repo's own.
+//! The service config built on the release config: the service `.deb`, and
+//! the container image for a repo that asks for one. [`collect`] checks them
+//! by rule, not by value: once written, the files are the repo's own.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -9,11 +9,15 @@ use anyhow::Context;
 use toml::Value;
 
 use crate::compare::Drift;
-use crate::release::{self, Workflow};
+use crate::gates::Scope;
+use crate::package::{self, Package, Shipped};
+use crate::release::{self, AptRepository, Workflow};
 use crate::{split_location, waiver_covers, write_file, Outcome, Written, MISE};
 
 const FLAGS: &str = "--rust --service";
 const SCAFFOLD_HINT: &str = "`ops init --rust --service` writes it";
+const CONTAINER_FLAGS: &str = "--rust --service --container";
+const CONTAINER_HINT: &str = "`ops init --rust --service --container` writes it";
 
 const DOCKERFILE: &str = "Dockerfile";
 const DOCKERIGNORE: &str = ".dockerignore";
@@ -74,24 +78,31 @@ const DEB_JOB_PARTS: [(&str, &str); 2] = [
 /// `ops init --rust --service` settings that do not come from `Cargo.toml`.
 #[derive(Debug, Clone, Copy)]
 pub struct ServiceOptions {
-    /// The port the service listens on, in the image and the `.deb`.
+    /// The port the service listens on, in the `.deb` and the image.
     pub port: u16,
+    /// Ship a container image beside the `.deb`.
+    pub container: bool,
 }
 
 impl Default for ServiceOptions {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT }
+        Self { port: DEFAULT_PORT, container: false }
     }
 }
 
 /// Whether a waiver key names a service location.
 pub fn is_service_location(key: &str) -> bool {
     let (file, _) = split_location(key);
-    [DOCKERFILE, DOCKERIGNORE, DOCKER_WORKFLOW, GHCR_WORKFLOW.path].contains(&file)
+    is_container_location(key)
         || file.starts_with(DEB_DIR)
-        || [PUBLISH_JOB_LOCATION, SPEC_LOCATION, DEB_JOB_LOCATION]
-            .iter()
-            .any(|location| waiver_covers(location, key))
+        || [SPEC_LOCATION, DEB_JOB_LOCATION].iter().any(|location| waiver_covers(location, key))
+}
+
+/// Whether a waiver key names a location only a repo with an image has.
+pub fn is_container_location(key: &str) -> bool {
+    let (file, _) = split_location(key);
+    [DOCKERFILE, DOCKERIGNORE, DOCKER_WORKFLOW, GHCR_WORKFLOW.path].contains(&file)
+        || waiver_covers(PUBLISH_JOB_LOCATION, key)
 }
 
 struct Identity {
@@ -109,16 +120,10 @@ struct Identity {
 }
 
 impl Identity {
-    fn read(manifest: &Value, options: ServiceOptions) -> anyhow::Result<Self> {
-        let app = binary_name(manifest)?;
-        let field = |key: &str| {
-            release::package_field(manifest, key).and_then(Value::as_str).map(str::to_owned)
-        };
-        let maintainer = release::package_field(manifest, "authors")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+    fn read(package: &Package, options: ServiceOptions) -> anyhow::Result<Self> {
+        let app = binary_name(package)?;
+        let field = |key: &str| package.str_field(key).map(str::to_owned);
+        let maintainer = package.first_author().map(str::to_owned);
         let repository = field("repository");
         Ok(Self {
             env: app.to_ascii_uppercase().replace('-', "_"),
@@ -171,11 +176,21 @@ impl Identity {
 }
 
 /// The root's one `[[bin]]` or package name; it names the `.deb`, user and unit.
-fn binary_name(manifest: &Value) -> anyhow::Result<String> {
-    let package = manifest
-        .get("package")
-        .context("--service needs a root [package] whose binary is the service")?;
-    let bins: Vec<&str> = manifest
+fn service_package(root: &Path) -> anyhow::Result<Package> {
+    match package::shipped(root)? {
+        Shipped::One(package) => Ok(*package),
+        Shipped::Nothing => anyhow::bail!("--service needs a package with a binary"),
+        Shipped::Unclear { members, .. } => anyhow::bail!(
+            "--service cannot tell which binary is the service; set [package.metadata.dist] \
+             dist = true on its package and dist = false on any other dist would release: {}",
+            members.join(", ")
+        ),
+    }
+}
+
+fn binary_name(package: &Package) -> anyhow::Result<String> {
+    let bins: Vec<&str> = package
+        .manifest
         .get("bin")
         .and_then(Value::as_array)
         .into_iter()
@@ -184,7 +199,9 @@ fn binary_name(manifest: &Value) -> anyhow::Result<String> {
         .collect();
     let name = match bins.as_slice() {
         [one] => *one,
-        _ => package.get("name").and_then(Value::as_str).context("[package] has no name")?,
+        _ => package
+            .str_field("name")
+            .with_context(|| format!("[package] has no name in {}", package.path))?,
     };
     let valid = name.len() >= 2
         && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -227,20 +244,27 @@ pub fn scaffold_service(
     root: &Path,
     force: bool,
     options: ServiceOptions,
+    apt: Option<&AptRepository>,
 ) -> anyhow::Result<Vec<Written>> {
-    let (_, manifest) = release::read_manifest(root)?;
-    let id = Identity::read(&manifest, options)?;
+    let package = service_package(root)?;
+    let id = Identity::read(&package, options)?;
     let deb_job = plan_deb_job(root, &id)?;
-    let mut written = release::scaffold_release_for(root, force, true)?;
-    let files = [
-        (DOCKERFILE.to_owned(), id.render(DOCKERFILE_TEMPLATE)),
-        (DOCKERIGNORE.to_owned(), DOCKERIGNORE_TEMPLATE.to_owned()),
-        (DOCKER_WORKFLOW.to_owned(), id.render(DOCKER_WORKFLOW_TEMPLATE)),
-        (GHCR_WORKFLOW.path.to_owned(), id.render_ghcr_wrapper()),
+    let scope = if options.container { Scope::Container } else { Scope::Service };
+    let mut written = release::scaffold_release_for(root, force, scope, apt)?;
+    let mut files = Vec::new();
+    if options.container {
+        files.extend([
+            (DOCKERFILE.to_owned(), id.render(DOCKERFILE_TEMPLATE)),
+            (DOCKERIGNORE.to_owned(), DOCKERIGNORE_TEMPLATE.to_owned()),
+            (DOCKER_WORKFLOW.to_owned(), id.render(DOCKER_WORKFLOW_TEMPLATE)),
+            (GHCR_WORKFLOW.path.to_owned(), id.render_ghcr_wrapper()),
+        ]);
+    }
+    files.extend([
         (SPEC.to_owned(), id.render_spec()),
         (format!("{DEB_DIR}{}.service", id.app), id.render(UNIT_TEMPLATE)),
         (format!("{DEB_DIR}{}.env", id.app), id.render(ENV_TEMPLATE)),
-    ];
+    ]);
     for (path, content) in files {
         let outcome = write_file(root, &path, &content, force)?;
         written.push(Written { target: path, outcome });
@@ -320,36 +344,24 @@ pub fn scaffold_publish_job(root: &Path) -> anyhow::Result<Written> {
     Ok(Written { target, outcome: Outcome::Added })
 }
 
-/// Collect the service drift at `root`.
+/// Collect the service drift at `root`, with the image's files if `container`.
 ///
 /// # Errors
 ///
 /// If a service file exists but cannot be read.
-pub fn collect(root: &Path) -> anyhow::Result<Vec<Drift>> {
+pub fn collect(root: &Path, container: bool) -> anyhow::Result<Vec<Drift>> {
     let mut out = Vec::new();
-    match read_optional(root, DOCKERFILE)? {
-        Some(text) => check_dockerfile(root, &text, &mut out),
-        None => out.push(Drift::new(DOCKERFILE, format!("missing; {SCAFFOLD_HINT}"))),
+    if container {
+        check_container(root, &mut out)?;
+    } else if publishes_image(root)? == Some(true) {
+        out.push(Drift::new(
+            GHCR_WORKFLOW.path,
+            format!(
+                "the release publishes an image, whose files are checked only with \
+                 `--container`; `ops init {CONTAINER_FLAGS}` adds it to the gate in .ops.toml"
+            ),
+        ));
     }
-    for path in [DOCKERIGNORE, DOCKER_WORKFLOW] {
-        if root.join(path).symlink_metadata().is_err() {
-            out.push(Drift::new(path, format!("missing; {SCAFFOLD_HINT}")));
-        }
-    }
-    release::check_workflow(root, &GHCR_WORKFLOW, FLAGS, &mut out)?;
-    if let Some(text) = read_optional(root, GHCR_WORKFLOW.path)? {
-        if release::calls_workflow(&text, GHCR_WORKFLOW.calls) && !passes(&text, "binary", "dist") {
-            out.push(Drift::new(
-                GHCR_BINARY_LOCATION,
-                format!(
-                    "does not pass `binary: dist`, so the release compiles the service again \
-                     in the image instead of shipping the binary dist built; add it \
-                     (`ops init {FLAGS} --force` rewrites the wrapper)"
-                ),
-            ));
-        }
-    }
-    check_publish_job(root, &mut out)?;
     match read_optional(root, SPEC)? {
         Some(text) => check_spec(&text, &mut out),
         None => out.push(Drift::new(SPEC, format!("missing; {SCAFFOLD_HINT}"))),
@@ -376,6 +388,32 @@ fn read_optional(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {rel}")),
     }
+}
+
+fn check_container(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    match read_optional(root, DOCKERFILE)? {
+        Some(text) => check_dockerfile(root, &text, out),
+        None => out.push(Drift::new(DOCKERFILE, format!("missing; {CONTAINER_HINT}"))),
+    }
+    for path in [DOCKERIGNORE, DOCKER_WORKFLOW] {
+        if root.join(path).symlink_metadata().is_err() {
+            out.push(Drift::new(path, format!("missing; {CONTAINER_HINT}")));
+        }
+    }
+    release::check_workflow(root, &GHCR_WORKFLOW, CONTAINER_FLAGS, out)?;
+    if let Some(text) = read_optional(root, GHCR_WORKFLOW.path)? {
+        if release::calls_workflow(&text, GHCR_WORKFLOW.calls) && !passes(&text, "binary", "dist") {
+            out.push(Drift::new(
+                GHCR_BINARY_LOCATION,
+                format!(
+                    "does not pass `binary: dist`, so the release compiles the service again \
+                     in the image instead of shipping the binary dist built; add it \
+                     (`ops init {CONTAINER_FLAGS} --force` rewrites the wrapper)"
+                ),
+            ));
+        }
+    }
+    check_publish_job(root, out)
 }
 
 /// A `FROM` line's image and stage name, `--platform` and the like skipped.
@@ -478,7 +516,7 @@ fn check_binary_switch(text: &str, out: &mut Vec<Drift>) {
             DOCKERFILE_BINARY_LOCATION,
             format!(
                 "cannot take the binary dist built, so the release compiles the service again: \
-                 it needs {}; `ops init {FLAGS} --force` rewrites the Dockerfile",
+                 it needs {}; `ops init {CONTAINER_FLAGS} --force` rewrites the Dockerfile",
                 lacking.join(", ")
             ),
         ));
@@ -522,17 +560,20 @@ fn mise_rust_pin(root: &Path) -> Option<String> {
     spec.as_str().or_else(|| spec.get("version")?.as_str()).map(str::to_owned)
 }
 
-fn check_publish_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
-    // A missing or broken dist-workspace.toml is the release check's drift.
+/// Whether dist runs the image's publish job; `None` where `dist-workspace.toml` is missing or
+/// broken, which is the release check's drift.
+fn publishes_image(root: &Path) -> anyhow::Result<Option<bool>> {
     let mut ignored = Vec::new();
     let dist = release::load(root, DIST, &mut ignored)?;
-    let Some(dist) = dist.value() else {
-        return Ok(());
-    };
-    let listed = release::get_value(dist, &["dist", "publish-jobs"])
-        .and_then(Value::as_array)
-        .is_some_and(|jobs| jobs.iter().any(|j| j.as_str() == Some(GHCR_PUBLISH_JOB)));
-    if !listed {
+    Ok(dist.value().map(|dist| {
+        release::get_value(dist, &["dist", "publish-jobs"])
+            .and_then(Value::as_array)
+            .is_some_and(|jobs| jobs.iter().any(|j| j.as_str() == Some(GHCR_PUBLISH_JOB)))
+    }))
+}
+
+fn check_publish_job(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    if publishes_image(root)? == Some(false) {
         out.push(Drift::new(
             PUBLISH_JOB_LOCATION,
             format!(

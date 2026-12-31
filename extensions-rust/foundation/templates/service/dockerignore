@@ -1,4 +1,4 @@
-# Written by `ops init --rust --service`. The build context is the workspace
+# Written by `ops init --rust --service --container`. The build context is the workspace
 # sources; everything else stays out.
 .git
 .github
