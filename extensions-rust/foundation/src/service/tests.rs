@@ -497,3 +497,15 @@ fn an_image_wrapper_outside_the_repo_is_not_read() {
     let err = collect(dir.path(), false).expect_err("refused");
     assert!(format!("{err:#}").contains("outside the repo"), "{err:#}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_ci_yml_outside_the_repo_is_not_read() {
+    let dir = project(PACKAGE);
+    let outside = ops_core::test_utils::canonical_tempdir().expect("outside");
+    std::fs::rename(dir.path().join(CI_WORKFLOW), outside.path().join("ci.yml")).expect("move");
+    std::os::unix::fs::symlink(outside.path().join("ci.yml"), dir.path().join(CI_WORKFLOW))
+        .expect("symlink");
+    let err = plan_service(dir.path(), false, WITH_IMAGE).expect_err("refused");
+    assert!(format!("{err:#}").contains("outside the repo"), "{err:#}");
+}

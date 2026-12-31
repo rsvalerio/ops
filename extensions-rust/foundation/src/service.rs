@@ -2,7 +2,6 @@
 //! the container image for a repo that asks for one. [`collect`] checks them
 //! by rule, not by value: once written, the files are the repo's own.
 
-use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Context;
@@ -213,7 +212,7 @@ pub fn plan_service(root: &Path, force: bool, options: ServiceOptions) -> anyhow
     let id = plan(root, force, options)?;
     release::plan_release(root, options.scope())?;
     // Under `force` the foundation replaces ci.yml first.
-    if !force && root.join(CI_WORKFLOW).exists() {
+    if !force {
         plan_deb_job(root, &id)?;
     }
     Ok(())
@@ -316,10 +315,8 @@ pub fn scaffold_service(
 
 /// `ci.yml` with the deb job appended unless present; `None` without a `ci.yml`.
 fn plan_deb_job(root: &Path, id: &Identity) -> anyhow::Result<Option<(String, Outcome)>> {
-    let mut text = match std::fs::read_to_string(root.join(CI_WORKFLOW)) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {CI_WORKFLOW}")),
+    let Some(mut text) = read_inside(root, CI_WORKFLOW)? else {
+        return Ok(None);
     };
     if release::calls_workflow(&text, DEB_JOB_PARTS[0].0) {
         return Ok(Some((text, Outcome::Kept)));
