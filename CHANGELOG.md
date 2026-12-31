@@ -2,6 +2,21 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.111.0](https://github.com/rsvalerio/ops/compare/fb0c91ad680c09eccc8231f9e56a9e3652b8f596..v0.111.0) - 2026-12-31
+#### 🚀 Features
+- ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**config**) close the gaps in the new Rust defaults - ([7b53bfe](https://github.com/rsvalerio/ops/commit/7b53bfe49a97e3147cdf59a2746bd577db99d59c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**config**) make the house gates Rust defaults and add [skip] - ([fb0c91a](https://github.com/rsvalerio/ops/commit/fb0c91ad680c09eccc8231f9e56a9e3652b8f596)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) stop scaffolding the gates that became defaults - ([3df9ec1](https://github.com/rsvalerio/ops/commit/3df9ec119eeaecfbe87254e194a2566f34f443fc)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**cli**) explain nothing when the config does not load - ([22ddb83](https://github.com/rsvalerio/ops/commit/22ddb8316d70fb5314563f9df97cb30ea59b45d6)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) run nothing when the config does not load - ([dc17c21](https://github.com/rsvalerio/ops/commit/dc17c216df597f941cdf2b745cabda343e7b9a2d)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) ask cargo for the members ops msrv checks - ([bacf61a](https://github.com/rsvalerio/ops/commit/bacf61a93a7dc8273783beef6fabb45635bc6fa7)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**foundation**) repair locking in .ops.d and read members safely - ([3cbeaee](https://github.com/rsvalerio/ops/commit/3cbeaee90646d32b0dd90e6fabba911618e78880)) - [@rsvalerio](https://github.com/rsvalerio)
+#### ⚙️ Miscellaneous
+- (**backlog**) file the tasks that move the house gates into ops - ([5a5e8eb](https://github.com/rsvalerio/ops/commit/5a5e8ebc4d2fcb7eacf0a9148e0a70a5cd351952)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.110.0](https://github.com/rsvalerio/ops/compare/cccb9aad30bfe3104408935b05d1ad7d24cbb54a..v0.110.0) - 2026-12-31
 #### 🚀 Features
 - (**cli**) release with ops bump - ([cccb9aa](https://github.com/rsvalerio/ops/commit/cccb9aad30bfe3104408935b05d1ad7d24cbb54a)) - [@rsvalerio](https://github.com/rsvalerio)
