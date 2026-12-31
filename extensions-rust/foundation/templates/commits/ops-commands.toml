@@ -5,16 +5,18 @@ args = [".githooks/enable"]
 help = "Turn on .githooks, once per clone: refuse a commit that holds a secret or is not conventional"
 category = "Setup"
 
+# The running ops, not whichever is first on PATH.
 [commands.commits]
-program = "ops"
+program = "${OPS_BIN}"
 args = ["lint-commits"]
 help = "Fail where a commit not on origin/main is not a conventional commit"
 category = "Code Quality"
 
 # The whole history, so a secret added by one commit and removed by the next is
-# still found. `.gitleaksignore` holds the fingerprints of what is not one.
+# still found, and what a merge changes itself, which git leaves out by default.
+# `.gitleaksignore` holds the fingerprints of what is not one.
 [commands.secrets]
-program = "gitleaks"
-args = ["git", "--redact", "--no-banner", "--verbose", "--log-opts=HEAD"]
+program = "mise"
+args = ["exec", "--", "gitleaks", "git", "--redact", "--no-banner", "--verbose", "--log-opts=--remerge-diff HEAD"]
 help = "Fail where a commit in the history holds a secret"
 category = "Code Quality"

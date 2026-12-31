@@ -7,6 +7,19 @@ refuse() {
   exit 1
 }
 
+# git resolves the relative core.hooksPath from the top of the repository.
+prefix=$(git rev-parse --show-prefix)
+[ -z "$prefix" ] ||
+  refuse "this project is in ${prefix%/} of its git repository, and git would look for .githooks at the top. Move .githooks there and set core.hooksPath by hand."
+
+# git skips a hook that is missing or not executable, so turning those on checks nothing.
+for name in commit-msg pre-commit pre-push; do
+  [ -f ".githooks/$name" ] ||
+    refuse ".githooks/$name is missing; 'ops init --rust --commits' writes it."
+  [ -x ".githooks/$name" ] ||
+    refuse ".githooks/$name is not executable, so git would skip it; run: chmod +x .githooks/$name"
+done
+
 # The three hooks here each run the one they replace. Any other would silently stop running.
 dir=$(git rev-parse --git-common-dir)/hooks
 lost=

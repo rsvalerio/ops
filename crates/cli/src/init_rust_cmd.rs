@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use indexmap::IndexMap;
 use ops_core::config::Config;
 use ops_core::ui::sanitise_to_string;
-use ops_rust_foundation::{Outcome, Report, ServiceOptions, Written};
+use ops_rust_foundation::{GitleaksPin, Outcome, Report, ServiceOptions, Written};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -58,33 +58,63 @@ impl Scope {
 
 /// Run `ops init --rust`: scaffold or drift-check the Rust foundation files.
 pub fn run_init_rust(opts: InitRust, config: &Config) -> anyhow::Result<ExitCode> {
-    let cwd = crate::cwd()?;
-    let waivers = &config.foundation.waivers;
-    let mut out = std::io::stdout().lock();
-    let code = if opts.check {
-        run_check_to(&cwd, waivers, config.cargo.workspaces(), Scope::of(opts), &mut out)?
-    } else {
-        run_scaffold_to(&cwd, opts.force, Scope::of(opts), &mut out)?
-    };
+    run_init_rust_to(
+        &crate::cwd()?,
+        opts,
+        &config.foundation.waivers,
+        config.cargo.workspaces(),
+        &mut std::io::stdout().lock(),
+    )
+}
+
+fn run_init_rust_to(
+    root: &Path,
+    opts: InitRust,
+    waivers: &IndexMap<String, String>,
+    workspaces: &[String],
+    w: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    let scope = Scope::of(opts);
     if !opts.commits {
+        return if opts.check {
+            run_check_to(root, waivers, workspaces, scope, w)
+        } else {
+            run_scaffold_to(root, opts.force, scope, w)
+        };
+    }
+    if !opts.check {
+        // A forced foundation scaffold replaces mise.toml whole.
+        let pin = if opts.force { ops_rust_foundation::gitleaks_pin(root)? } else { None };
+        let code = run_scaffold_to(root, opts.force, scope, w)?;
+        run_commits_scaffold_to(root, opts.force, pin, waivers, w)?;
         return Ok(code);
     }
-    let commits = if opts.check {
-        run_commits_check_to(&cwd, waivers, &mut out)?
+    let mut foundation = check_report(root, waivers, workspaces, scope)?;
+    let mut commits = ops_rust_foundation::check_commits(root, waivers)?;
+    foundation.keep_waivers_used_by(&commits);
+    commits.keep_waivers_used_by(&foundation);
+    render_report(&foundation, w)?;
+    render_commits_report(&commits, w)?;
+    Ok(exit_code(foundation.drift.is_empty() && commits.drift.is_empty()))
+}
+
+const fn exit_code(clean: bool) -> ExitCode {
+    if clean {
+        ExitCode::SUCCESS
     } else {
-        run_commits_scaffold_to(&cwd, opts.force, waivers, &mut out)?
-    };
-    Ok(if code == ExitCode::SUCCESS { commits } else { code })
+        ExitCode::FAILURE
+    }
 }
 
 /// Write the commit checks, then list what is still to do, such as a kept older ops pin.
 fn run_commits_scaffold_to(
     root: &Path,
     force: bool,
+    pin: Option<GitleaksPin>,
     waivers: &IndexMap<String, String>,
     w: &mut dyn Write,
-) -> anyhow::Result<ExitCode> {
-    render_written(&ops_rust_foundation::scaffold_commits(root, force)?, w)?;
+) -> anyhow::Result<()> {
+    render_written(&ops_rust_foundation::scaffold_commits(root, force, pin)?, w)?;
     for d in ops_rust_foundation::check_commits(root, waivers)?.drift {
         writeln!(
             w,
@@ -98,16 +128,11 @@ fn run_commits_scaffold_to(
         "Commit checks from ops {VERSION}. Run `ops hooks` once per clone to turn the git hooks \
          on, and check the files any time with `ops init --rust --commits --check`."
     )?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn run_commits_check_to(
-    root: &Path,
-    waivers: &IndexMap<String, String>,
-    w: &mut dyn Write,
-) -> anyhow::Result<ExitCode> {
-    let report = ops_rust_foundation::check_commits(root, waivers)?;
-    render_entries(&report, w)?;
+fn render_commits_report(report: &Report, w: &mut dyn Write) -> anyhow::Result<()> {
+    render_entries(report, w)?;
     let waived = report.waived.len();
     match report.drift.len() {
         0 => writeln!(w, "Commit checks pass the ops {VERSION} rules ({waived} waived).")?,
@@ -117,7 +142,7 @@ fn run_commits_check_to(
              --commits --force`, or record why under [foundation.waivers] in .ops.toml."
         )?,
     }
-    Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(())
 }
 
 /// Run `ops release-check`; a repo without release config passes.
@@ -246,17 +271,26 @@ fn run_check_to(
     scope: Scope,
     w: &mut dyn Write,
 ) -> anyhow::Result<ExitCode> {
-    let report = match scope {
-        Scope::Foundation => ops_rust_foundation::check(root, waivers, workspaces)?,
+    let report = check_report(root, waivers, workspaces, scope)?;
+    render_report(&report, w)?;
+    Ok(exit_code(report.drift.is_empty()))
+}
+
+fn check_report(
+    root: &Path,
+    waivers: &IndexMap<String, String>,
+    workspaces: &[String],
+    scope: Scope,
+) -> anyhow::Result<Report> {
+    match scope {
+        Scope::Foundation => ops_rust_foundation::check(root, waivers, workspaces),
         Scope::Release(dist) => {
-            ops_rust_foundation::check_with_release(root, waivers, workspaces, Some(dist))?
+            ops_rust_foundation::check_with_release(root, waivers, workspaces, Some(dist))
         }
         Scope::Service(_, dist) => {
-            ops_rust_foundation::check_with_service(root, waivers, workspaces, Some(dist))?
+            ops_rust_foundation::check_with_service(root, waivers, workspaces, Some(dist))
         }
-    };
-    render_report(&report, w)?;
-    Ok(if report.drift.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    }
 }
 
 /// One line per drift, waived drift and unused waiver.
@@ -353,31 +387,42 @@ mod tests {
         assert!(!text.contains("created"), "{text}");
     }
 
+    /// `ops init --rust --commits`, plus `--check` or `--force`.
+    fn commits(
+        dir: &tempfile::TempDir,
+        flag: &str,
+        waivers: &[(&str, &str)],
+    ) -> (ExitCode, String) {
+        let opts = InitRust {
+            force: flag == "--force",
+            check: flag == "--check",
+            release: false,
+            service: None,
+            commits: true,
+        };
+        let waivers = waivers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let mut buf = Vec::new();
+        let code = run_init_rust_to(dir.path(), opts, &waivers, &[], &mut buf).expect("command");
+        (code, String::from_utf8(buf).expect("utf8"))
+    }
+
     #[test]
     fn a_commits_scaffold_names_the_next_step_and_what_is_left_then_passes() {
         let dir = rust_project();
         std::fs::write(dir.path().join("mise.toml"), "[tools]\nops = \"0.107.0\"\n").expect("mise");
-        let text =
-            output(|w| run_commits_scaffold_to(dir.path(), false, &IndexMap::new(), w).map(drop));
+        let (_, text) = commits(&dir, "", &[]);
         assert!(text.contains("created  .githooks/pre-commit\n"), "{text}");
         assert!(text.contains("added    .ops.toml:commands.hooks\n"), "{text}");
         assert!(text.contains("todo     .githooks/commit-msg:ops: "), "{text}");
         assert!(text.contains("Run `ops hooks` once per clone"), "{text}");
 
-        let mut buf = Vec::new();
-        let code = run_commits_check_to(dir.path(), &IndexMap::new(), &mut buf).expect("check");
-        let text = String::from_utf8(buf).expect("utf8");
+        let (code, text) = commits(&dir, "--check", &[]);
         assert_eq!(code, ExitCode::FAILURE);
-        assert!(text.contains("1 problem(s)"), "{text}");
+        assert!(text.contains("Commit checks: 1 problem(s)"), "{text}");
 
-        std::fs::write(
-            dir.path().join("mise.toml"),
-            "[tools]\nops = \"0.108.0\"\ngitleaks = \"8.30.1\"\n",
-        )
-        .expect("mise");
-        let mut buf = Vec::new();
-        let code = run_commits_check_to(dir.path(), &IndexMap::new(), &mut buf).expect("check");
-        assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&buf));
+        assert_eq!(commits(&dir, "--force", &[]).0, ExitCode::SUCCESS);
+        let (code, text) = commits(&dir, "--check", &[]);
+        assert_eq!(code, ExitCode::SUCCESS, "{text}");
 
         let config = std::fs::read_to_string(dir.path().join(".ops.toml")).expect(".ops.toml");
         let table: toml::Table = config.parse().expect("parse");
@@ -388,6 +433,61 @@ mod tests {
                 .expect("lint-actions"),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn a_forced_commits_scaffold_keeps_the_repos_own_gitleaks_pin() {
+        for (pin, alias) in [
+            ("gitleaks = \"8.20.0\"", None),
+            ("\"aqua:gitleaks/gitleaks\" = { version = \"8.20.0\" }", None),
+            ("[tools.gitleaks]\nversion = \"8.20.0\"", Some("github:me/gitleaks")),
+        ] {
+            let dir = rust_project();
+            let aliases = alias.map_or_else(String::new, |alias| {
+                format!("[tool_alias]\ngitleaks = \"{alias}\"\n")
+            });
+            let mise = format!("[tools]\nops = \"0.107.0\"\n{pin}\n{aliases}");
+            std::fs::write(dir.path().join("mise.toml"), &mise).expect("mise");
+            assert_eq!(commits(&dir, "--force", &[]).0, ExitCode::SUCCESS);
+
+            let text = std::fs::read_to_string(dir.path().join("mise.toml")).expect("mise");
+            let after: toml::Table = text.parse().expect("parse");
+            let before: toml::Table = mise.parse().expect("parse");
+            let gitleaks = |mise: &toml::Table| {
+                let tools = mise["tools"].as_table().expect("[tools]").clone();
+                tools.into_iter().filter(|(key, _)| key.contains("gitleaks")).collect::<Vec<_>>()
+            };
+            assert_eq!(gitleaks(&after), gitleaks(&before), "{text}");
+            let kept = after["tool_alias"].get("gitleaks").and_then(toml::Value::as_str);
+            assert_eq!(kept, alias, "{text}");
+            assert_ne!(after["tools"]["ops"], before["tools"]["ops"], "the rest is replaced");
+            assert_eq!(commits(&dir, "--check", &[]).0, ExitCode::SUCCESS, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_waiver_either_check_uses_is_not_unused() {
+        let dir = rust_project();
+        assert_eq!(commits(&dir, "", &[]).0, ExitCode::SUCCESS);
+        let mise = dir.path().join("mise.toml");
+        let text = std::fs::read_to_string(&mise).expect("mise");
+        let without: String = text.lines().filter(|l| !l.starts_with("gitleaks")).fold(
+            String::new(),
+            |mut out, line| {
+                out.push_str(line);
+                out.push('\n');
+                out
+            },
+        );
+        assert_ne!(without, text);
+        std::fs::write(&mise, without).expect("mise");
+
+        let waivers = [("mise.toml", "ours"), ("deny.toml", "stale")];
+        let (code, text) = commits(&dir, "--check", &waivers);
+        assert_eq!(code, ExitCode::SUCCESS, "{text}");
+        assert!(text.contains("waived  mise.toml:tools.gitleaks: "), "{text}");
+        assert!(!text.contains("unused  waiver mise.toml"), "{text}");
+        assert_eq!(text.matches("unused  waiver deny.toml").count(), 1, "{text}");
     }
 
     #[test]

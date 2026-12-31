@@ -123,7 +123,8 @@ comment:
 | `foundation-release` (`--release` and `--service` only) | `ops init --rust --release --check`, or `ops init --rust --service --check` in a repo scaffolded with `--service`, so a lost service file fails `ops qa` too | Only a repo with the release config has it to check |
 
 Each command is added to `[extend.qa] commands`, so `ops qa` runs it. Existing
-entries are kept (`--force` rewrites a gate command's keys and a `locked = false`),
+entries are kept (`--force` rewrites a gate command's keys, replaces a composite or a clone of that name but for
+its aliases, and rewrites a `locked = false`),
 and `[extend.qa] commands` is only ever added to: `test-ignored` and anything else
 the repo lists stay.
 
@@ -385,8 +386,8 @@ ops hooks                           # once per clone: turn the git hooks on
 | `.githooks/pre-push` | Checks nothing itself, see below |
 | `.githooks/enable` | The script behind `ops hooks` |
 | `.github/workflows/commits.yml` | A wrapper around forge's `commits.yml`, which checks the history for secrets, the new commits, and the pull request's title. It also runs on `edited`, or a title changed after the check would never be checked |
-| `.ops.toml` | The commands `hooks`, `commits` (`ops lint-commits`) and `secrets` (`gitleaks` over the history of `HEAD`), and forge's `[lint_actions] allow` entry |
-| `mise.toml` | A `gitleaks` pin, when there is none |
+| `.ops.toml` | The commands `hooks`, `commits` (`ops lint-commits`) and `secrets` (`gitleaks`, through `mise exec`, over the history of `HEAD`), and forge's `[lint_actions] allow` entry |
+| `mise.toml` | A `gitleaks` pin, when there is none. `--force` replaces the rest of the file and keeps yours |
 
 The hooks run `gitleaks` and `ops` through `mise exec`, so mise must be on `PATH` and the
 repo must pin ops 0.108.0 or later. The scaffold does not move an older pin; it lists it as
@@ -395,12 +396,15 @@ repo must pin ops 0.108.0 or later. The scaffold does not move an older pin; it 
 `ops hooks` sets `core.hooksPath` to `.githooks`, and git then stops reading its own hooks
 directory, where `ops run-before-commit install` and `ops run-before-push install` write. So
 each of the three hooks ends by running the one of the same name there, if there is one.
-`ops hooks` refuses when that directory has any other active hook, or when `core.hooksPath`
-already names another directory. The setting covers the clone's linked worktrees too; one
+`ops hooks` refuses when that directory has any other active hook, when `core.hooksPath`
+already names another directory, when one of the three hooks is missing or not executable, and
+in a project below the top of its git repository, where git would not find `.githooks`. The setting covers the clone's linked worktrees too; one
 whose branch has no `.githooks` runs no hook at all.
 
 Neither `commits` nor `secrets` joins `ops qa`: they need the full history, which forge's
-rust-ci does not check out. If `ops secrets` reports something that is not a secret, put its
+rust-ci does not check out. `ops secrets` also scans what a merge of two branches changed
+itself, such as a conflict's resolution, which needs git 2.35 or later; of a merge of three or
+more only the workflow does. If `ops secrets` reports something that is not a secret, put its
 fingerprint in `.gitleaksignore`. A real one must be revoked: it stays in the history.
 
 The files are the repo's own to edit. The check asks only that:
@@ -416,7 +420,7 @@ The files are the repo's own to edit. The check asks only that:
   (`.githooks/commit-msg:ops`).
 
 Each location can be [waived](#waivers). Only `--commits --check` reports an unused waiver for
-one of them. `foundation-release` does not run this check; a repo that wants it in `ops qa`
+one of them, and there a waiver that either check uses is not unused. `foundation-release` does not run this check; a repo that wants it in `ops qa`
 adds a command for it.
 
 ## Waivers

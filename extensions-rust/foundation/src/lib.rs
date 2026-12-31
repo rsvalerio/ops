@@ -21,7 +21,7 @@ use ops_core::config::{atomic_write, fields_used, mise_ops_pin, OpsVersion};
 use toml::Value;
 
 pub use ci::CI_WORKFLOW;
-pub use commits::{check_commits, scaffold_commits, COMMITS_WORKFLOW};
+pub use commits::{check_commits, gitleaks_pin, scaffold_commits, GitleaksPin, COMMITS_WORKFLOW};
 pub use compare::{Drift, Rule};
 pub use gates::GATES_TEMPLATE;
 pub use gitignore::GITIGNORE_TEMPLATE;
@@ -93,6 +93,15 @@ pub struct Report {
     pub waived: Vec<(Drift, String)>,
     /// Waivers that matched nothing: stale, and hiding nothing today.
     pub unused_waivers: Vec<String>,
+    /// Waivers that covered some drift.
+    pub used_waivers: Vec<String>,
+}
+
+impl Report {
+    /// Drop the unused waivers `other`, a check of the same project, has a use for.
+    pub fn keep_waivers_used_by(&mut self, other: &Self) {
+        self.unused_waivers.retain(|key| !other.used_waivers.contains(key));
+    }
 }
 
 /// Where the lint policy lives in the root manifest.
@@ -682,12 +691,13 @@ fn apply_waivers(
             None => report.drift.push(d),
         }
     }
-    report.unused_waivers = waivers
-        .keys()
-        .zip(used)
-        .filter(|(key, used)| !used && in_scope(key))
-        .map(|(key, _)| key.clone())
-        .collect();
+    for (key, used) in waivers.keys().zip(used) {
+        if used {
+            report.used_waivers.push(key.clone());
+        } else if in_scope(key) {
+            report.unused_waivers.push(key.clone());
+        }
+    }
     report
 }
 

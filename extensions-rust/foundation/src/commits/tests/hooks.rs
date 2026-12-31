@@ -44,7 +44,7 @@ impl Clone {
         script(&bin.join("mise"), MISE_STAND_IN);
 
         std::fs::write(main.join(MISE), MISE_TOML).expect("mise.toml");
-        scaffold_commits(&main, false).expect("scaffold");
+        scaffold_commits(&main, false, None).expect("scaffold");
         let git = |args: &[&str]| git_fixture(&main, args).expect("git");
         git(&["init", "-q", "-b", "main", "."]);
         git(&["config", "user.name", "t"]);
@@ -211,6 +211,33 @@ fn hooks_refuses_when_another_hook_would_stop_running() {
 }
 
 #[test]
+fn hooks_refuses_when_git_would_skip_a_hook() {
+    let clone = Clone::new();
+    for cwd in [&clone.main, &clone.linked] {
+        let hook = cwd.join(".githooks/pre-commit");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let (ok, stderr) = clone.enable(cwd);
+        assert!(!ok && stderr.contains(".githooks/pre-commit is not executable"), "{stderr}");
+        std::fs::remove_file(&hook).expect("rm");
+        let (ok, stderr) = clone.enable(cwd);
+        assert!(!ok && stderr.contains(".githooks/pre-commit is missing"), "{stderr}");
+        assert_eq!(clone.hooks_path(), None);
+    }
+}
+
+#[test]
+fn hooks_refuses_in_a_project_below_the_top_of_its_repository() {
+    let clone = Clone::new();
+    let project = clone.main.join("rust/app");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join(MISE), MISE_TOML).expect("mise.toml");
+    scaffold_commits(&project, false, None).expect("scaffold");
+    let (ok, stderr) = clone.enable(&project);
+    assert!(!ok && stderr.contains("this project is in rust/app of its git"), "{stderr}");
+    assert_eq!(clone.hooks_path(), None);
+}
+
+#[test]
 fn hooks_refuses_to_replace_another_hooks_path() {
     let clone = Clone::new();
     git_fixture(&clone.main, &["config", "core.hooksPath", ".husky"]).expect("config");
@@ -257,7 +284,7 @@ fn hooks_are_written_executable_and_the_check_wants_them_so() {
     assert_eq!(mode(), 0o755);
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).expect("chmod");
     assert_eq!(drift(&dir), [".githooks/pre-push"]);
-    scaffold_commits(dir.path(), true).expect("scaffold --force");
+    scaffold_commits(dir.path(), true, None).expect("scaffold --force");
     assert_eq!(mode(), 0o755);
 }
 
@@ -269,7 +296,7 @@ fn a_symlink_out_of_the_repo_is_never_written_or_read_through() {
 
     let dir = project();
     symlink(outside.path(), dir.path().join(".githooks")).expect("link");
-    scaffold_commits(dir.path(), true).expect_err("a symlinked directory");
+    scaffold_commits(dir.path(), true, None).expect_err("a symlinked directory");
     check_commits(dir.path(), &IndexMap::new()).expect_err("a symlinked directory");
     assert!(!outside.path().join("pre-commit").exists());
 
@@ -277,10 +304,10 @@ fn a_symlink_out_of_the_repo_is_never_written_or_read_through() {
     let hook = dir.path().join(".githooks/pre-commit");
     std::fs::remove_file(&hook).expect("rm");
     symlink(&target, &hook).expect("link");
-    let written = scaffold_commits(dir.path(), false).expect("scaffold");
+    let written = scaffold_commits(dir.path(), false, None).expect("scaffold");
     assert!(written.iter().all(|w| w.outcome == Outcome::Kept), "{written:?}");
     check_commits(dir.path(), &IndexMap::new()).expect_err("a symlinked hook");
-    scaffold_commits(dir.path(), true).expect("scaffold --force");
+    scaffold_commits(dir.path(), true, None).expect("scaffold --force");
     assert!(!hook.symlink_metadata().expect("hook").file_type().is_symlink());
     assert_eq!(std::fs::read_to_string(&target).expect("target"), "outside\n");
     let mode = std::fs::metadata(&target).expect("target").permissions().mode();

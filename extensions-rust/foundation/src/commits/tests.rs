@@ -11,7 +11,7 @@ fn project() -> tempfile::TempDir {
 
 fn scaffolded() -> tempfile::TempDir {
     let dir = project();
-    scaffold_commits(dir.path(), false).expect("scaffold");
+    scaffold_commits(dir.path(), false, None).expect("scaffold");
     dir
 }
 
@@ -40,7 +40,7 @@ fn a_scaffold_passes_its_check_and_a_second_one_keeps_it() {
     assert!(ops_toml.ends_with('\n') && !ops_toml.ends_with("\n\n"), "{ops_toml:?}");
     assert_eq!(text(&dir, MISE), format!("{MISE_TOML}gitleaks = \"{GITLEAKS_VERSION}\"\n"));
 
-    let again = scaffold_commits(dir.path(), false).expect("scaffold");
+    let again = scaffold_commits(dir.path(), false, None).expect("scaffold");
     assert!(again.iter().all(|w| w.outcome == Outcome::Kept), "{again:?}");
     assert_eq!(text(&dir, OPS_TOML), ops_toml);
 }
@@ -58,7 +58,7 @@ fn existing_files_commands_and_pins_are_kept_unless_forced() {
     std::fs::create_dir(dir.path().join(".githooks")).expect("dir");
     std::fs::write(dir.path().join(".githooks/pre-commit"), "#!/bin/sh\n").expect("hook");
 
-    scaffold_commits(dir.path(), false).expect("scaffold");
+    scaffold_commits(dir.path(), false, None).expect("scaffold");
     assert_eq!(text(&dir, ".githooks/pre-commit"), "#!/bin/sh\n");
     assert!(text(&dir, OPS_TOML).contains("\"cog\""));
     assert!(!text(&dir, MISE).contains(GITLEAKS_VERSION));
@@ -71,7 +71,7 @@ fn existing_files_commands_and_pins_are_kept_unless_forced() {
         assert!(found.iter().any(|l| l == location), "{location}: {found:?}");
     }
 
-    scaffold_commits(dir.path(), true).expect("scaffold --force");
+    scaffold_commits(dir.path(), true, None).expect("scaffold --force");
     assert_eq!(drift(&dir), Vec::<String>::new());
     assert!(!text(&dir, MISE).contains(GITLEAKS_VERSION), "the repo's own pin stays");
 }
@@ -81,7 +81,7 @@ fn a_config_that_does_not_parse_writes_nothing() {
     for rel in [OPS_TOML, MISE] {
         let dir = project();
         std::fs::write(dir.path().join(rel), "not = = toml").expect("write");
-        scaffold_commits(dir.path(), false).expect_err(rel);
+        scaffold_commits(dir.path(), false, None).expect_err(rel);
         assert!(!dir.path().join(".githooks").exists(), "{rel}");
     }
 }
@@ -102,6 +102,12 @@ fn each_way_to_lose_a_check_is_drift() {
         (wrapper, "uses:", "# uses:", wrapper),
         (OPS_TOML, "[commands.hooks]", "[commands.other]", ".ops.toml:commands.hooks"),
         (OPS_TOML, "\"--redact\", ", "", ".ops.toml:commands.secrets.args"),
+        (
+            OPS_TOML,
+            "program = \"mise\"",
+            "program = \"gitleaks\"",
+            ".ops.toml:commands.secrets.program",
+        ),
         (MISE, "0.108.0", "0.107.0", ".githooks/commit-msg:ops"),
         (MISE, "gitleaks", "other", "mise.toml:tools.gitleaks"),
     ] {

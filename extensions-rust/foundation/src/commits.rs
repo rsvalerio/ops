@@ -123,20 +123,31 @@ fn read(root: &Path, rel: &str) -> anyhow::Result<Option<String>> {
 }
 
 /// Write the commit checks into `root`, keeping existing files and commands unless `force`.
+/// `pin` is what [`gitleaks_pin`] read before a forced [`crate::scaffold`].
 ///
 /// # Errors
 ///
 /// If `.ops.toml` or `mise.toml` does not parse, a target directory is a symlink, or a write
 /// fails.
-pub fn scaffold_commits(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
+pub fn scaffold_commits(
+    root: &Path,
+    force: bool,
+    pin: Option<GitleaksPin>,
+) -> anyhow::Result<Vec<Written>> {
     // Planned first, so a config the merge cannot handle writes nothing.
     let current = read(root, OPS_TOML)?.unwrap_or_default();
     let lint_allow = release::plan_lint_allow(root, &[COMMITS_WORKFLOW.calls])?;
     let text = lint_allow.as_ref().map_or_else(|| current.clone(), |(doc, _)| doc.to_string());
     let (merged, commands) = gates::merge_commands(&text, force, COMMANDS_TEMPLATE, &COMMANDS)?;
-    let gitleaks = plan_gitleaks_pin(root)?;
+    let gitleaks = plan_gitleaks_pin(root, pin)?;
 
     let mut written = Vec::new();
+    // First: a write that fails must not lose the repo's own pin.
+    if let Some(text) = gitleaks {
+        atomic_write(&root.join(MISE), text.as_bytes())
+            .with_context(|| format!("writing {MISE}"))?;
+        written.push(Written { target: GITLEAKS_PIN_LOCATION.to_owned(), outcome: Outcome::Added });
+    }
     for script in &SCRIPTS {
         let outcome = write_file(root, script.path, script.template, force)?;
         if outcome != Outcome::Kept {
@@ -150,11 +161,6 @@ pub fn scaffold_commits(root: &Path, force: bool) -> anyhow::Result<Vec<Written>
         target: path.to_owned(),
         outcome: write_file(root, path, template, force)?,
     });
-    if let Some(text) = gitleaks {
-        atomic_write(&root.join(MISE), text.as_bytes())
-            .with_context(|| format!("writing {MISE}"))?;
-        written.push(Written { target: GITLEAKS_PIN_LOCATION.to_owned(), outcome: Outcome::Added });
-    }
     if merged != current {
         atomic_write(&root.join(OPS_TOML), merged.as_bytes())
             .with_context(|| format!("writing {OPS_TOML}"))?;
@@ -188,15 +194,54 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
-/// Whether `[tools]` pins gitleaks, under its name or a backend's such as `aqua:gitleaks/gitleaks`.
-fn pins_gitleaks(mise: &Value) -> bool {
-    mise.get("tools").and_then(Value::as_table).is_some_and(|tools| {
-        tools.keys().any(|key| key.rsplit([':', '/']).next() == Some(GITLEAKS))
-    })
+/// Whether a mise tool key names gitleaks, alone or with a backend as `aqua:gitleaks/gitleaks`.
+fn is_gitleaks(tool: &str) -> bool {
+    tool.rsplit([':', '/']).next() == Some(GITLEAKS)
 }
 
-/// `mise.toml` with a gitleaks pin added, or `None` when it has one or there is no such file.
-fn plan_gitleaks_pin(root: &Path) -> anyhow::Result<Option<String>> {
+fn pins_gitleaks(mise: &Value) -> bool {
+    mise.get("tools")
+        .and_then(Value::as_table)
+        .is_some_and(|tools| tools.keys().any(|key| is_gitleaks(key)))
+}
+
+/// The repo's own gitleaks pin in `mise.toml`.
+#[derive(Debug, Clone)]
+pub struct GitleaksPin {
+    tools: Vec<(String, toml_edit::Item)>,
+    /// What `[tool_alias]` says `gitleaks` is.
+    alias: Option<toml_edit::Item>,
+}
+
+/// Read the pin before a forced [`crate::scaffold`] rewrites `mise.toml`, for
+/// [`scaffold_commits`] to put back. `None` when there is none, or the file does not parse.
+///
+/// # Errors
+///
+/// If `mise.toml` exists but cannot be read, or is a symlink.
+pub fn gitleaks_pin(root: &Path) -> anyhow::Result<Option<GitleaksPin>> {
+    let Some(doc) = read(root, MISE)?.and_then(|t| t.parse::<toml_edit::DocumentMut>().ok()) else {
+        return Ok(None);
+    };
+    // Inline, so a `[tools.gitleaks]` table fits the template's `[tools]`.
+    let inline = |item: &toml_edit::Item| {
+        item.clone().into_value().map_or(toml_edit::Item::None, toml_edit::Item::Value)
+    };
+    let tools: Vec<_> = doc
+        .get("tools")
+        .and_then(toml_edit::Item::as_table_like)
+        .into_iter()
+        .flat_map(toml_edit::TableLike::iter)
+        .filter(|(key, _)| is_gitleaks(key))
+        .map(|(key, item)| (key.to_owned(), inline(item)))
+        .collect();
+    let alias = doc.get("tool_alias").and_then(|aliases| aliases.get(GITLEAKS)).map(inline);
+    Ok((!tools.is_empty()).then_some(GitleaksPin { tools, alias }))
+}
+
+/// `mise.toml` with `pin` added, or forge's version without one. `None` when it has a gitleaks
+/// pin or there is no such file.
+fn plan_gitleaks_pin(root: &Path, pin: Option<GitleaksPin>) -> anyhow::Result<Option<String>> {
     let Some(text) = read(root, MISE)? else {
         return Ok(None);
     };
@@ -205,11 +250,24 @@ fn plan_gitleaks_pin(root: &Path) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(parsing)?;
-    doc.entry("tools")
-        .or_insert_with(toml_edit::table)
-        .as_table_like_mut()
-        .with_context(|| format!("[tools] is not a table in {MISE}"))?
-        .insert(GITLEAKS, toml_edit::value(GITLEAKS_VERSION));
+    let mut insert = |table: &str, key: &str, item: toml_edit::Item| -> anyhow::Result<()> {
+        doc.entry(table)
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .with_context(|| format!("[{table}] is not a table in {MISE}"))?
+            .insert(key, item);
+        Ok(())
+    };
+    let GitleaksPin { tools, alias } = pin.unwrap_or_else(|| GitleaksPin {
+        tools: vec![(GITLEAKS.to_owned(), toml_edit::value(GITLEAKS_VERSION))],
+        alias: None,
+    });
+    for (key, item) in tools {
+        insert("tools", &key, item)?;
+    }
+    if let Some(item) = alias {
+        insert("tool_alias", GITLEAKS, item)?;
+    }
     Ok(Some(doc.to_string()))
 }
 
