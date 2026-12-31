@@ -99,6 +99,7 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
         output,
         commands,
         extend,
+        skip,
         data,
         themes,
         extensions,
@@ -116,6 +117,9 @@ pub fn merge_config(base: &mut Config, overlay: ConfigOverlay) {
     }
     merge_indexmap(&mut base.commands, commands);
     merge_extend(&mut base.extend, extend);
+    for (target, steps) in skip.into_iter().flatten() {
+        merge_indexmap(base.skip.entry(target).or_default(), Some(steps));
+    }
     copy_optional_field(&mut base.data.path, data.as_ref().map(|d| &d.path));
     merge_indexmap(&mut base.themes, themes);
     copy_optional_field(&mut base.extensions.enabled, extensions.as_ref().map(|e| &e.enabled));
@@ -448,6 +452,17 @@ mod tests {
     }
 
     /// `[extend]` concatenates instead of following [`merge_indexmap`]'s replace-on-collision rule.
+    #[test]
+    fn merge_config_skip_keeps_earlier_layers_steps() {
+        let mut base = Config::empty();
+        for layer in ["[skip.qa]\na = \"1\"\nb = \"1\"\n", "[skip.qa]\nb = \"2\"\n"] {
+            merge_config(&mut base, toml::from_str(layer).unwrap());
+        }
+        let steps: Vec<(&str, &str)> =
+            base.skip["qa"].iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(steps, [("a", "1"), ("b", "2")]);
+    }
+
     #[test]
     fn merge_config_extend_concatenates_per_target() {
         use super::super::extend::ExtendEntry;

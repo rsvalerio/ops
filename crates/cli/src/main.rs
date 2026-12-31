@@ -199,8 +199,10 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
+    let loaded = ops_core::config::load_config_at(&cwd);
+    let config_failed = loaded.is_err();
     let early_config: std::sync::Arc<ops_core::config::Config> =
-        std::sync::Arc::new(ops_core::config::load_config_or_default_at(&cwd, "early"));
+        std::sync::Arc::new(ops_core::config::config_or_default(loaded, "early"));
     let detected_stack = ops_core::stack::Stack::resolve(early_config.stack.as_deref(), &cwd);
 
     let built_cmd = hide_irrelevant_commands(crate::args::command_tree().clone(), detected_stack);
@@ -216,6 +218,19 @@ fn run() -> anyhow::Result<ExitCode> {
     let parse_cmd = built_cmd.clone();
     let mut matches = parse_cmd.get_matches_from(effective_args);
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e: clap::Error| e.exit());
+    // A stack default such as `qa` would pass, or be explained, without the project's own steps
+    // and settings.
+    if config_failed {
+        match cli.subcommand {
+            Some(CoreSubcommand::External(_)) => anyhow::bail!(
+                "no command was run, because the config did not load (see the warning above)"
+            ),
+            Some(CoreSubcommand::Explain(_)) => anyhow::bail!(
+                "nothing to explain, because the config did not load (see the warning above)"
+            ),
+            _ => {}
+        }
+    }
     // `--raw` promises no ops output of its own, so the shadowing warning
     // waits for the parsed flag.
     if !cli.raw {

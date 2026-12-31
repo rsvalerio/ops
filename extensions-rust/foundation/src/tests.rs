@@ -70,11 +70,6 @@ fn scaffold_then_check_is_clean() {
             ("crates/b/Cargo.toml:lints", &Outcome::Added),
             (".github/workflows/ci.yml", &Outcome::Created),
             (".ops.toml:lint_actions.allow", &Outcome::Created),
-            (".ops.toml:cargo.locked", &Outcome::Added),
-            (".ops.toml:commands.release-lint", &Outcome::Added),
-            (".ops.toml:commands.default-features", &Outcome::Added),
-            (".ops.toml:commands.msrv-install", &Outcome::Added),
-            (".ops.toml:extend.qa.commands", &Outcome::Added),
             (".gitignore", &Outcome::Created),
         ]
     );
@@ -86,6 +81,21 @@ fn scaffold_then_check_is_clean() {
     assert!(manifest.contains("[workspace.lints.clippy]"));
     assert!(!manifest.contains("\n[lints."), "headers rewritten for a workspace");
     assert!(read(&dir, "crates/a/Cargo.toml").ends_with("\n\n[lints]\nworkspace = true\n"));
+}
+
+/// Before these gates became stack defaults, the scaffold wrote them into `.ops.toml`.
+#[test]
+fn gates_an_older_scaffold_wrote_and_their_waivers_pass() {
+    let dir = workspace();
+    scaffold(dir.path(), false).expect("scaffold");
+    let ops_toml = read(&dir, ".ops.toml")
+        + "\n[cargo]\nlocked = true\n\n[commands.release-lint]\nprogram = \"cargo\"\nargs = [\"clippy\", \"--release\"]\n\n[extend.qa]\ncommands = [\"release-lint\"]\n";
+    std::fs::write(dir.path().join(".ops.toml"), ops_toml).expect("write");
+    let waiver = ".ops.toml:commands.msrv-install".to_owned();
+    let waivers = IndexMap::from([(waiver.clone(), "no toolchain download".to_owned())]);
+    let report = check(dir.path(), &waivers, &[]).expect("check");
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+    assert_eq!(report.unused_waivers, [waiver]);
 }
 
 #[test]
@@ -397,8 +407,12 @@ fn ops_own_mise_toml_matches_the_template() {
     let actual = Value::Table(toml::from_str(&text).expect("ops's mise.toml parses"));
     let mut expected = mise_template();
     let mut drift = Vec::new();
-    // The ops pin is a floor, so this repo may run a newer release than the template names.
-    check_ops_pin(&mut expected, &actual, &mut drift);
+    // Compared with the template's own floor: this repo can only pin the release that raises it
+    // once that release is out.
+    let floor = expected["tools"].as_table_mut().and_then(|tools| tools.remove("ops"));
+    let version = |v: &Value| v.as_str().and_then(|v| v.parse::<OpsVersion>().ok());
+    let pin = version(&actual["tools"]["ops"]).expect("ops's mise.toml pins a release of ops");
+    assert!(pin >= floor.as_ref().and_then(version).expect("floor"), "{pin}");
     compare::compare(&expected, Some(&actual), "mise.toml", Rule::Exact, &mut drift);
     assert!(drift.is_empty(), "{drift:?}");
 }
@@ -470,12 +484,10 @@ fn check_with_ops_pin(pin: &str) -> Vec<Drift> {
 fn the_ops_pin_is_a_floor_so_the_running_ops_passes_unwaived() {
     for pin in [
         format!("\"{}\"", env!("CARGO_PKG_VERSION")),
-        "\"0.102.0\"".to_owned(),
-        "\"0.102.1\"".to_owned(),
         "\"1.0.0\"".to_owned(),
         // The config check and the floor check both accept a leading `v`.
         "\"v1.0.0\"".to_owned(),
-        "{ version = \"0.103.0\" }".to_owned(),
+        "{ version = \"1.0.0\" }".to_owned(),
     ] {
         let drift = check_with_ops_pin(&pin);
         assert!(drift.is_empty(), "{pin}: {drift:?}");
@@ -523,6 +535,32 @@ fn a_broken_mise_location_is_drift_not_a_silent_pass() {
 }
 
 #[test]
+fn a_forced_scaffold_writes_nothing_over_a_config_that_does_not_parse() {
+    let dir = workspace();
+    scaffold(dir.path(), false).expect("scaffold");
+    std::fs::write(dir.path().join("deny.toml"), "# mine\n").expect("write");
+    std::fs::create_dir(dir.path().join(".ops.d")).expect("mkdir");
+    std::fs::write(dir.path().join(".ops.d/a.toml"), "not = = toml").expect("write");
+    scaffold(dir.path(), true).expect_err("the fragment does not parse");
+    assert_eq!(read(&dir, "deny.toml"), "# mine\n");
+}
+
+#[test]
+fn a_forced_scaffold_repairs_locking_and_the_allow_list_together_or_not_at_all() {
+    let dir = workspace();
+    let config = dir.path().join(".ops.toml");
+    let refused = "lint_actions = { allow = [] }\n[cargo]\nlocked = false\n";
+    std::fs::write(&config, refused).expect("write");
+    scaffold(dir.path(), true).expect_err("an inline table cannot take the entry");
+    assert_eq!(read(&dir, ".ops.toml"), refused);
+
+    std::fs::write(&config, "[cargo]\nlocked = false\n").expect("write");
+    scaffold(dir.path(), true).expect("scaffold");
+    let text = read(&dir, ".ops.toml");
+    assert!(text.contains("locked = true") && text.contains("rsvalerio/forge/"), "{text}");
+}
+
+#[test]
 fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
     let dir = workspace();
     scaffold(dir.path(), false).expect("scaffold");
@@ -533,7 +571,17 @@ fn a_config_that_does_not_parse_is_drift_against_the_pin_not_an_error() {
 }
 
 #[test]
+fn the_floor_moves_to_the_release_that_made_the_gates_defaults() {
+    let v = |text: &str| text.parse::<OpsVersion>().expect("version");
+    assert_eq!(ops_floor(v("0.102.0"), v("0.110.0")), v("0.102.0"));
+    assert_eq!(ops_floor(v("0.102.0"), v("0.111.0")), v("0.111.0"));
+    assert_eq!(ops_floor(v("0.112.0"), v("0.113.0")), v("0.112.0"));
+}
+
+#[test]
 fn an_ops_pin_below_the_floor_or_unversioned_is_drift() {
+    let template = mise_template()["tools"]["ops"].as_str().expect("floor").parse().expect("floor");
+    let floor = ops_floor(template, env!("CARGO_PKG_VERSION").parse().expect("running version"));
     for pin in [
         "\"0.101.9\"",
         "\"0.77.0\"",
@@ -549,8 +597,8 @@ fn an_ops_pin_below_the_floor_or_unversioned_is_drift() {
             vec![Drift::new(
                 "mise.toml:tools.ops",
                 format!(
-                    "expected \"0.102.0\" or later, found {pin}: an older ops cannot run the \
-                     gates `ops init --rust` scaffolds"
+                    "expected \"{floor}\" or later, found {pin}: an older ops does not run every \
+                     gate of the foundation"
                 )
             )],
             "{pin}"

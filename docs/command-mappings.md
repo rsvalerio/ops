@@ -28,11 +28,13 @@ Below, **exec** lines are `program` plus `args` from config. **Composite** comma
 | `test-ignored` | `cargo test --workspace --all-features -- --ignored` |
 | `next` | `cargo nextest run --workspace --all-features` |
 | `next-ignored` | `cargo nextest run --workspace --all-features --run-ignored ignored-only` |
+| `release-lint` | `cargo clippy --release --workspace --all-targets --all-features -- -D warnings` |
+| `default-features` | `cargo clippy --workspace --lib --bins -- -D warnings` |
 | `clean` | `cargo clean` |
-| `verify` (`verify-check`) | composite: `fmt-check`, `trailing-whitespace-check`, `end-of-file-fixer-check`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids` (parallel, fail-fast); fixes nothing in place |
-| `verify-fix` | composite: `fmt`, `trailing-whitespace`, `end-of-file-fixer`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids` (staged parallel, fail-fast); rewrites files in place |
-| `qa` | composite: `release-check`, `deps`, `test`, `test-doc`, `sec` (sequential, fail-fast) |
-| `qa-next` (`qax`) | composite: `release-check`, `deps`, `next`, `test-doc`, `sec` (sequential, fail-fast) |
+| `verify` (`verify-check`) | composite: `fmt-check`, `trailing-whitespace-check`, `end-of-file-fixer-check`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids`, `lint-actions` (parallel, fail-fast); fixes nothing in place |
+| `verify-fix` | composite: `fmt`, `trailing-whitespace`, `end-of-file-fixer`, `clippy`, `build`, `check-json`, `check-yaml`, `doc`, `doc-ids`, `lint-actions` (staged parallel, fail-fast); rewrites files in place |
+| `qa` | composite: `release-check`, `deps`, `test`, `test-doc`, `sec`, `release-lint`, `default-features`, `msrv-install` (sequential, fail-fast) |
+| `qa-next` (`qax`) | composite: `release-check`, `deps`, `next`, `test-doc`, `sec`, `release-lint`, `default-features`, `msrv-install` (sequential, fail-fast) |
 
 **`verify` only checks, in every stack:** each rewriter in `verify-fix` is
 swapped for its non-mutating twin — `fmt-check` in the stack TOML (Rust, Go,
@@ -42,10 +44,8 @@ being repaired, so the same command is safe on a dev machine and in CI. Run
 `verify-fix` to format and fix files in place. `verify-check`, the name of the
 Rust check form before it became the default, is kept as an alias.
 
-**`--locked`:** none of the defaults pass it, because `--locked` refuses to
-create a missing `Cargo.lock`. Set `[cargo] locked = true` (or
-`OPS__CARGO__LOCKED=true` in CI) to add it to every lockfile-resolving cargo
-command — see [Locked cargo commands](configuration.md#locked-cargo-commands).
+**`--locked`:** added to every lockfile-resolving cargo command when the project
+has a `Cargo.lock`; `[cargo] locked = false` turns it off — see [Locked cargo commands](configuration.md#locked-cargo-commands).
 
 **Several cargo workspaces:** `fmt`, `fmt-check`, `check`, `clippy` and `build`
 act on the root workspace only. List a second workspace, such as cargo-fuzz's
@@ -79,6 +79,18 @@ repo with warnings it cannot clear yet redefines `[commands.doc]`.
 **`doc-ids` is in `verify`:** the builtin `ops doc-ids` fails on a task or
 code-review rule id (`TASK-12`, `SEC-13`) in a `///` or `//!` comment, where it
 rots once the task closes. It builds nothing and runs in milliseconds.
+
+**`lint-actions` is in `verify`:** the builtin `ops lint-actions` fails on an
+action that is not pinned to a commit SHA. It reads only the workflows, and
+passes in a repo that has none.
+
+**`release-lint`, `default-features` and `msrv-install` are in `qa`:** each
+compiles something no other gate does: `#[cfg(not(debug_assertions))]` arms, the
+default feature set without dev-dependency features, and the workspace on its
+`rust-version`. `msrv-install` is the builtin `ops msrv --install`: it may
+download a toolchain, passes when no `rust-version` is declared, and fails when only a
+workspace member declares one. A repo that cannot take one skips it with a reason, see [Skipping steps of a
+default](configuration.md#skipping-steps-of-a-default).
 
 **`test-doc` is not in `verify`:** doctests run in `qa` and `qa-next`, so nothing
 in `verify` compiles doc-comment code — `build --all-targets` and `clippy` skip

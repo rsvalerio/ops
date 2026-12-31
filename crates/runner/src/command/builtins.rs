@@ -41,6 +41,12 @@ pub(super) fn builtin_commands() -> IndexMap<CommandId, CommandSpec> {
         CommandSpec::Exec(read_only(builtin_exec("lint-actions", &[]))),
     );
     map.insert(CommandId::from("msrv"), CommandSpec::Exec(builtin_exec("msrv", &[])));
+    let mut msrv_install = builtin_exec("msrv", &[]);
+    msrv_install.args.push("--install".to_string());
+    msrv_install.help = Some(
+        "Install the rust-version toolchain if missing, then build the workspace on it".to_string(),
+    );
+    map.insert(CommandId::from("msrv-install"), CommandSpec::Exec(msrv_install));
     for reader in ["foundation", "release-check", "doc-ids", "check-workspaces", "lint-commits"] {
         map.insert(
             CommandId::from(reader),
@@ -96,6 +102,16 @@ mod tests {
         }
     }
 
+    /// The Rust `qa` names it, so it must install the toolchain without a config entry.
+    #[test]
+    fn msrv_install_runs_msrv_with_install() {
+        let map = builtin_commands();
+        let Some(CommandSpec::Exec(exec)) = map.get("msrv-install") else {
+            panic!("msrv-install must be an exec builtin");
+        };
+        assert_eq!(exec.args, ["msrv", "--install"]);
+    }
+
     #[test]
     fn registers_config_checkers() {
         let map = builtin_commands();
@@ -144,6 +160,7 @@ mod tests {
             ("lint-actions", false),
             ("lint-commits", false),
             ("msrv", true),
+            ("msrv-install", true),
             ("foundation", false),
             ("release-check", false),
             ("doc-ids", false),

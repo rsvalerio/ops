@@ -31,6 +31,9 @@ pub struct Config {
     /// kept so diagnostics can show what was declared.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub extend: IndexMap<String, super::extend::ExtendEntry>,
+    /// `[skip.<composite>]` tables: steps left out of a composite, each with its reason.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub skip: IndexMap<String, super::skip::SkippedSteps>,
     #[serde(default, skip_serializing_if = "DataConfig::is_default")]
     pub data: DataConfig,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -62,12 +65,12 @@ pub struct Config {
     pub provenance: CommandProvenance,
 }
 
-/// Where the loader's `clone` / `[extend]` passes put a `commands` entry.
+/// Where the loader's `clone`, `[extend]` and `[skip]` passes put a `commands` entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandProvenance {
     /// Clone name → what it was cloned from.
     pub clones: IndexMap<String, CloneOrigin>,
-    /// `[extend.<name>]` targets that were stack defaults copied into `commands`.
+    /// Stack defaults a loader pass changed and copied into `commands`.
     pub extended_stack_defaults: Vec<String>,
 }
 
@@ -107,6 +110,7 @@ impl Config {
             output: OutputConfig::default(),
             commands: IndexMap::default(),
             extend: IndexMap::default(),
+            skip: IndexMap::default(),
             data: DataConfig::default(),
             themes: IndexMap::default(),
             extensions: ExtensionConfig::default(),
@@ -118,6 +122,28 @@ impl Config {
             cargo: CargoSection::default(),
             stack: None,
             provenance: CommandProvenance::default(),
+        }
+    }
+
+    /// Drop from each materialized stack default the aliases that the config's own commands use as
+    /// a name or an alias. They already win at dispatch, but [`Config::validate`] would refuse
+    /// the pair once the default sits beside them.
+    pub(super) fn yield_default_aliases(&mut self) {
+        let defaults = &self.provenance.extended_stack_defaults;
+        let taken: std::collections::HashSet<String> = self
+            .commands
+            .iter()
+            .filter(|(name, _)| !defaults.contains(name))
+            .flat_map(|(name, spec)| std::iter::once(name).chain(spec.aliases()))
+            .cloned()
+            .collect();
+        for name in defaults {
+            let aliases = match self.commands.get_mut(name) {
+                Some(CommandSpec::Exec(e)) => &mut e.aliases,
+                Some(CommandSpec::Composite(c)) => &mut c.aliases,
+                Some(CommandSpec::Clone(_)) | None => continue,
+            };
+            aliases.retain(|alias| !taken.contains(alias));
         }
     }
 

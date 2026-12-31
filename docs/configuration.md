@@ -98,16 +98,32 @@ The extras are appended at load time. Rules:
 - Extends concatenate across config layers, so `.ops.d/*.toml` fragments stack on top of `.ops.toml` appends.
 - Extending controls list order only, not execution order. Each appended command keeps the `exclusive` flag of its own definition. In a sequential group it runs after the earlier steps. In a parallel group (see below), an appended non-exclusive command joins the final stage and may run concurrently with the earlier non-exclusive steps. Mark it `exclusive = true` if it must not overlap them.
 
+- A step the stack default already runs is not appended again, so a config written before a default gained that step does not run it twice.
+
+## Skipping steps of a default
+
+To leave one step out of a composite without redeclaring it, name the step under `[skip.<name>]` with the reason:
+
+```toml
+[skip.qa]
+release-lint = "no cfg(debug_assertions) arms in this repo"
+```
+
+- It runs after `[extend]` and works on your own composites too. The step goes from the composite's help as well.
+- Each composite is its own table: a step skipped in `qa` still runs in `qa-next`.
+- A blank reason, a step the composite does not run, or a name that is not a composite fails the load, so a skip cannot outlive the step it names. As with any config that does not load, `ops <command>` then runs nothing and exits with an error, and so does `ops explain`.
+- Layers add to each other, as with `[extend]`.
+
 ## Locked cargo commands
 
-CI should build against the committed `Cargo.lock`. One switch adds `--locked` to every cargo command that resolves the lockfile (`build`, `check`, `clippy`, `doc`, `test`, `nextest`, `run`, `bench`) — the Rust stack defaults and your own `[commands]` alike:
+Gates should build against the committed `Cargo.lock`, so in a Rust project that has one, ops adds `--locked` to every cargo command that resolves the lockfile (`build`, `check`, `clippy`, `doc`, `test`, `nextest`, `run`, `bench`) — the Rust stack defaults and your own `[commands]` alike. After changing a dependency, let cargo update the lockfile first (`cargo check`). To turn it off:
 
 ```toml
 [cargo]
-locked = true
+locked = false
 ```
 
-Like any key it can come from the environment instead, which keeps local runs free to update the lockfile: `OPS__CARGO__LOCKED=true`. The flag goes before any `--` separator, commands already passing `--locked` or `--frozen` are left alone, and it applies after `[extend]`. It is off by default because `--locked` refuses to create a missing `Cargo.lock`.
+Like any key it can come from the environment: `OPS__CARGO__LOCKED=false`, or `true` to fail where the lockfile is missing. The flag goes before any `--` separator, commands already passing `--locked` or `--frozen` are left alone, and it applies after `[extend]`. Unset, it stays off when the project root, or any directory in `[cargo] workspaces`, has no `Cargo.lock`, because `--locked` refuses to create one.
 
 ## Several cargo workspaces
 

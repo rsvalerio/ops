@@ -156,6 +156,10 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     super::extend::apply(&mut config, workspace_root)
         .context("applying [extend] command sections")?;
 
+    // After `[extend]`, so an appended step can be skipped too; before `doctests`, or a
+    // skipped `test-doc` would be reported missing where that pass had dropped it.
+    super::skip::apply(&mut config, workspace_root).context("applying [skip] sections")?;
+
     // After `[extend]`, so an extended stack default fans out in its
     // materialized copy; before `locked`, so every cell is locked too.
     super::workspaces::apply(&mut config, workspace_root).context("applying [cargo] workspaces")?;
@@ -163,11 +167,13 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     // After `[extend]`, so an extended stack-default composite loses
     // `test-doc` in its materialized copy rather than being re-copied.
     super::doctests::apply(&mut config, workspace_root);
+    super::skip::ensure_steps_left(&config).context("applying [skip] sections")?;
 
     // After `[extend]`, so an extended stack default is locked
     // in its materialized copy rather than re-copied from the default.
     super::locked::apply(&mut config, workspace_root);
 
+    config.yield_default_aliases();
     config.validate()?;
 
     debug!(command_count = config.commands.len(), "config loaded");
@@ -178,16 +184,18 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
 /// warning naming `context`. Cwd-sensitive; prefer [`load_config_or_default_at`].
 #[must_use]
 pub fn load_config_or_default(context: &str) -> Config {
-    load_config_or_default_with(load_config(), context)
+    config_or_default(load_config(), context)
 }
 
 /// Workspace-root-aware variant of [`load_config_or_default`].
 #[must_use]
 pub fn load_config_or_default_at(workspace_root: &Path, context: &str) -> Config {
-    load_config_or_default_with(load_config_at(workspace_root), context)
+    config_or_default(load_config_at(workspace_root), context)
 }
 
-fn load_config_or_default_with(result: anyhow::Result<Config>, context: &str) -> Config {
+/// [`load_config_or_default`] for a load already made, so its caller can tell the two apart.
+#[must_use]
+pub fn config_or_default(result: anyhow::Result<Config>, context: &str) -> Config {
     match result {
         Ok(c) => c,
         Err(e) => {

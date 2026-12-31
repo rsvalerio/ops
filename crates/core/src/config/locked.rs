@@ -1,12 +1,8 @@
-//! `[cargo] locked = true`: run every lockfile-resolving cargo command with `--locked`, so CI
-//! builds against the committed `Cargo.lock`:
+//! `[cargo] locked`: run every lockfile-resolving cargo command with `--locked`, so a gate
+//! builds against the committed `Cargo.lock` instead of re-resolving it.
 //!
-//! ```toml
-//! [cargo]
-//! locked = true
-//! ```
-//!
-//! Opt-in (or `OPS__CARGO__LOCKED=true` in CI) because `--locked` refuses to create a lockfile.
+//! Unset, it is on in a Rust project whose every listed workspace has a `Cargo.lock`, because
+//! `--locked` refuses to create one.
 //! [`apply`] runs after `[extend]` and adds `--locked` before any `--`; commands already passing
 //! `--locked` or `--frozen` are left alone.
 
@@ -44,9 +40,21 @@ fn lock(spec: &mut ExecCommandSpec) {
     super::extend::append_exec_args(&mut spec.args, &["--locked".to_string()]);
 }
 
-/// Apply `[cargo] locked` to `config`; a no-op unless it is `true`.
+/// The configured switch, else whether every workspace has the lockfile `--locked` needs.
+fn is_on(config: &Config, workspace_root: &Path) -> bool {
+    if let Some(locked) = config.cargo.locked {
+        return locked;
+    }
+    let has_lockfile = |dir: &Path| dir.join("Cargo.lock").is_file();
+    crate::stack::Stack::resolve(config.stack.as_deref(), workspace_root)
+        == Some(crate::stack::Stack::Rust)
+        && has_lockfile(workspace_root)
+        && config.cargo.workspaces().iter().all(|entry| has_lockfile(&workspace_root.join(entry)))
+}
+
+/// Apply `[cargo] locked` to `config`.
 pub(super) fn apply(config: &mut Config, workspace_root: &Path) {
-    if config.cargo.locked != Some(true) {
+    if !is_on(config, workspace_root) {
         return;
     }
     for spec in config.commands.values_mut() {
@@ -94,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn off_by_default_leaves_commands_untouched() {
+    fn off_without_a_lockfile_leaves_commands_untouched() {
         let dir = rust_workspace();
         let mut config = Config::empty();
         apply(&mut config, dir.path());
@@ -104,6 +112,35 @@ mod tests {
             "expected empty: {:?}",
             config.provenance.extended_stack_defaults,
         );
+    }
+
+    #[test]
+    fn a_lockfile_turns_it_on_unless_the_config_says_no() {
+        let dir = rust_workspace();
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        let mut config = Config::empty();
+        apply(&mut config, dir.path());
+        assert!(exec_args(&config, "build").iter().any(|a| a == "--locked"));
+
+        let mut config = Config::empty();
+        config.cargo.locked = Some(false);
+        apply(&mut config, dir.path());
+        assert!(config.commands.is_empty(), "{:?}", config.commands);
+    }
+
+    #[test]
+    fn a_nested_workspace_without_a_lockfile_keeps_it_off() {
+        let dir = rust_workspace();
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        std::fs::create_dir(dir.path().join("fuzz")).unwrap();
+        let mut config = Config::empty();
+        config.cargo.workspaces = Some(vec![".".into(), "fuzz".into()]);
+        apply(&mut config, dir.path());
+        assert!(config.commands.is_empty(), "{:?}", config.commands);
+
+        std::fs::write(dir.path().join("fuzz/Cargo.lock"), "version = 4\n").unwrap();
+        apply(&mut config, dir.path());
+        assert!(exec_args(&config, "build").iter().any(|a| a == "--locked"));
     }
 
     #[test]

@@ -8,10 +8,10 @@ ops is the single source for the config every Rust repo starts from:
 | `deny.toml` | The cargo-deny baseline: advisory DB, permissive license allow list, bans, sources |
 | `rustfmt.toml` | Stable rustfmt settings (`max_width = 100`, `use_small_heuristics = "Max"`) |
 | `.config/nextest.toml` | `leak-timeout = "2s"` and a `ci` profile that writes a JUnit report |
-| `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (pinned to the ops that scaffolds the file; the check takes 0.102.0 or later, the oldest release that runs every gate the scaffold writes), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
+| `mise.toml` | The tool pins CI and laptops share, at forge's versions: the Rust toolchain (with `rustfmt,clippy`), ops (pinned to the ops that scaffolds the file; the check takes 0.111.0 or later, the first release with every gate as a default), cargo-deny, cargo-machete, cargo-nextest, cargo-edit, trivy and cargo-llvm-cov, plus the `[tool_alias]` entries mise's registry lacks |
 | `Cargo.toml` | The lint policy: `[workspace.lints]` (or `[lints]` for a single package), plus `[lints] workspace = true` in every member |
 | `.github/workflows/ci.yml` | A wrapper around forge's `rust-ci.yml`: push and pull_request on `main` (ignoring `.backlog/**`), read-only permissions, a concurrency group that cancels superseded PR runs, and one `rust` job that runs `ops verify` and `ops qa` |
-| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge, and the [house gates](#house-gates-in-opstoml): `[cargo] locked = true`, the `release-lint`, `default-features` and `msrv-install` commands, and `[extend.qa]` entries running them |
+| `.ops.toml` | `"rsvalerio/forge/"` appended to `[lint_actions] allow`, unless an entry already exempts forge, and the [release gate](#house-gates-in-opstoml) under `--release` or `--service` |
 | `.gitignore` | Build output at any depth (`target/`), `.env` files, editor and OS debris, `*.profraw` and `/reports/`; only missing entries are appended, and nothing checks it |
 
 The templates are embedded in the ops binary (`extensions-rust/foundation/templates/`), so
@@ -107,34 +107,35 @@ The comparison is semantic, not textual. Each template is a baseline:
 
 ## House gates in `.ops.toml`
 
-Three gates and one setting every repo of the house runs, but which are not Rust stack
-defaults: each costs something a Rust repo outside the foundation may not want.
-`ops init --rust` writes them into `.ops.toml`, from
-`extensions-rust/foundation/templates/ops-gates.toml`, with the reason for each as a
-comment:
+Most house gates are Rust stack defaults, so `.ops.toml` does not name them: `release-lint`,
+`default-features` and `msrv-install` in `qa`, `lint-actions` in `verify`, and `--locked`
+on every cargo command once there is a `Cargo.lock` (`cargo new` writes none: run
+`cargo generate-lockfile` and commit it). A repo that cannot take one says why in
+[`[skip.<name>]`](configuration.md#skipping-steps-of-a-default).
 
-| Entry | What it does | Why it is not a stack default |
-|-------|--------------|-------------------------------|
-| `[cargo] locked = true` | Every cargo command runs with `--locked`, so a gate never re-resolves `Cargo.lock` | `--locked` fails without a `Cargo.lock`, which `cargo new` does not write: run `cargo generate-lockfile` and commit it |
-| `release-lint` | `cargo clippy --release`: the one gate that compiles `#[cfg(not(debug_assertions))]` arms | One more clippy pass |
-| `default-features` | Clippy of every member's lib and bins with default features and no dev targets, where every other leg uses `--all-features` and dev targets | One more clippy pass |
-| `msrv-install` | `ops msrv --install`: build on the `rust-version` toolchain, installing it first | Needs a `rust-version` in `Cargo.toml`, and downloads a toolchain |
-| `foundation-release` (`--release` and `--service` only) | `ops init --rust --release --check`, or `ops init --rust --service --check` in a repo scaffolded with `--service`, so a lost service file fails `ops qa` too | Only a repo with the release config has it to check |
+Entries an older `ops init --rust` wrote for them can be deleted once `mise.toml` pins
+ops 0.111.0 or later, which has the defaults; until then CI needs them. `[extend.qa]` entries
+left in place do no harm: `qa` runs each gate once. A repo that declares its own
+`[commands.qa]` replaces the default and gets none of this: keep the three gates in its list,
+unless it also names `qa-next`, which already runs them. A waiver for one is reported as unused.
 
-Each command is added to `[extend.qa] commands`, so `ops qa` runs it. Existing
-entries are kept (`--force` rewrites a gate command's keys and a `locked = false`),
-and `[extend.qa] commands` is only ever added to: `test-ignored` and anything else
-the repo lists stay.
+One gate stays in `.ops.toml`, because only a repo with the release config has it to
+check. `ops init --rust --release` and `--service` write it from
+`extensions-rust/foundation/templates/ops-gates.toml`: `foundation-release` runs
+`ops init --rust --release --check`, or `--service --check` in a repo scaffolded with
+`--service`, so a lost service file fails `ops qa` too. It is added to `[extend.qa]
+commands`, which is only ever added to. An existing command is kept; `--force` rewrites
+its keys.
 
-The check reports each gate at its own location, so a repo that does not want one
-waives just that one:
+The check reports these locations, each of which can be waived:
 
-- `.ops.toml:cargo.locked` when it is missing or not `true`;
-- `.ops.toml:commands.<name>` when the command is missing, and
-  `.ops.toml:commands.<name>.program` or `.args` when it runs something else (its
-  `help` and `category` are the repo's own);
-- `.ops.toml:extend.qa.commands.<name>` when neither `[extend.qa] commands` nor a
-  redeclared `[commands.qa] commands` names it.
+- `.ops.toml:cargo.locked` when `.ops.toml` or an `.ops.d` fragment sets it to anything but
+  `true`; `--force` sets it back;
+- `.ops.toml:commands.foundation-release` when the command is missing, and its
+  `.program` or `.args` when it runs something else (its `help` and `category` are the
+  repo's own);
+- `.ops.toml:extend.qa.commands.foundation-release` when neither `[extend.qa] commands`
+  nor a redeclared `[commands.qa] commands` names it.
 
 `foundation-release` is checked only by `ops init --rust --release --check`, which takes
 either form, and by `ops init --rust --service --check`, which requires the `--service`

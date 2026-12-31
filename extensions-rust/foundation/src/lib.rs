@@ -227,8 +227,13 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
     for member in &manifest.members {
         ensure_inside(root, &canonical_root, &member_manifest(member))?;
     }
-    let lint_allow = ci::plan_lint_allow(root)?;
-    gates::plan(root, gates::Scope::Foundation)?;
+    // Before any write, so a config that cannot take the scaffold fails with nothing changed.
+    let mut lint_allow = ci::plan_lint_allow(root)?;
+    let locked = if force { gates::repair_locked(root)? } else { None };
+    if locked.is_some() {
+        // The plan holds the text of `.ops.toml` from before the repair.
+        lint_allow = ci::plan_lint_allow(root)?;
+    }
     let mut written = Vec::new();
     for file in &FILES {
         let outcome =
@@ -242,7 +247,7 @@ pub fn scaffold(root: &Path, force: bool) -> anyhow::Result<Vec<Written>> {
         }
     }
     written.extend(ci::scaffold(root, force, lint_allow)?);
-    written.extend(gates::scaffold(root, force, gates::Scope::Foundation)?);
+    written.extend(locked);
     written.push(gitignore::scaffold(root)?);
     Ok(written)
 }
@@ -449,7 +454,7 @@ fn gate_drift(root: &Path, workspaces: &[String]) -> anyhow::Result<Vec<Drift>> 
         check_file(root, file, &mut drift)?;
     }
     ci::check(root, &mut drift)?;
-    gates::check(root, gates::Scope::Foundation, &mut drift)?;
+    gates::check_locked(root, &mut drift)?;
     check_lints(&manifest, &mut drift)?;
     for member in &manifest.members {
         check_member_opt_in(root, member, &mut drift)?;
@@ -561,6 +566,19 @@ fn parse_failure(text: &str, err: &toml::de::Error) -> String {
     format!("does not parse at line {line}, column {column}: {reason}")
 }
 
+/// The release whose Rust defaults have the gates the scaffold no longer writes.
+const DEFAULT_GATES_SINCE: OpsVersion = OpsVersion::new(0, 111, 0);
+
+/// The oldest pin that runs every gate: `template`'s, or [`DEFAULT_GATES_SINCE`] once `running`
+/// is that release. A development build before it cannot ask for a version nobody can install.
+fn ops_floor(template: OpsVersion, running: OpsVersion) -> OpsVersion {
+    if running >= DEFAULT_GATES_SINCE {
+        template.max(DEFAULT_GATES_SINCE)
+    } else {
+        template
+    }
+}
+
 /// The ops pin is a floor, so a newer pin passes; it is taken out of `expected`.
 fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
     let Some(floor) = expected
@@ -578,12 +596,16 @@ fn check_ops_pin(expected: &mut Value, actual: &Value, out: &mut Vec<Drift>) {
     let version = |v: &Value| {
         v.as_str().or_else(|| v.get("version")?.as_str()).and_then(|v| v.parse::<OpsVersion>().ok())
     };
-    if version(pin).zip(version(&floor)).is_none_or(|(have, want)| have < want) {
+    let floor = version(&floor)
+        .zip(OPS_VERSION.parse().ok())
+        .map(|(template, running)| ops_floor(template, running));
+    if version(pin).zip(floor).is_none_or(|(have, want)| have < want) {
+        let floor = floor.map_or_else(|| OPS_VERSION.to_owned(), |floor| floor.to_string());
         out.push(Drift::new(
             location,
             format!(
-                "expected {floor} or later, found {pin}: an older ops cannot run the gates \
-                 `ops init --rust` scaffolds"
+                "expected {floor:?} or later, found {pin}: an older ops does not run every gate \
+                 of the foundation"
             ),
         ));
     }

@@ -13,31 +13,62 @@ fn check_text(text: &str, scope: Scope) -> Vec<Drift> {
 }
 
 #[test]
-fn an_empty_file_gets_every_gate_but_the_release_one() {
-    let (text, written) = merge("", false, Scope::Foundation).expect("merge");
-    assert!(written.iter().all(|w| w.outcome == Outcome::Added), "{written:?}");
-    assert!(text.contains("[cargo]\nlocked = true"), "{text}");
-    for name in ["release-lint", "default-features", "msrv-install"] {
-        assert!(text.contains(&format!("[commands.{name}]")), "{name}: {text}");
+fn only_a_locked_that_is_not_true_is_drift() {
+    for (text, expected) in [
+        ("", 0),
+        ("[cargo]\nlocked = true\n", 0),
+        ("[cargo]\nworkspaces = [\".\"]\n", 0),
+        ("[cargo]\nlocked = false\n", 1),
+    ] {
+        let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(OPS_TOML), text).expect("write");
+        let mut drift = Vec::new();
+        check_locked(dir.path(), &mut drift).expect("check");
+        assert_eq!(locations(&drift), vec![LOCKED_LOCATION; expected], "{text}");
     }
-    assert!(!text.contains("foundation-release"), "{text}");
-    assert!(text.contains("# Pin every cargo gate"), "comments are kept: {text}");
-    assert!(
-        check_text(&text, Scope::Foundation).is_empty(),
-        "{:?}",
-        check_text(&text, Scope::Foundation)
-    );
+}
+
+#[test]
+fn a_fragment_that_turns_locking_off_is_drift() {
+    let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+    std::fs::write(dir.path().join(OPS_TOML), "[cargo]\nlocked = true\n").expect("write");
+    std::fs::create_dir(dir.path().join(".ops.d")).expect("mkdir");
+    std::fs::write(dir.path().join(".ops.d/a.toml"), "[cargo]\nlocked = false\n").expect("write");
+    let mut drift = Vec::new();
+    check_locked(dir.path(), &mut drift).expect("check");
+    assert_eq!(locations(&drift), [LOCKED_LOCATION]);
+    assert!(drift[0].message.contains(".ops.d"), "{drift:?}");
+
+    let written = repair_locked(dir.path()).expect("repair").expect("something to repair");
+    assert_eq!(written.target, ".ops.d/a.toml:cargo.locked");
+    let mut drift = Vec::new();
+    check_locked(dir.path(), &mut drift).expect("check");
+    assert!(drift.is_empty(), "{drift:?}");
+}
+
+#[test]
+fn a_forced_scaffold_turns_locking_back_on_and_keeps_the_rest() {
+    let dir = ops_core::test_utils::canonical_tempdir().expect("tempdir");
+    let path = dir.path().join(OPS_TOML);
+    std::fs::write(&path, "# why\n[cargo]\nlocked = false\nworkspaces = [\"fuzz\"]\n")
+        .expect("write");
+    let written = repair_locked(dir.path()).expect("repair").expect("something to repair");
+    assert_eq!(written.target, LOCKED_LOCATION);
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(text, "# why\n[cargo]\nlocked = true\nworkspaces = [\"fuzz\"]\n");
+    assert!(repair_locked(dir.path()).expect("repair").is_none(), "nothing left to repair");
 }
 
 #[test]
 fn the_release_half_adds_its_command_and_extend_entry() {
-    let (text, _) = merge("", false, Scope::Foundation).expect("merge");
-    let (text, written) = merge(&text, false, Scope::Release).expect("merge");
+    let before = "[extend.qa]\ncommands = [\"test-ignored\"]\n";
+    let (text, written) = merge(before, false, Scope::Release).expect("merge");
     assert_eq!(
         written.iter().map(|w| w.target.as_str()).collect::<Vec<_>>(),
         [".ops.toml:commands.foundation-release", ".ops.toml:extend.qa.commands"]
     );
-    assert!(text.contains("\"msrv-install\", \"foundation-release\""), "{text}");
+    assert!(text.contains("[\"test-ignored\", \"foundation-release\"]"), "{text}");
+    assert!(text.contains("# A superset of the builtin"), "comments are kept: {text}");
     assert!(
         check_text(&text, Scope::Release).is_empty(),
         "{:?}",
@@ -61,55 +92,29 @@ fn the_release_half_alone_writes_only_its_own_name() {
 }
 
 #[test]
-fn existing_settings_are_kept_and_extend_is_only_added_to() {
-    let before = "[cargo]\nworkspaces = [\".\"]\n\n[commands.release-lint]\nprogram = \"cargo\"\nargs = [\"clippy\"]\n\n[extend.qa]\ncommands = [\"test-ignored\"]\n";
-    let (text, written) = merge(before, false, Scope::Foundation).expect("merge");
-    let outcome =
-        |target: &str| written.iter().find(|w| w.target == target).map(|w| w.outcome.clone());
-    assert_eq!(outcome(".ops.toml:cargo.locked"), Some(Outcome::Added));
-    assert_eq!(outcome(".ops.toml:commands.release-lint"), Some(Outcome::Kept));
-    let doc: toml::Table = toml::from_str(&text).expect("parses");
-    assert_eq!(doc["commands"]["release-lint"]["args"].as_array().map(Vec::len), Some(1));
+fn a_changed_command_is_kept_until_forced() {
+    let before = "[commands.foundation-release]\nprogram = \"cargo\"\nargs = [\"clippy\"]\naliases = [\"fr\"]\n";
+    let (kept, _) = merge(before, false, Scope::Release).expect("merge");
     assert_eq!(
-        doc["extend"]["qa"]["commands"].as_array().expect("array")[0].as_str(),
-        Some("test-ignored")
-    );
-    assert_eq!(
-        locations(&check_text(&text, Scope::Foundation)),
-        [".ops.toml:commands.release-lint.args"],
-        "the kept command differs from the template"
-    );
-}
-
-#[test]
-fn force_replaces_a_command_and_a_false_locked() {
-    let before = "[cargo]\nlocked = false\n\n[commands.release-lint]\nprogram = \"cargo\"\nargs = [\"clippy\"]\naliases = [\"rl\"]\n";
-    let (text, _) = merge(before, false, Scope::Foundation).expect("merge");
-    assert!(text.contains("locked = false"), "kept without force: {text}");
-    let (text, written) = merge(before, true, Scope::Foundation).expect("merge");
-    assert!(written.iter().any(|w| w.outcome == Outcome::Replaced), "{written:?}");
-    assert!(
-        check_text(&text, Scope::Foundation).is_empty(),
-        "{:?}",
-        check_text(&text, Scope::Foundation)
-    );
-    assert!(text.contains("aliases = [\"rl\"]"), "keys the template lacks stay: {text}");
-}
-
-#[test]
-fn each_missing_gate_is_its_own_location() {
-    assert_eq!(
-        locations(&check_text("", Scope::Foundation)),
+        locations(&check_text(&kept, Scope::Release)),
         [
-            ".ops.toml:cargo.locked",
-            ".ops.toml:commands.release-lint",
-            ".ops.toml:extend.qa.commands.release-lint",
-            ".ops.toml:commands.default-features",
-            ".ops.toml:extend.qa.commands.default-features",
-            ".ops.toml:commands.msrv-install",
-            ".ops.toml:extend.qa.commands.msrv-install",
+            ".ops.toml:commands.foundation-release.args",
+            ".ops.toml:commands.foundation-release.args",
+            ".ops.toml:commands.foundation-release.program"
         ]
     );
+    let (text, written) = merge(before, true, Scope::Release).expect("merge");
+    assert!(written.iter().any(|w| w.outcome == Outcome::Replaced), "{written:?}");
+    assert!(
+        check_text(&text, Scope::Release).is_empty(),
+        "{:?}",
+        check_text(&text, Scope::Release)
+    );
+    assert!(text.contains("aliases = [\"fr\"]"), "keys the template lacks stay: {text}");
+}
+
+#[test]
+fn a_missing_gate_and_a_qa_that_skips_it_are_separate_locations() {
     assert_eq!(
         locations(&check_text("", Scope::Release)),
         [
@@ -121,12 +126,12 @@ fn each_missing_gate_is_its_own_location() {
 
 #[test]
 fn a_redeclared_qa_that_names_the_gate_counts() {
-    let (text, _) = merge("", false, Scope::Foundation).expect("merge");
+    let (text, _) = merge("", false, Scope::Release).expect("merge");
     let text = text.replace("[extend.qa]", "[commands.qa]");
     assert!(
-        check_text(&text, Scope::Foundation).is_empty(),
+        check_text(&text, Scope::Release).is_empty(),
         "{:?}",
-        check_text(&text, Scope::Foundation)
+        check_text(&text, Scope::Release)
     );
 }
 
@@ -190,6 +195,6 @@ fn release_locations_are_the_release_gates() {
 
 #[test]
 fn a_toml_the_merge_cannot_take_is_an_error() {
-    assert!(merge("cargo = 1\n", false, Scope::Foundation).is_err());
-    assert!(merge("not toml [", false, Scope::Foundation).is_err());
+    assert!(merge("commands = 1\n", false, Scope::Release).is_err());
+    assert!(merge("not toml [", false, Scope::Release).is_err());
 }

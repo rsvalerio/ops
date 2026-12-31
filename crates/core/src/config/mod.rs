@@ -26,6 +26,7 @@ pub(crate) mod merge;
 pub(crate) mod overlay;
 pub(crate) mod root;
 pub(crate) mod sections;
+mod skip;
 pub(crate) mod strategy;
 pub mod theme_types;
 mod workspaces;
@@ -63,8 +64,8 @@ pub use workspaces::WORKSPACE_COMMANDS;
 #[cfg(test)]
 pub(crate) use loader::resolve_global_config_path;
 pub use loader::{
-    load_config, load_config_at, load_config_or_default, load_config_or_default_at,
-    read_config_file,
+    config_or_default, load_config, load_config_at, load_config_or_default,
+    load_config_or_default_at, read_config_file,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use loader::{

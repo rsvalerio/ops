@@ -1,32 +1,3 @@
-# Pin every cargo gate to the committed Cargo.lock, so a gate fails instead of
-# silently re-resolving it; ops adds `--locked` to every cargo command that resolves it.
-[cargo]
-locked = true
-
-# `verify` and `qa` run cargo in the dev profile; this is the one gate that compiles
-# `#[cfg(not(debug_assertions))]` arms.
-[commands.release-lint]
-program = "cargo"
-args = ["clippy", "--release", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]
-help = "Clippy the workspace in the release profile (-D warnings)"
-category = "Code Quality"
-
-# The only leg with default features and no dev targets, so dev-dependency features
-# stay out of resolution and a non-test call to a test-only helper fails here.
-[commands.default-features]
-program = "cargo"
-args = ["clippy", "--workspace", "--lib", "--bins", "--", "-D", "warnings"]
-help = "Clippy every member's lib and bins with default features and no dev targets"
-category = "Code Quality"
-
-# mise.toml's rust pin is the gate toolchain, not the MSRV; `--install` fetches the
-# toolchain `rust-version` names, so the version stays declared only in Cargo.toml.
-[commands.msrv-install]
-program = "ops"
-args = ["msrv", "--install"]
-help = "Install the rust-version toolchain if missing, then build the workspace on it"
-category = "Code Quality"
-
 # A superset of the builtin `ops foundation` that also checks the release config,
 # so qa runs it in its place. A repo scaffolded with `ops init --rust --service`
 # passes `--service` in place of `--release`.
@@ -35,8 +6,3 @@ program = "ops"
 args = ["init", "--rust", "--release", "--check"]
 help = "Check the Rust foundation and the release config for drift (`ops init --rust --release --check`)"
 category = "Code Quality"
-
-# `qa` is the stack's full gate, extended rather than redeclared so it keeps
-# meaning what it means in every Rust repo.
-[extend.qa]
-commands = ["release-lint", "default-features", "msrv-install", "foundation-release"]

@@ -1,6 +1,5 @@
-//! The house gates a Rust repo declares in `.ops.toml`, each run by `qa`.
-//! They are not stack defaults, so the check reports each missing one at its
-//! own location, where a waiver can leave it out.
+//! The release gate a Rust repo declares in `.ops.toml`, run by `qa`, and the `[cargo] locked`
+//! switch no repo turns off. The other house gates are Rust stack defaults.
 
 use std::path::Path;
 
@@ -12,14 +11,11 @@ use crate::{append_block, Outcome, Written};
 
 const OPS_TOML: &str = ".ops.toml";
 
-/// The `.ops.toml` blocks the scaffold writes and the check compares.
+/// The `.ops.toml` block the scaffold writes and the check compares.
 pub const GATES_TEMPLATE: &str = include_str!("../templates/ops-gates.toml");
 
-const GATE_COMMANDS: &[&str] =
-    &["release-lint", "default-features", "msrv-install", "foundation-release"];
-
 /// Release-config checks, written and required only with `--release` or `--service`.
-const RELEASE_COMMANDS: &[&str] = &["foundation-release"];
+const GATE_COMMANDS: &[&str] = &["foundation-release"];
 
 const RELEASE_FLAG: &str = "--release";
 const SERVICE_FLAG: &str = "--service";
@@ -27,8 +23,6 @@ const SERVICE_FLAG: &str = "--service";
 /// Which gates a scaffold or check covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
-    /// `[cargo] locked` and every gate but the release ones.
-    Foundation,
     /// The release gates (`ops init --rust --release --check`).
     Release,
     /// The release gates of a `--service` repo, so a lost service file fails `ops qa`.
@@ -36,13 +30,8 @@ pub enum Scope {
 }
 
 impl Scope {
-    const fn release(self) -> bool {
-        !matches!(self, Self::Foundation)
-    }
-
     const fn flags(self) -> &'static str {
         match self {
-            Self::Foundation => "",
             Self::Release => " --release",
             Self::Service => " --service",
         }
@@ -68,7 +57,7 @@ pub fn is_gate_location(location: &str) -> bool {
 
 /// Whether a waiver key names a gate only the release check requires.
 pub fn is_release_location(key: &str) -> bool {
-    RELEASE_COMMANDS.iter().any(|name| {
+    GATE_COMMANDS.iter().any(|name| {
         [format!("{OPS_TOML}:commands.{name}"), format!("{EXTEND_LOCATION}.{name}")]
             .iter()
             .any(|location| key == location || key.starts_with(&format!("{location}.")))
@@ -79,11 +68,10 @@ fn template() -> anyhow::Result<Value> {
     crate::template_value(GATES_TEMPLATE)
 }
 
-/// The template's commands in the half `scope` selects, adjusted for the service scope.
+/// The template's commands, adjusted for the service scope.
 fn commands(template: &Value, scope: Scope) -> Vec<(&'static str, Value)> {
     GATE_COMMANDS
         .iter()
-        .filter(|name| RELEASE_COMMANDS.contains(name) == scope.release())
         .filter_map(|name| {
             let spec = template.get("commands")?.get(name)?;
             Some((*name, if scope == Scope::Service { for_service(spec) } else { spec.clone() }))
@@ -107,7 +95,7 @@ fn for_service(spec: &Value) -> Value {
 
 fn command_block(name: &str, scope: Scope) -> Option<String> {
     let text = block(&format!("commands.{name}"))?;
-    Some(if scope == Scope::Service && RELEASE_COMMANDS.contains(&name) {
+    Some(if scope == Scope::Service {
         text.replace(&format!("\"{RELEASE_FLAG}\""), &format!("\"{SERVICE_FLAG}\""))
             .replace(&format!("{RELEASE_FLAG} --check"), &format!("{SERVICE_FLAG} --check"))
     } else {
@@ -132,12 +120,6 @@ pub fn merge(text: &str, force: bool, scope: Scope) -> anyhow::Result<(String, V
     let mut blocks: Vec<String> = Vec::new();
     let mut written = Vec::new();
 
-    if !scope.release() {
-        written.push(Written {
-            target: LOCKED_LOCATION.to_owned(),
-            outcome: merge_locked(&mut doc, force, &mut blocks)?,
-        });
-    }
     let commands = commands(&template, scope);
     for (name, spec) in &commands {
         let gate = Gate {
@@ -156,7 +138,7 @@ pub fn merge(text: &str, force: bool, scope: Scope) -> anyhow::Result<(String, V
         });
     }
     let names: Vec<&str> = commands.iter().map(|(n, _)| *n).collect();
-    if let Some(outcome) = merge_extend(&mut doc, &names, scope.release(), &mut blocks)? {
+    if let Some(outcome) = merge_extend(&mut doc, &names)? {
         written.push(Written { target: EXTEND_LOCATION.to_owned(), outcome });
     }
 
@@ -168,25 +150,6 @@ pub fn merge(text: &str, force: bool, scope: Scope) -> anyhow::Result<(String, V
     out.parse::<toml_edit::DocumentMut>()
         .context("merging the house gates into .ops.toml would not parse; add them by hand")?;
     Ok((out, written))
-}
-
-fn merge_locked(
-    doc: &mut toml_edit::DocumentMut,
-    force: bool,
-    blocks: &mut Vec<String>,
-) -> anyhow::Result<Outcome> {
-    let Some(cargo) = doc.get_mut("cargo") else {
-        blocks.push(block("cargo").context("gates template has no [cargo] block")?.to_owned());
-        return Ok(Outcome::Added);
-    };
-    let cargo = cargo.as_table_like_mut().context("[cargo] is not a table in .ops.toml")?;
-    let present = cargo.contains_key("locked");
-    let locked = cargo.get("locked").and_then(toml_edit::Item::as_bool) == Some(true);
-    if locked || (present && !force) {
-        return Ok(Outcome::Kept);
-    }
-    cargo.insert("locked", toml_edit::value(true));
-    Ok(if present { Outcome::Replaced } else { Outcome::Added })
 }
 
 struct Gate<'a> {
@@ -256,34 +219,27 @@ fn merge_command(
 fn merge_extend(
     doc: &mut toml_edit::DocumentMut,
     names: &[&str],
-    release: bool,
-    blocks: &mut Vec<String>,
 ) -> anyhow::Result<Option<Outcome>> {
     let existing = doc
         .get_mut("extend")
         .and_then(toml_edit::Item::as_table_like_mut)
         .and_then(|e| e.get_mut("qa"));
     let Some(qa) = existing else {
-        if release {
-            let mut table = toml_edit::Table::new();
-            table.insert(
-                "commands",
-                toml_edit::value(names.iter().copied().collect::<toml_edit::Array>()),
-            );
-            let extend = doc
-                .entry("extend")
-                .or_insert_with(|| {
-                    let mut t = toml_edit::Table::new();
-                    t.set_implicit(true);
-                    toml_edit::Item::Table(t)
-                })
-                .as_table_like_mut()
-                .context("[extend] is not a table in .ops.toml")?;
-            extend.insert("qa", toml_edit::Item::Table(table));
-        } else {
-            let text = block("extend.qa").context("gates template has no [extend.qa] block")?;
-            blocks.push(release_free_extend(text));
-        }
+        let mut table = toml_edit::Table::new();
+        table.insert(
+            "commands",
+            toml_edit::value(names.iter().copied().collect::<toml_edit::Array>()),
+        );
+        let extend = doc
+            .entry("extend")
+            .or_insert_with(|| {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                toml_edit::Item::Table(t)
+            })
+            .as_table_like_mut()
+            .context("[extend] is not a table in .ops.toml")?;
+        extend.insert("qa", toml_edit::Item::Table(table));
         return Ok(Some(Outcome::Added));
     };
     let qa = qa.as_table_like_mut().context("[extend.qa] is not a table in .ops.toml")?;
@@ -301,14 +257,6 @@ fn merge_extend(
         list.push(name);
     }
     Ok(Some(Outcome::Added))
-}
-
-fn release_free_extend(block: &str) -> String {
-    let mut text = block.to_owned();
-    for name in RELEASE_COMMANDS {
-        text = text.replace(&format!(", \"{name}\""), "").replace(&format!("\"{name}\", "), "");
-    }
-    text
 }
 
 /// Merge the gates into `.ops.toml` and write it back if anything changed.
@@ -343,6 +291,60 @@ fn read(path: &Path) -> anyhow::Result<String> {
     }
 }
 
+/// Report a `[cargo] locked` that is set to anything but `true`, in `.ops.toml` or the `.ops.d`
+/// fragment that overrides it; unset, ops locks by itself.
+///
+/// # Errors
+///
+/// If the file that sets it cannot be read.
+pub fn check_locked(root: &Path, out: &mut Vec<Drift>) -> anyhow::Result<()> {
+    // A config that does not load is already drift of the pin check.
+    let Ok(fields) = ops_core::config::fields_used(root) else {
+        return Ok(());
+    };
+    let Some(used) = fields.iter().find(|used| used.field == "cargo.locked") else {
+        return Ok(());
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&read(&root.join(&used.file))?) else {
+        return Ok(());
+    };
+    match table.get("cargo").and_then(|c| c.get("locked")) {
+        None | Some(Value::Boolean(true)) => {}
+        Some(other) => out.push(Drift::new(
+            LOCKED_LOCATION,
+            format!("expected true or unset, found {other} in {}", used.file),
+        )),
+    }
+    Ok(())
+}
+
+/// Set the `[cargo] locked` in effect, in `.ops.toml` or an `.ops.d` fragment, to `true`; `None`
+/// when it does not turn locking off.
+///
+/// # Errors
+///
+/// If a config file does not parse, or cannot be read or written.
+pub fn repair_locked(root: &Path) -> anyhow::Result<Option<Written>> {
+    let fields = ops_core::config::fields_used(root)?;
+    let Some(used) = fields.into_iter().find(|used| used.field == "cargo.locked") else {
+        return Ok(None);
+    };
+    let path = root.join(&used.file);
+    let mut doc: toml_edit::DocumentMut =
+        read(&path)?.parse().with_context(|| format!("parsing {}", used.file))?;
+    let locked = doc
+        .get_mut("cargo")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|cargo| cargo.get_mut("locked"));
+    let Some(locked) = locked.filter(|item| item.as_bool() != Some(true)) else {
+        return Ok(None);
+    };
+    *locked = toml_edit::value(true);
+    ops_core::config::write_ops_toml(&path, &doc)?;
+    let target = format!("{}:cargo.locked", used.file);
+    Ok(Some(Written { target, outcome: Outcome::Replaced }))
+}
+
 /// Report each gate `scope` selects that `.ops.toml` lacks or declares differently.
 ///
 /// # Errors
@@ -356,15 +358,6 @@ pub fn check(root: &Path, scope: Scope, out: &mut Vec<Drift>) -> anyhow::Result<
     let actual = Value::Table(actual);
     let hint = |what: &str| format!("missing {what}; `ops init --rust{}` writes it", scope.flags());
 
-    if !scope.release() {
-        match actual.get("cargo").and_then(|c| c.get("locked")) {
-            Some(Value::Boolean(true)) => {}
-            Some(other) => {
-                out.push(Drift::new(LOCKED_LOCATION, format!("expected true, found {other}")));
-            }
-            None => out.push(Drift::new(LOCKED_LOCATION, hint("`[cargo] locked = true`"))),
-        }
-    }
     let qa_commands = |path: &[&str]| -> Vec<String> {
         path.iter()
             .try_fold(&actual, |v, key| v.get(key))

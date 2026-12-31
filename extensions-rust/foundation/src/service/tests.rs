@@ -16,7 +16,7 @@ fn project(manifest: &str) -> tempfile::TempDir {
     std::fs::write(dir.path().join(crate::MANIFEST), manifest).expect("manifest");
     put(&dir, CI_WORKFLOW, CI);
     let mise = FILES.iter().find(|f| f.path == MISE).expect("mise template");
-    put(&dir, MISE, mise.template);
+    put(&dir, MISE, &crate::pin_running_ops(mise.template));
     dir
 }
 

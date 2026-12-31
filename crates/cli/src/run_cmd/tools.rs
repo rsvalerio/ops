@@ -116,7 +116,12 @@ fn ops_subcommand_tools(sub: &str) -> Vec<Tool> {
         "sec" => vec![Tool::required("trivy", Some(crate::sec_cmd::TRIVY_INSTALL))],
         "bump" | "lint-commits" => vec![Tool::required("git", None)],
         // `rustup run <rust-version> cargo check …`.
-        "msrv" => vec![Tool::required("rustup", Some("https://rustup.rs"))],
+        "msrv" => vec![
+            Tool::required("rustup", Some("https://rustup.rs")),
+            // `cargo metadata`, in a workspace whose root declares no `rust-version`. Which one this
+            // is, the plan does not know, and an install list must not miss it.
+            Tool::required("cargo", Some("https://rustup.rs")),
+        ],
         "semver" => cargo_check_tools(&crate::cargo_check_cmd::SEMVER),
         "feature-matrix" => cargo_check_tools(&crate::cargo_check_cmd::FEATURE_MATRIX),
         #[cfg(feature = "stack-rust")]
@@ -234,7 +239,7 @@ mod tests {
         );
         assert_eq!(tools("ops", &["lint-commits"]), ["git"]);
         assert_eq!(tools("ops", &["bump", "--dry-run"]), ["git"]);
-        assert_eq!(tools("ops", &["msrv"]), ["rustup"]);
+        assert_eq!(tools("ops", &["msrv"]), ["rustup", "cargo"]);
         assert_eq!(tools("ops", &["semver"]), ["cargo", "cargo-semver-checks"]);
         assert_eq!(tools("ops", &["feature-matrix"]), ["cargo", "cargo-hack"]);
         assert!(
