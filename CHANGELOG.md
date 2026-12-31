@@ -2,6 +2,20 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.114.0](https://github.com/rsvalerio/ops/compare/9a4a25861a9be5055a821e14e60f43c9019b9593..v0.114.0) - 2026-12-31
+#### 🚀 Features
+- ![BREAKING](https://img.shields.io/badge/BREAKING-red) (**cli**) scaffold ops bump and make the container opt-in - ([9a4a258](https://github.com/rsvalerio/ops/commit/9a4a25861a9be5055a821e14e60f43c9019b9593)) - [@rsvalerio](https://github.com/rsvalerio)
+#### 🐛 Bug Fixes
+- (**cli**) read the foundation's files capped and put ci.yml back - ([5ddb413](https://github.com/rsvalerio/ops/commit/5ddb41341026cf014ae58178aba1f79413f889f7)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) read every foundation file inside the repo only - ([733b171](https://github.com/rsvalerio/ops/commit/733b171743c6890e9d42ffaf22eade73160c105e)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) keep the release checks from reading config outside the repo - ([3ac2c9a](https://github.com/rsvalerio/ops/commit/3ac2c9afdfe99c810dfdf95f8e8477aae20afd0c)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) refuse a ci.yml outside the repo in the service scaffold - ([3cd8234](https://github.com/rsvalerio/ops/commit/3cd8234136854e09cdb29da505f7b36923f2b5f0)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) refuse a service scaffold before it replaces ci.yml - ([5587f47](https://github.com/rsvalerio/ops/commit/5587f47b9975d956d2715308bb72042bdbcb0ea9)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) refuse a service scaffold before it replaces ci.yml - ([196a360](https://github.com/rsvalerio/ops/commit/196a360c2993f63958b67660805a0a2a735c4b76)) - [@rsvalerio](https://github.com/rsvalerio)
+- (**cli**) keep the image and build the right binary in ops init - ([06c6b3a](https://github.com/rsvalerio/ops/commit/06c6b3a8eca18d8fbd1d62117d2a1ff96d7193a4)) - [@rsvalerio](https://github.com/rsvalerio)
+
+- - -
+
 ## [v0.113.0](https://github.com/rsvalerio/ops/compare/a9c745c70b0044542d66b436dd80a2ba66ec5deb..v0.113.0) - 2026-12-31
 #### 🚀 Features
 - (**config**) lint and test feature sets alone with [cargo.feature_sets] - ([516f445](https://github.com/rsvalerio/ops/commit/516f44501004241389b8671bf4f0489ecdd61987)) - [@rsvalerio](https://github.com/rsvalerio)
