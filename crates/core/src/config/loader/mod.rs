@@ -153,6 +153,10 @@ pub fn load_config_at(workspace_root: &Path) -> anyhow::Result<Config> {
     super::clone::apply(&mut config, workspace_root)
         .context("applying [commands.<name>] clone sections")?;
 
+    // Before `[extend]` and `[skip]`, so both reach the commands and steps it generates.
+    super::feature_sets::apply(&mut config, workspace_root)
+        .context("applying [cargo.feature_sets]")?;
+
     super::extend::apply(&mut config, workspace_root)
         .context("applying [extend] command sections")?;
 

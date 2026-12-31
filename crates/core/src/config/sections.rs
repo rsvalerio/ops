@@ -70,11 +70,18 @@ pub struct CargoSection {
     /// `ops check-workspaces` holds the rest to the root `[workspace.lints]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lint_exemptions: Option<IndexMap<String, IndexMap<String, String>>>,
+    /// Package -> the feature sets `qa` lints and tests alone, each a feature or several joined
+    /// by `,`; see `config::feature_sets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_sets: Option<IndexMap<String, Vec<String>>>,
 }
 
 impl CargoSection {
     pub(crate) const fn is_default(&self) -> bool {
-        self.locked.is_none() && self.workspaces.is_none() && self.lint_exemptions.is_none()
+        self.locked.is_none()
+            && self.workspaces.is_none()
+            && self.lint_exemptions.is_none()
+            && self.feature_sets.is_none()
     }
 
     /// The configured workspace directories; empty when unset.

@@ -1,9 +1,10 @@
 ---
 id: TASK-2960
 title: 'Move the house gates into ops so a Rust repo .ops.toml holds only its exceptions'
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-31 09:14'
+updated_date: '2026-12-31 12:09'
 labels:
   - ops-defaults
   - foundation
@@ -25,6 +26,13 @@ ordinal: 1000
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Every subtask is Done
-- [ ] #2 A Rust repo passes ops verify and ops qa with none of the moved entries in its .ops.toml
+- [x] #1 Every subtask is Done
+- [x] #2 A Rust repo passes ops verify and ops qa with none of the moved entries in its .ops.toml
+
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+This repo passes ops gate with none of the moved entries in its .ops.toml.
+<!-- SECTION:NOTES:END -->
