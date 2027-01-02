@@ -9,7 +9,7 @@ for day-to-day work.
 ## What changed
 
 - **No link env.** Every linking build (`cargo build`, `cargo test`,
-  `cargo nextest run`, `ops verify qa install`) now works in a plain shell —
+  `cargo nextest run`, `cargo ops verify qa`) now works in a plain shell —
   the `eval "$(scripts/fetch-duckdb.sh)"` step is gone, along with the
   fetch script, the pins file, the CI/release fetch steps, and ~140
   dependency crates (the arrow tree among them).

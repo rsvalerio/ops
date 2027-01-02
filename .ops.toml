@@ -6,10 +6,6 @@ theme = "compact"
 [lint_actions]
 allow = ["rsvalerio/forge/"]
 
-[commands.install]
-program = "cargo"
-args = ["install", "--path", "crates/cli", "--force", "--all-features"]
-
 # The shared `clippy` gate lints `--all-features`, so `cfg(not(feature = ...))` arms
 # are never compiled there. Kept out of `verify` (pre-commit) because it is a second
 # full compile. See docs/clippy.md, "Two feature sets, two blind spots".
