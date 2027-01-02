@@ -24,11 +24,13 @@ hold the compile-time extensions. See [Code map](#code-map).
 ## Setup commands
 
 - Build: `cargo build --all-targets`
-- Run: `cargo run -- <subcommand>` such as `cargo run -- verify`
+- Run: `cargo ops <subcommand>` such as `cargo ops verify` (an alias in `.cargo/config.toml` for
+  `cargo run` with all features). Never `cargo install` ops: the `ops` on `PATH` is the release
+  `mise.toml` pins, and `cargo ops` is this checkout.
 - Format: `cargo fmt`
 - Lint: `cargo clippy --all-targets -- -D warnings`
-- Test: `ops next` (nextest; doctests via `ops test-doc`, or `ops qa-next` for the full nextest gate)
-- Full local gate: `ops verify qa install`
+- Test: `cargo ops next` (nextest; doctests via `cargo ops test-doc`, or `cargo ops qa-next` for the full nextest gate)
+- Full local gate: `cargo ops verify qa`
 
 The embedded analytics engine is rusqlite with bundled SQLite
 (`extensions/sqlite`, crate `ops-sqlite`). Builds need no link env — the
@@ -53,9 +55,9 @@ queries work with the stock `sqlite3` CLI. Migration notes:
 
 - Put tests next to the code they cover with `#[cfg(test)] mod tests` when practical.
 - Add or update tests for new behavior.
-- After changing any `*.rs` file, run `ops verify` and `ops qa`. If those commands
-  report errors or warnings, fix them and rerun the same gate. `ops verify` only
-  checks; `ops verify-fix` applies formatting and whitespace fixes. (`qa`
+- After changing any `*.rs` file, run `cargo ops verify` and `cargo ops qa`. If those commands
+  report errors or warnings, fix them and rerun the same gate. `cargo ops verify` only
+  checks; `cargo ops verify-fix` applies formatting and whitespace fixes. (`qa`
   runs `sec`, which needs the Trivy CLI on `PATH`.)
 - Run `cargo fmt`, `cargo clippy --all-targets --workspace -- -D warnings`, and
   `cargo nextest run --workspace --all-features` (plus `cargo test --workspace
