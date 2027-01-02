@@ -1,8 +1,12 @@
 name: CI
 
+# Markdown outside the test fixtures runs no build or test. A push is filtered here, so it
+# starts no Bump either: a skipped run would pass for a tested commit. A pull request is
+# filtered by the `changes` job, because a required check that never starts blocks the merge.
 on:
   push:
     branches: [main]
+    paths: ["**", "!**.md", "crates/*/tests/**"]
   pull_request:
     branches: [main]
 
@@ -17,17 +21,64 @@ env:
   # see it and expect `--locked` in every cargo command they resolve.
 
 jobs:
+  # `code` is `false` only when that is established, and the jobs below test for
+  # `!= 'false'` under `!cancelled()`: when this job fails, they run.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its first parent, the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for changes other than Markdown
+        id: diff
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- ':(exclude)*.md' &&
+            git diff --quiet HEAD^1 HEAD -- ':(glob)crates/*/tests/**'; then
+            echo "code=false" >>"$GITHUB_OUTPUT"
+          fi
+
+  # The checks in `ops verify` that read Markdown, for a change that skips it.
+  markdown:
+    name: Markdown
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: 2026.9.14
+          install_args: ops
+      - name: ops trailing-whitespace-check end-of-file-fixer-check
+        run: ops trailing-whitespace-check end-of-file-fixer-check
+
   # forge's rust-ci runs `ops verify` and `ops qa` as .ops.toml defines them, with
   # the ops release mise.toml pins. The main-protection ruleset requires `rust-ci / verify` and
   # `rust-ci / qa`.
   rust-ci:
     name: rust-ci
+    needs: [changes, markdown]
+    if: ${{ !cancelled() }}
     uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1
+    with:
+      # `markdown` succeeds only for a Markdown-only change, and the ruleset does not require
+      # it. When it fails, `verify` runs, fails on the same file and blocks the merge.
+      run-gates: ${{ needs.markdown.result != 'success' }}
 
   # Store::lock_allocation has a #[cfg(not(unix))] branch no Linux job compiles.
   # ops-backlog is the only portable crate; the rest of the workspace is Unix-only.
   windows-backlog:
     name: Windows (ops-backlog)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +98,8 @@ jobs:
   # the FFI paths (openat walk, umask, termios, killpg) are left to ordinary tests.
   miri:
     name: Miri
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     env:
       MIRIFLAGS: -Zmiri-disable-isolation
@@ -69,6 +122,8 @@ jobs:
   # no `secrets: inherit`. Exemptions live under [lint_actions] in .ops.toml.
   workflow-guard:
     name: Workflow Guard
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
