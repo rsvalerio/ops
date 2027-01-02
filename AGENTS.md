@@ -26,7 +26,8 @@ hold the compile-time extensions. See [Code map](#code-map).
 - Build: `cargo build --all-targets`
 - Run: `cargo ops <subcommand>` such as `cargo ops verify` (an alias in `.cargo/config.toml` for
   `cargo run` with all features). Never `cargo install` ops: the `ops` on `PATH` is the release
-  `mise.toml` pins, and `cargo ops` is this checkout.
+  `mise.toml` pins, and `cargo ops` is this checkout. It builds with `--locked`: after a manifest
+  change, run `cargo check` first to update `Cargo.lock`.
 - Format: `cargo fmt`
 - Lint: `cargo clippy --all-targets -- -D warnings`
 - Test: `cargo ops next` (nextest; doctests via `cargo ops test-doc`, or `cargo ops qa-next` for the full nextest gate)

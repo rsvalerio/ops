@@ -61,14 +61,24 @@ toolchain, the released `ops` and the gate tools that `mise.toml` pins:
 ```bash
 git clone https://github.com/rsvalerio/ops.git
 cd ops
+mise trust
 mise install
 ```
+
+The gates and the git hooks look for these tools on `PATH`, where `mise install` does not put
+them: [activate mise](https://mise.jdx.dev/getting-started.html#activate-mise) in your shell, or
+add its [shims](https://mise.jdx.dev/dev-tools/shims.html) directory to `PATH`.
 
 Run your checkout with `cargo ops <subcommand>`, an alias for `cargo run` with all features,
 rather than installing it. Plain `ops` is the pinned release, the one CI runs.
 
-Without mise you need a Rust toolchain, a released `ops`, [cargo-nextest](https://nexte.st)
-and [Trivy](https://trivy.dev) on `PATH`.
+- It builds with `--locked`, as the gates do. After a manifest change, run `cargo check` first to
+  update `Cargo.lock`, and commit it.
+- To clean, run `cargo clean`. `cargo ops clean` deletes the binary it runs from, so any step
+  after it fails.
+
+Without mise, install every tool under `[tools]` in `mise.toml`, at the version it names, and
+have them on `PATH`.
 
 Optionally, install the git hooks so the commit and push gates run
 automatically:
