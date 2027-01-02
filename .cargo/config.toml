@@ -1,0 +1,4 @@
+# `cargo ops <subcommand>` runs this checkout. The default features are empty, so a
+# plain `cargo run` leaves out every stack's commands.
+[alias]
+ops = "run --locked --quiet --package ops --all-features --"

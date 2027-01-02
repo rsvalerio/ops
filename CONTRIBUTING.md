@@ -55,17 +55,30 @@ change fits a stack's defaults, or why it belongs in `.ops.toml` instead.
 
 ### Development setup
 
-You need a Rust toolchain (rustup recommended). The repository gates itself
-with `ops`, so install it from your checkout first:
+The repository gates itself with `ops`. [mise](https://mise.jdx.dev) installs the Rust
+toolchain, the released `ops` and the gate tools that `mise.toml` pins:
 
 ```bash
 git clone https://github.com/rsvalerio/ops.git
 cd ops
-cargo install --path crates/cli --all-features
+mise trust
+mise install
 ```
 
-The full gate also needs [cargo-nextest](https://nexte.st), and
-[Trivy](https://trivy.dev) on `PATH` for `ops sec`.
+The gates and the git hooks look for these tools on `PATH`, where `mise install` does not put
+them: [activate mise](https://mise.jdx.dev/getting-started.html#activate-mise) in your shell, or
+add its [shims](https://mise.jdx.dev/dev-tools/shims.html) directory to `PATH`.
+
+Run your checkout with `cargo ops <subcommand>`, an alias for `cargo run` with all features,
+rather than installing it. Plain `ops` is the pinned release, the one CI runs.
+
+- It builds with `--locked`, as the gates do. After a manifest change, run `cargo check` first to
+  update `Cargo.lock`, and commit it.
+- To clean, run `cargo clean`. `cargo ops clean` deletes the binary it runs from, so any step
+  after it fails.
+
+Without mise, install every tool under `[tools]` in `mise.toml`, at the version it names, and
+have them on `PATH`.
 
 Optionally, install the git hooks so the commit and push gates run
 automatically:
@@ -93,8 +106,8 @@ ops run-before-push install
 Run both gates before you push; CI runs the same checks:
 
 ```bash
-ops verify   # check-only: fmt, whitespace, clippy, build, doc (ops verify-fix repairs)
-ops qa       # release-check, deps, test, test-doc, sec, release-lint, default-features, msrv-install
+cargo ops verify   # check-only: fmt, whitespace, clippy, build, doc (cargo ops verify-fix repairs)
+cargo ops qa       # release-check, deps, test, test-doc, sec, release-lint, default-features, msrv-install
 ```
 
 Without `ops`, these cargo commands cover the format, lint and test legs only:
