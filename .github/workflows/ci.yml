@@ -65,11 +65,13 @@ jobs:
   # `rust-ci / qa`.
   rust-ci:
     name: rust-ci
-    needs: changes
+    needs: [changes, markdown]
     if: ${{ !cancelled() }}
     uses: rsvalerio/forge/.github/workflows/rust-ci.yml@v1
     with:
-      run-gates: ${{ needs.changes.outputs.code != 'false' }}
+      # `markdown` succeeds only for a Markdown-only change, and the ruleset does not require
+      # it. When it fails, `verify` runs, fails on the same file and blocks the merge.
+      run-gates: ${{ needs.markdown.result != 'success' }}
 
   # Store::lock_allocation has a #[cfg(not(unix))] branch no Linux job compiles.
   # ops-backlog is the only portable crate; the rest of the workspace is Unix-only.

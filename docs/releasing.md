@@ -134,7 +134,7 @@ The [CI workflow](../.github/workflows/ci.yml) runs on every PR. Its gates come 
 | **Workflow Guard** | `ops lint-actions` | Fail if any action is not SHA-pinned, or any workflow uses `secrets: inherit` outside a same-repo `$/` call |
 | **Markdown** | `ops trailing-whitespace-check end-of-file-fixer-check` | Only when a PR changes nothing but Markdown, in place of every check above |
 
-A PR that changes only Markdown, outside the fixtures in `crates/*/tests/`, skips the other checks: the **Changes** job decides, and a skipped check satisfies the ruleset. Such a push to `main` starts neither CI nor Bump.
+A PR that changes only Markdown, outside the fixtures in `crates/*/tests/`, skips the other checks: the **Changes** job decides, and a skipped check satisfies the ruleset. If **Markdown** fails, the `rust-ci` gates run and block the merge. Such a push to `main` starts neither CI nor Bump.
 
 All third-party actions are pinned to full commit SHAs with a trailing `# vX.Y.Z` comment. The **Workflow Guard** check enforces this, and rejects `secrets: inherit` except on a same-repo `$/` call.
 
